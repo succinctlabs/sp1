@@ -35,74 +35,35 @@ impl<F: PrimeField32> MachineAir<F> for ShaCompressChip {
         Some(padded_nb_rows)
     }
 
+    fn try_trace_with_dependencies(
+        &self,
+        input: &ExecutionRecord,
+        output: &mut ExecutionRecord,
+    ) -> Option<Vec<F>> {
+        let len = <Self as MachineAir<F>>::num_rows(self, input).unwrap() * NUM_SHA_COMPRESS_COLS;
+        let mut values = Vec::with_capacity(len);
+        let counts = self.fill_trace(
+            input,
+            &mut values.spare_capacity_mut()[..len],
+            DenseByteLookupCounts::merge,
+        );
+        if let Some(counts) = counts {
+            output.add_byte_lookup_counts(counts.finish());
+        }
+        // fill_trace initializes the real and padded rows.
+        unsafe {
+            values.set_len(len);
+        }
+        Some(values)
+    }
+
     fn generate_trace_into(
         &self,
         input: &ExecutionRecord,
         _: &mut ExecutionRecord,
         buffer: &mut [MaybeUninit<F>],
     ) {
-        let padded_nb_rows = <ShaCompressChip as MachineAir<F>>::num_rows(self, input).unwrap();
-        let events = input.get_precompile_events(SyscallCode::SHA_COMPRESS);
-        let num_event_rows = events.len() * 80;
-
-        unsafe {
-            let padding_start = num_event_rows * NUM_SHA_COMPRESS_COLS;
-            let padding_size = (padded_nb_rows - num_event_rows) * NUM_SHA_COMPRESS_COLS;
-            if padding_size > 0 {
-                core::ptr::write_bytes(buffer[padding_start..].as_mut_ptr(), 0, padding_size);
-            }
-        }
-
-        let buffer_ptr = buffer.as_mut_ptr() as *mut F;
-        let values = unsafe {
-            core::slice::from_raw_parts_mut(buffer_ptr, num_event_rows * NUM_SHA_COMPRESS_COLS)
-        };
-
-        let compress_area = NUM_SHA_COMPRESS_COLS * 80;
-
-        values.par_chunks_mut(compress_area).enumerate().for_each(|(idx, row)| {
-            let mut blu = ();
-            let event = &events[idx].1;
-            let event = if let PrecompileEvent::ShaCompress(event) = event {
-                event
-            } else {
-                unreachable!()
-            };
-            unsafe {
-                core::ptr::write_bytes(row.as_mut_ptr(), 0, compress_area);
-            }
-            self.event_to_rows(event, &events[idx].0.trap_error, row, &mut blu);
-        });
-
-        // Set the octet_num and octet columns for the padded rows.
-        let mut octet_num = 0;
-        let mut octet = 0;
-        for row in num_event_rows..padded_nb_rows {
-            let row_start = row * NUM_SHA_COMPRESS_COLS;
-            let row = unsafe {
-                core::slice::from_raw_parts_mut(
-                    buffer[row_start..].as_mut_ptr() as *mut F,
-                    NUM_SHA_COMPRESS_COLS,
-                )
-            };
-
-            let cols: &mut ShaCompressCols<F> = row.borrow_mut();
-            cols.octet_num[octet_num] = F::one();
-            cols.octet[octet] = F::one();
-            cols.index = F::from_canonical_u32((8 * octet_num + octet) as u32);
-
-            // If in the compression phase, set the k value.
-            if octet_num != 0 && octet_num != 9 {
-                let compression_idx = octet_num - 1;
-                let k_idx = compression_idx * 8 + octet;
-                cols.k = u32_to_half_word(SHA_COMPRESS_K[k_idx]);
-            }
-
-            octet = (octet + 1) % 8;
-            if octet == 0 {
-                octet_num = (octet_num + 1) % 10;
-            }
-        }
+        self.fill_trace(input, buffer, |(), ()| ());
     }
 
     fn generate_dependencies(&self, input: &Self::Record, output: &mut Self::Record) {
@@ -141,6 +102,72 @@ impl<F: PrimeField32> MachineAir<F> for ShaCompressChip {
 }
 
 impl ShaCompressChip {
+    fn fill_trace<F: PrimeField32, B: ByteRecord + Default + Send>(
+        &self,
+        input: &ExecutionRecord,
+        buffer: &mut [MaybeUninit<F>],
+        merge: impl Fn(B, B) -> B + Sync + Send,
+    ) -> Option<B> {
+        let padded_nb_rows = <ShaCompressChip as MachineAir<F>>::num_rows(self, input).unwrap();
+        let events = input.get_precompile_events(SyscallCode::SHA_COMPRESS);
+        let num_event_rows = events.len() * 80;
+
+        let (values, padding) = buffer[..padded_nb_rows * NUM_SHA_COMPRESS_COLS]
+            .split_at_mut(num_event_rows * NUM_SHA_COMPRESS_COLS);
+        padding.fill(MaybeUninit::new(F::zero()));
+
+        let chunk = events.len().div_ceil(rayon::current_num_threads()).max(64);
+        let event_width = NUM_SHA_COMPRESS_COLS * 80;
+        let counts = values
+            .par_chunks_mut(chunk * event_width)
+            .zip(events.par_chunks(chunk))
+            .map(|(values, events)| {
+                let mut counts = B::default();
+                for (row, (call, event)) in values.chunks_mut(event_width).zip(events) {
+                    let PrecompileEvent::ShaCompress(event) = event else { unreachable!() };
+                    row.fill(MaybeUninit::new(F::zero()));
+                    // Every field element in this row has been initialized.
+                    let row = unsafe {
+                        std::slice::from_raw_parts_mut(row.as_mut_ptr().cast::<F>(), row.len())
+                    };
+                    self.event_to_rows(event, &call.trap_error, row, &mut counts);
+                }
+                counts
+            })
+            .reduce_with(merge);
+
+        // Set the octet_num and octet columns for the padded rows.
+        let mut octet_num = 0;
+        let mut octet = 0;
+        for row in num_event_rows..padded_nb_rows {
+            let row_start = row * NUM_SHA_COMPRESS_COLS;
+            let row = unsafe {
+                core::slice::from_raw_parts_mut(
+                    buffer[row_start..].as_mut_ptr() as *mut F,
+                    NUM_SHA_COMPRESS_COLS,
+                )
+            };
+
+            let cols: &mut ShaCompressCols<F> = row.borrow_mut();
+            cols.octet_num[octet_num] = F::one();
+            cols.octet[octet] = F::one();
+            cols.index = F::from_canonical_u32((8 * octet_num + octet) as u32);
+
+            // If in the compression phase, set the k value.
+            if octet_num != 0 && octet_num != 9 {
+                let compression_idx = octet_num - 1;
+                let k_idx = compression_idx * 8 + octet;
+                cols.k = u32_to_half_word(SHA_COMPRESS_K[k_idx]);
+            }
+
+            octet = (octet + 1) % 8;
+            if octet == 0 {
+                octet_num = (octet_num + 1) % 10;
+            }
+        }
+        counts
+    }
+
     fn event_to_rows<F: PrimeField32>(
         &self,
         event: &ShaCompressEvent,
@@ -310,7 +337,7 @@ impl ShaCompressChip {
             cols.is_real = F::one();
         }
 
-        let mut v: [u32; 8] = (0..8).map(|i| h_array[i]).collect::<Vec<_>>().try_into().unwrap();
+        let mut v = h_array;
 
         octet_num_idx += 1;
         // Store a, b, c, d, e, f, g, h.

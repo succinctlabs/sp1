@@ -36,6 +36,17 @@ async fn main() {
         return;
     }
 
+    if std::env::var_os("RAYON_NUM_THREADS").is_none()
+        && std::env::var_os("RAYON_RS_NUM_CPUS").is_none()
+    {
+        // Trace generation is bandwidth bound and runs alongside execution and the GPU driver.
+        let threads = num_cpus::get_physical().min(num_cpus::get()).max(1);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global()
+            .expect("failed to initialize the CPU trace workers");
+    }
+
     let cuda_device_id = std::env::var("CUDA_VISIBLE_DEVICES")
         .expect("CUDA_VISIBLE_DEVICES must be set")
         .parse()

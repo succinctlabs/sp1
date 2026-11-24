@@ -1,3 +1,4 @@
+use crate::memory::instructions::{MemoryEvent, MemoryInstructionRows};
 use crate::{
     adapter::{
         register::i_type::{ITypeReader, ITypeReaderImmutable, ITypeReaderImmutableInput},
@@ -10,7 +11,6 @@ use crate::{
     utils::next_multiple_of_32,
     SupervisorMode, TrustMode, UserMode,
 };
-use rayon::iter::{ParallelBridge, ParallelIterator};
 use slop_air::{Air, AirBuilder, BaseAir};
 use slop_algebra::{AbstractField, Field, PrimeField32};
 use slop_matrix::Matrix;
@@ -117,75 +117,19 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for StoreByteChip<M> {
     fn generate_trace_into(
         &self,
         input: &ExecutionRecord,
-        _output: &mut ExecutionRecord,
+        output: &mut ExecutionRecord,
         buffer: &mut [MaybeUninit<F>],
     ) {
-        if input.program.enable_untrusted_programs == M::IS_TRUSTED {
-            return;
-        }
-        let chunk_size = std::cmp::max((input.memory_store_byte_events.len()) / num_cpus::get(), 1);
-        let padded_nb_rows = <StoreByteChip<M> as MachineAir<F>>::num_rows(self, input).unwrap();
-        let num_event_rows = input.memory_store_byte_events.len();
-        let width = <Self as BaseAir<F>>::width(self);
-
-        unsafe {
-            let padding_start = num_event_rows * width;
-            let padding_size = (padded_nb_rows - num_event_rows) * width;
-            if padding_size > 0 {
-                core::ptr::write_bytes(buffer[padding_start..].as_mut_ptr(), 0, padding_size);
-            }
-        }
-
-        let buffer_ptr = buffer.as_mut_ptr() as *mut F;
-        let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * width) };
-
-        values.chunks_mut(chunk_size * width).enumerate().par_bridge().for_each(|(i, rows)| {
-            let mut blu = ();
-            rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
-                let idx = i * chunk_size + j;
-                let cols: &mut StoreByteColumns<F, M> = row.borrow_mut();
-
-                if idx < input.memory_store_byte_events.len() {
-                    let event = &input.memory_store_byte_events[idx];
-                    self.event_to_row(&event.0, cols, &mut blu);
-                    cols.state.populate(&mut blu, event.0.clk, event.0.pc);
-                    cols.adapter.populate(&mut blu, event.1);
-                    if !M::IS_TRUSTED {
-                        let cols: &mut StoreByteColumns<F, UserMode> = row.borrow_mut();
-                        cols.adapter_cols.is_trusted = F::from_bool(!event.1.is_untrusted);
-                    }
-                }
-            });
-        });
+        let batches = self.fill_rows(input, buffer, ByteLookupCounts::finish);
+        output.add_byte_lookup_counts(batches.into_iter().flatten());
     }
 
-    fn generate_dependencies(&self, input: &Self::Record, output: &mut Self::Record) {
-        if input.program.enable_untrusted_programs == M::IS_TRUSTED {
-            return;
-        }
+    fn generate_main_trace_into(&self, input: &ExecutionRecord, buffer: &mut [MaybeUninit<F>]) {
+        self.fill_rows(input, buffer, |()| ());
+    }
 
-        let chunk_size = std::cmp::max(input.memory_store_byte_events.len() / num_cpus::get(), 1);
-        let width = <Self as BaseAir<F>>::width(self);
-
-        let blu_batches = input
-            .memory_store_byte_events
-            .chunks(chunk_size)
-            .par_bridge()
-            .map(|events| {
-                let mut blu = ByteLookupCounts::default();
-                let mut row = vec![F::zero(); width];
-                events.iter().for_each(|event| {
-                    row.fill(F::zero());
-                    let cols: &mut StoreByteColumns<F, M> = row.as_mut_slice().borrow_mut();
-                    self.event_to_row(&event.0, cols, &mut blu);
-                    cols.state.populate(&mut blu, event.0.clk, event.0.pc);
-                    cols.adapter.populate(&mut blu, event.1);
-                });
-                blu.finish()
-            })
-            .collect::<Vec<_>>();
-
-        output.add_byte_lookup_counts(blu_batches.into_iter().flatten());
+    fn generate_dependencies(&self, input: &ExecutionRecord, output: &mut ExecutionRecord) {
+        <Self as MemoryInstructionRows<F>>::count_dependencies(self, input, output);
     }
 
     fn included(&self, shard: &Self::Record) -> bool {
@@ -199,6 +143,27 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for StoreByteChip<M> {
 
     fn column_names(&self) -> Vec<String> {
         StoreByteColumns::<F, M>::struct_reflection().unwrap()
+    }
+}
+
+impl<F: PrimeField32, M: TrustMode> MemoryInstructionRows<F> for StoreByteChip<M> {
+    fn events<'a>(&self, input: &'a ExecutionRecord) -> &'a [MemoryEvent] {
+        if input.program.enable_untrusted_programs == M::IS_TRUSTED {
+            &[]
+        } else {
+            &input.memory_store_byte_events
+        }
+    }
+
+    fn populate(&self, event: &MemoryEvent, row: &mut [F], blu: &mut impl ByteRecord) {
+        let cols: &mut StoreByteColumns<F, M> = row.borrow_mut();
+        self.event_to_row(&event.0, cols, blu);
+        cols.state.populate(blu, event.0.clk, event.0.pc);
+        cols.adapter.populate(blu, event.1);
+        if !M::IS_TRUSTED {
+            let cols: &mut StoreByteColumns<F, UserMode> = row.borrow_mut();
+            cols.adapter_cols.is_trusted = F::from_bool(!event.1.is_untrusted);
+        }
     }
 }
 

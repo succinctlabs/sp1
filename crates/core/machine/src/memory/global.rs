@@ -88,16 +88,17 @@ impl<F: PrimeField32> MachineAir<F> for MemoryGlobalChip {
         memory_events.sort_by_key(|event| event.addr);
 
         let chunk_size = std::cmp::max(memory_events.len() / num_cpus::get(), 1);
-        let indices = (0..memory_events.len()).collect::<Vec<_>>();
-        let blu_batches = indices
+        let blu_batches = memory_events
             .par_chunks(chunk_size)
-            .map(|chunk| {
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
                 let mut blu = ByteLookupCounts::default();
                 let mut row = [F::zero(); NUM_MEMORY_INIT_COLS];
                 let cols: &mut MemoryInitCols<F> = row.as_mut_slice().borrow_mut();
-                chunk.iter().for_each(|&i| {
-                    let addr = memory_events[i].addr;
-                    let value = memory_events[i].value;
+                chunk.iter().enumerate().for_each(|(offset, event)| {
+                    let i = chunk_idx * chunk_size + offset;
+                    let addr = event.addr;
+                    let value = event.value;
                     let prev_addr = if i == 0 { previous_addr } else { memory_events[i - 1].addr };
                     blu.add_u16_range_checks(&u64_to_u16_limbs(value));
                     blu.add_u16_range_checks(&u64_to_u16_limbs(prev_addr)[0..3]);

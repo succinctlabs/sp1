@@ -29,6 +29,13 @@ var (
 	plonkCudaProvers = map[string]*plonkCudaProver{}
 )
 
+// PreparePlonk loads and compiles the circuit using only host memory.
+func PreparePlonk(dataDir string) {
+	plonkCudaMu.Lock()
+	defer plonkCudaMu.Unlock()
+	loadPlonkCudaProver(dataDir)
+}
+
 // loadPlonkCudaProver caches the circuit and keeps its key file open: every proof reads the SRS from it.
 func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 	if p, ok := plonkCudaProvers[dataDir]; ok {

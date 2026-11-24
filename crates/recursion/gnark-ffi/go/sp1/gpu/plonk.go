@@ -69,6 +69,7 @@ type PlonkProver struct {
 	lroWires           []uint32
 	qcpPos, piPos      []uint32
 	bsbPoints          []curve.G1Affine
+	bsbCompressed      []byte
 	tabW, tabWInv      []fr.Element
 	tabC, tabCInv      [nbCosets][]fr.Element
 	solver             *levelSolver
@@ -192,7 +193,8 @@ func NewPlonkProver(spr *cs.SparseR1CS, key *io.SectionReader) (*PlonkProver, er
 				copy(comp[i*curve.SizeOfG1AffineCompressed:], buf[:])
 			}
 			p.bsbPoints = make([]curve.G1Affine, len(p.piPos))
-			return decompressG1(p.bsbPoints, comp)
+			p.bsbCompressed = comp
+			return nil
 		}()
 	}()
 
@@ -246,6 +248,17 @@ func NewPlonkProver(spr *cs.SparseR1CS, key *io.SectionReader) (*PlonkProver, er
 	return p, nil
 }
 
+// decodeKey decodes the Lagrange points of the commitment, which the first proof finds compressed.
+func (p *PlonkProver) decodeKey() error {
+	if p.bsbCompressed != nil {
+		if err := decompressG1(p.bsbPoints, p.bsbCompressed); err != nil {
+			return err
+		}
+		p.bsbCompressed = nil
+	}
+	return nil
+}
+
 // powTable returns c^i for i < 2^12 followed by c^(2^12 * i) for i < 2^14.
 func powTable(c fr.Element) []fr.Element {
 	tab := make([]fr.Element, tabLo+tabHi)
@@ -271,6 +284,9 @@ func (p *PlonkProver) Prove(fullWitness fr.Vector) (proof *plonk_bn254.Proof, er
 			err = fmt.Errorf("gpu: %v", r)
 		}
 	}()
+	if err := p.decodeKey(); err != nil {
+		return nil, err
+	}
 	return p.prove(p.newDevice(), fullWitness)
 }
 

@@ -23,6 +23,13 @@ var (
 	groth16CudaProvers = map[string]*gpu.Groth16Prover{}
 )
 
+// PrepareGroth16 loads the host proving key while the STARK proof is running.
+func PrepareGroth16(dataDir string) {
+	groth16CudaMu.Lock()
+	defer groth16CudaMu.Unlock()
+	loadGroth16CudaProver(dataDir)
+}
+
 // loadGroth16CudaProver caches the circuit and keeps its native key file available for later proofs.
 func loadGroth16CudaProver(dataDir string) *gpu.Groth16Prover {
 	if p, ok := groth16CudaProvers[dataDir]; ok {

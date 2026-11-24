@@ -85,6 +85,22 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for AddiChip<M> {
         Some(nb_rows)
     }
 
+    fn try_trace_with_dependencies(
+        &self,
+        input: &ExecutionRecord,
+        output: &mut ExecutionRecord,
+    ) -> Option<Vec<F>> {
+        let width = <Self as BaseAir<F>>::width(self);
+        let rows = <Self as MachineAir<F>>::num_rows(self, input).unwrap();
+        Some(crate::utils::trace_with_byte_lookups(
+            &input.addi_events,
+            width,
+            rows,
+            output,
+            |event, row, counts| self.populate_row(event, row, counts),
+        ))
+    }
+
     fn generate_trace_into(
         &self,
         input: &ExecutionRecord,
@@ -114,20 +130,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for AddiChip<M> {
 
         values.chunks_mut(chunk_size * width).enumerate().par_bridge().for_each(|(i, rows)| {
             rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
-                let idx = i * chunk_size + j;
-                let cols: &mut AddiCols<F, M> = row.borrow_mut();
-
-                if idx < input.addi_events.len() {
-                    let mut byte_lookup_events = ();
-                    let event = input.addi_events[idx];
-                    self.event_to_row(&event.0, cols, &mut byte_lookup_events);
-                    cols.state.populate(&mut byte_lookup_events, event.0.clk, event.0.pc);
-                    cols.adapter.populate(&mut byte_lookup_events, event.1);
-                    if !M::IS_TRUSTED {
-                        let cols: &mut AddiCols<F, UserMode> = row.borrow_mut();
-                        cols.adapter_cols.is_trusted = F::from_bool(!event.1.is_untrusted);
-                    }
-                }
+                self.populate_row(&input.addi_events[i * chunk_size + j], row, &mut ());
             });
         });
     }
@@ -171,6 +174,22 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for AddiChip<M> {
 }
 
 impl<M: TrustMode> AddiChip<M> {
+    fn populate_row<F: PrimeField32>(
+        &self,
+        event: &(AluEvent, sp1_core_executor::ITypeRecord),
+        row: &mut [F],
+        blu: &mut impl ByteRecord,
+    ) {
+        let cols: &mut AddiCols<F, M> = row.borrow_mut();
+        self.event_to_row(&event.0, cols, blu);
+        cols.state.populate(blu, event.0.clk, event.0.pc);
+        cols.adapter.populate(blu, event.1);
+        if !M::IS_TRUSTED {
+            let cols: &mut AddiCols<F, UserMode> = row.borrow_mut();
+            cols.adapter_cols.is_trusted = F::from_bool(!event.1.is_untrusted);
+        }
+    }
+
     /// Create a row from an event.
     fn event_to_row<F: PrimeField>(
         &self,

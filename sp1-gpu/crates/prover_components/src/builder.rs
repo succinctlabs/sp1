@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use sp1_core_machine::riscv::RiscvAir;
-use sp1_gpu_cudart::{cuda_memory_info, TaskScope};
+use sp1_gpu_cudart::{cuda_memory_info, cuda_pool_available_memory, TaskScope};
 
-use sp1_core_executor::{SP1CoreOpts, ELEMENT_THRESHOLD};
+use sp1_core_executor::{SP1CoreOpts, ELEMENT_THRESHOLD, HEIGHT_THRESHOLD};
 use sp1_gpu_shard_prover::CudaShardProver;
 use sp1_hypercube::{prover::ProverSemaphore, InnerSC, Machine, MachineVerifier};
 use sp1_primitives::{SP1Field, SP1GlobalContext};
@@ -106,30 +106,42 @@ pub async fn cuda_worker_builder_with_machine(
     scope: TaskScope,
     machine: Machine<SP1Field, RiscvAir<SP1Field>>,
 ) -> SP1WorkerBuilder<SP1CudaProverComponents> {
-    // Create a prover permits, assuming a single proof happens at a time.
-    let prover_permits = ProverSemaphore::new(1);
+    let free_bytes = cuda_memory_info().unwrap().0;
+    const MAX_WORKERS: usize = 4;
+    // Separate admission granularity from the maximum number of staging jobs.
+    const DEVICE_PERMITS: u32 = 24;
+    let workers = if free_bytes >= 16usize << 30 { MAX_WORKERS } else { 2 };
+    let prover_permits = if workers == MAX_WORKERS {
+        // Gnark keeps its key in separate device allocations across proof requests.
+        // Recheck the space left for the STARK pool when each shard is admitted.
+        ProverSemaphore::with_trace_budget(DEVICE_PERMITS, || {
+            cuda_pool_available_memory().map_or(0, |available| {
+                // Cached recursion keys also live inside the pool. Count only
+                // its reusable pages and the memory still free on the device.
+                let bytes_per_cell = if available >= 13usize << 30 { 12 } else { 20 };
+                tracing::debug!(available, bytes_per_cell, "independent trace workspace");
+                available / bytes_per_cell / DEVICE_PERMITS as usize
+            })
+        })
+    } else {
+        ProverSemaphore::new(1)
+    };
 
     // Get the core options.
     let opts = local_gpu_opts();
 
-    // A core shard can generate host rows while a recursive shard fills its own buffers.
-    // Compress, shrink and wrap reuse the recursion queue.
-    let buffers = trace_buffers(
-        RECURSION_TRACE_ALLOCATION.max(SHRINK_TRACE_ALLOCATION).max(WRAP_TRACE_ALLOCATION),
-        1,
-    );
+    // Bound the number of host trace jobs in flight. Each host AIR allocates its actual trace.
+    let core_allocation = core_trace_allocation(&opts);
+    let buffers = trace_buffers(0, workers);
     let core_verifier = SP1CudaProverComponents::core_verifier(machine.clone());
-    let core_prover = Arc::new(
-        new_cuda_prover(
-            &core_verifier,
-            core_trace_allocation(&opts),
-            1,
-            opts.recompute_gkr_trace,
-            opts.drop_ldes,
-            scope.clone(),
-        )
-        .await,
-    );
+    let core_prover = Arc::new(new_cuda_prover_with_buffers(
+        &core_verifier,
+        core_allocation,
+        buffers.clone(),
+        opts.recompute_gkr_trace,
+        opts.drop_ldes,
+        scope.clone(),
+    ));
     let recursion_prover = Arc::new(new_cuda_prover_with_buffers(
         &SP1CudaProverComponents::compress_verifier(),
         RECURSION_TRACE_ALLOCATION,
@@ -162,14 +174,13 @@ pub async fn cuda_worker_builder_with_machine(
     let base_builder = SP1WorkerBuilder::new_with_machine(machine)
         .with_core_opts(opts)
         .with_config(|config| {
-            // A shard gives its record up when it gets the device, and its worker stays with it
-            // until its normalize proof. More workers than records keep the device busy.
-            let core = &mut config.prover_config.core_prover_config;
             if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
-                core.num_core_workers = 8;
-            }
-            if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
-                core.num_record_slots = 3;
+                // Large execution records coexist with the SNARK key during trace generation.
+                // Smaller shards can keep more CPU workers busy within the same row budget.
+                let height = config.controller_config.opts.sharding_threshold.height_threshold;
+                let max_workers = if workers == MAX_WORKERS { 5 } else { 2 };
+                config.prover_config.core_prover_config.num_core_workers =
+                    (3 * HEIGHT_THRESHOLD / height.max(1)).clamp(2, max_workers) as usize;
             }
         })
         .with_core_air_prover(core_prover, prover_permits.clone())
