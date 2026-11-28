@@ -52,6 +52,9 @@ async fn main() {
         .parse()
         .expect("Expected only one CUDA device as a u32");
 
+    // The gnark provers share the device with the STARK provers, and its memory limit.
+    sp1_recursion_gnark_ffi::ffi::reserve_cuda_memory(sp1_gpu_cudart::cuda_reserved_memory() as u64);
+
     let server = Server { cuda_device_id };
 
     if let Err(e) = run_in_place(|scope| server.run(scope)).await.await {

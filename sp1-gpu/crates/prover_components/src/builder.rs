@@ -120,7 +120,10 @@ pub async fn cuda_worker_builder_with_machine(
                 // its reusable pages and the memory still free on the device.
                 let bytes_per_cell = if available >= 13usize << 30 { 12 } else { 20 };
                 tracing::debug!(available, bytes_per_cell, "independent trace workspace");
-                available / bytes_per_cell / DEVICE_PERMITS as usize
+                // Shards that run together reach more than the sum of what each takes alone. A
+                // sixteenth of the device stays out of the budget for that: with less, the peak
+                // goes past the limit that the device reports.
+                (available - available / 16) / bytes_per_cell / DEVICE_PERMITS as usize
             })
         })
     } else {
@@ -179,8 +182,15 @@ pub async fn cuda_worker_builder_with_machine(
                 // Smaller shards can keep more CPU workers busy within the same row budget.
                 let height = config.controller_config.opts.sharding_threshold.height_threshold;
                 let max_workers = if workers == MAX_WORKERS { 5 } else { 2 };
-                config.prover_config.core_prover_config.num_core_workers =
-                    (3 * HEIGHT_THRESHOLD / height.max(1)).clamp(2, max_workers) as usize;
+                let records = (3 * HEIGHT_THRESHOLD / height.max(1)).clamp(2, max_workers) as usize;
+                // A shard gives up its record before its normalize proof. Two more workers let
+                // the next records start meanwhile, which keeps the device busy: with as many
+                // workers as records, they trace together and then queue for the device.
+                let core = &mut config.prover_config.core_prover_config;
+                if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
+                    core.num_record_slots = records;
+                }
+                core.num_core_workers = records + 2;
             }
         })
         .with_core_air_prover(core_prover, prover_permits.clone())
