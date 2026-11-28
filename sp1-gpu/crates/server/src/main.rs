@@ -5,11 +5,14 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
-// Trace records are large and short lived. Return dirty pages between proving stages.
+// Trace records are large and short lived. Return dirty pages between proving stages, and ask
+// for huge pages: a record is gigabytes written once, which take longer to fault in four
+// kilobytes at a time than its shard takes to trace.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[export_name = "_rjem_malloc_conf"]
-pub static JEMALLOC_CONF: &std::ffi::c_char =
-    unsafe { &*c"narenas:8,background_thread:true,dirty_decay_ms:250,muzzy_decay_ms:250".as_ptr() };
+pub static JEMALLOC_CONF: &std::ffi::c_char = unsafe {
+    &*c"narenas:8,background_thread:true,dirty_decay_ms:250,muzzy_decay_ms:250,thp:always".as_ptr()
+};
 
 use clap::Parser;
 use server::Server;
@@ -50,6 +53,9 @@ async fn main() {
         .expect("CUDA_VISIBLE_DEVICES must be set")
         .parse()
         .expect("Expected only one CUDA device as a u32");
+
+    // The gnark provers share the device with the STARK provers, and its memory limit.
+    sp1_recursion_gnark_ffi::ffi::reserve_cuda_memory(sp1_gpu_cudart::cuda_reserved_memory() as u64);
 
     let server = Server { cuda_device_id };
 
