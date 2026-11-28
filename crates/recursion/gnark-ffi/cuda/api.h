@@ -37,9 +37,10 @@ int sp1_axpy_source(void* acc, const sp1_ntt_src* source, const sp1_fr* coeff, u
 // In-place DIF NTT: natural-order input, read from src when not null, to bit-reversed output. Every input
 // is multiplied by scale when it is not null.
 int sp1_ntt_dif(void* data, uint32_t log_n, const void* tab, const sp1_fr* scale, const sp1_ntt_src* src, void* stream);
-// In-place DIT NTT: bit-reversed input to natural-order output. When coset_tab is not null, the input of
-// index i (at position bitrev(i)) is first multiplied by c^i, c being its base.
-int sp1_ntt_dit(void* data, uint32_t log_n, const void* tab, const void* coset_tab, void* stream);
+// DIT NTT: bit-reversed input, read from src when not null and from data otherwise, to natural-order
+// output in data. When coset_tab is not null, the input of index i (at position bitrev(i)) is first
+// multiplied by c^i, c being its base.
+int sp1_ntt_dit(void* data, const void* src, uint32_t log_n, const void* tab, const void* coset_tab, void* stream);
 // In-place bit-reversal permutation of 2^log_n elements.
 int sp1_bitrev(void* data, uint32_t log_n, void* stream);
 
@@ -94,7 +95,9 @@ int sp1_fr_select(void* dst, const void* src, uint8_t* drop, uint64_t n, uint64_
 // Materialize Groth16 QAP rows from the checked witness and packed R1CS terms.
 int sp1_qap_rows(void* a, void* b, void* c, const void* values, const void* coeffs, const uint8_t* terms,
                  const uint32_t* starts, uint32_t width, uint32_t coeff_bits, uint32_t rows, uint32_t n);
+// The free device memory, less what sp1_reserve_memory set aside for the rest of the process's limit.
 int sp1_free_memory(uint64_t* bytes);
+void sp1_reserve_memory(uint64_t bytes);
 int sp1_malloc(void** ptr, uint64_t size, void* stream);
 int sp1_free(void* ptr, void* stream);
 int sp1_host_register(void* ptr, uint64_t size);

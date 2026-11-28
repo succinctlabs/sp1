@@ -268,9 +268,10 @@ func nttDIF(v dvec, logN int, tab dvec, scale *fr.Element, src *nttSrc) {
 	check(C.sp1_ntt_dif(v.p, C.uint32_t(logN), tab.p, s, src, nil), "ntt_dif")
 }
 
-// nttDIT transforms bit-reversed input into natural-order output, evaluating on a coset when coset is set.
-func nttDIT(v dvec, logN int, tab, coset dvec) {
-	check(C.sp1_ntt_dit(v.p, C.uint32_t(logN), tab.p, coset.p, nil), "ntt_dit")
+// nttDIT transforms bit-reversed input, taken from src when it is set and from v otherwise, into
+// natural-order output in v, evaluating on a coset when coset is set.
+func nttDIT(v, src dvec, logN int, tab, coset dvec) {
+	check(C.sp1_ntt_dit(v.p, src.p, C.uint32_t(logN), tab.p, coset.p, nil), "ntt_dit")
 }
 
 func scalePow(dst, src dvec, n int, tab dvec) {

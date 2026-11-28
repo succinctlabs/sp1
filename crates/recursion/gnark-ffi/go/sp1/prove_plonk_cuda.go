@@ -50,8 +50,8 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 	if _, err := readCircuit(circuitFile, scs.(*cs.SparseR1CS), false); err != nil {
 		panic(err)
 	}
-	// Returns the reader's buffers before the key adds gigabytes.
-	debug.FreeOSMemory()
+	// Returns the reader's buffers while the prover is built.
+	go debug.FreeOSMemory()
 
 	pkFile, err := os.Open(dataDir + "/" + plonkPkPath)
 	if err != nil {
@@ -83,8 +83,7 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 	}
 	loaded = true
 	// A smaller heap leaves huge pages for the solver's random access.
-	runtime.GC()
-	debug.FreeOSMemory()
+	go debug.FreeOSMemory()
 
 	p := &plonkCudaProver{prover: prover, vk: vk.(*plonk_bn254.VerifyingKey)}
 	plonkCudaProvers[dataDir] = p
