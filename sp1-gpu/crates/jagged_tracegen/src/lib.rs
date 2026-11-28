@@ -675,27 +675,32 @@ pub async fn setup_tracegen_permit<A: CudaTracegenAir<Felt>>(
     (jagged_traces, permit)
 }
 
+/// The device memory that proving a shard takes at its peak, in units of the twelve bytes that a
+/// committed cell and its codeword take. Fitted to the pool's high-water mark on RISC-V, precompile
+/// and recursion shards proven one at a time.
 fn trace_workspace_cells<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
     program: &A::Program,
     record: &A::Record,
     chips: &BTreeSet<Chip<Felt, A>>,
 ) -> usize {
-    // LogUp materializes extension-field columns for each interaction.
-    let main = chips
-        .iter()
-        .map(|chip| {
-            let rows = chip.num_rows(record).unwrap_or(0);
-            let width = chip.width() + 8 * (chip.sends().len() + chip.receives().len());
-            rows.saturating_mul(width)
-        })
-        .sum::<usize>();
+    let mut main = 0usize;
+    let mut widest = 0usize;
+    for chip in chips {
+        let rows = chip.num_rows(record).unwrap_or(0);
+        // LogUp materializes extension-field columns for each interaction, two units a row.
+        let width = chip.width() + 2 * (chip.sends().len() + chip.receives().len());
+        main = main.saturating_add(rows.saturating_mul(width));
+        // The zerocheck holds one chip at a time as extension elements, padded to a power of
+        // two rows. That dominates a shard of a few very wide tables, such as a precompile's.
+        widest = widest.max(rows.next_power_of_two().saturating_mul(chip.width()));
+    }
     let prep = machine
         .chips()
         .iter()
         .map(|chip| chip.preprocessed_num_rows(program).unwrap_or(0) * chip.preprocessed_width())
         .sum::<usize>();
-    main.saturating_add(prep)
+    main.saturating_add(prep).saturating_add(widest / 3 * 4)
 }
 
 /// Returns a tuple of (host phase tracegen, shape info).
