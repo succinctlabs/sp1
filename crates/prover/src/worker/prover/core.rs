@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -320,6 +320,7 @@ where
             .acquire_owned()
             .await
             .map_err(|e| TaskError::Fatal(e.into()))?;
+        let record_slot = Arc::new(Mutex::new(Some(record_slot)));
 
         // === Phase 1: Tracing ===
         // Keep the record id for reclamation after the proof is uploaded (below).
@@ -684,7 +685,7 @@ where
         };
 
         // === Phase 2: Core Proving ===
-        let permits = self.permits.clone().releasing(record_slot);
+        let permits = self.permits.clone().releasing(record_slot.clone());
 
         let (proof, permit) = if let Some(pk_cache) = &self.pk {
             let pk = pk_cache
@@ -730,6 +731,7 @@ where
         // Release the permit and update the metrics
         let duration = permit.release();
         metrics.increment_permit_time(duration);
+        record_slot.lock().unwrap().take();
 
         let verify = |proof| {
             let vk = common_input.vk.vk.clone();
