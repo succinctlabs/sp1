@@ -30,6 +30,16 @@ pub fn prepare_cuda_prover(data_dir: &std::path::Path, plonk: bool) -> Result<()
     }
 }
 
+/// Make the CUDA provers leave `bytes` of device memory unused, for a caller that limits what its
+/// process takes of the device.
+#[cfg(feature = "cuda")]
+pub fn reserve_cuda_memory(bytes: u64) {
+    extern "C" {
+        fn sp1_reserve_memory(bytes: u64);
+    }
+    unsafe { sp1_reserve_memory(bytes) }
+}
+
 enum ProofSystem {
     Plonk,
     Groth16,

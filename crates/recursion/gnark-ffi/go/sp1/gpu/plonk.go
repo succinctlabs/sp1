@@ -6,6 +6,7 @@
 package gpu
 
 import (
+	"bufio"
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
@@ -14,6 +15,7 @@ import (
 	"math/big"
 	"math/bits"
 	"slices"
+	"sync"
 	"unsafe"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -34,6 +36,11 @@ const (
 	evalChunk = 256
 	tabLo     = 1 << 12
 	tabHi     = 1 << 14
+	// nbCosets is the number of cosets of the domain on which the quotient's numerator is evaluated.
+	nbCosets = 3
+	// reserve is the device memory that the quotient leaves free beside its buffers: its scatters
+	// copy a few megabytes of values to the device.
+	reserve = 64 << 20
 )
 
 // selector is a Lagrange-form selector stored as indices into its few distinct values.
@@ -52,10 +59,14 @@ type PlonkProver struct {
 	nbPub   int
 	domain0 *fft.Domain
 	u, u2   fr.Element
-	cosets  [4]fr.Element
+	cosets  [nbCosets]fr.Element
 	commit  constraint.PlonkCommitment
 
-	srs                []curve.G1Affine
+	// srs is the SRS in the key file, compressed. Every proof copies it to the device, which decodes it
+	// in the time that the solver takes, so that no memory holds it between proofs.
+	srs *io.SectionReader
+	// blinding holds the points that commit to blinding terms: the SRS from 0 and from n.
+	blinding           [2][3]curve.G1Affine
 	ql, qr, qm, qo, qk selector
 	qkPos              []uint32
 	sigma              []uint32
@@ -63,15 +74,13 @@ type PlonkProver struct {
 	qcpPos, piPos      []uint32
 	bsbPoints          []curve.G1Affine
 	bsbCompressed      []byte
-	decodedSRS         int
 	tabW, tabWInv      []fr.Element
-	tabC, tabCInv      [4][]fr.Element
+	tabC, tabCInv      [nbCosets][]fr.Element
 	solver             *levelSolver
-	hostG              [3][]fr.Element
+	hostG              [nbCosets][]fr.Element
 	copyStream         unsafe.Pointer
 	computeDone        unsafe.Pointer
 	copyDone           unsafe.Pointer
-	uploaded           unsafe.Pointer
 }
 
 // PlonkTrace contains the CPU-only circuit data shared by all witnesses.
@@ -81,24 +90,58 @@ type plonkTrace struct {
 	solver       *levelSolver
 }
 
-// PreparePlonkTrace builds the trace while the STARK prover is using the GPU.
+// PreparePlonkTrace builds the trace while the STARK prover is using the GPU. The trace and the solver
+// each start with a pass over the instructions on one core, and the permutation only needs the trace:
+// they run next to each other. What the device copies for every proof is pinned as soon as it is final.
 func preparePlonkTrace(spr *cs.SparseR1CS) (*plonkTrace, error) {
 	n := int(ecc.NextPowerOfTwo(uint64(spr.GetNbConstraints() + len(spr.Public))))
-	wires, sel, err := newTrace(spr, n)
+	nbWires := len(spr.Public) + len(spr.Secret) + spr.NbInternalVariables
+	t := &plonkTrace{}
+	var traceErr error
+	traced, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		func() {
+			defer close(traced)
+			t.wires, t.sel, traceErr = newTrace(spr, n)
+		}()
+		if traceErr != nil {
+			return
+		}
+		var pins sync.WaitGroup
+		defer pins.Wait()
+		pins.Add(1)
+		go func() {
+			defer pins.Done()
+			pin(t.wires)
+		}()
+		for _, s := range t.sel {
+			pins.Add(1)
+			go func() {
+				defer pins.Done()
+				pin(s.idx)
+			}()
+		}
+		t.sigma = permutation(t.wires, nbWires)
+		pin(t.sigma)
+	}()
+	solver, err := newSolver(spr, n, func() ([]uint32, [5]selector, error) {
+		<-traced
+		return t.wires, t.sel, traceErr
+	})
+	<-done
 	if err != nil {
 		return nil, err
 	}
-	sigma := permutation(wires, len(spr.Public)+len(spr.Secret)+spr.NbInternalVariables)
-	solver, err := newSolver(spr, wires, sel)
-	if err != nil {
-		return nil, err
-	}
-	return &plonkTrace{wires: wires, sel: sel, sigma: sigma, solver: solver}, nil
+	t.solver = solver
+	return t, nil
 }
 
-// NewPlonkProver prepares the host circuit and reads the proving key. The first proof
-// decompresses its points once it has the GPU.
-func NewPlonkProver(spr *cs.SparseR1CS, r io.Reader) (*PlonkProver, error) {
+// NewPlonkProver prepares the host circuit and reads the proving key but for its SRS, which proofs
+// read: key must stay readable, and its file unchanged, for as long as the prover is used. The first
+// proof decompresses the other points once it has the GPU.
+func NewPlonkProver(spr *cs.SparseR1CS, key *io.SectionReader) (*PlonkProver, error) {
+	r := io.NewSectionReader(key, 0, key.Size())
 	vk := &plonk_bn254.VerifyingKey{}
 	if _, err := vk.ReadFrom(r); err != nil {
 		return nil, err
@@ -120,11 +163,16 @@ func NewPlonkProver(spr *cs.SparseR1CS, r io.Reader) (*PlonkProver, error) {
 		return nil, fmt.Errorf("gpu: proving key domain mismatch")
 	}
 	n := int(p.domain0.Cardinality)
+	if n < 8 {
+		// The quotient takes its highest coefficients from those of its factors, which do not overlap
+		// their lowest ones from this size on.
+		return nil, fmt.Errorf("gpu: PLONK expects a domain of at least 8, got %d", n)
+	}
 	p.n, p.logN, p.nbPub = n, bits.TrailingZeros(uint(n)), len(spr.Public)
 	p.u = vk.CosetShift
 	p.u2.Square(&p.u)
 	p.cosets[0] = p.u
-	for k := 1; k < 4; k++ {
+	for k := 1; k < len(p.cosets); k++ {
 		p.cosets[k].Mul(&p.cosets[k-1], &domain1.Generator)
 	}
 	p.tabW, p.tabWInv = powTable(p.domain0.Generator), powTable(p.domain0.GeneratorInv)
@@ -158,14 +206,25 @@ func NewPlonkProver(spr *cs.SparseR1CS, r io.Reader) (*PlonkProver, error) {
 			if int(nb) < n+3 {
 				return fmt.Errorf("gpu: proving key has %d SRS points, expected at least %d", nb, n+3)
 			}
-			p.srs = make([]curve.G1Affine, n+3)
-			pin(p.srs)
-			if _, err = io.ReadFull(r, p.compressedSRS()); err != nil {
+			start, err := r.Seek(0, io.SeekCurrent)
+			if err != nil {
 				return err
 			}
-			if _, err = io.CopyN(io.Discard, r, int64(int(nb)-n-3)*curve.SizeOfG1AffineCompressed); err != nil {
-				return err
+			p.srs = io.NewSectionReader(key, start, int64(n+3)*curve.SizeOfG1AffineCompressed)
+			var buf [curve.SizeOfG1AffineCompressed]byte
+			for i := range p.blinding {
+				for j := range p.blinding[i] {
+					if _, err = p.srs.ReadAt(buf[:], int64(i*n+j)*curve.SizeOfG1AffineCompressed); err != nil {
+						return err
+					}
+					if _, err = p.blinding[i][j].SetBytes(buf[:]); err != nil {
+						return err
+					}
+				}
 			}
+			// The Lagrange form of the SRS follows.
+			lagrange := start + int64(nb)*curve.SizeOfG1AffineCompressed
+			r := bufio.NewReaderSize(io.NewSectionReader(key, lagrange, key.Size()-lagrange), 1<<20)
 			if err = binary.Read(r, binary.BigEndian, &nb); err != nil {
 				return err
 			}
@@ -176,7 +235,6 @@ func NewPlonkProver(spr *cs.SparseR1CS, r io.Reader) (*PlonkProver, error) {
 			}
 			slices.SortFunc(order, func(a, b int) int { return cmp.Compare(p.piPos[a], p.piPos[b]) })
 			comp := make([]byte, len(p.piPos)*curve.SizeOfG1AffineCompressed)
-			var buf [curve.SizeOfG1AffineCompressed]byte
 			next := 0
 			for _, i := range order {
 				pos := int(p.piPos[i])
@@ -211,33 +269,12 @@ func NewPlonkProver(spr *cs.SparseR1CS, r io.Reader) (*PlonkProver, error) {
 	p.lroWires, p.sigma, p.solver = trace.wires, trace.sigma, trace.solver
 	p.ql, p.qr, p.qm, p.qo, p.qk = trace.sel[0], trace.sel[1], trace.sel[2], trace.sel[3], trace.sel[4]
 
-	for _, v := range [][]uint16{p.ql.idx, p.qr.idx, p.qm.idx, p.qo.idx, p.qk.idx} {
-		pin(v)
-	}
-	pin(p.sigma)
-	pin(p.lroWires)
-	p.copyStream, p.computeDone, p.copyDone, p.uploaded = newStream(), newEvent(), newEvent(), newEvent()
+	p.copyStream, p.computeDone, p.copyDone = newStream(), newEvent(), newEvent()
 	return p, nil
 }
 
-// Store compressed points in the upper half of their eventual destination. Decoding
-// forward consumes each input chunk before its output can reach any unread bytes.
-func (p *PlonkProver) compressedSRS() []byte {
-	size := len(p.srs) * curve.SizeOfG1AffineUncompressed
-	return unsafe.Slice((*byte)(unsafe.Pointer(&p.srs[0])), size)[size/2:]
-}
-
+// decodeKey decodes the Lagrange points of the commitment, which the first proof finds compressed.
 func (p *PlonkProver) decodeKey() error {
-	const chunk = 1 << 21
-	for p.decodedSRS < len(p.srs) {
-		i := p.decodedSRS
-		end := min(i+chunk, len(p.srs))
-		encoded := p.compressedSRS()[i*curve.SizeOfG1AffineCompressed : end*curve.SizeOfG1AffineCompressed]
-		if err := decompressG1(p.srs[i:end], encoded); err != nil {
-			return err
-		}
-		p.decodedSRS = end
-	}
 	if p.bsbCompressed != nil {
 		if err := decompressG1(p.bsbPoints, p.bsbCompressed); err != nil {
 			return err
@@ -265,7 +302,7 @@ func powTable(c fr.Element) []fr.Element {
 
 // Prove computes a PLONK proof for the given full witness: the public inputs, then the secret ones.
 func (p *PlonkProver) Prove(fullWitness fr.Vector) (proof *plonk_bn254.Proof, err error) {
-	defer func() { p.solver.values = nil }()
+	defer p.solver.free()
 	defer freeAll()
 	defer func() {
 		if r := recover(); r != nil {
@@ -281,8 +318,9 @@ func (p *PlonkProver) Prove(fullWitness fr.Vector) (proof *plonk_bn254.Proof, er
 // device holds the per-proof device buffers.
 type device struct {
 	tabW, tabWInv dvec
-	tabC, tabCInv [4]dvec
+	tabC, tabCInv [nbCosets]dvec
 	srs           dvec
+	srsLoad       *srsLoad
 	sel, selTab   [5]dvec
 	sigma         dvec
 	qcpPos, piPos dvec
@@ -314,17 +352,41 @@ func (d *device) dropState() {
 	for _, v := range append([]dvec{d.values, d.wires, d.sigma}, d.sel[:]...) {
 		v.free()
 	}
+	d.values, d.wires, d.sigma, d.sel = dvec{}, dvec{}, dvec{}, [5]dvec{}
 }
 
-// uploadSrs starts copying the SRS to the device.
-func (p *PlonkProver) uploadSrs(d *device) {
-	size := len(p.srs) * int(unsafe.Sizeof(p.srs[0]))
-	d.srs = allocBytes(size, len(p.srs))
-	h2dAsync(d.srs, unsafe.Pointer(&p.srs[0]), size, p.copyStream)
+// srsLoad is the decoding of the SRS on the device, which a goroutine waits for.
+type srsLoad struct {
+	done chan struct{}
+	err  error
 }
 
-// waitUploads makes the work queued after it wait for the uploads started so far.
-func (p *PlonkProver) waitUploads() { after(nil, p.copyStream, p.uploaded) }
+// loadSrs starts copying the SRS from the key to the device and decoding it there.
+func (p *PlonkProver) loadSrs(d *device) {
+	nbPoints := p.n + 3
+	d.srs = allocBytes(nbPoints*curve.SizeOfG1AffineUncompressed, nbPoints)
+	load := &srsLoad{done: make(chan struct{})}
+	d.srsLoad = load
+	go func() {
+		defer close(load.done)
+		defer func() {
+			if r := recover(); r != nil {
+				load.err = fmt.Errorf("gpu: %v", r)
+			}
+		}()
+		encoded := uploadKeyPoints[[curve.SizeOfG1AffineCompressed]byte](nil, p.srs, nbPoints)
+		load.err = decompressG1Device(d.srs, encoded, nbPoints, p.copyStream)
+		encoded.free()
+	}()
+}
+
+// waitSrs returns once the SRS is on the device.
+func (p *PlonkProver) waitSrs(d *device) {
+	<-d.srsLoad.done
+	if d.srsLoad.err != nil {
+		panic(d.srsLoad.err)
+	}
+}
 
 // hostBuffer allocates a pinned coset only when the device cannot hold it.
 func (p *PlonkProver) hostBuffer(i int) []fr.Element {
@@ -336,6 +398,7 @@ func (p *PlonkProver) hostBuffer(i int) []fr.Element {
 }
 
 func (p *PlonkProver) dropSrs(d *device) {
+	p.waitSrs(d)
 	d.srs.free()
 	d.srs = dvec{}
 }
@@ -431,18 +494,14 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	var piVals []fr.Element
 	var commitmentVal fr.Element
 	htf := hash_to_field.New([]byte("BSB22-Plonk"))
-	hint := solver.OverrideHint(solver.GetHintID(fcs.Bsb22CommitmentComputePlaceholder), func(_ *big.Int, ins, outs []*big.Int) (err error) {
-		// The hint runs on a solver goroutine, out of reach of Prove's recover.
-		defer func() {
-			if r := recover(); r != nil {
-				err = fmt.Errorf("bsb22 commitment: %v", r)
-			}
-		}()
+	// The committed values, hundreds of thousands of them, come after the index of the commitment.
+	commitment := func(ins, outs []fr.Element) error {
 		ins = ins[1:]
-		piVals = make([]fr.Element, len(p.piPos))
-		for i := range ins {
-			piVals[i].SetBigInt(ins[i])
+		if len(ins) >= len(p.piPos) {
+			return fmt.Errorf("bsb22 commitment: %d committed values for %d points", len(ins), len(p.piPos))
 		}
+		piVals = make([]fr.Element, len(p.piPos))
+		copy(piVals, ins)
 		piVals[len(ins)].SetRandom()
 		piVals[len(piVals)-1].SetRandom()
 		c := p.commitPi(piVals)
@@ -452,21 +511,26 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 		htf.Reset()
 		nbBuf := min(fr.Bytes, htf.Size())
 		commitmentVal.SetBytes(hashBts[:nbBuf])
-		commitmentVal.BigInt(outs[0])
+		outs[0] = commitmentVal
 		return nil
-	})
-	p.uploadSrs(d)
-	if err := p.solver.solve(wWitness, hint); err != nil {
+	}
+	p.loadSrs(d)
+	// Before the device buffers are freed.
+	defer func() { <-d.srsLoad.done }()
+	native := map[solver.HintID]nativeHint{solver.GetHintID(fcs.Bsb22CommitmentComputePlaceholder): commitment}
+	if err := p.solver.solve(wWitness, native); err != nil {
 		return nil, err
 	}
 
 	// The commitments to l, r and o.
 	p.uploadState(d)
-	p.waitUploads()
+	p.waitSrs(d)
+	var top highest
 	tmp := alloc(n)
 	for i, b := range [][]fr.Element{bp.l, bp.r, bp.o} {
 		p.lroCanonical(d, tmp, i)
 		bitrev(tmp, p.logN)
+		top.lro[i] = p.highest(tmp, 4, false)
 		proof.LRO[i] = p.commitBlinded(d, tmp, b)
 	}
 	tmp.free()
@@ -490,6 +554,7 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	// Z, the copy constraint accumulator.
 	z := alloc(n + 3)
 	p.zCanonical(d, z, beta, gamma)
+	top.z = p.highest(z, 3, false)
 	proof.Z = p.commitBlinded(d, z, bp.z)
 
 	alpha, err := deriveRandomness(fs, "alpha", &proof.Bsb22Commitments[0], &proof.Z)
@@ -497,27 +562,36 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 		return nil, err
 	}
 
-	// Five coset buffers and the three quotient chunks can stay on larger devices.
-	// Leave room for the sparse selector overrides and temporary CUDA allocations.
-	p.dropSrs(d)
-	if freeMemory() < uint64(5*n)*fr.Bytes+(256<<20) {
-		// The third spill buffer is idle until that coset has been evaluated.
-		d2h(unsafe.Pointer(&p.hostBuffer(2)[0]), z, n*fr.Bytes)
+	// Five coset buffers and the three quotient chunks can stay on larger devices, next to the SRS.
+	// Leave room for the sparse selector overrides and temporary CUDA allocations. A smaller device
+	// decodes the SRS again after the quotient.
+	if freeMemory() < uint64(8*n+8)*fr.Bytes+reserve {
+		p.dropSrs(d)
+	}
+	if freeMemory() < uint64(5*n)*fr.Bytes+reserve {
+		// The quotient spills all but the last coset into the buffers before this one.
+		d2h(unsafe.Pointer(&p.hostBuffer(nbCosets - 1)[0]), z, n*fr.Bytes)
 		z.free()
 		z = dvec{}
 	}
 	qk := make([]fr.Element, len(p.qkPos))
 	copy(qk, public)
 	qk[len(public)] = commitmentVal
-	h := p.quotient(d, z, piVals, qk, bp, alpha, beta, gamma)
+	h := p.quotient(d, z, piVals, qk, bp, &top, alpha, beta, gamma)
 
 	if z.p == nil {
 		z = alloc(n + 3)
 		p.zCanonical(d, z, beta, gamma)
 	}
-	d.dropState()
-	p.uploadSrs(d)
-	p.waitUploads()
+	// The openings need the solution, the permutation and the selectors again. A device with room
+	// for them next to the MSMs keeps them.
+	if d.srs.p == nil || freeMemory() < uint64(3*n)*fr.Bytes {
+		d.dropState()
+	}
+	if d.srs.p == nil {
+		p.loadSrs(d)
+	}
+	p.waitSrs(d)
 	np2 := n + 2
 	for i := 0; i < 3; i++ {
 		proof.H[i] = msm(h.fr(i*np2), d.srs, np2)
@@ -551,8 +625,9 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	proof.ZShiftedOpening.ClaimedValue, qz = p.divide(z, n+3, zetaShifted)
 	proof.ZShiftedOpening.H = msm(qz, d.srs, n+2)
 	qz.free()
-	p.dropSrs(d)
-	p.uploadState(d)
+	if d.values.p == nil {
+		p.uploadState(d)
+	}
 
 	// Interpolate all six polynomials at zeta with the same barycentric weights.
 	tmp = alloc(n)
@@ -578,7 +653,6 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	mzh.Neg(&zhZeta)
 	axpy(z, hz, mzh, np2)
 	hz.free()
-	p.uploadSrs(d)
 	acc := alloc(n)
 	memset0(acc, n*fr.Bytes)
 	axpySource(acc, srcSigma(d.sigma.at(2*n, 4), d.tabW, p.u, p.u2), c.s1, n)
@@ -593,8 +667,19 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	vadd(z, acc, n)
 	acc.free()
 	tmp.free()
-	p.waitUploads()
-	linDigest := msm(z, d.srs, n+3)
+	// The linearized polynomial combines polynomials whose commitments are in the proof and in the
+	// verifying key. The verifier gets its digest from them, and so does the prover, for one MSM less.
+	var linDigest curve.G1Affine
+	var mzh1, mzh2 fr.Element
+	mzh1.Mul(&mzh, &zn2)
+	mzh2.Mul(&mzh1, &zn2)
+	if _, err := linDigest.MultiExp(
+		[]curve.G1Affine{proof.Z, proof.H[0], proof.H[1], proof.H[2], p.vk.S[2], p.vk.Ql, p.vk.Qr, p.vk.Qm, p.vk.Qo,
+			p.vk.Qk, proof.Bsb22Commitments[0]},
+		[]fr.Element{zScale, mzh, mzh1, mzh2, c.s1, lZeta, rZeta, c.rl, oZeta, one, qcpZeta},
+		ecc.MultiExpConfig{}); err != nil {
+		return nil, err
+	}
 	linZeta := p.eval(z, n+3, zeta)
 
 	// Batch opening at zeta.
@@ -638,25 +723,161 @@ func (p *PlonkProver) commitPi(vals []fr.Element) curve.G1Affine {
 	return msm(scalars, points, len(vals))
 }
 
+// highest holds the highest coefficients of polynomials of n coefficients, the highest first.
+type highest struct {
+	lro, sigma [3][]fr.Element
+	z, qm      []fr.Element
+}
+
+// highest reads the count highest coefficients of a polynomial of n coefficients on the device, which
+// reversed says to be in bit-reversed order.
+func (p *PlonkProver) highest(v dvec, count int, reversed bool) []fr.Element {
+	out := make([]fr.Element, count)
+	for m := range out {
+		at := p.n - 1 - m
+		if reversed {
+			at = int(bits.Reverse32(uint32(at)) >> (32 - p.logN))
+		}
+		d2h(unsafe.Pointer(&out[m]), v.fr(at), fr.Bytes)
+	}
+	deviceSync()
+	return out
+}
+
+// blindedHighest returns the highest coefficients of v + b*(X^n - 1), given those of v.
+func blindedHighest(b, v []fr.Element) []fr.Element {
+	out := slices.Clone(b)
+	slices.Reverse(out)
+	return append(out, v...)
+}
+
+// mulHighest returns as many of the highest coefficients of a product as it has of the factor a.
+func mulHighest(a, b []fr.Element) []fr.Element {
+	out := make([]fr.Element, len(a))
+	for i := range a {
+		for j := 0; j < len(b) && i+j < len(out); j++ {
+			var t fr.Element
+			t.Mul(&a[i], &b[j])
+			out[i+j].Add(&out[i+j], &t)
+		}
+	}
+	return out
+}
+
+// permHighest returns the coefficients of X^(3n+5) down to X^(3n) of the quotient. They are those of
+// X^(4n+5) down to X^(4n) of the numerator, which only the copy constraint's
+// alpha * (z(wX) * prod_j (f_j + beta*s_j + gamma) - z * prod_j (f_j + beta*k_j*X + gamma)) has.
+func (p *PlonkProver) permHighest(top *highest, bp blinding, alpha, beta fr.Element) []fr.Element {
+	var id, s []fr.Element
+	for j, b := range [][]fr.Element{bp.l, bp.r, bp.o} {
+		f := blindedHighest(b, top.lro[j])
+		g := slices.Clone(f)
+		for m := range top.sigma[j] {
+			var t fr.Element
+			t.Mul(&beta, &top.sigma[j][m])
+			g[len(b)+m].Add(&g[len(b)+m], &t)
+		}
+		if j == 0 {
+			id, s = f, g
+		} else {
+			id, s = mulHighest(id, f), mulHighest(s, g)
+		}
+	}
+	zb := blindedHighest(bp.z, top.z)
+	// z(wX) has the coefficient of X^d times w^d, for d from n+2 down.
+	shifted := make([]fr.Element, len(zb))
+	var w fr.Element
+	w.Square(&p.domain0.Generator)
+	for m := range zb {
+		shifted[m].Mul(&zb[m], &w)
+		w.Mul(&w, &p.domain0.GeneratorInv)
+	}
+	id, s = mulHighest(id, zb), mulHighest(s, shifted)
+	for m := range s {
+		s[m].Sub(&s[m], &id[m]).Mul(&s[m], &alpha)
+	}
+	return s
+}
+
+// gateHighest returns the coefficients of X^(2n+1) and X^(2n) of the gate constraint's quotient: those
+// of X^(3n+1) and X^(3n) of q_m*l*r, its only term of that degree.
+func gateHighest(top *highest, bp blinding) []fr.Element {
+	l, r := []fr.Element{bp.l[1], bp.l[0]}, []fr.Element{bp.r[1], bp.r[0]}
+	return mulHighest(mulHighest(top.qm, l), r)
+}
+
+// mulLinear returns f * (X - a).
+func mulLinear(f []fr.Element, a fr.Element) []fr.Element {
+	out := make([]fr.Element, len(f)+1)
+	for i := range f {
+		var t fr.Element
+		t.Mul(&f[i], &a)
+		out[i].Sub(&out[i], &t)
+		out[i+1].Add(&out[i+1], &f[i])
+	}
+	return out
+}
+
+// interpolation is for polynomials g = sum_t X^(tn) g_t with chunks g_t of n coefficients. Modulo
+// X^n - e, which is what the values of g on a coset with c^n = e interpolate to, g is sum_t e^t g_t.
+// For as many chunks as there are nodes e_k, interpolation returns the weights with which
+// g_t = sum_k weights[k][t] * (g mod (X^n - e_k)), and the coefficients of prod_k (X - e_k): a g with one
+// chunk more comes out without modulus[t] times that chunk in g_t.
+func interpolation(nodes []fr.Element) (weights [][4]fr.Element, modulus []fr.Element) {
+	modulus = make([]fr.Element, 1)
+	modulus[0].SetOne()
+	weights = make([][4]fr.Element, len(nodes))
+	for k, e := range nodes {
+		modulus = mulLinear(modulus, e)
+		basis := make([]fr.Element, 1)
+		basis[0].SetOne()
+		var den fr.Element
+		den.SetOne()
+		for m, other := range nodes {
+			if m != k {
+				var diff fr.Element
+				diff.Sub(&e, &other)
+				den.Mul(&den, &diff)
+				basis = mulLinear(basis, other)
+			}
+		}
+		den.Inverse(&den)
+		for t := range basis {
+			weights[k][t].Mul(&basis[t], &den)
+		}
+	}
+	return weights, modulus
+}
+
+// addHighest completes a quotient that interpolation recovered from len(modulus)-1 cosets with the
+// chunk beyond those, whose coefficients high holds from the highest down.
+func (p *PlonkProver) addHighest(h dvec, high, modulus []fr.Element) {
+	slices.Reverse(high)
+	chunk := upload(high)
+	for t, m := range modulus {
+		axpy(h.fr(t*p.n), chunk, m, len(high))
+	}
+	chunk.free()
+}
+
 // quotient returns the coefficients of h on the device; gnark's h1, h2, h3 are its chunks of n+2.
-func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp blinding, alpha, beta, gamma fr.Element) dvec {
+//
+// h has degree 3n+5. Its six highest coefficients are those of the numerator, which follow from the
+// highest coefficients of the factors of the copy constraint. The values of the numerator on three
+// cosets of the domain then give the rest of h, where gnark evaluates it on four. The gate constraint
+// has a quotient of its own of degree 2n+1, and two of the cosets give it once q_m*l*r has given its two
+// highest coefficients, so the selectors are evaluated on two cosets when h is accumulated on the
+// device. top comes with the coefficients of l, r, o and z.
+func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp blinding, top *highest, alpha, beta, gamma fr.Element) dvec {
 	n := p.n
 	var nInv, one fr.Element
 	one.SetOne()
 	nInv.SetUint64(uint64(n)).Inverse(&nInv)
 
 	a, x, y, t, sv := alloc(n), alloc(n), alloc(n), alloc(n), alloc(n)
-	var quarter, w4, w4Inv, uN, uNInv fr.Element
-	quarter.SetUint64(4).Inverse(&quarter)
-	w4.Exp(p.cosets[1], big.NewInt(int64(n)))
-	uN.Exp(p.u, big.NewInt(int64(n)))
-	w4.Div(&w4, &uN)
-	w4Inv.Inverse(&w4)
-	uNInv.Inverse(&uN)
 
 	var h dvec
-	var saved [3]dvec
-	const reserve = 256 << 20
+	var saved [nbCosets - 1]dvec
 	if free := freeMemory(); free >= uint64(3*n+8)*fr.Bytes+reserve {
 		h = alloc(3*n + 8)
 	} else if free > reserve {
@@ -664,8 +885,10 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 			saved[i] = alloc(n)
 		}
 	}
-	// A canonical polynomial is independent of the coset. Retain as many as
-	// fit alongside the quotient workspace, starting with L (used twice per coset).
+	// A device without room for h keeps the numerator of each coset whole.
+	split := h.p != nil
+	// A canonical polynomial is independent of the coset. Retain as many as fit alongside the quotient
+	// workspace, those of the copy constraint first: they are evaluated on every coset.
 	available := freeMemory()
 	var canonical [13]dvec // L, R, O, three permutations, five selectors, pi, qcp.
 	if available > reserve && h.p != nil {
@@ -675,12 +898,32 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 		}
 	}
 	var ready [len(canonical)]bool
-	var weights [4][4]fr.Element
-	for k := 0; k < 4; k++ {
-		c := p.cosets[k]
-		var cn, cn1 fr.Element
-		cn.Exp(c, big.NewInt(int64(n)))
-		cn1.Sub(&cn, &one)
+
+	// The cosets' values of X^n, and of Z_H = X^n - 1, which the numerator is the quotient times.
+	var nodes [nbCosets]fr.Element
+	for k, c := range p.cosets {
+		nodes[k].Exp(c, big.NewInt(int64(n)))
+	}
+	nbGate := len(nodes)
+	if split {
+		nbGate = 2
+	}
+	weights, modulus := interpolation(nodes[:])
+	gateWeights, gateModulus := interpolation(nodes[:nbGate])
+	for k := range nodes {
+		var zhInv fr.Element
+		zhInv.Sub(&nodes[k], &one).Inverse(&zhInv)
+		for t := range weights[k] {
+			weights[k][t].Mul(&weights[k][t], &zhInv)
+			if k < nbGate {
+				gateWeights[k][t].Mul(&gateWeights[k][t], &zhInv)
+			}
+		}
+	}
+
+	for k, c := range p.cosets {
+		var cn1 fr.Element
+		cn1.Sub(&nodes[k], &one)
 		blind := func(dst dvec, b []fr.Element) {
 			r := make([]fr.Element, len(b))
 			for i := range b {
@@ -694,42 +937,79 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 					makeCoeffs(cached)
 					ready[index] = true
 				}
-				d2d(dst, cached, n*fr.Bytes)
+				nttDIT(dst, cached, p.logN, d.tabW, d.tabC[k])
 			} else {
 				makeCoeffs(dst)
+				nttDIT(dst, dvec{}, p.logN, d.tabW, d.tabC[k])
 			}
-			nttDIT(dst, p.logN, d.tabW, d.tabC[k])
 		}
 		lro := func(dst dvec, j int, b []fr.Element) {
 			evaluate(dst, j, func(v dvec) { p.lroCanonical(d, v, j) })
 			blind(dst, b)
 		}
 		sel := func(dst dvec, i int, overrides []fr.Element) {
-			evaluate(dst, 6+i, func(v dvec) { p.selectorCanonical(d, v, i, overrides) })
+			evaluate(dst, 6+i, func(v dvec) {
+				p.selectorCanonical(d, v, i, overrides)
+				if i == 2 && top.qm == nil {
+					top.qm = p.highest(v, 2, true)
+				}
+			})
 		}
 		sigma := func(dst dvec, j int) {
-			evaluate(dst, 3+j, func(v dvec) { p.sCanonical(d, v, j) })
+			evaluate(dst, 3+j, func(v dvec) {
+				p.sCanonical(d, v, j)
+				if top.sigma[j] == nil {
+					top.sigma[j] = p.highest(v, 4, true)
+				}
+			})
 		}
 
-		// Gate constraint, with x, y, t holding l, r, o.
+		// Gate constraint, with x, y, t holding l, r, o. The bsb22 commitment's term comes first, while
+		// x and y are free.
+		gate := k < nbGate
+		if gate {
+			evaluate(x, 11, func(v dvec) { p.sparseCanonical(d, v, d.piPos, piVals) })
+			evaluate(y, 12, func(v dvec) { p.qcpCanonical(d, v) })
+			if h.p == nil && k > 0 {
+				after(nil, p.copyStream, p.copyDone)
+			}
+			vmul(a, x, y, n)
+		}
 		lro(x, 0, bp.l)
 		lro(y, 1, bp.r)
 		lro(t, 2, bp.o)
-		sel(sv, 0, nil)
-		if h.p == nil && k > 0 {
-			after(nil, p.copyStream, p.copyDone)
+		if gate {
+			sel(sv, 0, nil)
+			vfma(a, sv, x, n)
+			sel(sv, 1, nil)
+			vfma(a, sv, y, n)
+			sel(sv, 2, nil)
+			vfma3(a, sv, x, y, n)
+			sel(sv, 3, nil)
+			vfma(a, sv, t, n)
+			sel(sv, 4, qk)
+			vadd(a, sv, n)
 		}
-		vmul(a, sv, x, n)
-		sel(sv, 1, nil)
-		vfma(a, sv, y, n)
-		sel(sv, 2, nil)
-		vfma3(a, sv, x, y, n)
-		sel(sv, 3, nil)
-		vfma(a, sv, t, n)
-		sel(sv, 4, qk)
-		vadd(a, sv, n)
+		if split && gate {
+			// The bit-reversed coefficients of g(c_k X), which hAccum turns into those of g.
+			p.lagrangeCanonical(d, a, nil)
+			hAccum(h, a, n, d.tabCInv[k], gateWeights[k], k == 0)
+		}
 
-		// Copy constraint: x = prod_j (f_j + beta*k_j*x + gamma), y = prod_j (f_j + beta*s_j + gamma).
+		// Copy constraint: x = prod_j (f_j + beta*k_j*x + gamma), ps = prod_j (f_j + beta*s_j + gamma),
+		// and zv for z.
+		ps, zv := y, sv
+		if split {
+			// The gate constraint has left a, which takes the permutations while ps builds up over
+			// the first of them.
+			ps, zv = sv, y
+			sigma(sv, 0)
+			permS(ps, x, sv, n, beta, gamma, true)
+			sigma(a, 1)
+			permS(ps, y, a, n, beta, gamma, false)
+			sigma(a, 2)
+			permS(ps, t, a, n, beta, gamma, false)
+		}
 		var kbc fr.Element
 		kbc.Mul(&beta, &c)
 		permID(x, x, n, d.tabW, kbc, gamma, true)
@@ -737,50 +1017,31 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 		permID(x, y, n, d.tabW, kbc, gamma, false)
 		kbc.Mul(&kbc, &p.u)
 		permID(x, t, n, d.tabW, kbc, gamma, false)
-		sigma(sv, 1)
-		permS(y, y, sv, n, beta, gamma, true)
-		sigma(sv, 2)
-		permS(y, t, sv, n, beta, gamma, false)
-		lro(t, 0, bp.l)
-		sigma(sv, 0)
-		permS(y, t, sv, n, beta, gamma, false)
+		if !split {
+			// a holds the gate constraint. The first product took l from x, which is evaluated again.
+			sigma(sv, 1)
+			permS(y, y, sv, n, beta, gamma, true)
+			sigma(sv, 2)
+			permS(y, t, sv, n, beta, gamma, false)
+			lro(t, 0, bp.l)
+			sigma(sv, 0)
+			permS(y, t, sv, n, beta, gamma, false)
+		}
 
 		if z.p != nil {
-			p.cosetEval(d, sv, z, k)
+			p.cosetEval(d, zv, z, k)
 		} else {
-			if k < len(p.hostG) {
-				h2dElements(sv, p.hostG[2])
-			} else {
-				p.zCanonical(d, sv, beta, gamma)
-			}
-			p.cosetEval(d, sv, sv, k)
+			h2dElements(zv, p.hostG[len(saved)])
+			p.cosetEval(d, zv, zv, k)
 		}
-		blind(sv, bp.z)
+		blind(zv, bp.z)
 		var a2l1 fr.Element
 		a2l1.Square(&alpha).Mul(&a2l1, &cn1).Mul(&a2l1, &nInv)
-		zCombine(a, x, y, sv, n, d.tabW, c, alpha, a2l1)
+		zCombine(a, x, ps, zv, n, d.tabW, c, alpha, a2l1, split)
 
-		// The bsb22 commitment's gate term.
-		evaluate(x, 11, func(v dvec) { p.sparseCanonical(d, v, d.piPos, piVals) })
-		evaluate(y, 12, func(v dvec) { p.qcpCanonical(d, v) })
-		vfma(a, x, y, n)
-
-		// The bit-reversed coefficients of g(c_k X), which hAccum turns into those of g.
 		p.lagrangeCanonical(d, a, nil)
-
-		// h_{i+tn} u^{tn} = 1/4 sum_k w4^{-kt} g'_k[i] / Z_H(c_k)
-		var zhInv, uPow fr.Element
-		zhInv.Inverse(&cn1)
-		uPow.SetOne()
-		for t := 0; t < 4; t++ {
-			var w fr.Element
-			w.Exp(w4Inv, big.NewInt(int64(k*t)))
-			w.Mul(&w, &quarter).Mul(&w, &zhInv).Mul(&w, &uPow)
-			weights[k][t] = w
-			uPow.Mul(&uPow, &uNInv)
-		}
-		if h.p != nil {
-			hAccum(h, a, n, d.tabCInv[k], weights[k], k == 0)
+		if split {
+			hAccum(h, a, n, d.tabCInv[k], weights[k], false)
 		} else if k < len(saved) {
 			if saved[k].p != nil {
 				a, saved[k] = saved[k], a
@@ -802,8 +1063,9 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 	if h.p == nil {
 		syncStream(p.copyStream)
 		h = alloc(3*n + 8)
-		hAccum(h, a, n, d.tabCInv[3], weights[3], true)
-		for k := 0; k < 3; k++ {
+		last := len(saved)
+		hAccum(h, a, n, d.tabCInv[last], weights[last], true)
+		for k := range saved {
 			src := saved[k]
 			if src.p == nil {
 				h2d(a, unsafe.Pointer(&p.hostG[k][0]), n*fr.Bytes)
@@ -816,6 +1078,11 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 		}
 	}
 	a.free()
+
+	p.addHighest(h, p.permHighest(top, bp, alpha, beta), modulus)
+	if split {
+		p.addHighest(h, gateHighest(top, bp), gateModulus)
+	}
 	return h
 }
 
@@ -824,8 +1091,8 @@ func (p *PlonkProver) commitBlinded(d *device, v dvec, b []fr.Element) curve.G1A
 	n := p.n
 	c := msm(v, d.srs, n)
 	var lo, hi curve.G1Affine
-	lo.MultiExp(p.srs[:len(b)], b, ecc.MultiExpConfig{})
-	hi.MultiExp(p.srs[n:n+len(b)], b, ecc.MultiExpConfig{})
+	lo.MultiExp(p.blinding[0][:len(b)], b, ecc.MultiExpConfig{})
+	hi.MultiExp(p.blinding[1][:len(b)], b, ecc.MultiExpConfig{})
 	hi.Sub(&hi, &lo)
 	c.Add(&c, &hi)
 	return c

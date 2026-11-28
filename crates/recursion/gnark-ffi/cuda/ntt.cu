@@ -47,8 +47,10 @@ __global__ void k_axpy_source(Fr* acc, sp1_ntt_src source, Fr coeff, uint64_t n)
 // One radix-2^r pass of an iterative DIT NTT over bit-reversed input, covering stages [s0, s0 + r).
 // A block owns the 2^r elements t*2^s0 + low of 2^c consecutive values of low. Element t is first
 // twisted by w_{2^(s0+r)}^(low * bitrev(t)), after which the stages only need 2^r-th roots of unity.
-// The first pass multiplies the element at position i by coset^bitrev(i) when coset is set.
-__global__ void k_dit_pass(Fr* d, uint32_t log_n, uint32_t s0, uint32_t r, uint32_t c, const Fr* tab, const Fr* coset) {
+// The first pass multiplies the element at position i by coset^bitrev(i) when coset is set, and reads
+// its input from in.
+__global__ void k_dit_pass(Fr* d, const Fr* in, uint32_t log_n, uint32_t s0, uint32_t r, uint32_t c, const Fr* tab,
+                           const Fr* coset) {
   extern __shared__ Fr sh[];
   Fr* roots = sh + (1u << (r + c));
   const uint32_t lanes = 1u << c;
@@ -64,7 +66,7 @@ __global__ void k_dit_pass(Fr* d, uint32_t log_n, uint32_t s0, uint32_t r, uint3
   for (uint32_t e = threadIdx.x; e < (size << c); e += blockDim.x) {
     uint32_t lc = e & (lanes - 1), t = e >> c;
     uint64_t low = low0 + lc, i = base + ((uint64_t)t << s0) + low;
-    Fr x = d[i];
+    Fr x = in[i];
     if (coset) x = x * pow_tab(coset, rev(i, log_n));
     if (s0 > 0 && low != 0 && t != 0) {
       uint64_t ex = ((low * rev(t, r)) & ((1ull << (s0 + r)) - 1)) << (log_n - s0 - r);
@@ -164,15 +166,15 @@ uint32_t schedule(uint32_t log_n, uint32_t* rs) {
   return passes;
 }
 
-void launch_dit(Fr* d, uint32_t log_n, const Fr* tab, const Fr* coset, cudaStream_t s) {
+void launch_dit(Fr* d, const Fr* src, uint32_t log_n, const Fr* tab, const Fr* coset, cudaStream_t s) {
   uint32_t rs[8];
   uint32_t passes = schedule(log_n, rs), s0 = 0;
   for (uint32_t p = 0; p < passes; p++) {
     uint32_t r = rs[p], c = s0 < LANES ? s0 : LANES;
     uint32_t threads = min((1u << (r + c)) / 2, 512u);
     size_t shmem = ((1u << (r + c)) + (1u << r) / 2) * sizeof(Fr);
-    k_dit_pass<<<(unsigned)((1ull << log_n) >> (r + c)), threads, shmem, s>>>(d, log_n, s0, r, c, tab,
-                                                                              p == 0 ? coset : nullptr);
+    k_dit_pass<<<(unsigned)((1ull << log_n) >> (r + c)), threads, shmem, s>>>(
+        d, p == 0 && src ? src : d, log_n, s0, r, c, tab, p == 0 ? coset : nullptr);
     s0 += r;
   }
 }
@@ -183,12 +185,13 @@ extern "C" int sp1_ntt(void* data, uint32_t log_n, const void* tab, const sp1_fr
   cudaStream_t s = st(stream);
   Fr* d = reinterpret_cast<Fr*>(data);
   k_bitrev<<<blocks(1ull << log_n), THREADS, 0, s>>>(d, log_n, scale ? cst<Fr>(scale) : Fr::one(), scale != nullptr);
-  launch_dit(d, log_n, reinterpret_cast<const Fr*>(tab), nullptr, s);
+  launch_dit(d, nullptr, log_n, reinterpret_cast<const Fr*>(tab), nullptr, s);
   return err();
 }
 
-extern "C" int sp1_ntt_dit(void* data, uint32_t log_n, const void* tab, const void* coset_tab, void* stream) {
-  launch_dit(reinterpret_cast<Fr*>(data), log_n, reinterpret_cast<const Fr*>(tab),
+extern "C" int sp1_ntt_dit(void* data, const void* src, uint32_t log_n, const void* tab, const void* coset_tab,
+                           void* stream) {
+  launch_dit(reinterpret_cast<Fr*>(data), reinterpret_cast<const Fr*>(src), log_n, reinterpret_cast<const Fr*>(tab),
              reinterpret_cast<const Fr*>(coset_tab), st(stream));
   return err();
 }

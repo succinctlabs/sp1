@@ -1,3 +1,5 @@
+#include <atomic>
+
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
 
@@ -22,6 +24,7 @@ ELEMENTWISE(k_sub, (Fr * acc, const Fr* a, uint64_t n), acc[i] = acc[i] - a[i])
 ELEMENTWISE(k_axpy, (Fr * acc, const Fr* x, Fr s, uint64_t n), acc[i] = acc[i] + x[i] * s)
 ELEMENTWISE(k_scale, (Fr * x, Fr s, uint64_t n), x[i] = x[i] * s)
 ELEMENTWISE(k_expand, (Fr * dst, const uint16_t* idx, const Fr* table, uint64_t n), dst[i] = table[idx[i]])
+ELEMENTWISE(k_not, (uint8_t * flags, uint64_t n), flags[i] = !flags[i])
 
 __global__ void k_scatter(Fr* dst, const uint32_t* pos, const Fr* vals, uint64_t cnt) {
   uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
@@ -55,11 +58,11 @@ __global__ void k_perm_s(Fr* acc, const Fr* v, const Fr* s, uint64_t n, Fr beta,
   acc[i] = init ? f : acc[i] * f;
 }
 
-constexpr int ZC_CHUNK = 8;
+constexpr int ZC_CHUNK = 32;
 
-// acc += alpha * (p_s * z[j+1] - p_id * z[j]) + alpha2_l1 * (z[j] - 1) / (x_j - 1), with x_j = c * w^j.
+// acc (+)= alpha * (p_s * z[j+1] - p_id * z[j]) + alpha2_l1 * (z[j] - 1) / (x_j - 1), with x_j = c * w^j.
 __global__ void k_z_combine(Fr* acc, const Fr* p_id, const Fr* p_s, const Fr* z, uint64_t n, const Fr* tab_w, Fr c,
-                            Fr alpha, Fr alpha2_l1) {
+                            Fr alpha, Fr alpha2_l1, int init) {
   uint64_t base = (blockIdx.x * (uint64_t)blockDim.x + threadIdx.x) * ZC_CHUNK;
   if (base >= n) return;
   int len = (int)min((uint64_t)ZC_CHUNK, n - base);
@@ -77,7 +80,8 @@ __global__ void k_z_combine(Fr* acc, const Fr* p_id, const Fr* p_s, const Fr* z,
     r = r * d[e];
     Fr zi = z[i], zs = z[i + 1 == n ? 0 : i + 1];
     Fr ord = p_s[i] * zs - p_id[i] * zi;
-    acc[i] = acc[i] + ord * alpha + (zi - Fr::one()) * di * alpha2_l1;
+    Fr v = ord * alpha + (zi - Fr::one()) * di * alpha2_l1;
+    acc[i] = init ? v : acc[i] + v;
   }
 }
 
@@ -96,7 +100,7 @@ __global__ void k_h_accum(Fr* h, const Fr* g, uint64_t n, uint32_t log_n, const 
   }
 }
 
-constexpr int RATIO_CHUNK = 8;
+constexpr int RATIO_CHUNK = 32;
 
 // z[i+1] = prod_j (f_j[i] + beta*k_j*w^i + gamma) / prod_j (f_j[i] + beta*id(sigma_j(i)) + gamma); z[0] = 1,
 // where f_j[i] = values[wires[j*n + i]].
@@ -128,53 +132,47 @@ __global__ void k_ratio(Fr* z, const Fr* values, const uint32_t* wires, const ui
   }
 }
 
-// Evaluate the six unblinded PLONK polynomials with the same Lagrange weights.
-// A product tree gives all denominators in a tile with one field inversion.
+// Evaluate the six unblinded PLONK polynomials with the same Lagrange weights. A thread takes
+// EVAL_CHUNK consecutive nodes at a time, whose denominators it inverts together.
 constexpr int EVAL_TILE = 128;
+constexpr int EVAL_CHUNK = 32;
 __global__ void k_lagrange_openings(Fr* partial, const Fr* values, const uint32_t* wires,
                                     const uint32_t* sigma, const Fr* qcp, uint64_t n, const Fr* tab,
                                     Fr u, Fr u2, Fr zeta, Fr scale) {
-  __shared__ Fr tree[2 * EVAL_TILE];
+  __shared__ Fr tree[EVAL_TILE];
   const int lane = threadIdx.x;
+  const uint64_t stride = (uint64_t)gridDim.x * EVAL_TILE * EVAL_CHUNK;
   Fr sums[6] = {};
-  for (uint64_t base = (uint64_t)blockIdx.x * EVAL_TILE; base < n; base += (uint64_t)gridDim.x * EVAL_TILE) {
-    uint64_t i = base + lane;
-    Fr w = pow_tab(tab, i % n);
-    Fr weight;
-    if (scale.is_zero()) {
-      // zeta is itself a node of the interpolation domain.
-      weight = w == zeta ? Fr::one() : Fr::zero();
-    } else {
-      tree[EVAL_TILE + lane] = i < n ? zeta - w : Fr::one();
-      for (int width = EVAL_TILE / 2; width; width /= 2) {
-        __syncthreads();
-        if (lane < width) tree[width + lane] = tree[2 * (width + lane)] * tree[2 * (width + lane) + 1];
-      }
-      if (lane == 0) tree[1] = tree[1].inverse();
-      for (int width = 1; width < EVAL_TILE; width *= 2) {
-        __syncthreads();
-        if (lane < width) {
-          int child = 2 * (width + lane);
-          Fr left = tree[child], right = tree[child + 1], parent = tree[width + lane];
-          tree[child] = parent * right;
-          tree[child + 1] = parent * left;
-        }
-      }
-      __syncthreads();
-      weight = scale * w * tree[EVAL_TILE + lane];
+  for (uint64_t base = ((uint64_t)blockIdx.x * EVAL_TILE + lane) * EVAL_CHUNK; base < n; base += stride) {
+    int len = (int)min((uint64_t)EVAL_CHUNK, n - base);
+    Fr w[EVAL_CHUNK], pre[EVAL_CHUNK];
+    Fr run = Fr::one();
+    for (int e = 0; e < len; e++) {
+      w[e] = pow_tab(tab, base + e);
+      pre[e] = run;
+      // Only when zeta is itself a node of the domain, which leaves scale at zero, is a factor zero.
+      if (!scale.is_zero()) run = run * (zeta - w[e]);
     }
-    if (i < n) {
+    Fr inv = scale.is_zero() ? Fr::zero() : run.inverse();
+    for (int e = len - 1; e >= 0; e--) {
+      uint64_t i = base + e;
+      Fr weight;
+      if (scale.is_zero()) {
+        weight = w[e] == zeta ? Fr::one() : Fr::zero();
+      } else {
+        weight = inv * pre[e] * w[e];
+        inv = inv * (zeta - w[e]);
+      }
 #pragma unroll
       for (int j = 0; j < 3; j++) sums[j] = sums[j] + weight * values[wires[(uint64_t)j * n + i]];
 #pragma unroll
       for (int j = 0; j < 2; j++) sums[j + 3] = sums[j + 3] + weight * id_value(sigma[(uint64_t)j * n + i], n, tab, u, u2);
       if (!qcp[i].is_zero()) sums[5] = sums[5] + weight;
     }
-    __syncthreads();
   }
 #pragma unroll
   for (int j = 0; j < 6; j++) {
-    tree[lane] = sums[j];
+    tree[lane] = scale.is_zero() ? sums[j] : sums[j] * scale;
     for (int stride = EVAL_TILE / 2; stride; stride /= 2) {
       __syncthreads();
       if (lane < stride) tree[lane] = tree[lane] + tree[lane + stride];
@@ -255,7 +253,7 @@ __global__ void k_qap_rows(Fr* a, Fr* b, Fr* c, const Fr* values, const Fr* coef
       uint64_t t = 0;
       for (uint32_t k = 0; k < width; ++k) t |= (uint64_t)data[k] << (8 * k);
       const uint32_t side = t & 3;
-      if (side == 2) break;  // Terms are packed in L, R, O order.
+      if (side == 2) continue;  // The term of the wire that a constraint solves follows its O terms.
       const uint32_t cid = (t >> 2) & ((1ull << coeff_bits) - 1);
       if (cid == 0) continue;
       Fr v = values[t >> (2 + coeff_bits)];
@@ -336,10 +334,11 @@ int sp1_fr_perm_s(void* acc, const void* v, const void* sv, uint64_t n, const sp
 }
 
 int sp1_fr_z_combine(void* acc, const void* p_id, const void* p_s, const void* z, uint64_t n, const void* tab_w,
-                     const sp1_fr* c, const sp1_fr* alpha, const sp1_fr* alpha2_l1, void* s) {
+                     const sp1_fr* c, const sp1_fr* alpha, const sp1_fr* alpha2_l1, int init, void* s) {
   uint64_t threads = (n + ZC_CHUNK - 1) / ZC_CHUNK;
   k_z_combine<<<blocks(threads), THREADS, 0, st(s)>>>(dev<Fr>(acc), dev<Fr>(p_id), dev<Fr>(p_s), dev<Fr>(z), n,
-                                                       dev<Fr>(tab_w), cst<Fr>(c), cst<Fr>(alpha), cst<Fr>(alpha2_l1));
+                                                       dev<Fr>(tab_w), cst<Fr>(c), cst<Fr>(alpha), cst<Fr>(alpha2_l1),
+                                                       init);
   return err();
 }
 
@@ -373,7 +372,7 @@ int sp1_plonk_lagrange_openings(sp1_fr* out, const void* values, const uint32_t*
                                 const void* qcp, uint64_t n, const void* tab, const sp1_fr* u, const sp1_fr* u2,
                                 const sp1_fr* zeta, const sp1_fr* scale, void* stream) {
   auto s = st(stream);
-  int count = (int)std::min<uint64_t>((n + EVAL_TILE - 1) / EVAL_TILE, 8192);
+  int count = (int)std::min<uint64_t>((n + EVAL_TILE * EVAL_CHUNK - 1) / (EVAL_TILE * EVAL_CHUNK), 8192);
   Fr* scratch;
   auto status = cudaMallocAsync(&scratch, (6 * count + 6) * sizeof(Fr), s);
   if (status != cudaSuccess) return (int)status;
@@ -426,6 +425,26 @@ int sp1_fr_expand(void* dst, const uint16_t* idx, const sp1_fr* table, uint32_t 
   return err();
 }
 
+int sp1_fr_select(void* dst, const void* src, uint8_t* drop, uint64_t n, uint64_t* count, void* stream) {
+  cudaStream_t s = st(stream);
+  k_not<<<blocks(n), THREADS, 0, s>>>(drop, n);
+  int* d_count = nullptr;
+  void* tmp = nullptr;
+  size_t tmp_bytes = 0;
+  cub::DeviceSelect::Flagged(nullptr, tmp_bytes, dev<Fr>(src), drop, dev<Fr>(dst), d_count, (int)n, s);
+  // As large as the input: not from the stream-ordered pool, which would keep it. The count follows it.
+  tmp_bytes = (tmp_bytes + 7) & ~size_t(7);
+  if (cudaMalloc(&tmp, tmp_bytes + sizeof(int)) != cudaSuccess) return err();
+  d_count = reinterpret_cast<int*>(static_cast<char*>(tmp) + tmp_bytes);
+  cub::DeviceSelect::Flagged(tmp, tmp_bytes, dev<Fr>(src), drop, dev<Fr>(dst), d_count, (int)n, s);
+  int kept = 0;
+  cudaMemcpyAsync(&kept, d_count, sizeof(int), cudaMemcpyDeviceToHost, s);
+  cudaStreamSynchronize(s);
+  cudaFree(tmp);
+  *count = (uint64_t)kept;
+  return err();
+}
+
 int sp1_qap_rows(void* a, void* b, void* c, const void* values, const void* coeffs, const uint8_t* terms,
                  const uint32_t* starts, uint32_t width, uint32_t coeff_bits, uint32_t rows, uint32_t n) {
   k_qap_rows<<<blocks(n), THREADS>>>((Fr*)a, (Fr*)b, (Fr*)c, (const Fr*)values, (const Fr*)coeffs,
@@ -433,14 +452,15 @@ int sp1_qap_rows(void* a, void* b, void* c, const void* values, const void* coef
   return err();
 }
 
-int sp1_memcpy_d2d(void* dst, const void* src, uint64_t size) {
-  return (int)cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice);
-}
+static std::atomic<uint64_t> reserved{0};
+
+void sp1_reserve_memory(uint64_t bytes) { reserved = bytes; }
 
 int sp1_free_memory(uint64_t* bytes) {
   size_t available = 0, total = 0;
   auto result = cudaMemGetInfo(&available, &total);
-  *bytes = available;
+  uint64_t unused = reserved;
+  *bytes = available > unused ? available - unused : 0;
   return (int)result;
 }
 

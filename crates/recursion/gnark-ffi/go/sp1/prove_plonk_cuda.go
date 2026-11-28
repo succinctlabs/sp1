@@ -3,8 +3,8 @@
 package sp1
 
 import (
-	"bufio"
 	"encoding/json"
+	"io"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -35,7 +35,8 @@ func PreparePlonk(dataDir string) {
 	loadPlonkCudaProver(dataDir)
 }
 
-// loadPlonkCudaProver keeps the circuit and its GPU proving key resident for the life of the process.
+// loadPlonkCudaProver keeps the circuit in host memory for the life of the process, and its proving key open:
+// every proof reads the SRS from it.
 func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 	if p, ok := plonkCudaProvers[dataDir]; ok {
 		return p
@@ -44,7 +45,17 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 	if err != nil {
 		panic(err)
 	}
-	defer pkFile.Close()
+	// A prover keeps its key file.
+	loaded := false
+	defer func() {
+		if !loaded {
+			pkFile.Close()
+		}
+	}()
+	stat, err := pkFile.Stat()
+	if err != nil {
+		panic(err)
+	}
 	vkFile, err := os.Open(dataDir + "/" + plonkVkPath)
 	if err != nil {
 		panic(err)
@@ -55,17 +66,24 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 		panic(err)
 	}
 
-	spr := plonk.NewCS(ecc.BN254).(*cs.SparseR1CS)
-	if err = readCircuit(dataDir+"/"+plonkCircuitPath, spr); err != nil {
-		panic(err)
-	}
-	debug.FreeOSMemory()
-	prover, err := gpu.NewPlonkProver(spr, bufio.NewReaderSize(pkFile, 1024*1024))
+	circuitFile, err := os.Open(dataDir + "/" + plonkCircuitPath)
 	if err != nil {
 		panic(err)
 	}
+	defer circuitFile.Close()
+	spr := plonk.NewCS(ecc.BN254).(*cs.SparseR1CS)
+	if _, err = readCircuit(circuitFile, spr, false); err != nil {
+		panic(err)
+	}
+	// Returns the reader's buffers while the prover is built.
+	go debug.FreeOSMemory()
+	prover, err := gpu.NewPlonkProver(spr, io.NewSectionReader(pkFile, 0, stat.Size()))
+	if err != nil {
+		panic(err)
+	}
+	loaded = true
 	// A smaller heap leaves huge pages for the solver's random access.
-	debug.FreeOSMemory()
+	go debug.FreeOSMemory()
 
 	p := &plonkCudaProver{prover: prover, vk: vk.(*plonk_bn254.VerifyingKey)}
 	plonkCudaProvers[dataDir] = p

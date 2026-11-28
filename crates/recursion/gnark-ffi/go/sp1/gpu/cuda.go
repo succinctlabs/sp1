@@ -13,6 +13,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	curve "github.com/consensys/gnark-crypto/ecc/bn254"
@@ -63,19 +64,23 @@ func allocBytes(size, n int) dvec {
 	return dvec{p, n}
 }
 
-func qapRows(v [3]dvec, s *levelSolver, n int) {
-	values, coeffs := upload(s.values), upload(s.Coefficients)
-	terms, starts := upload(s.terms), upload(s.termStart)
+// qapRows evaluates the constraints on the device from the solved wires and the constraints' terms.
+func qapRows(v [3]dvec, values, coeffs, terms, starts dvec, s *levelSolver, n int) {
 	check(C.sp1_qap_rows(v[0].p, v[1].p, v[2].p, values.p, coeffs.p, (*C.uint8_t)(terms.p),
 		(*C.uint32_t)(starts.p), C.uint32_t(s.termWidth), C.uint32_t(s.cBits),
 		C.uint32_t(len(s.termStart)-1), C.uint32_t(n)), "qap_rows")
-	for _, buf := range []dvec{values, coeffs, terms, starts} {
-		buf.free()
-	}
 }
 
-func d2d(dst, src dvec, size int) {
-	check(C.sp1_memcpy_d2d(dst.p, src.p, C.uint64_t(size)), "memcpy_d2d")
+// selectKept returns the count elements of the n in src whose flag in drop is unset, in order. It uses
+// up drop.
+func selectKept(src, drop dvec, n, count int) dvec {
+	dst := alloc(count)
+	var kept C.uint64_t
+	check(C.sp1_fr_select(dst.p, src.p, (*C.uint8_t)(drop.p), C.uint64_t(n), &kept, nil), "select")
+	if int(kept) != count {
+		panic(fmt.Sprintf("gpu: kept %d scalars, expected %d", int(kept), count))
+	}
+	return dst
 }
 
 func freeMemory() uint64 {
@@ -110,13 +115,17 @@ func upload[T any](v []T) dvec {
 	return d
 }
 
-// Groth16 provers share two pinned slots. Read the next chunk from the key
-// while the default CUDA stream copies the current chunk to the device.
+// Groth16 provers share a few pinned slots, each with a reader and a stream. A reader copies a chunk
+// of the key file into its slot and waits for its stream to copy the slot to the device: the device
+// takes pinned memory several times faster than one core reads the file.
 var keyStaging struct {
 	sync.Mutex
-	slots [2][]byte
-	pages runtime.Pinner
+	slots   [6][]byte
+	streams [6]unsafe.Pointer
+	pages   runtime.Pinner
 }
+
+const keySlotSize = 8 << 20
 
 // uploadKeyPoints uploads either an in-memory table or a range in the native dump.
 func uploadKeyPoints[T any](points []T, r *io.SectionReader, n int) dvec {
@@ -131,24 +140,41 @@ func uploadKeyPoints[T any](points []T, r *io.SectionReader, n int) dvec {
 	d := allocBytes(size, n)
 	keyStaging.Lock()
 	defer keyStaging.Unlock()
-	defer syncStream(nil)
+	var next atomic.Int64
+	var failed atomic.Value
+	var wg sync.WaitGroup
 	for i := range keyStaging.slots {
 		if keyStaging.slots[i] == nil {
-			slot := make([]byte, 16<<20)
+			slot := make([]byte, keySlotSize)
 			pin(slot)
 			keyStaging.pages.Pin(&slot[0])
-			keyStaging.slots[i] = slot
+			keyStaging.slots[i], keyStaging.streams[i] = slot, newStream()
 		}
+		wg.Add(1)
+		go func(slot []byte, stream unsafe.Pointer) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					failed.CompareAndSwap(nil, fmt.Sprint(r))
+				}
+			}()
+			for failed.Load() == nil {
+				off := int(next.Add(keySlotSize)) - keySlotSize
+				if off >= size {
+					return
+				}
+				chunk := slot[:min(len(slot), size-off)]
+				if _, err := r.ReadAt(chunk, int64(off)); err != nil {
+					panic(err)
+				}
+				h2dAsync(dvec{p: unsafe.Add(d.p, off)}, unsafe.Pointer(&chunk[0]), len(chunk), stream)
+				syncStream(stream)
+			}
+		}(keyStaging.slots[i], keyStaging.streams[i])
 	}
-	for off, i := 0, 0; off < size; i ^= 1 {
-		slot := keyStaging.slots[i]
-		chunk := slot[:min(len(slot), size-off)]
-		if _, err := r.ReadAt(chunk, int64(off)); err != nil {
-			panic(err)
-		}
-		syncStream(nil)
-		h2d(dvec{p: unsafe.Add(d.p, off)}, unsafe.Pointer(&chunk[0]), len(chunk))
-		off += len(chunk)
+	wg.Wait()
+	if err := failed.Load(); err != nil {
+		panic(err)
 	}
 	return d
 }
@@ -242,9 +268,10 @@ func nttDIF(v dvec, logN int, tab dvec, scale *fr.Element, src *nttSrc) {
 	check(C.sp1_ntt_dif(v.p, C.uint32_t(logN), tab.p, s, src, nil), "ntt_dif")
 }
 
-// nttDIT transforms bit-reversed input into natural-order output, evaluating on a coset when coset is set.
-func nttDIT(v dvec, logN int, tab, coset dvec) {
-	check(C.sp1_ntt_dit(v.p, C.uint32_t(logN), tab.p, coset.p, nil), "ntt_dit")
+// nttDIT transforms bit-reversed input, taken from src when it is set and from v otherwise, into
+// natural-order output in v, evaluating on a coset when coset is set.
+func nttDIT(v, src dvec, logN int, tab, coset dvec) {
+	check(C.sp1_ntt_dit(v.p, src.p, C.uint32_t(logN), tab.p, coset.p, nil), "ntt_dit")
 }
 
 func scalePow(dst, src dvec, n int, tab dvec) {
@@ -287,9 +314,9 @@ func permS(acc, v, s dvec, n int, beta, gamma fr.Element, init bool) {
 	check(C.sp1_fr_perm_s(acc.p, v.p, s.p, C.uint64_t(n), cfr(&beta), cfr(&gamma), cbool(init), nil), "perm_s")
 }
 
-func zCombine(acc, pID, pS, z dvec, n int, tabW dvec, c, alpha, alpha2L1 fr.Element) {
-	check(C.sp1_fr_z_combine(acc.p, pID.p, pS.p, z.p, C.uint64_t(n), tabW.p, cfr(&c), cfr(&alpha), cfr(&alpha2L1), nil),
-		"z_combine")
+func zCombine(acc, pID, pS, z dvec, n int, tabW dvec, c, alpha, alpha2L1 fr.Element, init bool) {
+	check(C.sp1_fr_z_combine(acc.p, pID.p, pS.p, z.p, C.uint64_t(n), tabW.p, cfr(&c), cfr(&alpha), cfr(&alpha2L1),
+		cbool(init), nil), "z_combine")
 }
 
 func hAccum(h, g dvec, n int, cInv dvec, w [4]fr.Element, init bool) {
@@ -333,16 +360,24 @@ func expand(dst, idx dvec, table []fr.Element, n int) {
 type xyzz struct{ X, Y, ZZ, ZZZ fp.Element }
 type xyzzG2 struct{ X, Y, ZZ, ZZZ curve.E2 }
 
-const msmWindow = 16
+// msmWindow returns the width of the windows of an MSM of n points. Every window adds each point to a
+// bucket, so fewer, wider windows are faster until their 2^(c-1) buckets hold only a few points each.
+func msmWindow(n int) int {
+	if n >= 1<<25 {
+		return 20
+	}
+	return 16
+}
 
 // msm returns sum_i scalars[i] * points[i] for n device-resident scalars and points.
 func msm(scalars, points dvec, n int) curve.G1Affine {
 	var windows [32]xyzz
 	var nw C.uint32_t
-	check(C.sp1_msm_g1(unsafe.Pointer(&windows[0]), &nw, scalars.p, points.p, C.uint64_t(n), msmWindow, nil), "msm")
+	c := msmWindow(n)
+	check(C.sp1_msm_g1(unsafe.Pointer(&windows[0]), &nw, scalars.p, points.p, C.uint64_t(n), C.uint32_t(c), nil), "msm")
 	var acc curve.G1Jac
 	for i := int(nw) - 1; i >= 0; i-- {
-		for k := 0; k < msmWindow; k++ {
+		for k := 0; k < c; k++ {
 			acc.DoubleAssign()
 		}
 		if w := windows[i]; !w.ZZ.IsZero() {
@@ -363,10 +398,11 @@ func msm(scalars, points dvec, n int) curve.G1Affine {
 func msmG2(scalars, points dvec, n int) curve.G2Affine {
 	var windows [32]xyzzG2
 	var nw C.uint32_t
-	check(C.sp1_msm_g2(unsafe.Pointer(&windows[0]), &nw, scalars.p, points.p, C.uint64_t(n), msmWindow, nil), "msm_g2")
+	c := msmWindow(n)
+	check(C.sp1_msm_g2(unsafe.Pointer(&windows[0]), &nw, scalars.p, points.p, C.uint64_t(n), C.uint32_t(c), nil), "msm_g2")
 	var acc curve.G2Jac
 	for i := int(nw) - 1; i >= 0; i-- {
-		for k := 0; k < msmWindow; k++ {
+		for k := 0; k < c; k++ {
 			acc.DoubleAssign()
 		}
 		if w := windows[i]; !w.ZZ.IsZero() {
@@ -386,28 +422,13 @@ func msmG2(scalars, points dvec, n int) curve.G2Affine {
 
 // msmHost is msm for host-resident points and scalars, which are uploaded for the call.
 func msmHost(points []curve.G1Affine, scalars []fr.Element) curve.G1Affine {
-	return msmKeyPoints(points, nil, scalars)
-}
-
-func msmKeyPoints(points []curve.G1Affine, source *io.SectionReader, scalars []fr.Element) curve.G1Affine {
 	if len(scalars) == 0 {
 		return curve.G1Affine{}
 	}
-	dp := uploadKeyPoints(points, source, len(scalars))
-	ds := upload(scalars)
+	dp, ds := upload(points[:len(scalars)]), upload(scalars)
 	defer dp.free()
 	defer ds.free()
 	return msm(ds, dp, len(scalars))
-}
-
-func msmHostG2(points []curve.G2Affine, source *io.SectionReader, scalars []fr.Element) curve.G2Affine {
-	if len(scalars) == 0 {
-		return curve.G2Affine{}
-	}
-	dp, ds := uploadKeyPoints(points, source, len(scalars)), upload(scalars)
-	defer dp.free()
-	defer ds.free()
-	return msmG2(ds, dp, len(scalars))
 }
 
 // decompressG1 decodes points from gnark's compressed encoding on the GPU.
@@ -415,11 +436,19 @@ func decompressG1(dst []curve.G1Affine, src []byte) error {
 	in, out := upload(src), allocBytes(len(dst)*curve.SizeOfG1AffineUncompressed, len(dst))
 	defer in.free()
 	defer out.free()
+	if err := decompressG1Device(out, in, len(dst), nil); err != nil {
+		return err
+	}
+	d2h(unsafe.Pointer(&dst[0]), out, len(dst)*curve.SizeOfG1AffineUncompressed)
+	return nil
+}
+
+// decompressG1Device decodes n compressed points on the device, once the stream gets to it.
+func decompressG1Device(dst, src dvec, n int, stream unsafe.Pointer) error {
 	var bad C.int
-	check(C.sp1_g1_decompress(out.p, in.p, C.uint64_t(len(dst)), &bad, nil), "g1_decompress")
+	check(C.sp1_g1_decompress(dst.p, src.p, C.uint64_t(n), &bad, stream), "g1_decompress")
 	if bad != 0 {
 		return errors.New("gpu: invalid compressed G1 point")
 	}
-	d2h(unsafe.Pointer(&dst[0]), out, len(dst)*curve.SizeOfG1AffineUncompressed)
 	return nil
 }

@@ -35,12 +35,6 @@ func loadGroth16CudaProver(dataDir string) *gpu.Groth16Prover {
 	if p, ok := groth16CudaProvers[dataDir]; ok {
 		return p
 	}
-	r1cs := groth16.NewCS(ecc.BN254)
-	if err := readCircuit(dataDir+"/"+groth16CircuitPath, r1cs.(*cs.R1CS)); err != nil {
-		panic(err)
-	}
-	// Returns the reader's buffers before the key adds gigabytes.
-	debug.FreeOSMemory()
 	pkFile, err := os.Open(dataDir + "/" + groth16PkPath)
 	if err != nil {
 		panic(err)
@@ -61,14 +55,40 @@ func loadGroth16CudaProver(dataDir string) *gpu.Groth16Prover {
 	if err != nil {
 		panic(err)
 	}
-	reader := io.NewSectionReader(&groth16KeyFile{pkFile, head[:]}, 0, stat.Size())
-	p, err := gpu.NewGroth16Prover(r1cs.(*cs.R1CS), reader)
+	// The key is read next to the circuit.
+	var key *gpu.Groth16Key
+	keyRead := make(chan error, 1)
+	go func() {
+		var err error
+		key, err = gpu.ReadGroth16Key(io.NewSectionReader(&groth16KeyFile{pkFile, head[:]}, 0, stat.Size()))
+		keyRead <- err
+	}()
+
+	circuitFile, err := os.Open(dataDir + "/" + groth16CircuitPath)
+	if err != nil {
+		panic(err)
+	}
+	defer circuitFile.Close()
+	r1cs := groth16.NewCS(ecc.BN254)
+	// The prover reads the calldata, most of the circuit, without ever holding all of it.
+	calldata, err := readCircuit(circuitFile, r1cs.(*cs.R1CS), true)
+	keyErr := <-keyRead
+	if err != nil {
+		panic(err)
+	}
+	if keyErr != nil {
+		panic(keyErr)
+	}
+	// Returns the readers' buffers while the prover is built.
+	go debug.FreeOSMemory()
+	p, err := gpu.NewGroth16Prover(r1cs.(*cs.R1CS), calldata, key)
 	if err != nil {
 		panic(err)
 	}
 	groth16CudaProvers[dataDir] = p
 	loaded = true
-	debug.FreeOSMemory()
+	// What the solver's plan left behind.
+	go debug.FreeOSMemory()
 	return p
 }
 
