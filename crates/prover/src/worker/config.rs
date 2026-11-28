@@ -104,6 +104,7 @@ impl SP1WorkerConfig {
 
         let core_prover_config = SP1CoreProverConfig {
             num_core_workers,
+            num_record_slots: num_core_workers,
             core_buffer_size,
             num_setup_workers,
             setup_buffer_size,

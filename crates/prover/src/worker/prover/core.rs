@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -30,7 +30,7 @@ use sp1_prover_types::{
 use sp1_recursion_circuit::shard::RecursiveShardVerifier;
 use sp1_recursion_compiler::{circuit::AsmConfig, config::InnerConfig};
 use sp1_recursion_executor::RecursionProgram;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 use tracing::Instrument;
 
 use crate::{
@@ -264,6 +264,8 @@ pub struct CoreWorker<A, W, C: SP1ProverComponents> {
     last_setup: LastSetup<C>,
     verify_intermediates: bool,
     record_write_dir_and_frequency: Option<(String, usize)>,
+    /// Bounds the shards that hold an execution record, from tracing to their core proof.
+    record_slots: Arc<Semaphore>,
 }
 
 impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
@@ -280,6 +282,7 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
         last_setup: LastSetup<C>,
         verify_intermediates: bool,
         record_write_dir_and_frequency: Option<(String, usize)>,
+        record_slots: Arc<Semaphore>,
     ) -> Self {
         Self {
             normalize_program_compiler,
@@ -293,6 +296,7 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
             last_setup,
             verify_intermediates,
             record_write_dir_and_frequency,
+            record_slots,
         }
     }
 
@@ -310,6 +314,17 @@ where
     C: SP1ProverComponents,
 {
     async fn call(&self, input: CoreProvingTask) -> Result<TaskMetadata, TaskError> {
+        // A record takes more memory than anything else a shard needs. The workers past this
+        // limit trace nothing, but keep the others from waiting on a shard's normalize proof
+        // before they start on the next record.
+        let record_slot = self
+            .record_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| TaskError::Fatal(e.into()))?;
+        let record_slot = Arc::new(Mutex::new(Some(record_slot)));
+
         // === Phase 1: Tracing ===
         // Keep the record id for reclamation after the proof is uploaded (below).
         let record_artifact = input.record.clone();
@@ -673,7 +688,8 @@ where
         };
 
         // === Phase 2: Core Proving ===
-        let permits = self.permits.clone();
+        // The shard gives up its record once it has the device, and its slot with it.
+        let permits = self.permits.clone().releasing(record_slot.clone());
 
         let (proof, permit) = if let Some(pk_cache) = &self.pk {
             let pk = pk_cache
@@ -719,6 +735,7 @@ where
         // Release the permit and update the metrics
         let duration = permit.release();
         metrics.increment_permit_time(duration);
+        record_slot.lock().unwrap().take();
 
         let verify = |proof| {
             let vk = common_input.vk.vk.clone();
@@ -950,6 +967,9 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
 pub struct SP1CoreProverConfig {
     /// The number of core workers (handles both tracing and proving).
     pub num_core_workers: usize,
+    /// The number of shards that hold an execution record at once, from tracing to their core
+    /// proof. With fewer than there are workers, the rest only normalize.
+    pub num_record_slots: usize,
     /// The buffer size for the core engine.
     pub core_buffer_size: usize,
     /// The number of setup workers.
@@ -1004,6 +1024,7 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
 
         // Initialize the unified core engine (handles both tracing and proving)
         let last_setup = Arc::default();
+        let record_slots = Arc::new(Semaphore::new(config.num_record_slots.max(1)));
         let core_workers = (0..config.num_core_workers)
             .map(|_| {
                 CoreWorker::new(
@@ -1018,6 +1039,7 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
                     Arc::clone(&last_setup),
                     config.verify_intermediates,
                     record_write_dir_and_frequency.clone(),
+                    record_slots.clone(),
                 )
             })
             .collect::<Vec<_>>();
