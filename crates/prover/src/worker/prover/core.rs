@@ -20,7 +20,7 @@ use sp1_core_machine::riscv::RiscvAir;
 use sp1_hypercube::{
     air::MachineAir,
     prover::{shape_from_record, CoreProofShape, ProverSemaphore, ProvingKey},
-    InnerSC, Machine, MachineRecord, MachineVerifier, MachineVerifyingKey, SP1VerifyingKey,
+    Chip, InnerSC, Machine, MachineRecord, MachineVerifier, MachineVerifyingKey, SP1VerifyingKey,
 };
 use sp1_jit::TraceChunk;
 use sp1_primitives::{SP1Field, SP1GlobalContext};
@@ -266,6 +266,50 @@ pub struct CoreWorker<A, W, C: SP1ProverComponents> {
     record_write_dir_and_frequency: Option<(String, usize)>,
     /// Bounds the shards that hold an execution record, from tracing to their core proof.
     record_slots: Arc<Semaphore>,
+    retained_rows: Arc<RetainedRows>,
+}
+
+/// The trace cells that a shard keeps in host memory from its dependencies until it has the
+/// device, for one record.
+const RETAINED_CELLS: usize = 64 << 20;
+
+/// The trace cells that shards keep from their dependencies until they have the device. The
+/// workers share the room for them, so a proof of few shards keeps most of a shard's rows where a
+/// long one keeps a part of each.
+struct RetainedRows {
+    cells: AtomicUsize,
+    limit: usize,
+}
+
+/// What one shard holds of the [`RetainedRows`], which get it back when this is dropped.
+struct RetainedCells {
+    rows: Arc<RetainedRows>,
+    held: AtomicUsize,
+}
+
+impl RetainedCells {
+    fn new(rows: Arc<RetainedRows>) -> Self {
+        Self { rows, held: AtomicUsize::new(0) }
+    }
+
+    fn has_room(&self, cells: usize) -> bool {
+        self.rows.cells.load(Ordering::Relaxed) + cells <= self.rows.limit
+    }
+
+    fn take(&self, cells: usize) -> bool {
+        if self.rows.cells.fetch_add(cells, Ordering::Relaxed) + cells > self.rows.limit {
+            self.rows.cells.fetch_sub(cells, Ordering::Relaxed);
+            return false;
+        }
+        self.held.fetch_add(cells, Ordering::Relaxed);
+        true
+    }
+}
+
+impl Drop for RetainedCells {
+    fn drop(&mut self) {
+        self.rows.cells.fetch_sub(*self.held.get_mut(), Ordering::Relaxed);
+    }
 }
 
 impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
@@ -283,6 +327,7 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
         verify_intermediates: bool,
         record_write_dir_and_frequency: Option<(String, usize)>,
         record_slots: Arc<Semaphore>,
+        retained_rows: Arc<RetainedRows>,
     ) -> Self {
         Self {
             normalize_program_compiler,
@@ -297,6 +342,7 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
             verify_intermediates,
             record_write_dir_and_frequency,
             record_slots,
+            retained_rows,
         }
     }
 
@@ -608,37 +654,76 @@ where
         let span = tracing::debug_span!("generate dependencies");
         let machine_clone = self.machine().clone();
         let retain_traces = cached_pk.is_some() && self.pk.is_none();
-        let (record, host_traces) = tokio::task::spawn_blocking(move || {
+        let retained = RetainedCells::new(self.retained_rows.clone());
+        let (record, host_traces, retained) = tokio::task::spawn_blocking(move || {
             let _guard = span.enter();
+            let chips = machine_clone.chips();
+            // RISC-V dependencies are byte multiplicities and global interactions. Only the global
+            // chip reads what other chips add to the record: it counts their interactions. The
+            // others read what the executor recorded, so they take the record together, each with
+            // a table of its own. A chip merges a few million counts into its table on one core,
+            // and the chips taking turns at that made up most of this stage.
+            let waits = |chip: &Chip<SP1Field, RiscvAir<SP1Field>>| {
+                matches!(*chip.air, RiscvAir::Global(_))
+            };
+            let outputs = std::thread::scope(|scope| {
+                let handles = chips
+                    .iter()
+                    .map(|chip| {
+                        let (record, retained) = (&record, &retained);
+                        (!waits(chip)).then(|| {
+                            scope.spawn(move || {
+                                let mut output = ExecutionRecord::default();
+                                // Reuse rows produced alongside their lookups, while the shards
+                                // in flight have room for them in host memory. The rows go to
+                                // the device once the shard is admitted.
+                                let rows = (retain_traces
+                                    && chip.included(record)
+                                    && retained
+                                        .has_room(chip.num_rows(record).unwrap() * chip.width()))
+                                .then(|| chip.try_trace_with_dependencies(record, &mut output))
+                                .flatten();
+                                match rows {
+                                    Some(rows) => {
+                                        (output, Some(rows).filter(|r| retained.take(r.len())))
+                                    }
+                                    None => {
+                                        chip.generate_dependencies(record, &mut output);
+                                        (output, None)
+                                    }
+                                }
+                            })
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.map(|handle| handle.join().unwrap()))
+                    .collect::<Vec<_>>()
+            });
+            // The byte and range AIRs read the completed table later, during trace generation.
             let mut host_traces = std::collections::BTreeMap::new();
-            // RISC-V dependencies append byte multiplicities. The byte and range AIRs
-            // read the completed table later, during trace generation. Accumulate into
-            // the existing table directly instead of rehashing it after each chip.
-            let mut retained_cells = 0;
-            for chip in machine_clone.chips() {
-                let mut output = ExecutionRecord {
-                    byte_lookups: std::mem::take(&mut record.byte_lookups),
-                    ..Default::default()
+            for (chip, output) in chips.iter().zip(outputs) {
+                let mut output = match output {
+                    Some((output, rows)) => {
+                        if let Some(rows) = rows {
+                            host_traces.insert(chip.name().to_owned(), rows);
+                        }
+                        output
+                    }
+                    None => {
+                        // The table goes along instead of being rehashed.
+                        let mut output = ExecutionRecord {
+                            byte_lookups: std::mem::take(&mut record.byte_lookups),
+                            ..Default::default()
+                        };
+                        chip.generate_dependencies(&record, &mut output);
+                        output
+                    }
                 };
-                // Reuse rows produced alongside their lookups. Limit retained host
-                // storage per shard until device admission releases the rows.
-                let trace = if retain_traces
-                    && chip.included(&record)
-                    && chip.num_rows(&record).unwrap() * chip.width() <= (64 << 20) - retained_cells
-                {
-                    chip.try_trace_with_dependencies(&record, &mut output)
-                } else {
-                    None
-                };
-                if let Some(trace) = trace {
-                    retained_cells += trace.len();
-                    host_traces.insert(chip.name().to_owned(), trace);
-                } else {
-                    chip.generate_dependencies(&record, &mut output);
-                }
                 record.append(&mut output);
             }
-            (record, host_traces)
+            (record, host_traces, retained)
         })
         .await
         .map_err(|e| TaskError::Fatal(e.into()))?;
@@ -736,6 +821,8 @@ where
         let duration = permit.release();
         metrics.increment_permit_time(duration);
         record_slot.lock().unwrap().take();
+        // The rows that the shard kept are on the device or gone.
+        drop(retained);
 
         let verify = |proof| {
             let vk = common_input.vk.vk.clone();
@@ -1025,6 +1112,10 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
         // Initialize the unified core engine (handles both tracing and proving)
         let last_setup = Arc::default();
         let record_slots = Arc::new(Semaphore::new(config.num_record_slots.max(1)));
+        let retained_rows = Arc::new(RetainedRows {
+            cells: AtomicUsize::new(0),
+            limit: RETAINED_CELLS * config.num_record_slots.max(1),
+        });
         let core_workers = (0..config.num_core_workers)
             .map(|_| {
                 CoreWorker::new(
@@ -1040,6 +1131,7 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
                     config.verify_intermediates,
                     record_write_dir_and_frequency.clone(),
                     record_slots.clone(),
+                    retained_rows.clone(),
                 )
             })
             .collect::<Vec<_>>();
