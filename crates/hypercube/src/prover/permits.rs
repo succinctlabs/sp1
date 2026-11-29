@@ -15,6 +15,8 @@ use tracing::Span;
 struct Device {
     /// The underlying semaphore.
     sem: Arc<Semaphore>,
+    /// The permits of the semaphore.
+    permits: usize,
     /// The cells that one permit stands for. Zero until it is sampled, which the next request
     /// does once the device has been idle.
     budget: AtomicUsize,
@@ -23,6 +25,27 @@ struct Device {
 }
 
 impl Device {
+    /// Take the cells of a key that was set up out of the budget. The key stays on the device,
+    /// and the budget was sampled without it: the shards that are admitted until it is sampled
+    /// again would otherwise be given the key's memory.
+    fn keep(&self, cells: usize) {
+        let share = cells.div_ceil(self.permits);
+        let mut budget = self.budget.load(Ordering::Relaxed);
+        // A budget that is about to be sampled will have the key in what it reads.
+        while budget != 0 {
+            let kept = budget.saturating_sub(share).max(1);
+            match self.budget.compare_exchange_weak(
+                budget,
+                kept,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => budget = current,
+            }
+        }
+    }
+
     /// Count permits that were given back. When none is left, the device is idle, and the next
     /// request samples the budget again.
     fn give_back(&self, permits: usize) {
@@ -39,6 +62,8 @@ pub struct ProverPermit {
     permit: Option<OwnedSemaphorePermit>,
     /// The turn of a staged shard on the device, which it gives up with its permit.
     turn: Option<OwnedSemaphorePermit>,
+    /// The cells of the key that the permit is for, which stay on the device.
+    key: usize,
     device: Arc<Device>,
     /// The span for the permit lifetime.
     span: Span,
@@ -64,6 +89,9 @@ impl Drop for ProverPermit {
         let permits = permit.num_permits();
         drop(permit);
         self.turn.take();
+        if self.key != 0 {
+            self.device.keep(self.key);
+        }
         self.device.give_back(permits);
     }
 }
@@ -98,6 +126,7 @@ impl ProverSemaphore {
         Self {
             device: Arc::new(Device {
                 sem: Arc::new(Semaphore::new(permits)),
+                permits,
                 budget: AtomicUsize::new(0),
                 outstanding: AtomicUsize::new(0),
             }),
@@ -182,6 +211,15 @@ impl ProverSemaphore {
         Ok(permit)
     }
 
+    /// Acquire resources to set up a key that takes `cells` of a shared device, and keeps them
+    /// when the setup is over: they are out of the budget from then on.
+    pub async fn acquire_for_key(self, cells: usize) -> Result<ProverPermit, ProverAcquireError> {
+        let key = if self.cells_per_permit.is_some() { cells } else { 0 };
+        let mut permit = self.acquire_for_trace(|| cells).await?;
+        permit.key = key;
+        Ok(permit)
+    }
+
     /// Let a shard with large host traces get ready ahead of its turn on the device. One such
     /// shard at a time generates its rows, so that no more than those wait in host memory.
     /// A regular semaphore has no device to share, and stages nothing.
@@ -245,6 +283,7 @@ impl ProverSemaphore {
         Ok(ProverPermit {
             permit: Some(permit),
             turn: None,
+            key: 0,
             device: self.device,
             span,
             time,
@@ -366,5 +405,40 @@ mod tests {
         drop(second);
         drop(third.await.unwrap().unwrap());
         assert_eq!(free(&permits), 24);
+    }
+
+    #[tokio::test]
+    async fn a_key_stays_out_of_the_budget_until_the_device_is_idle() {
+        static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+        fn sampled() -> usize {
+            SAMPLES.fetch_add(1, Ordering::Relaxed);
+            100
+        }
+
+        let permits = ProverSemaphore::with_trace_budget(24, sampled);
+        let staged = permits.stage().await.unwrap().unwrap();
+        let rows = permits.clone().acquire_rows(300).await.unwrap();
+        drop(permits.clone().acquire_for_key(240).await.unwrap());
+        assert_eq!(SAMPLES.load(Ordering::Relaxed), 1);
+        assert_eq!(free(&permits), 21);
+
+        // The key took ten cells of each permit. It holds no permit itself: the shard gets the
+        // whole device when that is what its workspace takes.
+        let proof = permits.clone().acquire_for_trace(|| 270).await.unwrap();
+        assert_eq!(free(&permits), 18);
+        drop(proof);
+        let shard = permits.clone().promote(staged, rows, 1 << 40).await.unwrap();
+        assert_eq!(free(&permits), 0);
+
+        // Once nothing proves, the budget is sampled again with the key on the device.
+        drop(shard);
+        let proof = permits.clone().acquire_for_trace(|| 300).await.unwrap();
+        assert_eq!(SAMPLES.load(Ordering::Relaxed), 2);
+        assert_eq!(free(&permits), 21);
+        drop(proof);
+
+        let regular = ProverSemaphore::new(1);
+        drop(regular.clone().acquire_for_key(240).await.unwrap());
+        assert_eq!(free(&regular), 1);
     }
 }
