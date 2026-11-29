@@ -249,9 +249,13 @@ impl<C: SP1ProverComponents>
             SP1CircuitWitness::Core(_) => anyhow::Ok(RecursionKeys::Program(program)),
             SP1CircuitWitness::Compress(input) => {
                 let arity = input.compress_val.vks_and_proofs.len();
-                let (pk, vk) = self.prover_data.compose_keys.get(&arity).cloned().ok_or(
-                    TaskError::Fatal(anyhow::anyhow!("Compose key not found for arity {}", arity)),
-                )?;
+                if !self.prover_data.compose_keys.contains_key(&arity) {
+                    return Err(TaskError::Fatal(anyhow::anyhow!(
+                        "Compose key not found for arity {}",
+                        arity
+                    ))
+                    .into());
+                }
                 if let Some(record_write_dir) = &self.record_write_dir {
                     if arity == DEFAULT_ARITY
                         && !RECORDS_WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
@@ -263,7 +267,7 @@ impl<C: SP1ProverComponents>
                         RECORDS_WRITTEN.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                anyhow::Ok(RecursionKeys::Exists(pk, vk))
+                anyhow::Ok(RecursionKeys::Program(program))
             }
             SP1CircuitWitness::Deferred(_) => {
                 anyhow::Ok(RecursionKeys::Program(self.prover_data.deferred_program.clone()))
@@ -315,27 +319,28 @@ impl<A: ArtifactClient, C: SP1ProverComponents> RecursionProverWorker<A, C> {
         record: ExecutionRecord<SP1Field>,
         metrics: ProverMetrics,
     ) -> Result<SP1RecursionProof<SP1GlobalContext, SP1PcsProofInner>, TaskError> {
-        // The deferred program has the same key for every proof. The first one sets it up: most
-        // requests verify no deferred proof, and the key would take device memory from them all.
+        // The compose and deferred programs have the same key for every proof. The first proof
+        // of a program sets its key up: a request uses one or two of these programs, and the key
+        // of each of the others would take device memory from it.
         let keys = match keys {
-            RecursionKeys::Program(program)
-                if Arc::ptr_eq(&program, &self.prover_data.deferred_program) =>
-            {
-                let (pk, vk) = self
-                    .prover_data
-                    .deferred_keys
-                    .get_or_init(|| async {
-                        let (pk, vk) = self
-                            .recursion_prover
-                            .setup(program.clone(), self.permits.clone())
-                            .await;
-                        // SAFETY: the key is only used by proofs, which take a permit of their own.
-                        (unsafe { pk.into_inner() }, vk)
-                    })
-                    .await
-                    .clone();
-                RecursionKeys::Exists(pk, vk)
-            }
+            RecursionKeys::Program(program) => match self.prover_data.fixed_keys(&program) {
+                Some(keys) => {
+                    let (pk, vk) = keys
+                        .get_or_init(|| async {
+                            let (pk, vk) = self
+                                .recursion_prover
+                                .setup(program.clone(), self.permits.clone())
+                                .await;
+                            // SAFETY: the key is only used by proofs, which take a permit of
+                            // their own.
+                            (unsafe { pk.into_inner() }, vk)
+                        })
+                        .await
+                        .clone();
+                    RecursionKeys::Exists(pk, vk)
+                }
+                None => RecursionKeys::Program(program),
+            },
             keys => keys,
         };
         let (vk, proof, permit) = match keys {
@@ -513,7 +518,6 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 recursive_verifier::<SP1GlobalContext, _,  InnerConfig>(
                     compress_verifier.shard_verifier(),
                 );
-            let mut compose_setups = Vec::new();
             for arity in 1..=config.max_compose_arity {
                 let dummy_input =
                     dummy_compose_input::<C>(&reduce_shape, arity, recursion_vks_height);
@@ -523,26 +527,10 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                     &dummy_input,
                 );
                 program.shape = Some(reduce_shape.shape.clone());
-                let program = Arc::new(program);
 
-                // Make the reduce keys.
-                let (tx, rx) = oneshot::channel();
-                tokio::task::spawn({
-                    let program = program.clone();
-                    let air_prover = compress_prover.clone();
-                    async move {
-                        let permits = ProverSemaphore::new(1);
-                        let (pk, vk) = air_prover.setup(program, permits).await;
-                        tx.send((pk, vk)).ok();
-                    }
-                });
-                compose_setups.push((arity, program, rx));
-            }
-            for (arity, program, rx) in compose_setups {
-                let (pk, vk) = rx.blocking_recv().unwrap();
-                let pk = unsafe { pk.into_inner() };
-                compose_keys.insert(arity, (pk, vk));
-                compose_programs.insert(arity, program);
+                // The reduce keys wait for the first proof of their arity.
+                compose_keys.insert(arity, OnceCell::new());
+                compose_programs.insert(arity, Arc::new(program));
             }
 
             // Make the deferred program. Its keys wait for the first deferred proof.
@@ -985,7 +973,7 @@ pub struct RecursionProverData<C: SP1ProverComponents> {
     recursion_vks: RecursionVks,
     reduce_shape: SP1RecursionProofShape,
     compose_programs: BTreeMap<usize, Arc<RecursionProgram<SP1Field>>>,
-    compose_keys: BTreeMap<usize, CompressKeys<C>>,
+    compose_keys: BTreeMap<usize, OnceCell<CompressKeys<C>>>,
     deferred_program: Arc<RecursionProgram<SP1Field>>,
     deferred_keys: OnceCell<CompressKeys<C>>,
 }
@@ -1055,6 +1043,20 @@ impl<C: SP1ProverComponents> RecursionProverData<C> {
 
     pub fn deferred_program(&self) -> &Arc<RecursionProgram<SP1Field>> {
         &self.deferred_program
+    }
+
+    /// The key of a program that is the same for every proof, which the first proof sets up.
+    fn fixed_keys(
+        &self,
+        program: &Arc<RecursionProgram<SP1Field>>,
+    ) -> Option<&OnceCell<CompressKeys<C>>> {
+        if Arc::ptr_eq(program, &self.deferred_program) {
+            return Some(&self.deferred_keys);
+        }
+        self.compose_programs
+            .iter()
+            .find(|(_, compose)| Arc::ptr_eq(compose, program))
+            .and_then(|(arity, _)| self.compose_keys.get(arity))
     }
 }
 

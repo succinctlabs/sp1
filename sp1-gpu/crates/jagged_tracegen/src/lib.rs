@@ -630,7 +630,14 @@ pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
     let (host_phase_tracegen, _) =
         host_preprocessed_tracegen(machine, buffer_ptr, Arc::clone(&program)).await;
 
-    let permit = prover_permit.acquire().await.unwrap();
+    // A key is its preprocessed traces, their codeword and their Merkle tree: two units a cell
+    // while it is set up, and nearly as much from then on. It does not need the device to itself.
+    let cells = machine
+        .chips()
+        .iter()
+        .map(|chip| chip.preprocessed_num_rows(&program).unwrap_or(0) * chip.preprocessed_width())
+        .sum::<usize>();
+    let permit = prover_permit.acquire_for_key(2 * cells).await.unwrap();
     // - Copying host traces to the device.
     // - Generating traces on the device.
     let preprocessed_traces =
