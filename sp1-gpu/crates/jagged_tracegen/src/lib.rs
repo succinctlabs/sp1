@@ -26,7 +26,7 @@ use sp1_gpu_cudart::sys::kernels::{
 };
 use sp1_gpu_cudart::{args, DeviceBuffer, DeviceTensor, PinnedBuffer, TaskScope};
 use sp1_gpu_tracegen::CudaTracegenAir;
-use sp1_hypercube::prover::{ProverPermit, ProverSemaphore};
+use sp1_hypercube::prover::{ProverPermit, ProverSemaphore, StagedTrace};
 
 use sp1_core_executor::ELEMENT_THRESHOLD;
 use sp1_hypercube::{air::MachineAir, Machine};
@@ -703,7 +703,44 @@ fn trace_workspace_cells<A: CudaTracegenAir<Felt>>(
     main.saturating_add(prep).saturating_add(widest / 3 * 4)
 }
 
-/// Returns a tuple of (host phase tracegen, shape info).
+/// The device memory that the rows of a shard take before it proves, in the same units: its
+/// main traces at four bytes a cell, and the largest of them once more while it is transposed.
+/// A shard without a program prefix generates its preprocessed traces at the same time.
+fn staged_cells<A: CudaTracegenAir<Felt>>(
+    machine: &Machine<Felt, A>,
+    program: Option<&A::Program>,
+    record: &A::Record,
+    chips: &BTreeSet<Chip<Felt, A>>,
+) -> usize {
+    let mut total = 0usize;
+    let mut largest = 0usize;
+    for chip in chips {
+        let cells = chip.num_rows(record).unwrap_or(0).saturating_mul(chip.width());
+        total = total.saturating_add(cells);
+        largest = largest.max(cells);
+    }
+    if let Some(program) = program {
+        for chip in machine.chips() {
+            let cells =
+                chip.preprocessed_num_rows(program).unwrap_or(0) * chip.preprocessed_width();
+            total = total.saturating_add(cells);
+            largest = largest.max(cells);
+        }
+    }
+    total.saturating_add(largest).div_ceil(3)
+}
+
+/// What a shard holds of the device when its host traces start.
+enum Admission {
+    /// Nothing: its host traces are small enough to wait for the device.
+    Open,
+    /// Its whole workspace.
+    Permit(ProverPermit),
+    /// Its place as the one shard that gets ready while another proves.
+    Staged(StagedTrace),
+}
+
+/// Returns a tuple of (host phase tracegen, shape info, what the shard holds of the device).
 #[instrument(skip_all, level = "debug")]
 async fn host_main_tracegen<A>(
     machine: &Machine<Felt, A>,
@@ -712,8 +749,8 @@ async fn host_main_tracegen<A>(
     mut prepared: BTreeMap<String, Vec<Felt>>,
     record: Arc<<A as MachineAir<Felt>>::Record>,
     permits: &ProverSemaphore,
-    private_program: Option<&A::Program>,
-) -> (HostPhaseTracegen<A>, HostPhaseShapeInfo<A>, Option<ProverPermit>)
+    private_workspace: bool,
+) -> (HostPhaseTracegen<A>, HostPhaseShapeInfo<A>, Admission)
 where
     A: CudaTracegenAir<Felt>,
 {
@@ -751,26 +788,16 @@ where
         .await
         .unwrap();
 
-    // Large CPU-generated traces otherwise accumulate while their shards wait
-    // for GPU memory. Reserve their workspace before allocating the host rows.
-    let early_permit = if buffer_ptr == 0 && host_cells > 96 << 20 {
-        let permit = if let Some(program) = private_program {
-            // Reserve up to one GiB of simultaneous large host traces, in addition
-            // to their device cost. Small shards can use the remaining device space.
-            let max_concurrent = ((256 << 20) / host_cells).max(1) as u32;
-            permits
-                .clone()
-                .acquire_for_trace(max_concurrent, || {
-                    trace_workspace_cells(machine, program, &record, &chip_set)
-                })
-                .await
-                .unwrap()
-        } else {
-            permits.clone().acquire().await.unwrap()
-        };
-        Some(permit)
+    // Large CPU-generated traces otherwise accumulate while their shards wait for GPU memory.
+    // A shard with its own workspace generates them while the shard before it proves, one such
+    // shard at a time. The others reserve the device before they allocate the host rows.
+    let admission = if buffer_ptr == 0 && host_cells > 96 << 20 {
+        match if private_workspace { permits.stage().await.unwrap() } else { None } {
+            Some(staged) => Admission::Staged(staged),
+            None => Admission::Permit(permits.clone().acquire().await.unwrap()),
+        }
     } else {
-        None
+        Admission::Open
     };
 
     // Spawn a rayon task to generate the traces on the CPU.
@@ -814,7 +841,7 @@ where
 
     let host_phase_tracegen = HostPhaseTracegen { device_airs, host_traces };
 
-    (host_phase_tracegen, host_phase_shape_info, early_permit)
+    (host_phase_tracegen, host_phase_shape_info, admission)
 }
 
 /// Puts traces on device. Returns (traces, public values).
@@ -892,21 +919,21 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
     // Start generating traces on host.
-    let (host_phase_tracegen, host_phase_shape_info, early_permit) = host_main_tracegen(
+    let (host_phase_tracegen, host_phase_shape_info, admission) = host_main_tracegen(
         machine,
         staging_ptr(buffer),
         0,
         BTreeMap::new(),
         record.clone(),
         &prover_permit,
-        None,
+        false,
     )
     .await;
 
     let HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set } = host_phase_shape_info;
-    let permit = match early_permit {
-        Some(permit) => permit,
-        None => prover_permit
+    let permit = match admission {
+        Admission::Permit(permit) => permit,
+        Admission::Open | Admission::Staged(_) => prover_permit
             .acquire()
             .instrument(tracing::debug_span!("acquire permit"))
             .await
@@ -1024,7 +1051,7 @@ pub async fn full_tracegen_with_preprocessing<A: CudaTracegenAir<Felt>>(
     let (
         main_host_phase_tracegen,
         HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set },
-        early_permit,
+        admission,
     ) = host_main_tracegen(
         machine,
         staging_ptr(buffer),
@@ -1032,20 +1059,39 @@ pub async fn full_tracegen_with_preprocessing<A: CudaTracegenAir<Felt>>(
         host_traces,
         record.clone(),
         &prover_permits,
-        Some(&program),
+        true,
     )
     .await;
 
-    // Wait for a prover to be available.
-    let permit = match early_permit {
-        Some(permit) => permit,
-        None => prover_permits
-            .acquire_for_trace(u32::MAX, || {
-                trace_workspace_cells(machine, &program, &record, &chip_set)
-            })
-            .instrument(tracing::debug_span!("acquire"))
-            .await
-            .unwrap(),
+    // Wait for a prover to be available. A staged shard takes the room for its rows first, and
+    // the rest of its workspace when it is its turn to prove.
+    let workspace = trace_workspace_cells(machine, &program, &record, &chip_set);
+    let (permit, staged) = match admission {
+        Admission::Permit(permit) => (permit, None),
+        Admission::Open => {
+            let permit = prover_permits
+                .clone()
+                .acquire_for_trace(|| workspace)
+                .instrument(tracing::debug_span!("acquire"))
+                .await
+                .unwrap();
+            (permit, None)
+        }
+        Admission::Staged(staged) => {
+            let rows = staged_cells(
+                machine,
+                prefix.is_none().then_some(program.as_ref()),
+                &record,
+                &chip_set,
+            );
+            let permit = prover_permits
+                .clone()
+                .acquire_rows(rows)
+                .instrument(tracing::debug_span!("acquire rows"))
+                .await
+                .unwrap();
+            (permit, Some(staged))
+        }
     };
 
     // Now that the permit is acquired, we can begin the following two tasks:
@@ -1064,6 +1110,15 @@ pub async fn full_tracegen_with_preprocessing<A: CudaTracegenAir<Felt>>(
     );
 
     log_chip_stats(machine, &chip_set, &main_traces);
+
+    let permit = match staged {
+        Some(staged) => prover_permits
+            .promote(staged, permit, workspace)
+            .instrument(tracing::debug_span!("turn"))
+            .await
+            .unwrap(),
+        None => permit,
+    };
 
     let main_size = padded_trace_size(&main_traces, log_stacking_height);
     let mut jagged_mle = if let Some(prefix) = prefix {

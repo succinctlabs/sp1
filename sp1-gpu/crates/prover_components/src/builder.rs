@@ -108,8 +108,10 @@ pub async fn cuda_worker_builder_with_machine(
 ) -> SP1WorkerBuilder<SP1CudaProverComponents> {
     let free_bytes = cuda_memory_info().unwrap().0;
     const MAX_WORKERS: usize = 4;
-    // Separate admission granularity from the maximum number of staging jobs.
-    const DEVICE_PERMITS: u32 = 24;
+    // Separate admission granularity from the maximum number of staging jobs. A permit is about
+    // a twelfth of a recursion proof: with coarser ones, what rounding gives each proof and each
+    // key that is set up meanwhile adds up to a proof less that runs next to a core shard.
+    const DEVICE_PERMITS: u32 = 96;
     let workers = if free_bytes >= 16usize << 30 { MAX_WORKERS } else { 2 };
     let prover_permits = if workers == MAX_WORKERS {
         // Gnark keeps its key in separate device allocations across proof requests.
@@ -120,10 +122,11 @@ pub async fn cuda_worker_builder_with_machine(
                 // its reusable pages and the memory still free on the device.
                 let bytes_per_cell = if available >= 13usize << 30 { 12 } else { 20 };
                 tracing::debug!(available, bytes_per_cell, "independent trace workspace");
-                // Shards that run together reach more than the sum of what each takes alone. A
-                // sixteenth of the device stays out of the budget for that: with less, the peak
-                // goes past the limit that the device reports.
-                (available - available / 16) / bytes_per_cell / DEVICE_PERMITS as usize
+                // Shards that run together reach more than the sum of what each takes alone. An
+                // eighth of the device stays out of the budget for that: with a sixteenth, the
+                // peak goes past the limit that the device reports once the shards are admitted
+                // by what they take, and no proof runs faster for it.
+                (available - available / 8) / bytes_per_cell / DEVICE_PERMITS as usize
             })
         })
     } else {
@@ -183,12 +186,14 @@ pub async fn cuda_worker_builder_with_machine(
                 let height = config.controller_config.opts.sharding_threshold.height_threshold;
                 let max_workers = if workers == MAX_WORKERS { 5 } else { 2 };
                 let records = (3 * HEIGHT_THRESHOLD / height.max(1)).clamp(2, max_workers) as usize;
-                // A shard gives up its record before its normalize proof. Two more workers let
+                // A shard gives up its record before its normalize proof. Three more workers let
                 // the next records start meanwhile, which keeps the device busy: with as many
-                // workers as records, they trace together and then queue for the device.
+                // workers as records, they trace together and then queue for the device, and with
+                // one fewer the core shards wait when the recursion proofs fall behind. A worker
+                // that waits holds the record of its normalize proof, so more of them cost memory.
                 let core = &mut config.prover_config.core_prover_config;
                 core.num_record_slots = records;
-                core.num_core_workers = records + 2;
+                core.num_core_workers = records + 3;
             }
         })
         .with_core_air_prover(core_prover, prover_permits.clone())
