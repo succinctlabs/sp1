@@ -3,9 +3,9 @@
 package sp1
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -29,7 +29,7 @@ var (
 	plonkCudaProvers = map[string]*plonkCudaProver{}
 )
 
-// loadPlonkCudaProver keeps the circuit and its GPU proving key resident for the life of the process.
+// loadPlonkCudaProver caches the circuit and keeps its key file open: every proof reads the SRS from it.
 func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 	if p, ok := plonkCudaProvers[dataDir]; ok {
 		return p
@@ -45,7 +45,16 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 	if err != nil {
 		panic(err)
 	}
-	defer pkFile.Close()
+	loaded := false
+	defer func() {
+		if !loaded {
+			pkFile.Close()
+		}
+	}()
+	stat, err := pkFile.Stat()
+	if err != nil {
+		panic(err)
+	}
 	vkFile, err := os.Open(dataDir + "/" + plonkVkPath)
 	if err != nil {
 		panic(err)
@@ -56,10 +65,11 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 		panic(err)
 	}
 
-	prover, err := gpu.NewPlonkProver(scs.(*cs.SparseR1CS), bufio.NewReaderSize(pkFile, 1024*1024))
+	prover, err := gpu.NewPlonkProver(scs.(*cs.SparseR1CS), io.NewSectionReader(pkFile, 0, stat.Size()))
 	if err != nil {
 		panic(err)
 	}
+	loaded = true
 	// A smaller heap leaves huge pages for the solver's random access.
 	runtime.GC()
 	debug.FreeOSMemory()

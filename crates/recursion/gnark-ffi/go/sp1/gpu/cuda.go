@@ -106,7 +106,7 @@ func upload[T any](v []T) dvec {
 	return d
 }
 
-// Groth16 provers share two pinned slots. Read the next chunk from the key
+// The provers share two pinned slots. Read the next chunk from the key
 // while the default CUDA stream copies the current chunk to the device.
 var keyStaging struct {
 	sync.Mutex
@@ -155,10 +155,6 @@ func h2dElements(dst dvec, src []fr.Element) {
 
 func h2d(dst dvec, src unsafe.Pointer, size int) {
 	check(C.sp1_memcpy_h2d(dst.p, src, C.uint64_t(size), nil), "memcpy_h2d")
-}
-
-func h2dAsync(dst dvec, src unsafe.Pointer, size int, stream unsafe.Pointer) {
-	check(C.sp1_memcpy_h2d(dst.p, src, C.uint64_t(size), stream), "memcpy_h2d")
 }
 
 func d2h(dst unsafe.Pointer, src dvec, size int) {
@@ -407,11 +403,19 @@ func decompressG1(dst []curve.G1Affine, src []byte) error {
 	in, out := upload(src), allocBytes(len(dst)*curve.SizeOfG1AffineUncompressed, len(dst))
 	defer in.free()
 	defer out.free()
+	if err := decompressG1Device(out, in, len(dst), nil); err != nil {
+		return err
+	}
+	d2h(unsafe.Pointer(&dst[0]), out, len(dst)*curve.SizeOfG1AffineUncompressed)
+	return nil
+}
+
+// decompressG1Device decodes n compressed points on the device, once the stream gets to it.
+func decompressG1Device(dst, src dvec, n int, stream unsafe.Pointer) error {
 	var bad C.int
-	check(C.sp1_g1_decompress(out.p, in.p, C.uint64_t(len(dst)), &bad, nil), "g1_decompress")
+	check(C.sp1_g1_decompress(dst.p, src.p, C.uint64_t(n), &bad, stream), "g1_decompress")
 	if bad != 0 {
 		return errors.New("gpu: invalid compressed G1 point")
 	}
-	d2h(unsafe.Pointer(&dst[0]), out, len(dst)*curve.SizeOfG1AffineUncompressed)
 	return nil
 }

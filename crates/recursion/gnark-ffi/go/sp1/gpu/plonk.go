@@ -6,6 +6,7 @@
 package gpu
 
 import (
+	"bufio"
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
@@ -55,7 +56,10 @@ type PlonkProver struct {
 	cosets  [4]fr.Element
 	commit  constraint.PlonkCommitment
 
-	srs                []curve.G1Affine
+	// srs is the compressed SRS in the key file: proofs decode it on the device, so no memory holds it between them.
+	srs *io.SectionReader
+	// blinding holds the points that commit to blinding terms: the SRS from 0 and from n.
+	blinding           [2][3]curve.G1Affine
 	ql, qr, qm, qo, qk selector
 	qkPos              []uint32
 	sigma              []uint32
@@ -69,11 +73,11 @@ type PlonkProver struct {
 	copyStream         unsafe.Pointer
 	computeDone        unsafe.Pointer
 	copyDone           unsafe.Pointer
-	uploaded           unsafe.Pointer
 }
 
-// NewPlonkProver prepares a circuit for proving, reading what it needs from the proving key that gnark wrote to r.
-func NewPlonkProver(spr *cs.SparseR1CS, r io.Reader) (*PlonkProver, error) {
+// NewPlonkProver prepares a circuit for proving. Proofs read the SRS from key, the proving key that gnark wrote.
+func NewPlonkProver(spr *cs.SparseR1CS, key *io.SectionReader) (*PlonkProver, error) {
+	r := io.NewSectionReader(key, 0, key.Size())
 	vk := &plonk_bn254.VerifyingKey{}
 	if _, err := vk.ReadFrom(r); err != nil {
 		return nil, err
@@ -133,22 +137,25 @@ func NewPlonkProver(spr *cs.SparseR1CS, r io.Reader) (*PlonkProver, error) {
 			if int(nb) < n+3 {
 				return fmt.Errorf("gpu: proving key has %d SRS points, expected at least %d", nb, n+3)
 			}
-			p.srs = make([]curve.G1Affine, n+3)
-			pin(p.srs)
-			const chunk = 1 << 22
-			comp := make([]byte, chunk*curve.SizeOfG1AffineCompressed)
-			for i := 0; i < len(p.srs); i += chunk {
-				m := min(chunk, len(p.srs)-i)
-				if _, err = io.ReadFull(r, comp[:m*curve.SizeOfG1AffineCompressed]); err != nil {
-					return err
-				}
-				if err = decompressG1(p.srs[i:i+m], comp[:m*curve.SizeOfG1AffineCompressed]); err != nil {
-					return err
-				}
-			}
-			if _, err = io.CopyN(io.Discard, r, int64(int(nb)-n-3)*curve.SizeOfG1AffineCompressed); err != nil {
+			start, err := r.Seek(0, io.SeekCurrent)
+			if err != nil {
 				return err
 			}
+			p.srs = io.NewSectionReader(key, start, int64(n+3)*curve.SizeOfG1AffineCompressed)
+			var buf [curve.SizeOfG1AffineCompressed]byte
+			for i := range p.blinding {
+				for j := range p.blinding[i] {
+					if _, err = p.srs.ReadAt(buf[:], int64(i*n+j)*curve.SizeOfG1AffineCompressed); err != nil {
+						return err
+					}
+					if _, err = p.blinding[i][j].SetBytes(buf[:]); err != nil {
+						return err
+					}
+				}
+			}
+			// The Lagrange form of the SRS follows.
+			lagrange := start + int64(nb)*curve.SizeOfG1AffineCompressed
+			r := bufio.NewReaderSize(io.NewSectionReader(key, lagrange, key.Size()-lagrange), 1<<20)
 			if err = binary.Read(r, binary.BigEndian, &nb); err != nil {
 				return err
 			}
@@ -158,8 +165,7 @@ func NewPlonkProver(spr *cs.SparseR1CS, r io.Reader) (*PlonkProver, error) {
 				order[i] = i
 			}
 			slices.SortFunc(order, func(a, b int) int { return cmp.Compare(p.piPos[a], p.piPos[b]) })
-			comp = make([]byte, len(p.piPos)*curve.SizeOfG1AffineCompressed)
-			var buf [curve.SizeOfG1AffineCompressed]byte
+			comp := make([]byte, len(p.piPos)*curve.SizeOfG1AffineCompressed)
 			next := 0
 			for _, i := range order {
 				pos := int(p.piPos[i])
@@ -201,7 +207,7 @@ func NewPlonkProver(spr *cs.SparseR1CS, r io.Reader) (*PlonkProver, error) {
 	}
 	pin(p.sigma)
 	pin(p.lroWires)
-	p.copyStream, p.computeDone, p.copyDone, p.uploaded = newStream(), newEvent(), newEvent(), newEvent()
+	p.copyStream, p.computeDone, p.copyDone = newStream(), newEvent(), newEvent()
 	return p, nil
 }
 
@@ -238,6 +244,7 @@ type device struct {
 	tabW, tabWInv dvec
 	tabC, tabCInv [4]dvec
 	srs           dvec
+	srsLoad       *srsLoad
 	sel, selTab   [5]dvec
 	sigma         dvec
 	qcpPos, piPos dvec
@@ -271,15 +278,38 @@ func (d *device) dropState() {
 	}
 }
 
-// uploadSrs starts copying the SRS to the device.
-func (p *PlonkProver) uploadSrs(d *device) {
-	size := len(p.srs) * int(unsafe.Sizeof(p.srs[0]))
-	d.srs = allocBytes(size, len(p.srs))
-	h2dAsync(d.srs, unsafe.Pointer(&p.srs[0]), size, p.copyStream)
+// srsLoad is the decoding of the SRS on the device, which a goroutine waits for.
+type srsLoad struct {
+	done chan struct{}
+	err  error
 }
 
-// waitUploads makes the work queued after it wait for the uploads started so far.
-func (p *PlonkProver) waitUploads() { after(nil, p.copyStream, p.uploaded) }
+// loadSrs starts copying the SRS from the key to the device and decoding it there.
+func (p *PlonkProver) loadSrs(d *device) {
+	nbPoints := p.n + 3
+	d.srs = allocBytes(nbPoints*curve.SizeOfG1AffineUncompressed, nbPoints)
+	load := &srsLoad{done: make(chan struct{})}
+	d.srsLoad = load
+	go func() {
+		defer close(load.done)
+		defer func() {
+			if r := recover(); r != nil {
+				load.err = fmt.Errorf("SRS: %v", r)
+			}
+		}()
+		encoded := uploadKeyPoints[[curve.SizeOfG1AffineCompressed]byte](nil, p.srs, nbPoints)
+		load.err = decompressG1Device(d.srs, encoded, nbPoints, p.copyStream)
+		encoded.free()
+	}()
+}
+
+// waitSrs returns once the SRS is on the device.
+func (p *PlonkProver) waitSrs(d *device) {
+	<-d.srsLoad.done
+	if d.srsLoad.err != nil {
+		panic(d.srsLoad.err)
+	}
+}
 
 // hostBuffer allocates a pinned coset only when the device cannot hold it.
 func (p *PlonkProver) hostBuffer(i int) []fr.Element {
@@ -410,14 +440,16 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 		commitmentVal.BigInt(outs[0])
 		return nil
 	})
-	p.uploadSrs(d)
+	p.loadSrs(d)
+	// Before the device buffers are freed.
+	defer func() { <-d.srsLoad.done }()
 	if err := p.solver.solve(wWitness, hint); err != nil {
 		return nil, err
 	}
 
 	// The commitments to l, r and o.
 	p.uploadState(d)
-	p.waitUploads()
+	p.waitSrs(d)
 	tmp := alloc(n)
 	for i, b := range [][]fr.Element{bp.l, bp.r, bp.o} {
 		p.lroCanonical(d, tmp, i)
@@ -454,7 +486,10 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 
 	// Five coset buffers and the three quotient chunks can stay on larger devices.
 	// Leave room for the sparse selector overrides and temporary CUDA allocations.
-	p.dropSrs(d)
+	if freeMemory() < uint64(8*n+8)*fr.Bytes+(256<<20) {
+		// A smaller device decodes the SRS again after the quotient.
+		p.dropSrs(d)
+	}
 	if freeMemory() < uint64(5*n)*fr.Bytes+(256<<20) {
 		// The third spill buffer is idle until that coset has been evaluated.
 		d2h(unsafe.Pointer(&p.hostBuffer(2)[0]), z, n*fr.Bytes)
@@ -471,8 +506,10 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 		p.zCanonical(d, z, beta, gamma)
 	}
 	d.dropState()
-	p.uploadSrs(d)
-	p.waitUploads()
+	if d.srs.p == nil {
+		p.loadSrs(d)
+	}
+	p.waitSrs(d)
 	np2 := n + 2
 	for i := 0; i < 3; i++ {
 		proof.H[i] = msm(h.fr(i*np2), d.srs, np2)
@@ -506,7 +543,6 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	proof.ZShiftedOpening.ClaimedValue, qz = p.divide(z, n+3, zetaShifted)
 	proof.ZShiftedOpening.H = msm(qz, d.srs, n+2)
 	qz.free()
-	p.dropSrs(d)
 	p.uploadState(d)
 
 	// Interpolate all six polynomials at zeta with the same barycentric weights.
@@ -533,7 +569,6 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	mzh.Neg(&zhZeta)
 	axpy(z, hz, mzh, np2)
 	hz.free()
-	p.uploadSrs(d)
 	acc := alloc(n)
 	p.sCanonical(d, acc, 2)
 	vscale(acc, c.s1, n)
@@ -548,7 +583,6 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	vadd(z, acc, n)
 	acc.free()
 	tmp.free()
-	p.waitUploads()
 	linDigest := msm(z, d.srs, n+3)
 	linZeta := p.eval(z, n+3, zeta)
 
@@ -759,8 +793,8 @@ func (p *PlonkProver) commitBlinded(d *device, v dvec, b []fr.Element) curve.G1A
 	n := p.n
 	c := msm(v, d.srs, n)
 	var lo, hi curve.G1Affine
-	lo.MultiExp(p.srs[:len(b)], b, ecc.MultiExpConfig{})
-	hi.MultiExp(p.srs[n:n+len(b)], b, ecc.MultiExpConfig{})
+	lo.MultiExp(p.blinding[0][:len(b)], b, ecc.MultiExpConfig{})
+	hi.MultiExp(p.blinding[1][:len(b)], b, ecc.MultiExpConfig{})
 	hi.Sub(&hi, &lo)
 	c.Add(&c, &hi)
 	return c
