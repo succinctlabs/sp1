@@ -34,7 +34,7 @@ func TestQAPFromPackedTerms(t *testing.T) {
 
 	const n = 4
 	v := [3]dvec{alloc(n), alloc(n), alloc(n)}
-	qapRows(v, s, n)
+	qapRows(v, upload(s.values), upload(s.Coefficients), upload(s.terms), upload(s.termStart), s, n)
 	var got [3][n]fr.Element
 	for j := range v {
 		d2h(unsafe.Pointer(&got[j][0]), v[j], n*fr.Bytes)

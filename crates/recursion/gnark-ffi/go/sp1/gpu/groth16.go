@@ -8,7 +8,6 @@ import (
 	"io"
 	"math/big"
 	"math/bits"
-	"runtime"
 	"slices"
 	"unsafe"
 
@@ -33,6 +32,111 @@ type Groth16Prover struct {
 	files                        groth16KeyFiles
 	logN                         int
 	tabW, tabWInv, tabC, tabCInv []fr.Element
+	// dropK flags the private wires that are committed to, which the K query leaves out.
+	dropK []bool
+	nbK   int
+}
+
+// keyUpload copies the constraints and the proving key's tables to the device while the witness is solved:
+// the device is idle then, and the tables take longer to read from the key file than their MSMs take.
+type keyUpload struct {
+	terms, starts, coeffs dvec
+	dropA, dropB, dropK   dvec
+	tables                [6]keyTable
+	// steps[i] is closed once the upload is past step i, or has failed.
+	steps [6]chan struct{}
+	err   error
+	done  chan struct{}
+}
+
+// keyTable is one of the key's tables: its size, how to copy it to the device, and where it is there.
+type keyTable struct {
+	bytes uint64
+	load  func() dvec
+	on    dvec
+}
+
+const (
+	uploadConstraints = iota
+	uploadZ
+	uploadA
+	uploadB
+	uploadB2
+	uploadK
+
+	// uploadReserve is the device memory that the upload leaves to the prover: the QAP's vectors, a
+	// selection of scalars and the workspace of an MSM.
+	uploadReserve = 3 << 30
+)
+
+func (p *Groth16Prover) startUpload() *keyUpload {
+	pk, nbWires := p.pk, len(p.pk.InfinityA)
+	sizeH, nbA, nbB := int(pk.Domain.Cardinality-1), nbWires-int(pk.NbInfinityA), nbWires-int(pk.NbInfinityB)
+	const g1, g2 = curve.SizeOfG1AffineUncompressed, curve.SizeOfG2AffineUncompressed
+	u := &keyUpload{done: make(chan struct{})}
+	u.tables = [...]keyTable{
+		uploadZ:  {bytes: uint64(sizeH) * g1, load: func() dvec { return uploadKeyPoints(pk.G1.Z, p.files.z, sizeH) }},
+		uploadA:  {bytes: uint64(nbA) * g1, load: func() dvec { return uploadKeyPoints(pk.G1.A, p.files.a, nbA) }},
+		uploadB:  {bytes: uint64(nbB) * g1, load: func() dvec { return uploadKeyPoints(pk.G1.B, p.files.b, nbB) }},
+		uploadB2: {bytes: uint64(nbB) * g2, load: func() dvec { return uploadKeyPoints(pk.G2.B, p.files.b2, nbB) }},
+		uploadK:  {bytes: uint64(p.nbK) * g1, load: func() dvec { return uploadKeyPoints(pk.G1.K, p.files.k, p.nbK) }},
+	}
+	for i := range u.steps {
+		u.steps[i] = make(chan struct{})
+	}
+	go func() {
+		defer close(u.done)
+		step := uploadConstraints
+		defer func() {
+			if r := recover(); r != nil {
+				u.err = fmt.Errorf("gpu: %v", r)
+			}
+			for ; step < len(u.steps); step++ {
+				close(u.steps[step])
+			}
+		}()
+		s := p.solver
+		u.terms, u.starts, u.coeffs = upload(s.terms), upload(s.termStart), upload(s.Coefficients)
+		// Go stores a bool as a byte, which the device reads.
+		if pk.NbInfinityA != 0 {
+			u.dropA = upload(pk.InfinityA)
+		}
+		if pk.NbInfinityB != 0 {
+			u.dropB = upload(pk.InfinityB)
+		}
+		if p.dropK != nil {
+			u.dropK = upload(p.dropK)
+		}
+		close(u.steps[step])
+		for step = uploadZ; step < len(u.steps); step++ {
+			t := &u.tables[step]
+			// A device that is short of memory gets each table when its MSM is due.
+			if freeMemory() < t.bytes+uploadReserve {
+				return
+			}
+			t.on = t.load()
+			close(u.steps[step])
+		}
+	}()
+	return u
+}
+
+// wait returns once the upload is past the given step.
+func (u *keyUpload) wait(step int) {
+	<-u.steps[step]
+	if u.err != nil {
+		panic(u.err)
+	}
+}
+
+// table returns the table of the given step on the device, copying it there if the upload left it out.
+func (u *keyUpload) table(step int) dvec {
+	u.wait(step)
+	t := &u.tables[step]
+	if t.on.p == nil {
+		t.on = t.load()
+	}
+	return t.on
 }
 
 // A native gnark dump stores these affine tables uncompressed.
@@ -85,17 +189,15 @@ func takeDumpTable[T any](r *dumpReader, points *[]T) *io.SectionReader {
 	return table
 }
 
-// NewGroth16Prover reads a native gnark key. A section reader at the start of an
+// Groth16Key is a proving key, with its large tables in memory or left in its file.
+type Groth16Key struct {
+	pk    *groth16_bn254.ProvingKey
+	files groth16KeyFiles
+}
+
+// ReadGroth16Key reads a native gnark key. A section reader at the start of an
 // immutable key must stay available for the prover lifetime and permits streamed MSMs.
-func NewGroth16Prover(r1cs *cs.R1CS, r io.Reader) (*Groth16Prover, error) {
-	// Debug info only describes failed constraints in errors.
-	r1cs.DebugInfo, r1cs.MDebug = nil, nil
-	solver, err := newR1CSSolver(r1cs)
-	if err != nil {
-		return nil, err
-	}
-	// Lets the key reuse the memory of the calldata that the solver freed.
-	runtime.GC()
+func ReadGroth16Key(r io.Reader) (*Groth16Key, error) {
 	pk := &groth16_bn254.ProvingKey{}
 	var dump *dumpReader
 	if source, ok := r.(*io.SectionReader); ok {
@@ -104,7 +206,7 @@ func NewGroth16Prover(r1cs *cs.R1CS, r io.Reader) (*Groth16Prover, error) {
 			r = dump
 		}
 	}
-	err = pk.ReadDump(r)
+	err := pk.ReadDump(r)
 	var files groth16KeyFiles
 	if dump != nil {
 		if err == nil {
@@ -131,12 +233,40 @@ func NewGroth16Prover(r1cs *cs.R1CS, r io.Reader) (*Groth16Prover, error) {
 		Generator: d.Generator, GeneratorInv: d.GeneratorInv,
 		FrMultiplicativeGen: d.FrMultiplicativeGen, FrMultiplicativeGenInv: d.FrMultiplicativeGenInv,
 	}
+	return &Groth16Key{pk, files}, nil
+}
+
+// NewGroth16Prover prepares the solver of r1cs for the given key.
+//
+// calldata is the section of the constraint system's file that holds its calldata, for an r1cs read without
+// it: gigabytes that the prover then reads a window at a time. It is nil for an r1cs that has its calldata.
+func NewGroth16Prover(r1cs *cs.R1CS, calldata *io.SectionReader, key *Groth16Key) (*Groth16Prover, error) {
+	// Debug info only describes failed constraints in errors.
+	r1cs.DebugInfo, r1cs.MDebug = nil, nil
+	solver, err := newR1CSSolver(r1cs, calldata)
+	if err != nil {
+		return nil, err
+	}
+	pk, files, d := key.pk, key.files, &key.pk.Domain
 	var gInv fr.Element
 	gInv.Inverse(&d.FrMultiplicativeGen)
 	p := &Groth16Prover{
 		r1cs: r1cs, solver: solver, pk: pk, files: files, logN: bits.TrailingZeros64(d.Cardinality),
 		tabW: powTable(d.Generator), tabWInv: powTable(d.GeneratorInv),
 		tabC: powTable(d.FrMultiplicativeGen), tabCInv: powTable(gInv),
+	}
+	// The K query takes the private wires but those committed to and the commitments themselves.
+	commitments := r1cs.CommitmentInfo.(constraint.Groth16Commitments)
+	nbPub := r1cs.GetNbPublicVariables()
+	p.nbK = len(pk.InfinityA) - nbPub
+	if remove := append(slices.Concat(commitments.GetPrivateCommitted()...), commitments.CommitmentIndexes()...); len(remove) != 0 {
+		p.dropK = make([]bool, p.nbK)
+		for _, wire := range remove {
+			if i := wire - nbPub; i >= 0 && i < len(p.dropK) && !p.dropK[i] {
+				p.dropK[i] = true
+				p.nbK--
+			}
+		}
 	}
 	for _, v := range [][]curve.G1Affine{pk.G1.A, pk.G1.B, pk.G1.K, pk.G1.Z} {
 		if len(v) > 0 {
@@ -205,8 +335,11 @@ func (p *Groth16Prover) ProveVector(fullWitness fr.Vector) (proof *groth16_bn254
 		res.BigInt(out[0])
 		return nil
 	})
-	defer func() { p.solver.values = nil }()
-	if err := p.solver.solve(fullWitness, hint); err != nil {
+	key := p.startUpload()
+	// Before the device buffers are freed.
+	defer func() { <-key.done }()
+	defer p.solver.free()
+	if err := p.solver.solve(fullWitness, nil, hint); err != nil {
 		return nil, err
 	}
 	wireValues := p.solver.values
@@ -227,8 +360,9 @@ func (p *Groth16Prover) ProveVector(fullWitness fr.Vector) (proof *groth16_bn254
 		return nil, err
 	}
 
-	h := p.computeH()
-	scalars := make([]fr.Element, 0, len(wireValues))
+	// Every MSM takes its scalars from the wires on the device.
+	values := upload(wireValues)
+	h := p.computeH(values, key)
 
 	var r, s big.Int
 	var _r, _s, _kr fr.Element
@@ -244,28 +378,50 @@ func (p *Groth16Prover) ProveVector(fullWitness fr.Vector) (proof *groth16_bn254
 	deltas := curve.BatchScalarMultiplicationG1(&pk.G1.Delta, []fr.Element{_r, _s, _kr})
 
 	sizeH := int(pk.Domain.Cardinality - 1) // deg(H) = (n-1) + (n-1) - n = n-2
-	z := uploadKeyPoints(pk.G1.Z, p.files.z, sizeH)
-	krs2 := msm(h, z, sizeH)
-	z.free()
+	points := key.table(uploadZ)
+	krs2 := msm(h, points, sizeH)
+	points.free()
 	h.free()
 
-	scalars = withoutInfinity(scalars, wireValues, pk.InfinityA)
+	// The A and B queries leave out the wires whose point is at infinity.
+	nbWires := len(wireValues)
+	scalars, nbA := values, nbWires-int(pk.NbInfinityA)
+	if pk.NbInfinityA != 0 {
+		scalars = selectKept(values, key.dropA, nbWires, nbA)
+		key.dropA.free()
+	}
+	points = key.table(uploadA)
 	var ar curve.G1Jac
-	a := msmKeyPoints(pk.G1.A, p.files.a, scalars)
+	a := msm(scalars, points, nbA)
+	points.free()
+	if pk.NbInfinityA != 0 {
+		scalars.free()
+	}
 	ar.FromAffine(&a)
 	ar.AddMixed(&pk.G1.Alpha)
 	ar.AddMixed(&deltas[0])
 	proof.Ar.FromJacobian(&ar)
 
-	scalars = withoutInfinity(scalars, wireValues, pk.InfinityB)
+	scalars, nbB := values, nbWires-int(pk.NbInfinityB)
+	if pk.NbInfinityB != 0 {
+		scalars = selectKept(values, key.dropB, nbWires, nbB)
+		key.dropB.free()
+	}
+	points = key.table(uploadB)
 	var bs1 curve.G1Jac
-	b1 := msmKeyPoints(pk.G1.B, p.files.b, scalars)
+	b1 := msm(scalars, points, nbB)
+	points.free()
 	bs1.FromAffine(&b1)
 	bs1.AddMixed(&pk.G1.Beta)
 	bs1.AddMixed(&deltas[1])
 
+	points = key.table(uploadB2)
 	var bs, deltaS curve.G2Jac
-	b2 := msmHostG2(pk.G2.B, p.files.b2, scalars)
+	b2 := msmG2(scalars, points, nbB)
+	points.free()
+	if pk.NbInfinityB != 0 {
+		scalars.free()
+	}
 	bs.FromAffine(&b2)
 	deltaS.FromAffine(&pk.G2.Delta)
 	deltaS.ScalarMultiplication(&deltaS, &s)
@@ -273,14 +429,13 @@ func (p *Groth16Prover) ProveVector(fullWitness fr.Vector) (proof *groth16_bn254
 	bs.AddMixed(&pk.G2.Beta)
 	proof.Bs.FromJacobian(&bs)
 
-	var toRemove []int
-	for _, c := range commitmentInfo.GetPrivateCommitted() {
-		toRemove = append(toRemove, c...)
-	}
-	toRemove = append(toRemove, commitmentInfo.CommitmentIndexes()...)
 	nbPub := p.r1cs.GetNbPublicVariables()
+	scalars = values.fr(nbPub)
+	if p.dropK != nil {
+		scalars = selectKept(scalars, key.dropK, nbWires-nbPub, p.nbK)
+	}
 	var krs, p1 curve.G1Jac
-	k := msmKeyPoints(pk.G1.K, p.files.k, without(scalars, wireValues[nbPub:], nbPub, toRemove))
+	k := msm(scalars, key.table(uploadK), p.nbK)
 	krs.FromAffine(&k)
 	krs.AddMixed(&deltas[2])
 	krs.AddMixed(&krs2)
@@ -293,7 +448,7 @@ func (p *Groth16Prover) ProveVector(fullWitness fr.Vector) (proof *groth16_bn254
 }
 
 // computeH returns the coefficients of (a*b - c) / (X^n - 1) in bit-reversed order, as gnark does.
-func (p *Groth16Prover) computeH() dvec {
+func (p *Groth16Prover) computeH(values dvec, key *keyUpload) dvec {
 	d := &p.pk.Domain
 	n := int(d.Cardinality)
 	tabW, tabWInv, tabC, tabCInv := upload(p.tabW), upload(p.tabWInv), upload(p.tabC), upload(p.tabCInv)
@@ -304,7 +459,11 @@ func (p *Groth16Prover) computeH() dvec {
 
 	v := [3]dvec{alloc(n), alloc(n), alloc(n)}
 	// The checked witness determines both inputs and their product on every R1CS row.
-	qapRows(v, p.solver, n)
+	key.wait(uploadConstraints)
+	qapRows(v, values, key.coeffs, key.terms, key.starts, p.solver, n)
+	for _, buf := range []dvec{key.coeffs, key.terms, key.starts} {
+		buf.free()
+	}
 	for i := range v {
 		ntt(v[i], p.logN, tabWInv, &d.CardinalityInv)
 		scalePow(v[i], v[i], n, tabC)
@@ -322,28 +481,4 @@ func (p *Groth16Prover) computeH() dvec {
 		t.free()
 	}
 	return v[0]
-}
-
-// withoutInfinity overwrites dst with the elements of v whose point is not at infinity.
-func withoutInfinity(dst, v []fr.Element, infinity []bool) []fr.Element {
-	r := dst[:0]
-	for i := range v {
-		if !infinity[i] {
-			r = append(r, v[i])
-		}
-	}
-	return r
-}
-
-// without overwrites dst with v without the elements whose index plus first is in remove.
-func without(dst, v []fr.Element, first int, remove []int) []fr.Element {
-	remove = slices.Clone(remove)
-	slices.Sort(remove)
-	r := dst[:0]
-	for i := range v {
-		if _, found := slices.BinarySearch(remove, i+first); !found {
-			r = append(r, v[i])
-		}
-	}
-	return r
 }
