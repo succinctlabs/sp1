@@ -127,7 +127,7 @@ impl AffinePoint<Ed25519> {
 
     pub(crate) fn ed_double(&self) -> Self {
         match affine_to_dalek(self) {
-            Some(point) => dalek_to_affine(&group::Group::double(&point)),
+            Some(point) => dalek_to_affine(&(point + point)),
             None => self.ed_add_biguint(self),
         }
     }
@@ -253,6 +253,7 @@ mod tests {
 
             assert_eq!(&p + &q, AffinePoint::new(expected_x, expected_y));
             assert_eq!(E::ec_double(&p), &p + &p);
+            assert_eq!(p.ed_double(), p.ed_add_biguint(&p));
         }
     }
 
