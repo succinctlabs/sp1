@@ -16,8 +16,9 @@ use sp1_core_executor::{
 use sp1_core_machine::executor::trace_chunk;
 use sp1_core_machine::riscv::RiscvAir;
 use sp1_hypercube::{
+    air::MachineAir,
     prover::{shape_from_record, CoreProofShape, ProverSemaphore, ProvingKey},
-    InnerSC, Machine, MachineProof, MachineVerifier, SP1VerifyingKey,
+    InnerSC, Machine, MachineProof, MachineRecord, MachineVerifier, SP1VerifyingKey,
 };
 use sp1_jit::TraceChunk;
 use sp1_primitives::{SP1Field, SP1GlobalContext};
@@ -584,8 +585,36 @@ where
         let machine_clone = self.machine().clone();
         let record = tokio::task::spawn_blocking(move || {
             let _guard = span.enter();
-            let record_iter = std::iter::once(&mut record);
-            machine_clone.generate_dependencies(record_iter, None);
+            let chips = machine_clone.chips();
+            // Only the global chip reads what other chips add to the record: it counts their
+            // interactions. The others take the record together, each with a table of its own.
+            let outputs = std::thread::scope(|scope| {
+                let handles = chips
+                    .iter()
+                    .map(|chip| {
+                        let record = &record;
+                        (!matches!(*chip.air, RiscvAir::Global(_))).then(|| {
+                            scope.spawn(move || {
+                                let mut output = ExecutionRecord::default();
+                                chip.generate_dependencies(record, &mut output);
+                                output
+                            })
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.map(|handle| handle.join().unwrap()))
+                    .collect::<Vec<_>>()
+            });
+            for (chip, output) in chips.iter().zip(outputs) {
+                let mut output = output.unwrap_or_else(|| {
+                    let mut output = ExecutionRecord::default();
+                    chip.generate_dependencies(&record, &mut output);
+                    output
+                });
+                record.append(&mut output);
+            }
             record
         })
         .await
