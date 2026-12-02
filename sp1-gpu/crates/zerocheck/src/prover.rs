@@ -1541,12 +1541,22 @@ where
     // One block per (active chip, row-tile). The chip's `chip_idx` is
     // packed into `BlockDispatchC.chunk_id` (the GKR kernel reuses the
     // same descriptor struct, just with different field semantics).
-    // Block size for GKR is fixed (256, 8 warps); tile = block_size *
-    // ROWS_PER_THREAD matches the sequential pattern.
+    // Block size for GKR is fixed (256, 8 warps); wide column sweeps
+    // use shorter row tiles to expose more independent work.
     const GKR_BLOCK_SIZE: u32 = 256;
-    let gkr_tile: u32 = GKR_BLOCK_SIZE * ROWS_PER_THREAD;
+    const WIDE_CHIP_MIN_COLUMNS: u32 = 256;
+    const WIDE_ROWS_PER_WARP: u32 = 8;
+    const WARP_SIZE: u32 = 32;
+
     let mut gkr_dispatch: Vec<BlockDispatchC> = Vec::new();
     for &chip_idx in poly.gkr_active_chips.iter() {
+        let chip = &poly.compiled[chip_idx as usize];
+        // Wide rows need more blocks to distribute their long column loops.
+        let gkr_tile = if chip.main_width + chip.prep_width >= WIDE_CHIP_MIN_COLUMNS {
+            (GKR_BLOCK_SIZE / WARP_SIZE) * WIDE_ROWS_PER_WARP
+        } else {
+            GKR_BLOCK_SIZE * ROWS_PER_THREAD
+        };
         let row_count = poly.layout_tracker.chip_height_elements(chip_idx as usize) / 2;
         if row_count == 0 {
             continue;
@@ -1721,7 +1731,7 @@ where
             backend
                 .launch_kernel(
                     <TaskScope as EvalKernels<K>>::gkr_sweep_kernel(),
-                    (gkr_dispatch.len() as u32, 1, 3),
+                    (gkr_dispatch.len() as u32, 1, 1),
                     (GKR_BLOCK_SIZE, 1, 1),
                     &args,
                     shmem_bytes,
