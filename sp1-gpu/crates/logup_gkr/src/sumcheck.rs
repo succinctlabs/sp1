@@ -241,6 +241,7 @@ fn two_round_univariates<C: FieldChallenger<Felt>>(
 /// the next circuit layer at a quarter of the input height (the jagged metadata advanced
 /// two folds), and accumulates the third-round univariate evaluations from the doubly-folded
 /// values. `eq_row` must already be folded by both challenges.
+#[allow(clippy::too_many_arguments)]
 fn two_round_fix_and_sum<D: DenseData<TaskScope>>(
     jagged_mle: &JaggedMle<D, TaskScope>,
     height: usize,
