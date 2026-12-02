@@ -1915,10 +1915,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     const NUM_CORNERS: usize = 4;
     const BLOCK_SIZE_LOW_REG: u32 = 256;
     const BLOCK_SIZE_HIGH_REG: u32 = 64;
-    // One quadruple per thread: unlike the univariate kernels, the bivariate
-    // kernels have no eval-point grid dimension (each block computes all
-    // nodes), so smaller tiles restore the block-level parallelism that
-    // small chips would otherwise lose.
+    // One quadruple per thread; adjacent blocks evaluate the twelve nodes of each tile.
     const ROWS_PER_THREAD: u32 = 1;
 
     debug_assert!(poly.zeta.dimension() >= 2);
@@ -2039,7 +2036,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
             backend
                 .launch_kernel(
                     bivariate_sequential_kernel_for(max_reg),
-                    (dispatch_tiers[t].len() as u32, 1, 1),
+                    ((dispatch_tiers[t].len() * NUM_NODES) as u32, 1, 1),
                     (bs, 1, 1),
                     &args,
                     shmem_bytes,
