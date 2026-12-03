@@ -28,9 +28,9 @@ use tokio::{
 use tracing::Instrument;
 
 use crate::worker::{
-    global_memory, precompile_channel, DeferredMessage, MinimalExecutorCache,
+    global_memory, precompile_channel, AttemptId, DeferredMessage, MinimalExecutorCache,
     PrecompileArtifactSlice, ProveShardTaskRequest, RawTaskRequest, SplicingEngine, SplicingTask,
-    TaskContext, TaskError, TaskId, WorkerClient,
+    Stamp, TaskContext, TaskError, TaskId, WorkerClient,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,19 +42,53 @@ pub struct ProofData {
 
 #[derive(Debug, Clone)]
 pub struct MessageSender<W: WorkerClient, T: Serialize> {
+    attempt: Arc<Attempt<W>>,
+    _marker: PhantomData<T>,
+}
+
+#[derive(Debug)]
+struct Attempt<W> {
     worker_client: W,
     task_id: TaskId,
-    _marker: PhantomData<T>,
+    id: AttemptId,
+    first_acked: OnceLock<Vec<u8>>,
 }
 
 impl<W: WorkerClient, T: Serialize> MessageSender<W, T> {
     pub fn new(worker_client: W, task_id: TaskId) -> Self {
-        Self { worker_client, task_id, _marker: PhantomData }
+        let attempt = Attempt {
+            worker_client,
+            task_id,
+            id: AttemptId::random(),
+            first_acked: OnceLock::new(),
+        };
+        Self { attempt: Arc::new(attempt), _marker: PhantomData }
     }
 
     pub async fn send(&self, message: T) -> anyhow::Result<()> {
-        let payload = bincode::serialize(&message)?;
-        self.worker_client.send_task_message(&self.task_id, payload).await
+        let message = bincode::serialize(&message)?;
+        self.attempt.post(Stamp::Running(self.attempt.id), &message).await?;
+        // Record the message only after the send is acknowledged. A cancelled or failed send
+        // must not make `finish` replay a message that the reader never got.
+        self.attempt.first_acked.get_or_init(|| message);
+        Ok(())
+    }
+
+    // Every clone must have sent its last message first, because the reader drops a precompile
+    // shard that arrives after the marker.
+    pub async fn finish(self) -> anyhow::Result<()> {
+        let Some(message) = self.attempt.first_acked.get() else {
+            return Ok(());
+        };
+        // The completion marker replays an acknowledged message. A reader that predates stamps
+        // decodes it as a `T` that it already saw. A reader with the duplicate filter drops it.
+        self.attempt.post(Stamp::Completed(self.attempt.id), message).await
+    }
+}
+
+impl<W: WorkerClient> Attempt<W> {
+    async fn post(&self, stamp: Stamp, message: &[u8]) -> anyhow::Result<()> {
+        self.worker_client.send_task_message(&self.task_id, stamp.encode(message)?).await
     }
 }
 
@@ -730,6 +764,81 @@ mod trace_bytes {
                 assert_eq!(decoded, payload);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod message_sender_tests {
+    use sp1_prover_types::InMemoryArtifactClient;
+
+    use super::*;
+    use crate::worker::TrivialWorkerClient;
+
+    // A copy of the message shape that readers decoded before stamps. The copy keeps the test
+    // on the old shape if `ProofData` changes.
+    #[derive(Serialize, Deserialize)]
+    struct UnstampedProofData {
+        task_id: TaskId,
+        range: ShardRange,
+        proof: Artifact,
+    }
+
+    fn proof_data(task_id: &str) -> ProofData {
+        ProofData {
+            task_id: TaskId::new(task_id),
+            range: ShardRange::precompile(),
+            proof: Artifact::from(task_id.to_string()),
+        }
+    }
+
+    fn sent(payloads: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<(ProofData, Stamp)> {
+        std::iter::from_fn(|| payloads.try_recv().ok())
+            .map(|payload| bincode::deserialize(&payload).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stamped_payload_reads_as_the_old_shape() {
+        let worker_client = TrivialWorkerClient::new(1, InMemoryArtifactClient::new());
+        let task_id = TaskId::new("core-execute");
+        let mut payloads = worker_client.subscribe_task_messages(&task_id).await.unwrap();
+        let message = proof_data("t1");
+
+        MessageSender::new(worker_client, task_id).send(message.clone()).await.unwrap();
+        let payload = payloads.try_recv().unwrap();
+
+        let decoded: UnstampedProofData = bincode::deserialize(&payload).unwrap();
+        assert_eq!(decoded.task_id, message.task_id);
+        assert_eq!(decoded.range, message.range);
+        assert_eq!(decoded.proof, message.proof);
+        let stamp_len = bincode::serialized_size(&Stamp::Running(AttemptId::random())).unwrap();
+        assert_eq!(payload.len() as u64, bincode::serialized_size(&decoded).unwrap() + stamp_len);
+    }
+
+    #[tokio::test]
+    async fn finish_replays_an_acked_payload_as_the_marker() {
+        let worker_client = TrivialWorkerClient::new(1, InMemoryArtifactClient::new());
+        let task_id = TaskId::new("core-execute");
+        let mut payloads = worker_client.subscribe_task_messages(&task_id).await.unwrap();
+        let sender = MessageSender::new(worker_client.clone(), task_id.clone());
+
+        sender.clone().send(proof_data("t1")).await.unwrap();
+        sender.clone().send(proof_data("t2")).await.unwrap();
+        sender.finish().await.unwrap();
+
+        let [(first, first_stamp), (_, second_stamp), (marker, marker_stamp)] =
+            sent(&mut payloads).try_into().unwrap();
+        let Stamp::Running(attempt) = first_stamp else {
+            panic!("a sent message was stamped {first_stamp:?}");
+        };
+        assert_eq!(second_stamp, Stamp::Running(attempt));
+        assert_eq!(marker.task_id, first.task_id);
+        assert_eq!(marker_stamp, Stamp::Completed(attempt));
+
+        let rerun = MessageSender::new(worker_client, task_id);
+        rerun.send(proof_data("t3")).await.unwrap();
+        let [(_, rerun_stamp)] = sent(&mut payloads).try_into().unwrap();
+        assert_ne!(rerun_stamp, Stamp::Running(attempt));
     }
 }
 
