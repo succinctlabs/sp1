@@ -11,7 +11,7 @@ use slop_maybe_rayon::prelude::{
     IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator,
 };
 use sp1_core_executor::{
-    events::{ByteRecord, GlobalInteractionEvent},
+    events::{ByteLookupCounts, ByteRecord, GlobalInteractionEvent},
     ExecutionRecord, Program,
 };
 use sp1_derive::AlignedBorrow;
@@ -104,9 +104,9 @@ impl<F: PrimeField32> MachineAir<F> for MemoryLocalChip {
 
     fn generate_dependencies(&self, input: &Self::Record, output: &mut Self::Record) {
         let mut events = Vec::new();
+        let mut blu = ByteLookupCounts::default();
 
         input.get_local_mem_events().for_each(|mem_event| {
-            let mut blu = Vec::with_capacity(10); // 1 + 4 + 1 + 4
             let initial_value_byte0 = ((mem_event.initial_mem_access.value >> 32) & 0xFF) as u32;
             let initial_value_byte1 = ((mem_event.initial_mem_access.value >> 40) & 0xFF) as u32;
             blu.add_u8_range_check(initial_value_byte0 as u8, initial_value_byte1 as u8);
@@ -149,11 +149,10 @@ impl<F: PrimeField32> MachineAir<F> for MemoryLocalChip {
                 is_receive: false,
                 kind: InteractionKind::Memory as u8,
             });
-
-            output.add_byte_lookup_events(blu);
         });
 
         output.global_interaction_events.extend(events);
+        output.add_byte_lookup_counts(blu.finish());
     }
 
     fn num_rows(&self, input: &Self::Record) -> Option<usize> {
