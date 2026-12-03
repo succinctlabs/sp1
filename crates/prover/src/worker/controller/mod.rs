@@ -777,14 +777,32 @@ async fn collect_core_proofs(
             .await?;
         shard_proofs.push(proof);
     }
-    shard_proofs.sort_by_key(|shard_proof| {
+    let range = |shard_proof: &ShardProof<SP1GlobalContext, SP1PcsProofInner>| {
         let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
             shard_proof.public_values.as_slice().borrow();
         public_values.range()
-    });
+    };
+    shard_proofs.sort_by_key(range);
+    check_shard_chain(&shard_proofs.iter().map(range).collect::<Vec<_>>())?;
 
     artifact_client.upload(&result_artifact, shard_proofs).await?;
 
+    Ok(())
+}
+
+// Two attempts that cut their shards at different places stream ranges that overlap, and exact
+// range dedup lets both through. The verifier requires each shard to start where the previous
+// one ends, so such a proof must not be reported as complete.
+fn check_shard_chain(sorted: &[ShardRange]) -> Result<(), TaskError> {
+    for pair in sorted.windows(2) {
+        if pair[0].end() != pair[1].start() {
+            return Err(TaskError::Fatal(anyhow::anyhow!(
+                "core shards are not contiguous: {:?} is followed by {:?}",
+                pair[0],
+                pair[1]
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1076,6 +1094,35 @@ mod tests {
         drop(tx);
 
         assert!(matches!(shards.next().await, Err(TaskError::Fatal(_))));
+    }
+
+    #[test]
+    fn a_core_proof_must_be_a_chain_of_shards() {
+        let memory = ShardRange {
+            timestamp_range: (9, 9),
+            initialized_address_range: (0, 4),
+            ..Default::default()
+        };
+        let span = |start, end| ShardRange { timestamp_range: (start, end), ..Default::default() };
+        let cases = [
+            (
+                "precompile, core and memory shards in order",
+                vec![
+                    ShardRange::precompile(),
+                    ShardRange::precompile(),
+                    span(1, 5),
+                    span(5, 9),
+                    memory,
+                ],
+                true,
+            ),
+            ("two attempts cut differently", vec![span(1, 5), span(1, 6), span(5, 9)], false),
+            ("a shard is missing", vec![span(1, 5), span(6, 9)], false),
+        ];
+        for (case, mut ranges, valid) in cases {
+            ranges.sort();
+            assert_eq!(check_shard_chain(&ranges).is_ok(), valid, "{case}");
+        }
     }
 
     #[tokio::test]
