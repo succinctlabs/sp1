@@ -22,6 +22,7 @@ ELEMENTWISE(k_sub, (Fr * acc, const Fr* a, uint64_t n), acc[i] = acc[i] - a[i])
 ELEMENTWISE(k_axpy, (Fr * acc, const Fr* x, Fr s, uint64_t n), acc[i] = acc[i] + x[i] * s)
 ELEMENTWISE(k_scale, (Fr * x, Fr s, uint64_t n), x[i] = x[i] * s)
 ELEMENTWISE(k_expand, (Fr * dst, const uint16_t* idx, const Fr* table, uint64_t n), dst[i] = table[idx[i]])
+ELEMENTWISE(k_not, (uint8_t * flags, uint64_t n), flags[i] = !flags[i])
 
 __global__ void k_scatter(Fr* dst, const uint32_t* pos, const Fr* vals, uint64_t cnt) {
   uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
@@ -57,9 +58,9 @@ __global__ void k_perm_s(Fr* acc, const Fr* v, const Fr* s, uint64_t n, Fr beta,
 
 constexpr int ZC_CHUNK = 8;
 
-// acc += alpha * (p_s * z[j+1] - p_id * z[j]) + alpha2_l1 * (z[j] - 1) / (x_j - 1), with x_j = c * w^j.
+// acc (+)= alpha * (p_s * z[j+1] - p_id * z[j]) + alpha2_l1 * (z[j] - 1) / (x_j - 1), with x_j = c * w^j.
 __global__ void k_z_combine(Fr* acc, const Fr* p_id, const Fr* p_s, const Fr* z, uint64_t n, const Fr* tab_w, Fr c,
-                            Fr alpha, Fr alpha2_l1) {
+                            Fr alpha, Fr alpha2_l1, int init) {
   uint64_t base = (blockIdx.x * (uint64_t)blockDim.x + threadIdx.x) * ZC_CHUNK;
   if (base >= n) return;
   int len = (int)min((uint64_t)ZC_CHUNK, n - base);
@@ -77,7 +78,8 @@ __global__ void k_z_combine(Fr* acc, const Fr* p_id, const Fr* p_s, const Fr* z,
     r = r * d[e];
     Fr zi = z[i], zs = z[i + 1 == n ? 0 : i + 1];
     Fr ord = p_s[i] * zs - p_id[i] * zi;
-    acc[i] = acc[i] + ord * alpha + (zi - Fr::one()) * di * alpha2_l1;
+    Fr v = ord * alpha + (zi - Fr::one()) * di * alpha2_l1;
+    acc[i] = init ? v : acc[i] + v;
   }
 }
 
@@ -255,7 +257,7 @@ __global__ void k_qap_rows(Fr* a, Fr* b, Fr* c, const Fr* values, const Fr* coef
       uint64_t t = 0;
       for (uint32_t k = 0; k < width; ++k) t |= (uint64_t)data[k] << (8 * k);
       const uint32_t side = t & 3;
-      if (side == 2) break;  // Terms are packed in L, R, O order.
+      if (side == 2) continue;  // The term of the wire that a constraint solves follows its O terms.
       const uint32_t cid = (t >> 2) & ((1ull << coeff_bits) - 1);
       // gnark reserves coefficient IDs 0, 1, 2 and 3 for 0, 1, 2 and -1.
       if (cid == 0) continue;
@@ -337,10 +339,11 @@ int sp1_fr_perm_s(void* acc, const void* v, const void* sv, uint64_t n, const sp
 }
 
 int sp1_fr_z_combine(void* acc, const void* p_id, const void* p_s, const void* z, uint64_t n, const void* tab_w,
-                     const sp1_fr* c, const sp1_fr* alpha, const sp1_fr* alpha2_l1, void* s) {
+                     const sp1_fr* c, const sp1_fr* alpha, const sp1_fr* alpha2_l1, int init, void* s) {
   uint64_t threads = (n + ZC_CHUNK - 1) / ZC_CHUNK;
   k_z_combine<<<blocks(threads), THREADS, 0, st(s)>>>(dev<Fr>(acc), dev<Fr>(p_id), dev<Fr>(p_s), dev<Fr>(z), n,
-                                                       dev<Fr>(tab_w), cst<Fr>(c), cst<Fr>(alpha), cst<Fr>(alpha2_l1));
+                                                       dev<Fr>(tab_w), cst<Fr>(c), cst<Fr>(alpha), cst<Fr>(alpha2_l1),
+                                                       init);
   return err();
 }
 
@@ -424,6 +427,26 @@ int sp1_fr_expand(void* dst, const uint16_t* idx, const sp1_fr* table, uint32_t 
   k_expand<<<blocks(n), THREADS, 0, st(s)>>>(dev<Fr>(dst), idx, d, n);
   cudaFreeAsync(d, st(s));
   cudaStreamSynchronize(st(s));
+  return err();
+}
+
+int sp1_fr_select(void* dst, const void* src, uint8_t* drop, uint64_t n, uint64_t* count, void* stream) {
+  cudaStream_t s = st(stream);
+  k_not<<<blocks(n), THREADS, 0, s>>>(drop, n);
+  int* d_count = nullptr;
+  void* tmp = nullptr;
+  size_t tmp_bytes = 0;
+  cub::DeviceSelect::Flagged(nullptr, tmp_bytes, dev<Fr>(src), drop, dev<Fr>(dst), d_count, (int)n, s);
+  // As large as the input: not from the stream-ordered pool, which would keep it. The count follows it.
+  tmp_bytes = (tmp_bytes + 7) & ~size_t(7);
+  if (cudaMalloc(&tmp, tmp_bytes + sizeof(int)) != cudaSuccess) return err();
+  d_count = reinterpret_cast<int*>(static_cast<char*>(tmp) + tmp_bytes);
+  cub::DeviceSelect::Flagged(tmp, tmp_bytes, dev<Fr>(src), drop, dev<Fr>(dst), d_count, (int)n, s);
+  int kept = 0;
+  cudaMemcpyAsync(&kept, d_count, sizeof(int), cudaMemcpyDeviceToHost, s);
+  cudaStreamSynchronize(s);
+  cudaFree(tmp);
+  *count = (uint64_t)kept;
   return err();
 }
 

@@ -34,8 +34,13 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 	if p, ok := plonkCudaProvers[dataDir]; ok {
 		return p
 	}
+	circuitFile, err := os.Open(dataDir + "/" + plonkCircuitPath)
+	if err != nil {
+		panic(err)
+	}
+	defer circuitFile.Close()
 	scs := plonk.NewCS(ecc.BN254)
-	if err := readCircuit(dataDir+"/"+plonkCircuitPath, scs.(*cs.SparseR1CS)); err != nil {
+	if _, err := readCircuit(circuitFile, scs.(*cs.SparseR1CS), false); err != nil {
 		panic(err)
 	}
 	// Returns the reader's buffers before the key adds gigabytes.
