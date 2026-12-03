@@ -63,8 +63,9 @@ int sp1_fr_perm_id(void* acc, const void* v, uint64_t n, const void* tab_w, cons
                    void* stream);
 int sp1_fr_perm_s(void* acc, const void* v, const void* s, uint64_t n, const sp1_fr* beta, const sp1_fr* gamma, int init,
                   void* stream);
+// The copy constraint's part of the quotient's numerator on a coset, which init stores and which is added otherwise.
 int sp1_fr_z_combine(void* acc, const void* p_id, const void* p_s, const void* z, uint64_t n, const void* tab_w,
-                     const sp1_fr* c, const sp1_fr* alpha, const sp1_fr* alpha2_l1, void* stream);
+                     const sp1_fr* c, const sp1_fr* alpha, const sp1_fr* alpha2_l1, int init, void* stream);
 // Adds w[t] * c^-i * g[bitrev(i)] to h[t*n + i] for t < 3, and for t = 3 when i < 8; init overwrites h instead.
 // ctab_inv is the power table of 1/c.
 int sp1_fr_h_accum(void* h, const void* g, uint64_t n, const void* ctab_inv, const sp1_fr* w, int init, void* stream);
@@ -82,6 +83,10 @@ int sp1_fr_div_xma(void* out, const void* f, uint64_t len, const sp1_fr* a, cons
 int sp1_fr_scatter(void* dst, const uint32_t* pos, const sp1_fr* vals, uint64_t cnt, void* stream);
 // dst[i] = table[idx[i]], with table in host memory.
 int sp1_fr_expand(void* dst, const uint16_t* idx, const sp1_fr* table, uint32_t table_len, uint64_t n, void* stream);
+
+// Copies the elements of src whose byte in drop is zero to dst, in order, and sets *count (host memory)
+// to their number. Inverts drop.
+int sp1_fr_select(void* dst, const void* src, uint8_t* drop, uint64_t n, uint64_t* count, void* stream);
 
 // Materialize Groth16 QAP rows from the checked witness and packed R1CS terms.
 int sp1_qap_rows(void* a, void* b, void* c, const void* values, const void* coeffs, const uint8_t* terms,
