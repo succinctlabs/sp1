@@ -13,7 +13,8 @@ use mti::prelude::{MagicTypeIdExt, V7};
 use opentelemetry::Context;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sp1_prover_types::{
-    Artifact, ArtifactClient, ArtifactType, ProofRequestStatus, TaskStatus, TaskType,
+    Artifact, ArtifactClient, ArtifactType, InMemoryArtifactClient, ProofRequestStatus, TaskStatus,
+    TaskType,
 };
 use thiserror::Error;
 use tokio::{
@@ -25,7 +26,7 @@ mod local;
 
 pub use local::*;
 
-use crate::worker::{ProveShardTaskRequest, TaskError};
+use crate::worker::{DeferredEvents, ProveShardTaskRequest, TaskError};
 
 pub trait WorkerClient: Send + Sync + Clone + 'static {
     fn submit_task(
@@ -462,30 +463,34 @@ struct TrivialMessageChannel {
 
 /// A trivial client that can be used for testing.
 #[derive(Clone)]
-pub struct TrivialWorkerClient {
+pub struct TrivialWorkerClient<A = InMemoryArtifactClient> {
     inner: Arc<Mutex<HashSet<TaskId>>>,
     task_sender: mpsc::Sender<(TaskType, RawTaskRequest)>,
     task_channels: Arc<Mutex<HashMap<TaskId, TrivialMessageChannel>>>,
+    artifact_client: A,
 }
 
-impl TrivialWorkerClient {
-    pub fn new<A: ArtifactClient>(task_capacity: usize, artifact_client: A) -> Self {
+impl<A: ArtifactClient> TrivialWorkerClient<A> {
+    pub fn new(task_capacity: usize, artifact_client: A) -> Self {
         let (task_sender, mut task_receiver) =
             mpsc::channel::<(TaskType, RawTaskRequest)>(task_capacity);
 
-        tokio::task::spawn(async move {
-            while let Some((kind, task)) = task_receiver.recv().await {
-                match kind {
-                    TaskType::ProveShard => {
-                        let request = ProveShardTaskRequest::from_raw(task).unwrap();
-                        // remove the record artifact from the client
-                        artifact_client
-                            .delete(&request.record, ArtifactType::UnspecifiedArtifactType)
-                            .await
-                            .unwrap();
+        tokio::task::spawn({
+            let artifact_client = artifact_client.clone();
+            async move {
+                while let Some((kind, task)) = task_receiver.recv().await {
+                    match kind {
+                        TaskType::ProveShard => {
+                            let request = ProveShardTaskRequest::from_raw(task).unwrap();
+                            // remove the record artifact from the client
+                            artifact_client
+                                .delete(&request.record, ArtifactType::UnspecifiedArtifactType)
+                                .await
+                                .unwrap();
+                        }
+                        TaskType::MarkerDeferredRecord => {}
+                        _ => unimplemented!("task type not supported"),
                     }
-                    TaskType::MarkerDeferredRecord => {}
-                    _ => unimplemented!("task type not supported"),
                 }
             }
         });
@@ -494,14 +499,31 @@ impl TrivialWorkerClient {
             inner: Arc::new(Mutex::new(HashSet::new())),
             task_sender,
             task_channels: Arc::new(Mutex::new(HashMap::new())),
+            artifact_client,
         }
     }
 }
 
-impl WorkerClient for TrivialWorkerClient {
+impl<A: ArtifactClient> WorkerClient for TrivialWorkerClient<A> {
     async fn submit_task(&self, kind: TaskType, task: RawTaskRequest) -> anyhow::Result<TaskId> {
         let task_id = TaskId::new("task".create_type_id::<V7>().to_string());
-        self.inner.lock().unwrap().insert(task_id.clone());
+        match kind {
+            // A marker succeeds once its shard's deferred events are uploaded. This client proves
+            // nothing, so it uploads empty events when the shard is submitted.
+            TaskType::MarkerDeferredRecord => {}
+            TaskType::ProveShard => {
+                let request = ProveShardTaskRequest::from_raw(task.clone())?;
+                if let Some(deferred_output) = &request.deferred_output {
+                    self.artifact_client.upload(deferred_output, DeferredEvents::empty()).await?;
+                    let marker = TaskId::new(request.deferred_marker_task.to_id());
+                    self.inner.lock().unwrap().insert(marker);
+                }
+                self.inner.lock().unwrap().insert(task_id.clone());
+            }
+            _ => {
+                self.inner.lock().unwrap().insert(task_id.clone());
+            }
+        }
         self.task_sender.send((kind, task)).await.unwrap();
         Ok(task_id)
     }
