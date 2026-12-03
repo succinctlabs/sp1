@@ -559,7 +559,9 @@ impl CompressTree {
             }
         }
 
-        Err(TaskError::Fatal(anyhow::anyhow!("todo explain this")))
+        Err(TaskError::Fatal(anyhow::anyhow!(
+            "compress tree inputs closed before the reduction completed"
+        )))
     }
 }
 
