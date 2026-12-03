@@ -425,7 +425,7 @@ where
                     self.worker_client.subscriber(context.proof_id.clone()).await?.per_task();
                 let worker_client = self.worker_client.clone();
                 join_set.spawn(async move {
-                    compress_complete_rx.await.unwrap();
+                    compression_completed(compress_complete_rx).await?;
 
                     let shrinkwrap_task_id =
                         worker_client.submit_task(TaskType::ShrinkWrap, shrinkwrap_task).await?;
@@ -456,7 +456,7 @@ where
                     self.worker_client.subscriber(context.proof_id.clone()).await?.per_task();
                 let worker_client = self.worker_client.clone();
                 join_set.spawn(async move {
-                    compress_complete_rx.await.unwrap();
+                    compression_completed(compress_complete_rx).await?;
 
                     let shrinkwrap_task_id =
                         worker_client.submit_task(TaskType::ShrinkWrap, shrinkwrap_task).await?;
@@ -747,6 +747,12 @@ impl ShardStream {
             return Ok(Some(proof_data));
         }
     }
+}
+
+// The sender is dropped when the reduction fails. The reduction reports that cause itself, so
+// the task that waits on it must not fail the proof first.
+async fn compression_completed(completed: oneshot::Receiver<()>) -> Result<(), TaskError> {
+    completed.await.map_err(|e| splicing::disconnected("compression did not complete", e))
 }
 
 async fn collect_core_proofs(
@@ -1079,6 +1085,14 @@ mod tests {
         drop(tx);
 
         assert!(matches!(shards.next().await, Err(TaskError::Fatal(_))));
+    }
+
+    #[tokio::test]
+    async fn a_failed_compression_does_not_fail_the_proof_first() {
+        let (completed_tx, completed_rx) = oneshot::channel::<()>();
+        drop(completed_tx);
+
+        assert!(matches!(compression_completed(completed_rx).await, Err(TaskError::Retryable(_))));
     }
 
     #[tokio::test]

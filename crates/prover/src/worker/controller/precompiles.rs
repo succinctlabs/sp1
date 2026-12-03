@@ -308,8 +308,7 @@ impl PrecompileHandler {
                                     artifact_client.clone(),
                                     &gate,
                                 )
-                                .await
-                                .map_err(|e| TaskError::Fatal(e.into()))?;
+                                .await?;
 
                             if deferred_message.is_some() {
                                 return Err(TaskError::Fatal(anyhow::anyhow!(
@@ -346,8 +345,7 @@ impl PrecompileHandler {
                             artifact_client.clone(),
                             &gate,
                         )
-                        .await
-                        .map_err(|e| TaskError::Fatal(e.into()))?;
+                        .await?;
 
                     debug_assert!(deferred_message.is_none());
                     prove_shard_tx.send(proof_data).await.map_err(|e| {
