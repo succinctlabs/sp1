@@ -36,6 +36,8 @@ use sp1_hypercube::{Chip, ChipStatistics, MachineRecord};
 use sp1_gpu_basefold::CudaStackedPcsProverData;
 use sp1_gpu_utils::{Felt, JaggedMle, JaggedTraceMle, TraceDenseData, TraceOffset};
 
+mod lookup_counts;
+
 pub mod test_utils;
 
 // ------------- The following logic is mostly copied from crates/tracegen/src/lib.rs -------------
@@ -808,6 +810,7 @@ where
 /// Puts traces on device. Returns (traces, public values).
 #[instrument(skip_all, level = "debug")]
 async fn device_main_tracegen<A: CudaTracegenAir<Felt>>(
+    machine: &Machine<Felt, A>,
     host_phase_tracegen: HostPhaseTracegen<A>,
     record: Arc<<A as MachineAir<Felt>>::Record>,
     initial_traces: BTreeMap<String, Trace>,
@@ -852,16 +855,27 @@ async fn device_main_tracegen<A: CudaTracegenAir<Felt>>(
         })
         .collect::<FuturesUnordered<_>>();
 
+    let mut counts = A::byte_lookups_deferred(&record)
+        .then(|| lookup_counts::LookupCounts::new(machine, &record, backend));
     let mut all_traces = initial_traces;
 
     // Combine the host and device trace streams and insert them into `all_traces`.
     futures::stream_select!(copied_host_traces, device_traces)
         .for_each(|(name, trace)| {
+            if let Some(counts) = &mut counts {
+                counts.count(&name, &trace);
+            }
             all_traces.insert(name, Trace::Real(trace));
             ready(())
         })
         .instrument(tracing::debug_span!("wait for device traces"))
         .await;
+
+    if let Some(counts) = counts {
+        // All producer counts are queued on the same stream as the uploads.
+        // Patch the receiving tables before jagged assembly and commitment.
+        counts.finalize(&mut all_traces);
+    }
 
     // All traces are now generated, so the public values are ready.
     // That is, this value will have the correct global cumulative sum.
@@ -902,7 +916,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     // - Copying host traces to the device.
     // - Generating traces on the device.
     let (traces, public_values) =
-        device_main_tracegen(host_phase_tracegen, record, initial_traces, backend).await;
+        device_main_tracegen(machine, host_phase_tracegen, record, initial_traces, backend).await;
 
     log_chip_stats(machine, &chip_set, &traces);
 
@@ -979,7 +993,7 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
 
     let (preprocessed_traces, (main_traces, public_values)) = join!(
         device_preprocessed_tracegen(program, prep_host_phase_tracegen, backend),
-        device_main_tracegen(main_host_phase_tracegen, record, initial_traces, backend)
+        device_main_tracegen(machine, main_host_phase_tracegen, record, initial_traces, backend)
     );
 
     log_chip_stats(machine, &chip_set, &main_traces);

@@ -607,11 +607,10 @@ where
 
         // Generate dependencies on the main record.
         let span = tracing::debug_span!("generate dependencies");
-        let machine_clone = self.machine().clone();
+        let core_prover = self.core_prover.clone();
         let record = tokio::task::spawn_blocking(move || {
             let _guard = span.enter();
-            let record_iter = std::iter::once(&mut record);
-            machine_clone.generate_dependencies(record_iter, None);
+            sp1_hypercube::prover::AirProver::prepare_record(core_prover.as_ref(), &mut record);
             record
         })
         .await
