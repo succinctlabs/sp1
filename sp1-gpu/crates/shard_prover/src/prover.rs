@@ -89,10 +89,10 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
         let machine_bytecode = {
             let chip_set: BTreeSet<_> = machine.chips().iter().cloned().collect();
             let backend = backend.clone();
-            let upload = std::thread::spawn(move || {
+            let mut upload = UploadThread(Some(std::thread::spawn(move || {
                 Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
-            });
-            LazyLock::new(Box::new(move || upload.join().unwrap()) as Box<_>)
+            })));
+            LazyLock::new(Box::new(move || upload.0.take().unwrap().join().unwrap()) as Box<_>)
         };
         Self {
             inner: Arc::new(CudaShardProverInner {
@@ -146,6 +146,17 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
 }
 
 type BytecodeUpload = Box<dyn FnOnce() -> Arc<MachineBytecode> + Send>;
+
+/// The thread uses the task's scope, so a prover that is dropped before its first shard joins it.
+struct UploadThread(Option<std::thread::JoinHandle<Arc<MachineBytecode>>>);
+
+impl Drop for UploadThread {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// A prover for the hypercube STARK, given a configuration.
 pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents<GC>> {
