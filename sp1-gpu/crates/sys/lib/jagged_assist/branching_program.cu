@@ -69,40 +69,6 @@ __device__ static inline EF getPrefixSumValue(
 }
 
 template<typename F, typename EF>
-__device__ void computePartialLagrange(
-    EF point_0,
-    EF point_1,
-    EF point_2,
-    EF point_3,
-    EF *output) 
-{
-
-    EF point_0_vals[2] = {(EF::one() - point_0), point_0};
-    // Memoize the two-variable eq.
-    EF two_vals_memoized[4];
-    for (uint8_t i = 0; i < 2; i++) {
-        EF prod = point_0_vals[i] * point_1;
-        two_vals_memoized[i * 2 + 1] = prod;
-        two_vals_memoized[i * 2] = point_0_vals[i]-prod;
-    }
-
-    // Memoize three-variate eq.
-    EF three_vals_memoized[8];
-    for (uint8_t i = 0; i < 4; i++) {
-        EF prod = two_vals_memoized[i] * point_2;
-        three_vals_memoized[i * 2 + 1] = prod;
-        three_vals_memoized[i * 2] = two_vals_memoized[i]-prod;
-    }
-
-    // Write the output values.
-    for (uint8_t i = 0; i < 8; i++) {
-        EF prod = three_vals_memoized[i] * point_3;
-        output[i * 2 + 1] = prod;
-        output[i * 2] = three_vals_memoized[i]-prod;
-    }
-}
-
-template<typename F, typename EF>
 __device__ static inline EF getEqVal(
     size_t lambda_idx,
     size_t column_idx,
@@ -156,18 +122,14 @@ __global__ void interpolateAndObserve(
     EF y_0 = results[0];
     EF y_half = results[1];
     EF y_1 = claim - y_0;
-    F x_0 = F::zero();
-    F x_one = F::one();
-    F x_half = F::one() / F::two();
+    sum_values[3 * round_num] = y_0;
+    sum_values[3 * round_num + 1] = y_half;
+    sum_values[3 * round_num + 2] = y_1;
 
-    sum_values[3*round_num + 0] = y_0;
-    sum_values[3*round_num + 1] = y_half;
-    sum_values[3*round_num + 2] = y_1;
-
-
-
-    EF coefficients[3];
-    interpolateQuadratic<F, EF>(x_0, x_half, x_one, y_0, y_half, y_1, coefficients);
+    // The interpolation nodes are fixed at 0, 1/2, 1.
+    EF quadratic = y_0 + y_1 - y_half - y_half;
+    quadratic += quadratic;
+    EF coefficients[3] = {y_0, y_1 - y_0 - quadratic, quadratic};
 
     challenger.observe_ext(&coefficients[0]);
     challenger.observe_ext(&coefficients[1]);
@@ -187,74 +149,6 @@ __global__ void interpolateAndObserve(
     results[0] = t;
     }
 }
-
-template<typename F, typename EF>
-__device__ void interpolateQuadratic(
-    F x_0,
-    F x_1,
-    F x_2,
-    EF y_0,
-    EF y_1,
-    EF y_2,
-    EF coefficients[3])
-{
-    /* Compute the coefficients of the quadratic polynomial.
-
-    EF coeff_0 = y_0/((x_0-x_1)*(x_0-x_2));
-    EF coeff_1 = y_1/((x_1-x_0)*(x_1-x_2));
-    EF coeff_2 = y_2/((x_2-x_0)*(x_2-x_1));
-    */
-
-    F x0102 = (x_0-x_1)*(x_0-x_2);
-    F x1012 = (x_1-x_0)*(x_1-x_2);
-    F x2021 = (x_2-x_0)*(x_2-x_1);
-    F x0102x1012 = x0102 * x1012;
-    F denom = x0102x1012 * x2021;
-    F inv = denom.reciprocal();
-
-    EF coeff_0 = y_0 * inv * x1012 * x2021;
-    EF coeff_1 = y_1 * inv * x0102 * x2021;
-    EF coeff_2 = y_2 * inv * x0102x1012;
-
-    /* Compute the value of the polynomial at x.
-
-    // 3 F+F
-    // 4 EF+EF
-    // 9 EF*F
-    coefficients[2] =coeff_0+ coeff_1 + coeff_2;
-    coefficients[1] = -(coeff_0 * (x_1 + x_2) + coeff_1 * (x_0 + x_2) + coeff_2 * (x_0 + x_1));
-    coefficients[0] = coeff_0 * x_1 * x_2 + coeff_1 * x_0 * x_2 + coeff_2 * x_0 * x_1;
-    */
-
-    // 2 F+F
-    // 6 EF+EF
-    // 7 EF*F
-    EF
-        t0, t1, t2,
-        c0c1 = coeff_0 + coeff_1,       // EF+EF
-        c0x1 = coeff_0 * x_1,           // EF*F
-        c1x0 = coeff_1 * x_0,           // EF*F
-        c2x0 = coeff_2 * x_0,           // EF*F
-        c0c1x2 = c0c1 * x_2;            // EF*F
-
-    F x0x1 = x_0 + x_1;                 // F+F
-
-    t2 = c0c1 + coeff_2;                // F+F
-
-    t1  = coeff_2 * x0x1;               // EF*F
-    t1 += c0x1;                         // EF+EF
-    t1 += c1x0;                         // EF+EF
-    t1 += c0c1x2;                       // EF+EF
-
-    t0 = c0x1 + c1x0;                   // EF+EF
-    t0 *= x_2;                          // EF*F
-    t0 += c2x0 * x_1;                   // EF + EF*F
-
-    coefficients[2] = t2;
-    coefficients[1] = -t1;
-    coefficients[0] = t0;
-}
-
 
 template<typename F, typename EF>
 __global__ void fixLastVariable(
@@ -290,6 +184,13 @@ __global__ void fixLastVariable(
 
         intermediate_eq_full_evals[column_idx] *= new_value;
     }
+}
+
+// Unfixed prefix-sum coordinates are bits; sampled challenges are general field elements.
+template<typename EF>
+__device__ __forceinline__ EF interpolatePrefix(EF low, EF high, EF point, bool is_bit) {
+    if (is_bit) return point != EF::zero() ? high : low;
+    return low + point * (high - low);
 }
 
 template<typename F, typename EF>
@@ -382,8 +283,6 @@ __global__ void branchingProgram(
 
             for (int layer_idx = num_layers - 1; layer_idx >= 0; layer_idx--)
             {
-                EF partial_lagrange[16];
-
                 EF point[4] = {
                     getIthLeastSignificantVal<EF>(z_row, z_row_length, layer_idx),
                     getIthLeastSignificantVal<EF>(z_index, z_index_length, layer_idx),
@@ -415,45 +314,35 @@ __global__ void branchingProgram(
                     ),
                 };
 
-                computePartialLagrange<F, EF>(
-                    point[0],
-                    point[1],
-                    point[2],
-                    point[3],
-                    partial_lagrange
-                );
-
-                EF new_state_by_state_results[MEMORY_STATE_COUNT] = {EF::zero(), EF::zero(), EF::zero(), EF::zero(), EF::zero()};
-
-                #pragma unroll
-                for (int input_memory_state = 0; input_memory_state < MEMORY_STATE_COUNT; input_memory_state++) {
-                    if (input_memory_state == FAIL) {
-                        continue;
-                    }
-
-                    EF accum_elems[MEMORY_STATE_COUNT] = {EF::zero(), EF::zero(), EF::zero(), EF::zero(), EF::zero()};
-                    #pragma unroll
-                    for (size_t bit_state = 0; bit_state < BIT_STATE_COUNT; bit_state++) {
-                        EF value = partial_lagrange[bit_state];
-                        MemoryState output_memory_state = TRANSITIONS[bit_state][input_memory_state];
-                        if (output_memory_state != FAIL) {
-                            accum_elems[output_memory_state] += value;
-                        }
-                    }
-
-                    EF accum = EF::zero();
-                    #pragma unroll
-                    for (int output_memory_state = 0; output_memory_state < MEMORY_STATE_COUNT; output_memory_state++) {
-                        accum += accum_elems[output_memory_state] * state_by_state_results[output_memory_state];
-                    }
-
-                    new_state_by_state_results[input_memory_state] = accum;
-                }
-
-                #pragma unroll
-                for (int i = 0; i < MEMORY_STATE_COUNT; i++) {
-                    state_by_state_results[i] = new_state_by_state_results[i];
-                }
+                // Evaluate the fixed transition table by successive linear interpolation.
+                // Shared subexpressions replace the 16-entry weight table and matrix product.
+                const EF r = point[0], i = point[1], c = point[2], n = point[3];
+                const EF s0 = state_by_state_results[0];
+                const EF s1 = state_by_state_results[1];
+                const EF s2 = state_by_state_results[2];
+                const EF s3 = state_by_state_results[3];
+                const bool current_is_bit = curr_prefix_sum_layer_idx_range.in_range(layer_idx);
+                const bool next_is_bit = next_prefix_sum_layer_idx_range.in_range(layer_idx);
+                const EF next0 = interpolatePrefix(s0, s2, n, next_is_bit);
+                const EF next1 = interpolatePrefix(s1, s3, n, next_is_bit);
+                const EF a = next0 * (EF::one() - i);
+                const EF b = s0 * i;
+                const EF cc = next1 * (EF::one() - i);
+                const EF d = s1 * i;
+                const EF e = s2 * (EF::one() - i);
+                const EF f = next0 * i;
+                const EF g = s3 * (EF::one() - i);
+                const EF h = next1 * i;
+                const EF u0 = interpolatePrefix(a, b, c, current_is_bit);
+                const EF u1 = interpolatePrefix(b, cc, c, current_is_bit);
+                const EF u2 = interpolatePrefix(cc, d, c, current_is_bit);
+                const EF v0 = interpolatePrefix(e, f, c, current_is_bit);
+                const EF v1 = interpolatePrefix(f, g, c, current_is_bit);
+                const EF v2 = interpolatePrefix(g, h, c, current_is_bit);
+                state_by_state_results[0] = u0 + r * (u1 - u0);
+                state_by_state_results[1] = u1 + r * (u2 - u1);
+                state_by_state_results[2] = v0 + r * (v1 - v0);
+                state_by_state_results[3] = v1 + r * (v2 - v1);
             }
 
             if (round_num != -1) {
