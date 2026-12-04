@@ -156,10 +156,11 @@ __global__ void k_place(Xyzz<F>* buckets, const Xyzz<F>* partials, const uint32_
 // For each range of buckets [lo, lo + len), computes sum_{b in range} (b + 1) * B_b, where bucket b
 // holds the points whose digit is b + 1.
 template <class F>
-__global__ void k_bucket_ranges(const Xyzz<F>* b, uint32_t c, uint32_t ranges, Xyzz<F>* out) {
-  uint32_t rg = blockIdx.x * blockDim.x + threadIdx.x;
-  if (rg >= ranges) return;
-  uint32_t len = (1u << (c - 1)) / ranges, lo = rg * len;
+__global__ void k_bucket_ranges(const Xyzz<F>* buckets, uint32_t c, uint32_t ranges, uint32_t windows, Xyzz<F>* out) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= windows * ranges) return;
+  const Xyzz<F>* b = buckets + ((size_t)(i / ranges) << (c - 1));
+  uint32_t rg = i % ranges, len = (1u << (c - 1)) / ranges, lo = rg * len;
   Xyzz<F> run = Xyzz<F>::inf(), sum = Xyzz<F>::inf();
   for (uint32_t j = lo + len; j > lo; j--) {
     run = add(run, b[j - 1]);
@@ -171,16 +172,17 @@ __global__ void k_bucket_ranges(const Xyzz<F>* b, uint32_t c, uint32_t ranges, X
     scaled = dbl(scaled);
     if ((lo >> bit) & 1) scaled = add(scaled, run);
   }
-  out[rg] = add(sum, scaled);
+  out[i] = add(sum, scaled);
 }
 
 constexpr uint32_t REDUCE = 128;
 
-// out[block] = sum of in[block * REDUCE .. (block + 1) * REDUCE).
+// Each window has n inputs and nb outputs: out[block] = sum of in[block * REDUCE .. (block + 1) * REDUCE).
 template <class F>
-__global__ void k_reduce(const Xyzz<F>* in, uint32_t n, Xyzz<F>* out) {
+__global__ void k_reduce(const Xyzz<F>* in, uint32_t n, uint32_t nb, Xyzz<F>* out) {
   __shared__ Xyzz<F> sh[REDUCE];
-  uint32_t t = threadIdx.x, i = blockIdx.x * REDUCE + t;
+  uint32_t t = threadIdx.x, i = (blockIdx.x % nb) * REDUCE + t;
+  in += (size_t)(blockIdx.x / nb) * n;
   sh[t] = i < n ? in[i] : Xyzz<F>::inf();
   __syncthreads();
   for (uint32_t step = REDUCE / 2; step > 0; step /= 2) {
@@ -197,16 +199,21 @@ T* alloc(size_t n, cudaStream_t s) {
   return p;
 }
 
+// The buckets of a window are summed in ranges of this many, so that a wide window has more ranges
+// rather than longer ones. A range is a chain of point additions on one thread, whose latency is what
+// summing the buckets costs: it is done once, for the buckets of every window.
+constexpr uint32_t RANGE = 8;
+
 template <class F>
 int msm(void* windows_out, uint32_t* nwindows, const void* scalars_ptr, const void* points_ptr, uint64_t n64, uint32_t c,
-        uint32_t ranges, cudaStream_t s) {
+        cudaStream_t s) {
   const Fr* scalars = reinterpret_cast<const Fr*>(scalars_ptr);
   const Affine<F>* points = reinterpret_cast<const Affine<F>*>(points_ptr);
   const uint32_t n = (uint32_t)n64;
   uint32_t windows = (254 + c - 1) / c;
   if (254 - (windows - 1) * c > c - 1) windows++;
   const uint32_t nbuckets = 1u << (c - 1), sentinel = nbuckets;
-  if (ranges > nbuckets) ranges = nbuckets;
+  const uint32_t ranges = nbuckets < RANGE ? 1 : nbuckets / RANGE;
 
   const uint32_t max_runs = (n < nbuckets ? n : nbuckets) + 1;
   const uint32_t max_segs = n / SEGMENT + max_runs;
@@ -220,8 +227,9 @@ int msm(void* windows_out, uint32_t* nwindows, const void* scalars_ptr, const vo
   uint32_t* num = alloc<uint32_t>(1, s);
   Xyzz<F>* part[2] = {alloc<Xyzz<F>>(max_segs, s), alloc<Xyzz<F>>(max_segs, s)};
   uint32_t* part_keys[2] = {alloc<uint32_t>(max_segs, s), alloc<uint32_t>(max_segs, s)};
-  Xyzz<F>* buckets = alloc<Xyzz<F>>(nbuckets, s);
-  Xyzz<F>* red[2] = {alloc<Xyzz<F>>(ranges, s), alloc<Xyzz<F>>(ranges, s)};
+  Xyzz<F>* buckets = alloc<Xyzz<F>>((size_t)windows * nbuckets, s);
+  Xyzz<F>* red[2] = {alloc<Xyzz<F>>((size_t)windows * ranges, s),
+                     alloc<Xyzz<F>>((size_t)windows * ((ranges + REDUCE - 1) / REDUCE), s)};
   Xyzz<F>* window_sums = alloc<Xyzz<F>>(windows, s);
   if (!keys[0] || !keys[1] || !vals[0] || !vals[1] || !unique || !counts || !offsets || !seg_start || !seg_run ||
       !num || !part[0] || !part[1] || !part_keys[0] || !part_keys[1] || !buckets || !red[0] || !red[1] || !window_sums)
@@ -264,13 +272,13 @@ int msm(void* windows_out, uint32_t* nwindows, const void* scalars_ptr, const vo
     return last_start + (last_count + SEGMENT - 1) / SEGMENT;
   };
 
+  cudaMemsetAsync(buckets, 0, (size_t)windows * nbuckets * sizeof(Xyzz<F>), s);
   for (uint32_t w = 0; w < windows; w++) {
     kb = cub::DoubleBuffer<uint32_t>(keys[0], keys[1]);
     vb = cub::DoubleBuffer<uint32_t>(vals[0], vals[1]);
     k_digits<<<blocks(n), THREADS, 0, s>>>(scalars, n, c, w, kb.Current(), vb.Current());
     size_t b = tmp_bytes;
     cub::DeviceRadixSort::SortPairs(tmp, b, kb, vb, (int)n, 0, (int)c, s);
-    cudaMemsetAsync(buckets, 0, nbuckets * sizeof(Xyzz<F>), s);
 
     uint32_t runs;
     uint32_t nsegs = segment(kb.Current(), n, &runs);
@@ -285,20 +293,18 @@ int msm(void* windows_out, uint32_t* nwindows, const void* scalars_ptr, const vo
         cur = 1 - cur;
         nsegs = next;
       }
-      k_place<F><<<blocks(nsegs), THREADS, 0, s>>>(buckets, part[cur], part_keys[cur], nsegs);
+      k_place<F><<<blocks(nsegs), THREADS, 0, s>>>(buckets + (size_t)w * nbuckets, part[cur], part_keys[cur], nsegs);
     }
-
-    k_bucket_ranges<F><<<blocks(ranges), THREADS, 0, s>>>(buckets, c, ranges, red[0]);
-    uint32_t len = ranges;
-    int cur = 0;
-    while (len > 1) {
-      uint32_t nb = (len + REDUCE - 1) / REDUCE;
-      k_reduce<F><<<nb, REDUCE, 0, s>>>(red[cur], len, nb == 1 ? window_sums + w : red[1 - cur]);
-      cur = 1 - cur;
-      len = nb;
-    }
-    if (ranges == 1) cudaMemcpyAsync(window_sums + w, red[0], sizeof(Xyzz<F>), cudaMemcpyDeviceToDevice, s);
   }
+
+  k_bucket_ranges<F><<<blocks((uint64_t)windows * ranges), THREADS, 0, s>>>(buckets, c, ranges, windows, red[0]);
+  int cur = 0;
+  for (uint32_t len = ranges; len > 1; cur = 1 - cur) {
+    uint32_t nb = (len + REDUCE - 1) / REDUCE;
+    k_reduce<F><<<windows * nb, REDUCE, 0, s>>>(red[cur], len, nb, nb == 1 ? window_sums : red[1 - cur]);
+    len = nb;
+  }
+  if (ranges == 1) cudaMemcpyAsync(window_sums, red[0], windows * sizeof(Xyzz<F>), cudaMemcpyDeviceToDevice, s);
   cudaMemcpyAsync(windows_out, window_sums, windows * sizeof(Xyzz<F>), cudaMemcpyDeviceToHost, s);
   cudaStreamSynchronize(s);
   *nwindows = windows;
@@ -365,12 +371,12 @@ __global__ void k_g1_decompress(Affine<Fp>* out, const uint8_t* in, uint64_t n, 
 
 extern "C" int sp1_msm_g1(void* windows_out, uint32_t* nwindows, const void* scalars, const void* points, uint64_t n,
                           uint32_t c, void* stream) {
-  return msm<Fp>(windows_out, nwindows, scalars, points, n, c, 4096, st(stream));
+  return msm<Fp>(windows_out, nwindows, scalars, points, n, c, st(stream));
 }
 
 extern "C" int sp1_msm_g2(void* windows_out, uint32_t* nwindows, const void* scalars, const void* points, uint64_t n,
                           uint32_t c, void* stream) {
-  return msm<Fp2>(windows_out, nwindows, scalars, points, n, c, 4096, st(stream));
+  return msm<Fp2>(windows_out, nwindows, scalars, points, n, c, st(stream));
 }
 
 extern "C" int sp1_g1_decompress(void* points, const void* compressed, uint64_t n, int* bad, void* stream) {

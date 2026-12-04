@@ -10,7 +10,7 @@ use crate::{
         CommonProverInput, DeferredInputs, ProverMetrics, RangeProofs, RawTaskRequest, TaskContext,
         TaskError, TaskMetadata, WrapAirProverInit,
     },
-    RecursionSC, SP1CircuitWitness, SP1ProverComponents,
+    RecursionSC, SP1CircuitWitness, SP1ProverComponents, WrapSC,
 };
 use core::sync::atomic::AtomicBool;
 use slop_algebra::PrimeField32;
@@ -1021,6 +1021,7 @@ pub struct ShrinkProver<C: SP1ProverComponents> {
     prover: Arc<C::RecursionProver>,
     permits: ProverSemaphore,
     program: Arc<RecursionProgram<SP1Field>>,
+    pk: Arc<CompressProvingKey<C>>,
     pub verifying_key: MachineVerifyingKey<SP1GlobalContext>,
     prover_data: Arc<RecursionProverData<C>>,
     pub shrink_shape: BTreeMap<String, usize>,
@@ -1057,12 +1058,14 @@ impl<C: SP1ProverComponents> ShrinkProver<C> {
             });
             rx.blocking_recv().unwrap()
         };
+        let pk = pk.pk;
         let shrink_shape = {
+            let pk = pk.clone();
             let (tx, rx) = oneshot::channel();
             tokio::task::spawn(async move {
                 let heights = <C::RecursionProver as AirProver<
                     SP1GlobalContext,_
-                >>::preprocessed_table_heights(pk.pk)
+                >>::preprocessed_table_heights(pk)
                 .await;
                 tx.send(heights).ok();
             });
@@ -1075,6 +1078,7 @@ impl<C: SP1ProverComponents> ShrinkProver<C> {
             prover,
             permits,
             program,
+            pk,
             verifying_key: vk,
             prover_data,
             shrink_shape,
@@ -1121,19 +1125,14 @@ impl<C: SP1ProverComponents> ShrinkProver<C> {
             runtime.record
         };
 
-        let (vk, proof, permit) = self
+        let (proof, permit) = self
             .prover
-            .setup_and_prove_shard(
-                self.program.clone(),
-                execution_record,
-                Some(self.verifying_key.clone()),
-                self.permits.clone(),
-            )
+            .prove_shard_with_pk(self.pk.clone(), execution_record, self.permits.clone())
             .await;
         let duration = permit.release();
         metrics.increment_permit_time(duration);
 
-        let vk_merkle_proof = self.prover_data.recursion_vks.open(&vk)?.1;
+        let vk_merkle_proof = self.prover_data.recursion_vks.open(&self.verifying_key)?.1;
         Ok(SP1RecursionProof { vk: self.verifying_key.clone(), proof, vk_merkle_proof })
     }
 
@@ -1156,6 +1155,7 @@ pub struct WrapProver<C: SP1ProverComponents> {
     prover: Arc<C::WrapProver>,
     permits: ProverSemaphore,
     program: Arc<RecursionProgram<SP1Field>>,
+    pk: Arc<ProvingKey<SP1OuterGlobalContext, WrapSC, C::WrapProver>>,
     pub verifying_key: MachineVerifyingKey<SP1OuterGlobalContext>,
     prover_data: Arc<RecursionProverData<C>>,
 }
@@ -1185,7 +1185,7 @@ impl<C: SP1ProverComponents> WrapProver<C> {
             config.vk_verification,
             &wrap_input,
         ));
-        let (_, verifying_key) = {
+        let (pk, verifying_key) = {
             let (prover, program, permits) = (prover.clone(), program.clone(), permits.clone());
             let (tx, rx) = oneshot::channel();
             tokio::task::spawn(async move {
@@ -1194,7 +1194,7 @@ impl<C: SP1ProverComponents> WrapProver<C> {
             rx.blocking_recv().unwrap()
         };
 
-        Self { prover, permits, program, verifying_key, prover_data }
+        Self { prover, permits, program, pk: pk.pk, verifying_key, prover_data }
     }
 
     pub async fn prove(
@@ -1218,14 +1218,9 @@ impl<C: SP1ProverComponents> WrapProver<C> {
             runtime.record
         };
 
-        let (_, proof, permit) = self
+        let (proof, permit) = self
             .prover
-            .setup_and_prove_shard(
-                self.program.clone(),
-                execution_record,
-                Some(self.verifying_key.clone()),
-                self.permits.clone(),
-            )
+            .prove_shard_with_pk(self.pk.clone(), execution_record, self.permits.clone())
             .await;
         let duration = permit.release();
         metrics.increment_permit_time(duration);
