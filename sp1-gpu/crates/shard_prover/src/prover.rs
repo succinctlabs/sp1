@@ -34,7 +34,10 @@ use sp1_hypercube::{SP1PcsProof, ShardContextImpl};
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter::once;
 use std::vec;
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+    marker::PhantomData,
+    sync::{Arc, LazyLock},
+};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::Instrument;
@@ -85,7 +88,11 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
         // It's machine-stable, so every shard reuses this single upload.
         let machine_bytecode = {
             let chip_set: BTreeSet<_> = machine.chips().iter().cloned().collect();
-            Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
+            let backend = backend.clone();
+            let upload = std::thread::spawn(move || {
+                Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
+            });
+            LazyLock::new(Box::new(move || upload.join().unwrap()) as Box<_>)
         };
         Self {
             inner: Arc::new(CudaShardProverInner {
@@ -138,6 +145,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
     }
 }
 
+type BytecodeUpload = Box<dyn FnOnce() -> Arc<MachineBytecode> + Send>;
+
 /// A prover for the hypercube STARK, given a configuration.
 pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents<GC>> {
     #[allow(clippy::type_complexity)]
@@ -152,7 +161,7 @@ pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents
     /// the GPU once at prover construction. The bytecode is machine-stable
     /// (cluster-independent — see `compile_chips`), so every shard reuses
     /// this single upload instead of re-compiling + re-uploading per shard.
-    pub machine_bytecode: Arc<MachineBytecode>,
+    pub machine_bytecode: LazyLock<Arc<MachineBytecode>, BytecodeUpload>,
     pub recompute_first_layer: bool,
     pub drop_ldes: bool,
     pub _marker: PhantomData<GC>,
@@ -885,7 +894,9 @@ mod tests {
 
             let machine_bytecode = {
                 let chip_set: BTreeSet<_> = machine.chips().iter().cloned().collect();
-                Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &scope))
+                let bytecode =
+                    upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &scope);
+                LazyLock::new(Box::new(move || Arc::new(bytecode)) as Box<_>)
             };
             let shard_prover_inner: CudaShardProverInner<TestGC, TestProverComponentsImpl> =
                 CudaShardProverInner {
