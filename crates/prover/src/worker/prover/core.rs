@@ -3,11 +3,13 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
 use anyhow::anyhow;
+use lru::LruCache;
+use sha2::{Digest, Sha256};
 use slop_futures::pipeline::{AsyncEngine, AsyncWorker, Pipeline, SubmitError, SubmitHandle};
 use sp1_core_executor::{
     events::{PrecompileEvent, SyscallEvent},
@@ -17,7 +19,7 @@ use sp1_core_machine::executor::trace_chunk;
 use sp1_core_machine::riscv::RiscvAir;
 use sp1_hypercube::{
     prover::{shape_from_record, CoreProofShape, ProverSemaphore, ProvingKey},
-    InnerSC, Machine, MachineProof, MachineVerifier, SP1VerifyingKey,
+    InnerSC, Machine, MachineProof, MachineVerifier, MachineVerifyingKey, SP1VerifyingKey,
 };
 use sp1_jit::TraceChunk;
 use sp1_primitives::{SP1Field, SP1GlobalContext};
@@ -745,11 +747,15 @@ pub type CoreProvingKey<C> =
 /// The Core Proving Key cache is initialized once and shared across all CoreAndNormalizeWorkers.
 pub type CoreProvingKeyCache<C> = Arc<OnceCell<Arc<CoreProvingKey<C>>>>;
 
+/// Verifying keys by ELF digest: a local node uploads the ELF as a new artifact for every proof.
+pub type SetupVkCache = Arc<Mutex<LruCache<[u8; 32], MachineVerifyingKey<SP1GlobalContext>>>>;
+
 /// Worker for handling setup tasks only.
 pub struct CoreAndNormalizeWorker<A, C: SP1ProverComponents> {
     artifact_client: A,
     core_prover: Arc<C::CoreProver>,
     permits: ProverSemaphore,
+    vks: SetupVkCache,
     _marker: std::marker::PhantomData<C>,
 }
 
@@ -758,8 +764,9 @@ impl<A, C: SP1ProverComponents> CoreAndNormalizeWorker<A, C> {
         artifact_client: A,
         core_prover: Arc<C::CoreProver>,
         permits: ProverSemaphore,
+        vks: SetupVkCache,
     ) -> Self {
-        Self { artifact_client, core_prover, permits, _marker: std::marker::PhantomData }
+        Self { artifact_client, core_prover, permits, vks, _marker: std::marker::PhantomData }
     }
 }
 
@@ -772,11 +779,20 @@ impl<A: ArtifactClient, C: SP1ProverComponents>
 
         let elf = self.artifact_client.download_program(&elf).await?;
 
-        let program = Program::from(&elf)?;
-        let program = Arc::new(program);
+        let digest: [u8; 32] = Sha256::digest(&elf).into();
+        let cached = self.vks.lock().unwrap().get(&digest).cloned();
+        let vk = match cached {
+            Some(vk) => vk,
+            None => {
+                let program = Program::from(&elf)?;
+                let program = Arc::new(program);
 
-        let permits = self.permits.clone();
-        let (_pk, vk) = self.core_prover.setup(program, permits).await;
+                let permits = self.permits.clone();
+                let (_pk, vk) = self.core_prover.setup(program, permits).await;
+                self.vks.lock().unwrap().put(digest, vk.clone());
+                vk
+            }
+        };
         tracing::debug!("setup completed for task {}", id);
 
         // Upload the vk
@@ -930,12 +946,14 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
         let prove_shard_engine = Arc::new(AsyncEngine::new(core_workers, config.core_buffer_size));
 
         // Make the setup engine
+        let vks = Arc::new(Mutex::new(LruCache::new(20.try_into().unwrap())));
         let setup_workers = (0..config.num_setup_workers)
             .map(|_| {
                 CoreAndNormalizeWorker::new(
                     artifact_client.clone(),
                     air_prover.clone(),
                     permits.clone(),
+                    vks.clone(),
                 )
             })
             .collect::<Vec<_>>();
