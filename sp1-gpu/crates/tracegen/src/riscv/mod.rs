@@ -29,6 +29,11 @@ impl CudaTracegenAir<F> for RiscvAir<F> {
         record.byte_lookups_deferred = true;
 
         for chip in machine.chips() {
+            if matches!(chip.air.as_ref(), Self::Global(_)) {
+                record.public_values.global_count =
+                    record.global_interaction_events.len().try_into().unwrap();
+                continue;
+            }
             // These chips create the structural events consumed by Global.
             let structural = matches!(
                 chip.air.as_ref(),
@@ -43,12 +48,9 @@ impl CudaTracegenAir<F> for RiscvAir<F> {
                     | Self::SyscallCoreUser(_)
                     | Self::SyscallPrecompileUser(_)
             );
-            // Lookup tables own public-value sends. Global retains its existing
-            // host sends and GPU histogram; the new scanner must exclude it.
-            let retained = matches!(
-                chip.air.as_ref(),
-                Self::ByteLookup(_) | Self::RangeLookup(_) | Self::Global(_)
-            );
+            // Lookup tables retain public-value sends. Global's nine lookups
+            // are counted from its native GPU trace along with the other producers.
+            let retained = matches!(chip.air.as_ref(), Self::ByteLookup(_) | Self::RangeLookup(_));
             if structural || retained {
                 let mut output = Self::Record::default();
                 chip.generate_dependencies(record, &mut output);

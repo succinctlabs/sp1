@@ -903,6 +903,9 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     prover_permit: ProverSemaphore,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
+    // Deferred counting includes Global's sends. Its native trace generator
+    // remains enabled, but the legacy five-send histogram must not be added twice.
+    let patch_global_lookups = global_dependencies_opt && !A::byte_lookups_deferred(&record);
     // Start generating traces on host.
     let (host_phase_tracegen, host_phase_shape_info) =
         host_main_tracegen(machine, buffer.as_ptr() as usize, 0, record.clone()).await;
@@ -925,7 +928,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
         &mut jagged_traces.preprocessed_traces,
         log_stacking_height,
         max_log_row_count,
-        global_dependencies_opt,
+        patch_global_lookups,
     )
     .await;
 
@@ -977,6 +980,9 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     prover_permits: ProverSemaphore,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
+    // Deferred counting includes Global's sends. Its native trace generator
+    // remains enabled, but the legacy five-send histogram must not be added twice.
+    let patch_global_lookups = global_dependencies_opt && !A::byte_lookups_deferred(&record);
     let (prep_host_phase_tracegen, start_idx) =
         host_preprocessed_tracegen(machine, buffer.as_ptr() as usize, program.clone()).await;
 
@@ -1012,7 +1018,7 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
         &mut jagged_mle,
         log_stacking_height,
         max_log_row_count,
-        global_dependencies_opt,
+        patch_global_lookups,
     )
     .await;
 

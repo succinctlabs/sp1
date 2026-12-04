@@ -42,7 +42,7 @@ impl LookupCounts {
         let replicas = REPLICAS;
         let mut expressions = BTreeMap::new();
         for chip in machine.chips() {
-            if !chip.included(record) || matches!(chip.name(), "Byte" | "Range" | "Global") {
+            if !chip.included(record) || matches!(chip.name(), "Byte" | "Range") {
                 continue;
             }
             let mut words = Vec::new();
