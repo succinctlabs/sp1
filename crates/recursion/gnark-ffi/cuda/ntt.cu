@@ -38,6 +38,11 @@ __device__ __forceinline__ Fr load(const Fr* d, const sp1_ntt_src& s, uint64_t i
   }
 }
 
+__global__ void k_axpy_source(Fr* acc, sp1_ntt_src source, Fr coeff, uint64_t n) {
+  uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
+  if (i < n) acc[i] = acc[i] + coeff * load(nullptr, source, i, n);
+}
+
 // One radix-2^r pass of an iterative DIT NTT over bit-reversed input, covering stages [s0, s0 + r).
 // A block owns the 2^r elements t*2^s0 + low of 2^c consecutive values of low. Element t is first
 // twisted by w_{2^(s0+r)}^(low * bitrev(t)), after which the stages only need 2^r-th roots of unity.
@@ -205,5 +210,11 @@ extern "C" int sp1_ntt_dif(void* data, uint32_t log_n, const void* tab, const sp
 
 extern "C" int sp1_bitrev(void* data, uint32_t log_n, void* stream) {
   k_bitrev<<<blocks(1ull << log_n), THREADS, 0, st(stream)>>>(reinterpret_cast<Fr*>(data), log_n, Fr::one(), false);
+  return err();
+}
+
+extern "C" int sp1_axpy_source(void* acc, const sp1_ntt_src* source, const sp1_fr* coeff, uint64_t n, void* stream) {
+  if (!source || source->kind == SP1_SRC_DATA) return (int)cudaErrorInvalidValue;
+  k_axpy_source<<<blocks(n), THREADS, 0, st(stream)>>>(reinterpret_cast<Fr*>(acc), *source, cst<Fr>(coeff), n);
   return err();
 }
