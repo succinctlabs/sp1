@@ -859,26 +859,6 @@ pub mod prover_network_client {
                 .insert(GrpcMethod::new("network.ProverNetwork", "GetFilteredSettleableRequests"));
             self.inner.unary(req, path, codec).await
         }
-        /// Get suspendable provers that have recently failed proofs.
-        pub async fn get_filtered_suspendable_provers(
-            &mut self,
-            request: impl tonic::IntoRequest<super::super::types::GetFilteredSuspendableProversRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::super::types::GetFilteredSuspendableProversResponse>,
-            tonic::Status,
-        > {
-            self.inner.ready().await.map_err(|e| {
-                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
-            })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/network.ProverNetwork/GetFilteredSuspendableProvers",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("network.ProverNetwork", "GetFilteredSuspendableProvers"));
-            self.inner.unary(req, path, codec).await
-        }
         /// Suspend a prover.
         pub async fn suspend_prover(
             &mut self,
@@ -2593,14 +2573,6 @@ pub mod prover_network_server {
             request: tonic::Request<super::super::types::GetFilteredSettleableRequestsRequest>,
         ) -> std::result::Result<
             tonic::Response<super::super::types::GetFilteredSettleableRequestsResponse>,
-            tonic::Status,
-        >;
-        /// Get suspendable provers that have recently failed proofs.
-        async fn get_filtered_suspendable_provers(
-            &self,
-            request: tonic::Request<super::super::types::GetFilteredSuspendableProversRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::super::types::GetFilteredSuspendableProversResponse>,
             tonic::Status,
         >;
         /// Suspend a prover.
@@ -5034,54 +5006,6 @@ pub mod prover_network_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = GetFilteredSettleableRequestsSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/network.ProverNetwork/GetFilteredSuspendableProvers" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetFilteredSuspendableProversSvc<T: ProverNetwork>(pub Arc<T>);
-                    impl<T: ProverNetwork>
-                        tonic::server::UnaryService<
-                            super::super::types::GetFilteredSuspendableProversRequest,
-                        > for GetFilteredSuspendableProversSvc<T>
-                    {
-                        type Response = super::super::types::GetFilteredSuspendableProversResponse;
-                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<
-                                super::super::types::GetFilteredSuspendableProversRequest,
-                            >,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as ProverNetwork>::get_filtered_suspendable_provers(
-                                    &inner, request,
-                                )
-                                .await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = GetFilteredSuspendableProversSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
