@@ -39,7 +39,7 @@ use sp1_recursion_executor::{RecursionProgram, DIGEST_SIZE};
 use sp1_verifier::VerifierRecursionVks;
 
 use crate::{
-    shapes::{create_all_input_shapes, SP1RecursionProofShape},
+    shapes::{num_input_shapes, SP1RecursionProofShape},
     worker::TaskError,
     CompressAir, RecursionSC,
 };
@@ -64,10 +64,7 @@ impl RecursionVks {
         // Pad the map to the expected number of shapes. This allows us to build partial vk maps
         // for development purposes.
         let machine = RiscvAir::machine();
-        let num_shapes = create_all_input_shapes(machine.shape(), max_compose_arity)
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .len();
+        let num_shapes = num_input_shapes(machine.shape(), max_compose_arity);
 
         let added_len = num_shapes.saturating_sub(map.len());
         let prev_len = map.len();
