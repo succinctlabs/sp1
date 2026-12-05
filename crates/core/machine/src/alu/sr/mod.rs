@@ -7,9 +7,7 @@ use std::marker::PhantomData;
 use slop_air::{Air, AirBuilder, BaseAir};
 use slop_algebra::{AbstractField, Field, PrimeField, PrimeField32};
 use slop_matrix::Matrix;
-use slop_maybe_rayon::prelude::{
-    IndexedParallelIterator, ParallelIterator, ParallelSlice, ParallelSliceMut,
-};
+use slop_maybe_rayon::prelude::{ParallelBridge, ParallelIterator, ParallelSlice};
 use sp1_core_executor::{
     events::{AluEvent, ByteLookupCounts, ByteRecord},
     ByteOpcode, ExecutionRecord, Opcode, Program, CLK_INC, PC_INC,
@@ -188,7 +186,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for ShiftRightChip<M> {
 
         let padded_row_template = self.padding_row(width);
 
-        values.par_chunks_mut(chunk_size * width).enumerate().for_each(|(i, rows)| {
+        values.chunks_mut(chunk_size * width).enumerate().par_bridge().for_each(|(i, rows)| {
             rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
                 let idx = i * chunk_size + j;
                 if let Some(event) = input.shift_right_events.get(idx) {

@@ -36,7 +36,7 @@ func readCircuit(f *os.File, system *cs.R1CS, lazy bool) (*io.SectionReader, err
 		go func() {
 			defer wg.Done()
 			calldata := make([]byte, calldataLen)
-			if _, callDataErr = io.ReadFull(&parallelReader{f, calldataStart}, calldata); callDataErr == nil {
+			if _, callDataErr = f.ReadAt(calldata, calldataStart); callDataErr == nil {
 				callData, callDataErr = decodeCalldata(calldata)
 			}
 		}()
@@ -44,7 +44,7 @@ func readCircuit(f *os.File, system *cs.R1CS, lazy bool) (*io.SectionReader, err
 	defer wg.Wait()
 	start := calldataStart + int64(calldataLen)
 	body := make([]byte, le.Uint64(head[56:]))
-	if _, err := io.ReadFull(&parallelReader{f, start}, body); err != nil {
+	if _, err := f.ReadAt(body, start); err != nil {
 		return nil, err
 	}
 	end := start + int64(len(body))

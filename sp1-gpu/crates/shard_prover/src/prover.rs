@@ -310,6 +310,7 @@ where
         )
         .instrument(tracing::debug_span!("generate main traces"))
         .await;
+        drop(buffer);
 
         let shard_data = ShardData {
             main_trace_data: MainTraceData {
@@ -333,8 +334,6 @@ where
         })
         .await
         .unwrap();
-
-        drop(buffer);
 
         (shard_proof, permit)
     }
@@ -414,6 +413,7 @@ where
             )
             .instrument(tracing::debug_span!("generate all traces"))
             .await;
+            drop(buffer);
 
             let inner = self.inner.clone();
             let (pk, vk) = if let Some((_, data)) = cached.as_ref() {
@@ -469,7 +469,6 @@ where
 
             // tracing::debug_span!("prove shard with data")
             //     .in_scope(|| self.prove_shard_with_data(shard_data, challenger));
-            drop(buffer);
 
             (vk, shard_proof, permit)
         };

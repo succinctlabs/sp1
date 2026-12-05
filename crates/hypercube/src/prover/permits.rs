@@ -1,7 +1,7 @@
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::Duration,
 };
@@ -109,8 +109,8 @@ pub struct ProverSemaphore {
     device: Arc<Device>,
     ordinary_weight: u32,
     cells_per_permit: Option<fn() -> usize>,
-    /// Dropped when this handle is next granted a permit.
-    on_acquire: Option<Arc<Mutex<Option<OwnedSemaphorePermit>>>>,
+    /// Given back when this handle is granted a permit.
+    slot: Option<Arc<OwnedSemaphorePermit>>,
     /// Held by the one shard that generates large host traces ahead of its turn.
     staging: Arc<Semaphore>,
     /// Held by the one staged shard that proves.
@@ -132,7 +132,7 @@ impl ProverSemaphore {
             }),
             ordinary_weight,
             cells_per_permit,
-            on_acquire: None,
+            slot: None,
             staging: Arc::new(Semaphore::new(1)),
             turn: Arc::new(Semaphore::new(1)),
         }
@@ -153,12 +153,10 @@ impl ProverSemaphore {
         Self::with_permits(permits as usize, permits, Some(cells_per_permit))
     }
 
-    /// A handle that gives `slot` back when it is next granted a permit. A shard's host memory
-    /// peaks while it waits for the device, so what bounds the shards that wait can admit the
-    /// next one from then on.
+    /// A handle that gives `slot` back when it is granted a permit.
     #[must_use]
-    pub fn releasing(mut self, slot: Arc<Mutex<Option<OwnedSemaphorePermit>>>) -> Self {
-        self.on_acquire = Some(slot);
+    pub fn releasing(mut self, slot: OwnedSemaphorePermit) -> Self {
+        self.slot = Some(Arc::new(slot));
         self
     }
 
@@ -276,9 +274,7 @@ impl ProverSemaphore {
         let span = tracing::Span::current();
         let permit = self.device.sem.clone().acquire_many_owned(n).await?;
         self.device.outstanding.fetch_add(permit.num_permits(), Ordering::AcqRel);
-        if let Some(slot) = &self.on_acquire {
-            slot.lock().unwrap().take();
-        }
+        drop(self.slot);
         let time = tokio::time::Instant::now();
         Ok(ProverPermit {
             permit: Some(permit),
@@ -321,7 +317,7 @@ mod tests {
         let slots = Arc::new(Semaphore::new(1));
         let permits = ProverSemaphore::new(1);
         let held = permits.clone().acquire().await.unwrap();
-        let slot = Arc::new(Mutex::new(Some(slots.clone().acquire_owned().await.unwrap())));
+        let slot = slots.clone().acquire_owned().await.unwrap();
         let waiting = tokio::spawn(permits.releasing(slot).acquire());
         settle().await;
         assert_eq!(slots.available_permits(), 0);

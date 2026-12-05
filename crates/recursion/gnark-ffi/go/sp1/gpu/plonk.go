@@ -38,9 +38,6 @@ const (
 	tabHi     = 1 << 14
 	// nbCosets is the number of cosets of the domain on which the quotient's numerator is evaluated.
 	nbCosets = 3
-	// reserve is the device memory that the quotient leaves free beside its buffers: its scatters
-	// copy a few megabytes of values to the device.
-	reserve = 64 << 20
 )
 
 // selector is a Lagrange-form selector stored as indices into its few distinct values.
@@ -541,11 +538,11 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 
 	// Five coset buffers and the three quotient chunks can stay on larger devices.
 	// Leave room for the sparse selector overrides and temporary CUDA allocations.
-	if freeMemory() < uint64(8*n+8)*fr.Bytes+reserve {
+	if freeMemory() < uint64(8*n+8)*fr.Bytes+(256<<20) {
 		// A smaller device decodes the SRS again after the quotient.
 		p.dropSrs(d)
 	}
-	if freeMemory() < uint64(5*n)*fr.Bytes+reserve {
+	if freeMemory() < uint64(5*n)*fr.Bytes+(256<<20) {
 		// The quotient spills all but the last coset into the buffers before this one.
 		d2h(unsafe.Pointer(&p.hostBuffer(nbCosets - 1)[0]), z, n*fr.Bytes)
 		z.free()
@@ -857,6 +854,7 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 
 	var h dvec
 	var saved [nbCosets - 1]dvec
+	const reserve = 256 << 20
 	if free := freeMemory(); free >= uint64(3*n+8)*fr.Bytes+reserve {
 		h = alloc(3*n + 8)
 	} else if free > reserve {
@@ -866,17 +864,6 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 	}
 	// A device without room for h keeps the numerator of each coset whole.
 	split := h.p != nil
-	// A canonical polynomial is independent of the coset. Retain as many as fit alongside the quotient
-	// workspace, those of the copy constraint first: they are evaluated on every coset.
-	available := freeMemory()
-	var canonical [13]dvec // L, R, O, three permutations, five selectors, pi, qcp.
-	if available > reserve && h.p != nil {
-		count := min(len(canonical), int((available-reserve)/(uint64(n)*fr.Bytes)))
-		for i := range count {
-			canonical[i] = alloc(n)
-		}
-	}
-	var ready [len(canonical)]bool
 
 	// The cosets' values of X^n, and of Z_H = X^n - 1, which the numerator is the quotient times.
 	var nodes [nbCosets]fr.Element
@@ -910,45 +897,35 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 			}
 			blindCoset(dst, n, d.tabW, c, r)
 		}
-		evaluate := func(dst dvec, index int, makeCoeffs func(dvec)) {
-			if cached := canonical[index]; cached.p != nil {
-				if !ready[index] {
-					makeCoeffs(cached)
-					ready[index] = true
-				}
-				nttDIT(dst, cached, p.logN, d.tabW, d.tabC[k])
-			} else {
-				makeCoeffs(dst)
-				nttDIT(dst, dvec{}, p.logN, d.tabW, d.tabC[k])
-			}
-		}
+		evalBitrev := func(v dvec) { nttDIT(v, p.logN, d.tabW, d.tabC[k]) }
 		lro := func(dst dvec, j int, b []fr.Element) {
-			evaluate(dst, j, func(v dvec) { p.lroCanonical(d, v, j) })
+			p.lroCanonical(d, dst, j)
+			evalBitrev(dst)
 			blind(dst, b)
 		}
 		sel := func(dst dvec, i int, overrides []fr.Element) {
-			evaluate(dst, 6+i, func(v dvec) {
-				p.selectorCanonical(d, v, i, overrides)
-				if i == 2 && top.qm == nil {
-					top.qm = p.highest(v, 2, true)
-				}
-			})
+			p.selectorCanonical(d, dst, i, overrides)
+			if i == 2 && top.qm == nil {
+				top.qm = p.highest(dst, 2, true)
+			}
+			evalBitrev(dst)
 		}
 		sigma := func(dst dvec, j int) {
-			evaluate(dst, 3+j, func(v dvec) {
-				p.sCanonical(d, v, j)
-				if top.sigma[j] == nil {
-					top.sigma[j] = p.highest(v, 4, true)
-				}
-			})
+			p.sCanonical(d, dst, j)
+			if top.sigma[j] == nil {
+				top.sigma[j] = p.highest(dst, 4, true)
+			}
+			evalBitrev(dst)
 		}
 
 		// Gate constraint, with x, y, t holding l, r, o. The bsb22 commitment's term comes first, while
 		// x and y are free.
 		gate := k < nbGate
 		if gate {
-			evaluate(x, 11, func(v dvec) { p.sparseCanonical(d, v, d.piPos, piVals) })
-			evaluate(y, 12, func(v dvec) { p.qcpCanonical(d, v) })
+			p.sparseCanonical(d, x, d.piPos, piVals)
+			evalBitrev(x)
+			p.qcpCanonical(d, y)
+			evalBitrev(y)
 			if h.p == nil && k > 0 {
 				after(nil, p.copyStream, p.copyDone)
 			}
@@ -1028,11 +1005,6 @@ func (p *PlonkProver) quotient(d *device, z dvec, piVals, qk []fr.Element, bp bl
 				after(p.copyStream, nil, p.computeDone)
 				d2hAsync(unsafe.Pointer(&p.hostBuffer(k)[0]), a, n*fr.Bytes, p.copyStream)
 			}
-		}
-	}
-	for _, v := range canonical {
-		if v.p != nil {
-			v.free()
 		}
 	}
 	for _, b := range []dvec{x, y, t, sv} {

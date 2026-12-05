@@ -58,7 +58,7 @@ __global__ void k_perm_s(Fr* acc, const Fr* v, const Fr* s, uint64_t n, Fr beta,
   acc[i] = init ? f : acc[i] * f;
 }
 
-constexpr int ZC_CHUNK = 32;
+constexpr int ZC_CHUNK = 8;
 
 // acc (+)= alpha * (p_s * z[j+1] - p_id * z[j]) + alpha2_l1 * (z[j] - 1) / (x_j - 1), with x_j = c * w^j.
 __global__ void k_z_combine(Fr* acc, const Fr* p_id, const Fr* p_s, const Fr* z, uint64_t n, const Fr* tab_w, Fr c,
@@ -100,7 +100,7 @@ __global__ void k_h_accum(Fr* h, const Fr* g, uint64_t n, uint32_t log_n, const 
   }
 }
 
-constexpr int RATIO_CHUNK = 32;
+constexpr int RATIO_CHUNK = 8;
 
 // z[i+1] = prod_j (f_j[i] + beta*k_j*w^i + gamma) / prod_j (f_j[i] + beta*id(sigma_j(i)) + gamma); z[0] = 1,
 // where f_j[i] = values[wires[j*n + i]].

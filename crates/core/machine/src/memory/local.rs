@@ -103,6 +103,7 @@ impl<F: PrimeField32> MachineAir<F> for MemoryLocalChip {
     }
 
     fn generate_dependencies(&self, input: &Self::Record, output: &mut Self::Record) {
+        let mut events = Vec::new();
         let mut blu = ByteLookupCounts::default();
 
         input.get_local_mem_events().for_each(|mem_event| {
@@ -111,7 +112,7 @@ impl<F: PrimeField32> MachineAir<F> for MemoryLocalChip {
             blu.add_u8_range_check(initial_value_byte0 as u8, initial_value_byte1 as u8);
             blu.add_u16_range_checks_field::<F>(&Word::from(mem_event.initial_mem_access.value).0);
 
-            output.global_interaction_events.push(GlobalInteractionEvent {
+            events.push(GlobalInteractionEvent {
                 message: [
                     (mem_event.initial_mem_access.timestamp >> 24) as u32,
                     (mem_event.initial_mem_access.timestamp & 0xFFFFFF) as u32,
@@ -132,7 +133,7 @@ impl<F: PrimeField32> MachineAir<F> for MemoryLocalChip {
             let final_value_byte1 = ((mem_event.final_mem_access.value >> 40) & 0xFF) as u32;
             blu.add_u8_range_check(final_value_byte0 as u8, final_value_byte1 as u8);
             blu.add_u16_range_checks_field::<F>(&Word::from(mem_event.final_mem_access.value).0);
-            output.global_interaction_events.push(GlobalInteractionEvent {
+            events.push(GlobalInteractionEvent {
                 message: [
                     (mem_event.final_mem_access.timestamp >> 24) as u32,
                     (mem_event.final_mem_access.timestamp & 0xFFFFFF) as u32,
@@ -150,6 +151,7 @@ impl<F: PrimeField32> MachineAir<F> for MemoryLocalChip {
             });
         });
 
+        output.global_interaction_events.extend(events);
         output.add_byte_lookup_counts(blu.finish());
     }
 

@@ -37,10 +37,9 @@ int sp1_axpy_source(void* acc, const sp1_ntt_src* source, const sp1_fr* coeff, u
 // In-place DIF NTT: natural-order input, read from src when not null, to bit-reversed output. Every input
 // is multiplied by scale when it is not null.
 int sp1_ntt_dif(void* data, uint32_t log_n, const void* tab, const sp1_fr* scale, const sp1_ntt_src* src, void* stream);
-// DIT NTT: bit-reversed input, read from src when not null and from data otherwise, to natural-order
-// output in data. When coset_tab is not null, the input of index i (at position bitrev(i)) is first
-// multiplied by c^i, c being its base.
-int sp1_ntt_dit(void* data, const void* src, uint32_t log_n, const void* tab, const void* coset_tab, void* stream);
+// In-place DIT NTT: bit-reversed input to natural-order output. When coset_tab is not null, the input of
+// index i (at position bitrev(i)) is first multiplied by c^i, c being its base.
+int sp1_ntt_dit(void* data, uint32_t log_n, const void* tab, const void* coset_tab, void* stream);
 // In-place bit-reversal permutation of 2^log_n elements.
 int sp1_bitrev(void* data, uint32_t log_n, void* stream);
 

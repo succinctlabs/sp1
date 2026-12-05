@@ -3,7 +3,7 @@ use std::sync::Arc;
 use sp1_core_machine::riscv::RiscvAir;
 use sp1_gpu_cudart::{cuda_memory_info, cuda_pool_available_memory, TaskScope};
 
-use sp1_core_executor::{SP1CoreOpts, ELEMENT_THRESHOLD, HEIGHT_THRESHOLD};
+use sp1_core_executor::{SP1CoreOpts, ELEMENT_THRESHOLD};
 use sp1_gpu_shard_prover::CudaShardProver;
 use sp1_hypercube::{prover::ProverSemaphore, InnerSC, Machine, MachineVerifier};
 use sp1_primitives::{SP1Field, SP1GlobalContext};
@@ -180,22 +180,14 @@ pub async fn cuda_worker_builder_with_machine(
     let base_builder = SP1WorkerBuilder::new_with_machine(machine)
         .with_core_opts(opts)
         .with_config(|config| {
+            // A shard gives its record up when it gets the device, and its worker stays with it
+            // until its normalize proof. More workers than records keep the device busy.
+            let core = &mut config.prover_config.core_prover_config;
             if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
-                // Large execution records coexist with the SNARK key during trace generation.
-                // Smaller shards can keep more CPU workers busy within the same row budget.
-                let height = config.controller_config.opts.sharding_threshold.height_threshold;
-                let max_workers = if workers == MAX_WORKERS { 5 } else { 2 };
-                let records = (3 * HEIGHT_THRESHOLD / height.max(1)).clamp(2, max_workers) as usize;
-                // A shard gives up its record before its normalize proof. Three more workers let
-                // the next records start meanwhile, which keeps the device busy: with as many
-                // workers as records, they trace together and then queue for the device, and with
-                // one fewer the core shards wait when the recursion proofs fall behind. A worker
-                // that waits holds the record of its normalize proof, so more of them cost memory.
-                let core = &mut config.prover_config.core_prover_config;
-                if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
-                    core.num_record_slots = records;
-                }
-                core.num_core_workers = records + 3;
+                core.num_core_workers = 8;
+            }
+            if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
+                core.num_record_slots = 3;
             }
         })
         .with_core_air_prover(core_prover, prover_permits.clone())
