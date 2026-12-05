@@ -17,9 +17,9 @@ use tokio::{
 use tracing::Instrument;
 
 use crate::worker::{
-    controller::create_core_proving_task, FinalVmState, GlobalMemoryShard, MessageSender,
-    MinimalExecutorCache, ProofData, SpawnProveOutput, TaskContext, TaskError, TraceData,
-    WorkerClient,
+    controller::{create_core_proving_task, splicing::disconnected},
+    FinalVmState, GlobalMemoryShard, MessageSender, MinimalExecutorCache, ProofData,
+    SpawnProveOutput, TaskContext, TaskError, TraceData, WorkerClient,
 };
 
 #[derive(Clone)]
@@ -130,7 +130,7 @@ impl GlobalMemoryHandler {
                 // memory values via SHM-backed UnsafeMemory at drain time.
                 let minimal_executor = executor_rx
                     .blocking_recv()
-                    .map_err(|_| anyhow::anyhow!("failed to receive minimal executor"))?;
+                    .map_err(|e| disconnected("failed to receive minimal executor", e))?;
 
                 // Add hint init addresses to the global bitmap and stash their init values
                 // (hints get init events whose value is the hint chunk, not 0).
@@ -151,7 +151,7 @@ impl GlobalMemoryHandler {
                 // Wait for the final VM state (registers).
                 let final_state = final_state_rx
                     .blocking_recv()
-                    .map_err(|_| anyhow::anyhow!("failed to receive final state"))?;
+                    .map_err(|e| disconnected("failed to receive final state", e))?;
 
                 // Get the split opts (needed up front to size shard buffers).
                 let split_opts = SplitOpts::new(
@@ -248,7 +248,7 @@ impl GlobalMemoryHandler {
                             let data = TraceData::Memory(Box::new(mem_global_shard));
                             shard_data_tx
                                 .send((range, data))
-                                .map_err(|e| anyhow::anyhow!("failed to send shard data: {}", e))?;
+                                .map_err(|e| disconnected("failed to send shard data", e))?;
                             previous_init_addr = last_init_addr;
                             previous_finalize_addr = last_finalize_addr;
                             previous_init_page_idx = last_init_page_idx;
@@ -499,5 +499,79 @@ impl GlobalMemoryHandler {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sp1_core_executor::{Instruction, Opcode};
+    use sp1_prover_types::InMemoryArtifactClient;
+
+    use super::*;
+    use crate::worker::{
+        controller::ProveShardGate, ProofId, RequesterId, TaskId, TrivialWorkerClient,
+    };
+
+    async fn emit_with(executor_sent: bool) -> Result<(), TaskError> {
+        let program =
+            Arc::new(Program::new(vec![Instruction::new(Opcode::ADD, 0, 0, 0, true, true)], 0, 0));
+        let runner = MinimalExecutorRunner::simple(program.clone());
+        let memory = runner.unsafe_memory();
+        let artifact_client = InMemoryArtifactClient::new();
+        let worker_client = TrivialWorkerClient::new(1, artifact_client.clone());
+        let context = TaskContext {
+            proof_id: ProofId::new("global-memory"),
+            parent_id: None,
+            parent_context: None,
+            requester_id: RequesterId::new("global-memory"),
+        };
+        let gate = ProveShardGate::new(
+            artifact_client.clone(),
+            worker_client.clone(),
+            context.proof_id.clone(),
+        )
+        .await
+        .unwrap();
+        let (addresses, pages, handler) = global_memory(1);
+        drop((addresses, pages));
+        let (executor_tx, executor_rx) = oneshot::channel();
+        if executor_sent {
+            executor_tx.send(runner).ok().unwrap();
+        } else {
+            drop(executor_tx);
+        }
+        // The sender of the final state is gone, as when the task that held it failed.
+        let (_, final_state_rx) = oneshot::channel();
+        let artifact = artifact_client.create_artifact().unwrap();
+
+        handler
+            .emit_global_memory_shards(
+                program,
+                final_state_rx,
+                executor_rx,
+                MessageSender::new(worker_client.clone(), TaskId::new("core-execute")),
+                artifact.clone(),
+                artifact,
+                context,
+                memory,
+                SP1CoreOpts::default(),
+                0,
+                artifact_client,
+                worker_client,
+                gate,
+                None,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_stopped_sibling_does_not_fail_the_proof() {
+        for executor_sent in [false, true] {
+            let result = emit_with(executor_sent).await;
+            assert!(
+                matches!(result, Err(TaskError::Retryable(_))),
+                "executor sent: {executor_sent}, got {result:?}"
+            );
+        }
     }
 }
