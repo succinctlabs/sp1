@@ -23,7 +23,7 @@ extern "C" {
 
     pub fn cuda_malloc_host(ptr: *mut *mut c_void, count: usize) -> CudaRustError;
     pub fn cuda_host_register(ptr: *const c_void, count: usize) -> CudaRustError;
-    pub fn cuda_free_host(ptr: *const c_void) -> CudaRustError;
+    pub fn cuda_free_host(ptr: *const c_void, count: usize) -> CudaRustError;
     pub fn cuda_host_unregister(ptr: *const c_void) -> CudaRustError;
 
     pub fn cuda_mem_set(dst: *mut c_void, value: u8, size: usize) -> CudaRustError;

@@ -477,6 +477,7 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 recursive_verifier::<SP1GlobalContext, _,  InnerConfig>(
                     compress_verifier.shard_verifier(),
                 );
+            let mut compose_setups = Vec::new();
             for arity in 1..=config.max_compose_arity {
                 let dummy_input =
                     dummy_compose_input::<C>(&reduce_shape, arity, recursion_vks_height);
@@ -499,6 +500,9 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                         tx.send((pk, vk)).ok();
                     }
                 });
+                compose_setups.push((arity, program, rx));
+            }
+            for (arity, program, rx) in compose_setups {
                 let (pk, vk) = rx.blocking_recv().unwrap();
                 let pk = unsafe { pk.into_inner() };
                 compose_keys.insert(arity, (pk, vk));

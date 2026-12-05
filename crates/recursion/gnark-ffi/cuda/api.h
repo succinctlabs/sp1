@@ -31,6 +31,9 @@ typedef struct {
   sp1_fr u, u2;
 } sp1_ntt_src;
 
+// Add coeff times the Lagrange-form values of a source other than DATA to acc.
+int sp1_axpy_source(void* acc, const sp1_ntt_src* source, const sp1_fr* coeff, uint64_t n, void* stream);
+
 // In-place DIF NTT: natural-order input, read from src when not null, to bit-reversed output. Every input
 // is multiplied by scale when it is not null.
 int sp1_ntt_dif(void* data, uint32_t log_n, const void* tab, const sp1_fr* scale, const sp1_ntt_src* src, void* stream);
