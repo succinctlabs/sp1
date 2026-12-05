@@ -18,7 +18,10 @@ use sp1_gpu_cudart::PinnedBuffer;
 use sp1_gpu_cudart::{cuda_pool_available_memory, DeviceMle, DevicePoint, TaskScope};
 use sp1_gpu_jagged_assist::prove_jagged_evaluation_sync;
 use sp1_gpu_jagged_sumcheck::{generate_jagged_sumcheck_poly, jagged_sumcheck};
-use sp1_gpu_jagged_tracegen::{full_tracegen_permit, main_tracegen_permit, CudaShardProverData};
+use sp1_gpu_jagged_tracegen::{
+    copy_program_prefix, full_tracegen_permit, main_tracegen_permit, CudaShardProverData,
+    Preprocessed,
+};
 use sp1_gpu_logup_gkr::{prove_logup_gkr, CudaLogUpGkrOptions, Interactions};
 use sp1_gpu_merkle_tree::{CudaTcsProver, SingleLayerMerkleTreeProverError};
 use sp1_gpu_tracegen::CudaTracegenAir;
@@ -104,6 +107,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
                 backend,
                 all_interactions,
                 machine_bytecode,
+                last_setup: Default::default(),
                 recompute_first_layer,
                 drop_ldes,
                 _marker: PhantomData,
@@ -147,6 +151,12 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
 
 type BytecodeUpload = Box<dyn FnOnce() -> Arc<MachineBytecode> + Send>;
 
+type ProgramSetup<GC> = (
+    MachineVerifyingKey<GC>,
+    Arc<JaggedTraceMle<Felt, TaskScope>>,
+    Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
+);
+
 /// The thread uses the task's scope, so a prover that is dropped before its first shard joins it.
 struct UploadThread(Option<std::thread::JoinHandle<Arc<MachineBytecode>>>);
 
@@ -173,6 +183,8 @@ pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents
     /// (cluster-independent — see `compile_chips`), so every shard reuses
     /// this single upload instead of re-compiling + re-uploading per shard.
     pub machine_bytecode: LazyLock<Arc<MachineBytecode>, BytecodeUpload>,
+    /// The preprocessed traces and their commitment from the last setup inside a proof.
+    pub last_setup: std::sync::Mutex<Option<ProgramSetup<GC>>>,
     pub recompute_first_layer: bool,
     pub drop_ldes: bool,
     pub _marker: PhantomData<GC>,
@@ -257,6 +269,15 @@ where
         // Get the initial global cumulative sum and pc start.
         let pc_start = program.pc_start();
         let untrusted_config = program.untrusted_config();
+        // The shards of a program share its setup: the key commits to the preprocessed traces.
+        let setup = self
+            .inner
+            .last_setup
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(setup_vk, _, _)| vk.as_ref() == Some(setup_vk));
+        let keep_setup = vk.is_some();
         let initial_global_cumulative_sum = if let Some(vk) = vk {
             vk.initial_global_cumulative_sum
         } else {
@@ -274,7 +295,10 @@ where
         // Generate trace.
         let (public_values, trace_data, chip_set, permit) = full_tracegen_permit(
             self.machine(),
-            program,
+            match &setup {
+                Some((_, prefix, _)) => Preprocessed::Setup(prefix),
+                None => Preprocessed::Program(program),
+            },
             record,
             &buffer,
             self.inner.max_trace_size,
@@ -289,20 +313,34 @@ where
         drop(buffer);
 
         let inner = self.inner.clone();
-        let (pk, vk) = tokio::task::spawn_blocking({
-            let span = tracing::debug_span!("setup_from_preprocessed_data_and_traces");
-            move || {
-                let _guard = span.enter();
-                inner.setup_from_preprocessed_data_and_traces(
-                    pc_start,
-                    initial_global_cumulative_sum,
-                    trace_data,
-                    untrusted_config,
-                )
+        let (pk, vk) = if let Some((vk, _, preprocessed_data)) = setup {
+            (CudaShardProverData::new(trace_data, preprocessed_data), vk)
+        } else {
+            let (pk, vk) = tokio::task::spawn_blocking({
+                let span = tracing::debug_span!("setup_from_preprocessed_data_and_traces");
+                move || {
+                    let _guard = span.enter();
+                    inner.setup_from_preprocessed_data_and_traces(
+                        pc_start,
+                        initial_global_cumulative_sum,
+                        trace_data,
+                        untrusted_config,
+                    )
+                }
+            })
+            .await
+            .unwrap();
+            if keep_setup {
+                let prefix = copy_program_prefix(
+                    &pk.preprocessed_traces,
+                    pk.preprocessed_traces.dense().preprocessed_offset,
+                    &self.inner.backend,
+                );
+                *self.inner.last_setup.lock().unwrap() =
+                    Some((vk.clone(), Arc::new(prefix), pk.preprocessed_data.clone()));
             }
-        })
-        .await
-        .unwrap();
+            (pk, vk)
+        };
 
         let trace_data = Mutex::new(pk);
 
@@ -664,7 +702,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
 
         let locked_preprocessed_data = traces.preprocessed_data.blocking_lock();
         let traces = &locked_preprocessed_data.preprocessed_traces;
-        let preprocessed_data = &locked_preprocessed_data.preprocessed_data;
+        let preprocessed_data = locked_preprocessed_data.preprocessed_data.as_ref();
 
         // Commit to the traces.
         let (main_commit, mut main_data) =
@@ -914,6 +952,7 @@ mod tests {
                     trace_buffers: Arc::new(WorkerQueue::new(trace_buffers)),
                     all_interactions,
                     machine_bytecode,
+                    last_setup: Default::default(),
                     max_log_row_count: CORE_MAX_LOG_ROW_COUNT,
                     basefold_prover,
                     max_trace_size: CORE_MAX_TRACE_SIZE as usize,

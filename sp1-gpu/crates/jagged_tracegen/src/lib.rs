@@ -1,5 +1,5 @@
 use core::pin::pin;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use slop_alloc::mem::DeviceMemory;
 use slop_futures::queue::Worker;
 use slop_tensor::{Dimensions, Tensor};
@@ -76,18 +76,26 @@ impl Trace<TaskScope> {
     }
 }
 
+/// Where the preprocessed traces of a shard come from.
+pub enum Preprocessed<'a, P> {
+    /// They are generated from the program.
+    Program(Arc<P>),
+    /// They are copied from the traces of a setup.
+    Setup(&'a JaggedTraceMle<Felt, TaskScope>),
+}
+
 pub struct CudaShardProverData<GC: IopCtx, Air: MachineAir<GC::F>> {
     /// The preprocessed traces.
     pub preprocessed_traces: JaggedTraceMle<Felt, TaskScope>,
     /// The pcs data for the preprocessed traces.
-    pub preprocessed_data: JaggedProverData<GC, CudaStackedPcsProverData<GC>>,
+    pub preprocessed_data: Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
     phantom: PhantomData<Air>,
 }
 
 impl<GC: IopCtx, Air: MachineAir<GC::F>> CudaShardProverData<GC, Air> {
     pub fn new(
         preprocessed_traces: JaggedTraceMle<Felt, TaskScope>,
-        preprocessed_data: JaggedProverData<GC, CudaStackedPcsProverData<GC>>,
+        preprocessed_data: Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
     ) -> Self {
         Self { preprocessed_traces, preprocessed_data, phantom: PhantomData }
     }
@@ -576,6 +584,42 @@ async fn allocate_and_initialize_traces(
     })
 }
 
+/// Copy the preprocessed traces of `source` into storage for `capacity` cells.
+pub fn copy_program_prefix(
+    source: &JaggedTraceMle<Felt, TaskScope>,
+    capacity: usize,
+    backend: &TaskScope,
+) -> JaggedTraceMle<Felt, TaskScope> {
+    fn copy<T: Copy>(
+        source: &Slice<T, TaskScope>,
+        capacity: usize,
+        backend: &TaskScope,
+    ) -> Buffer<T, TaskScope> {
+        let mut target = Buffer::with_capacity_in(capacity, backend.clone());
+        target.extend_from_device_slice(source).unwrap();
+        target
+    }
+    let prefix = source.dense();
+    let cells = prefix.preprocessed_offset;
+    let cols = prefix.preprocessed_cols;
+    JaggedTraceMle(JaggedMle {
+        dense_data: TraceDenseData {
+            dense: copy(&prefix.dense[..cells], capacity, backend),
+            preprocessed_offset: cells,
+            preprocessed_cols: cols,
+            preprocessed_table_index: prefix.preprocessed_table_index.clone(),
+            main_table_index: BTreeMap::new(),
+            preprocessed_padding: prefix.preprocessed_padding,
+            main_padding: 0,
+            prep_padding_col_count: prefix.prep_padding_col_count,
+            main_padding_col_count: 0,
+        },
+        col_index: copy(&source.col_index[..cells >> 1], capacity >> 1, backend),
+        start_indices: copy(&source.start_indices[..cols + 1], MAX_COLS_PER_TRACE, backend),
+        column_heights: copy(&source.column_heights[..cols], MAX_COLS_PER_TRACE, backend),
+    })
+}
+
 fn update_global_dependencies(
     dense_data: &mut Buffer<Felt, TaskScope>,
     main_table_index: &BTreeMap<String, TraceOffset>,
@@ -976,7 +1020,6 @@ pub async fn main_tracegen_permit<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>
 /// Does tracegen for both preprocessed and main.
 ///
 /// TODO: output a `MainTraceData` (from shard_prover/types.rs)
-#[instrument(skip_all, level = "debug")]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
@@ -990,8 +1033,46 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     prover_permits: ProverSemaphore,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
-    let (prep_host_phase_tracegen, start_idx) =
-        host_preprocessed_tracegen(machine, buffer.as_ptr() as usize, program.clone()).await;
+    full_tracegen_permit(
+        machine,
+        Preprocessed::Program(program),
+        record,
+        buffer,
+        max_trace_size,
+        log_stacking_height,
+        max_log_row_count,
+        backend,
+        prover_permits,
+        global_dependencies_opt,
+    )
+    .await
+}
+
+/// Does tracegen for main, and for preprocessed unless a setup has those traces.
+#[instrument(skip_all, level = "debug", name = "full_tracegen")]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
+    machine: &Machine<Felt, A>,
+    preprocessed: Preprocessed<'_, <A as MachineAir<Felt>>::Program>,
+    record: Arc<<A as MachineAir<Felt>>::Record>,
+    buffer: &Worker<PinnedBuffer<Felt>>,
+    max_trace_size: usize,
+    log_stacking_height: u32,
+    max_log_row_count: u32,
+    backend: &TaskScope,
+    prover_permits: ProverSemaphore,
+    global_dependencies_opt: bool,
+) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
+    let preprocessed = match preprocessed {
+        Preprocessed::Setup(prefix) => Either::Left(prefix),
+        Preprocessed::Program(program) => {
+            let host_phase_tracegen =
+                host_preprocessed_tracegen(machine, buffer.as_ptr() as usize, program.clone())
+                    .await;
+            Either::Right((program, host_phase_tracegen))
+        }
+    };
+    let start_idx = preprocessed.as_ref().right().map_or(0, |(_, (_, start_idx))| *start_idx);
 
     let (main_host_phase_tracegen, HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set }) =
         host_main_tracegen(machine, buffer.as_ptr() as usize, start_idx, record.clone()).await;
@@ -1004,24 +1085,41 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     // - Copying host traces to the device.
     // - Generating traces on the device.
 
-    let (preprocessed_traces, (main_traces, public_values)) = join!(
-        device_preprocessed_tracegen(program, prep_host_phase_tracegen, backend),
+    let (preprocessed, (main_traces, public_values)) = join!(
+        async {
+            match preprocessed {
+                Either::Left(prefix) => Either::Left(prefix),
+                Either::Right((program, (host_phase_tracegen, _))) => Either::Right(
+                    device_preprocessed_tracegen(program, host_phase_tracegen, backend).await,
+                ),
+            }
+        },
         device_main_tracegen(main_host_phase_tracegen, record, initial_traces, backend)
     );
 
     log_chip_stats(machine, &chip_set, &main_traces);
 
-    let capacity = padded_trace_size(&preprocessed_traces, log_stacking_height)
-        + padded_trace_size(&main_traces, log_stacking_height);
+    let preprocessed_size = match &preprocessed {
+        Either::Left(prefix) => prefix.dense().preprocessed_offset,
+        Either::Right(preprocessed_traces) => {
+            padded_trace_size(preprocessed_traces, log_stacking_height)
+        }
+    };
+    let capacity = preprocessed_size + padded_trace_size(&main_traces, log_stacking_height);
     assert!(capacity <= max_trace_size, "trace exceeds the configured maximum");
-    let mut jagged_mle = allocate_and_initialize_traces(
-        preprocessed_traces,
-        capacity,
-        log_stacking_height,
-        max_log_row_count,
-        backend,
-    )
-    .await;
+    let mut jagged_mle = match preprocessed {
+        Either::Left(prefix) => copy_program_prefix(prefix, capacity, backend),
+        Either::Right(preprocessed_traces) => {
+            allocate_and_initialize_traces(
+                preprocessed_traces,
+                capacity,
+                log_stacking_height,
+                max_log_row_count,
+                backend,
+            )
+            .await
+        }
+    };
 
     copy_main_jagged_traces(
         main_traces,
@@ -1032,35 +1130,6 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     )
     .await;
 
-    (public_values, jagged_mle, chip_set, permit)
-}
-
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
-    machine: &Machine<Felt, A>,
-    program: Arc<<A as MachineAir<Felt>>::Program>,
-    record: Arc<<A as MachineAir<Felt>>::Record>,
-    buffer: &Worker<PinnedBuffer<Felt>>,
-    max_trace_size: usize,
-    log_stacking_height: u32,
-    max_log_row_count: u32,
-    backend: &TaskScope,
-    prover_permits: ProverSemaphore,
-    global_dependencies_opt: bool,
-) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
-    let (public_values, jagged_mle, chip_set, permit) = full_tracegen(
-        machine,
-        program,
-        record,
-        buffer,
-        max_trace_size,
-        log_stacking_height,
-        max_log_row_count,
-        backend,
-        prover_permits,
-        global_dependencies_opt,
-    )
-    .await;
     (public_values, jagged_mle, chip_set, permit)
 }
 
