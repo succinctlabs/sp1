@@ -113,8 +113,7 @@ where
 {
     let t_compile = std::time::Instant::now();
 
-    let mut out = Vec::with_capacity(chips.len());
-    for (i, chip) in chips.iter().enumerate() {
+    let compile = |(i, chip): (usize, &Chip<Felt, A>)| {
         let air: &A = chip.air.as_ref();
         let dag = build_dag(air);
         let infos = analyze_constraints(&dag);
@@ -196,14 +195,20 @@ where
             carrier_bc.gkr_prep_width = prep_width;
         }
 
-        out.push(CompiledChip {
+        CompiledChip {
             chip_idx: i as u32,
             name: air.name().to_string(),
             main_width,
             prep_width,
             chunks: compiled_chunks,
-        });
-    }
+        }
+    };
+    let compile = &compile;
+    let out: Vec<_> = std::thread::scope(|s| {
+        let threads: Vec<_> =
+            chips.iter().enumerate().map(|chip| s.spawn(move || compile(chip))).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
     if std::env::var("SP1_GPU_ZEROCHECK_TIMING").is_ok() {
         tracing::info!("compile_chips: {} chips in {:?}", out.len(), t_compile.elapsed());
     }

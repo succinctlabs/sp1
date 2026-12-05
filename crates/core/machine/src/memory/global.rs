@@ -18,7 +18,7 @@ use slop_maybe_rayon::prelude::{
     ParallelSliceMut,
 };
 use sp1_core_executor::{
-    events::{ByteRecord, GlobalInteractionEvent, MemoryInitializeFinalizeEvent},
+    events::{ByteLookupCounts, ByteRecord, GlobalInteractionEvent, MemoryInitializeFinalizeEvent},
     ExecutionRecord, Program,
 };
 use sp1_derive::AlignedBorrow;
@@ -92,7 +92,7 @@ impl<F: PrimeField32> MachineAir<F> for MemoryGlobalChip {
         let blu_batches = indices
             .par_chunks(chunk_size)
             .map(|chunk| {
-                let mut blu = Vec::new();
+                let mut blu = ByteLookupCounts::default();
                 let mut row = [F::zero(); NUM_MEMORY_INIT_COLS];
                 let cols: &mut MemoryInitCols<F> = row.as_mut_slice().borrow_mut();
                 chunk.iter().for_each(|&i| {
@@ -109,10 +109,10 @@ impl<F: PrimeField32> MachineAir<F> for MemoryGlobalChip {
                         cols.lt_cols.populate_unsigned(&mut blu, 1, prev_addr, addr);
                     }
                 });
-                blu
+                blu.finish()
             })
             .collect::<Vec<_>>();
-        output.add_byte_lookup_events(blu_batches.into_iter().flatten().collect());
+        output.add_byte_lookup_counts(blu_batches.into_iter().flatten());
 
         let events = memory_events.into_iter().map(|event| {
             let interaction_clk_high = if is_receive { (event.timestamp >> 24) as u32 } else { 0 };

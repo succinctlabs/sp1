@@ -15,7 +15,7 @@ use sp1_gpu_basefold::{
 };
 use sp1_gpu_challenger::FromHostChallengerSync;
 use sp1_gpu_cudart::PinnedBuffer;
-use sp1_gpu_cudart::{DeviceMle, DevicePoint, TaskScope};
+use sp1_gpu_cudart::{cuda_pool_available_memory, DeviceMle, DevicePoint, TaskScope};
 use sp1_gpu_jagged_assist::prove_jagged_evaluation_sync;
 use sp1_gpu_jagged_sumcheck::{generate_jagged_sumcheck_poly, jagged_sumcheck};
 use sp1_gpu_jagged_tracegen::{full_tracegen_permit, main_tracegen_permit, CudaShardProverData};
@@ -34,7 +34,10 @@ use sp1_hypercube::{SP1PcsProof, ShardContextImpl};
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter::once;
 use std::vec;
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+    marker::PhantomData,
+    sync::{Arc, LazyLock},
+};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::Instrument;
@@ -85,7 +88,11 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
         // It's machine-stable, so every shard reuses this single upload.
         let machine_bytecode = {
             let chip_set: BTreeSet<_> = machine.chips().iter().cloned().collect();
-            Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
+            let backend = backend.clone();
+            let mut upload = UploadThread(Some(std::thread::spawn(move || {
+                Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
+            })));
+            LazyLock::new(Box::new(move || upload.0.take().unwrap().join().unwrap()) as Box<_>)
         };
         Self {
             inner: Arc::new(CudaShardProverInner {
@@ -138,6 +145,19 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
     }
 }
 
+type BytecodeUpload = Box<dyn FnOnce() -> Arc<MachineBytecode> + Send>;
+
+/// The thread uses the task's scope, so a prover that is dropped before its first shard joins it.
+struct UploadThread(Option<std::thread::JoinHandle<Arc<MachineBytecode>>>);
+
+impl Drop for UploadThread {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A prover for the hypercube STARK, given a configuration.
 pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents<GC>> {
     #[allow(clippy::type_complexity)]
@@ -152,7 +172,7 @@ pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents
     /// the GPU once at prover construction. The bytecode is machine-stable
     /// (cluster-independent — see `compile_chips`), so every shard reuses
     /// this single upload instead of re-compiling + re-uploading per shard.
-    pub machine_bytecode: Arc<MachineBytecode>,
+    pub machine_bytecode: LazyLock<Arc<MachineBytecode>, BytecodeUpload>,
     pub recompute_first_layer: bool,
     pub drop_ldes: bool,
     pub _marker: PhantomData<GC>,
@@ -266,6 +286,7 @@ where
         )
         .instrument(tracing::debug_span!("generate all traces"))
         .await;
+        drop(buffer);
 
         let inner = self.inner.clone();
         let (pk, vk) = tokio::task::spawn_blocking({
@@ -312,7 +333,6 @@ where
 
         // tracing::debug_span!("prove shard with data")
         //     .in_scope(|| self.prove_shard_with_data(shard_data, challenger));
-        drop(buffer);
 
         (vk, shard_proof, permit)
     }
@@ -342,6 +362,7 @@ where
         )
         .instrument(tracing::debug_span!("generate main traces"))
         .await;
+        drop(buffer);
 
         let shard_data = ShardData {
             main_trace_data: MainTraceData {
@@ -365,8 +386,6 @@ where
         })
         .await
         .unwrap();
-
-        drop(buffer);
 
         (shard_proof, permit)
     }
@@ -648,7 +667,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         let preprocessed_data = &locked_preprocessed_data.preprocessed_data;
 
         // Commit to the traces.
-        let (main_commit, main_data) =
+        let (main_commit, mut main_data) =
             tracing::debug_span!("commit traces").in_scope(|| self.commit_traces(traces, false));
         // Observe the commitments.
         <GC::Challenger as CanObserve<GC::Digest>>::observe(&mut challenger, main_commit);
@@ -663,13 +682,48 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             }
         }
 
+        // The first LogUp layer, its folded extension-field layers and the
+        // sumcheck scratch space coexist with the committed main codeword.
+        let interaction_rows: usize = shard_chips
+            .iter()
+            .map(|chip| {
+                traces.main_poly_height(chip.name()).unwrap_or(0)
+                    * (chip.sends().len() + chip.receives().len())
+            })
+            .sum();
+        // Per four interaction rows, the first layer stores four base-field numerators,
+        // four extension-field denominators and one column index (21 bytes per row).
+        // The shrinking materialized layers add about 33 bytes per row. Round up for
+        // padding and leave room for kernel scratch before deciding to re-encode the trace.
+        const LOGUP_BYTES_PER_ROW: usize = 56;
+        const SCRATCH_BYTES: usize = 256 << 20;
+        let mut recompute_first_layer = self.recompute_first_layer;
+        if interaction_rows >= 1 << 25 {
+            let workspace =
+                interaction_rows.saturating_mul(LOGUP_BYTES_PER_ROW).saturating_add(SCRATCH_BYTES);
+            if let Ok(mut available) = cuda_pool_available_memory() {
+                if available < workspace {
+                    if let Some(codeword) = main_data.pcs_prover_data.codeword_mle.take() {
+                        let codeword_bytes = codeword.total_len() * size_of::<Felt>();
+                        tracing::debug!(
+                            interaction_rows,
+                            available,
+                            codeword_bytes,
+                            "Re-encoding main codeword at FRI openings"
+                        );
+                        available = available.saturating_add(codeword_bytes);
+                    }
+                    recompute_first_layer |= available < workspace;
+                }
+            }
+        }
         let logup_gkr_proof = tracing::debug_span!("logup gkr proof").in_scope(|| {
             prove_logup_gkr::<GC, _>(
                 shard_chips,
                 self.all_interactions.clone(),
                 traces,
                 CudaLogUpGkrOptions {
-                    recompute_first_layer: self.recompute_first_layer,
+                    recompute_first_layer,
                     num_row_variables: self.max_log_row_count,
                 },
                 &mut challenger,
@@ -851,7 +905,9 @@ mod tests {
 
             let machine_bytecode = {
                 let chip_set: BTreeSet<_> = machine.chips().iter().cloned().collect();
-                Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &scope))
+                let bytecode =
+                    upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &scope);
+                LazyLock::new(Box::new(move || Arc::new(bytecode)) as Box<_>)
             };
             let shard_prover_inner: CudaShardProverInner<TestGC, TestProverComponentsImpl> =
                 CudaShardProverInner {

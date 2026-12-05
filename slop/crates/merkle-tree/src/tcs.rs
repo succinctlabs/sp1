@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt::Debug;
 
-use itertools::Itertools;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_alloc::Backend;
@@ -136,7 +136,7 @@ impl<GC: IopCtx> MerkleTreeTcs<GC> {
             return Err(MerkleTreeTcsError::IncorrectShape);
         }
 
-        for (i, (index, path)) in indices.iter().zip_eq(proof.paths.split()).enumerate() {
+        indices.par_iter().enumerate().try_for_each(|(i, index)| {
             // Collect the lead slices of the claimed values.
             let claimed_values_slices = opening.get(i).unwrap().as_slice();
             // Check that the proof is the correct length.
@@ -144,7 +144,7 @@ impl<GC: IopCtx> MerkleTreeTcs<GC> {
                 return Err(MerkleTreeTcsError::IncorrectShape);
             }
 
-            let path = path.as_slice();
+            let path = proof.paths.get(i).unwrap().as_slice();
 
             // Iterate the path and compute the root.
             let digest = self.hasher.hash_iter_slices(vec![claimed_values_slices]);
@@ -169,7 +169,8 @@ impl<GC: IopCtx> MerkleTreeTcs<GC> {
             if index != 0 {
                 return Err(MerkleTreeTcsError::IncorrectShape);
             }
-        }
+            Ok(())
+        })?;
 
         if proof.log_tensor_height >= GC::F::ORDER_U32 as usize
             || proof.width >= GC::F::ORDER_U32 as usize
