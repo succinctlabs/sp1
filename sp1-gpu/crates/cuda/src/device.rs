@@ -11,53 +11,21 @@ pub trait DeviceCopy: Copy + 'static + Sized {}
 
 impl<T: Copy + 'static + Sized> DeviceCopy for T {}
 
-/// The device memory, in GiB, that may be in use while this process proves when
-/// [`DEVICE_MEMORY_LIMIT_ENV`] does not say. It keeps the provers under 20 GiB, which leaves a
-/// 24 GB device room for a display and for other processes.
-pub const DEFAULT_DEVICE_MEMORY_LIMIT_GB: f64 = 19.75;
-
-/// Overrides [`DEFAULT_DEVICE_MEMORY_LIMIT_GB`]. A limit above the device's memory lifts it.
-pub const DEVICE_MEMORY_LIMIT_ENV: &str = "SP1_GPU_MEMORY_LIMIT_GB";
-
-/// The device memory that this process leaves unused: what the device has beyond the limit. The
-/// provers size their shards and their caches from what the functions below report, so a device
-/// with more memory than the limit looks to them like one of that size, on which the CUDA context
-/// of the process and the allocations of other processes count as memory in use.
-pub fn cuda_reserved_memory() -> usize {
-    static RESERVED: OnceLock<usize> = OnceLock::new();
-    *RESERVED.get_or_init(|| {
-        let limit = std::env::var(DEVICE_MEMORY_LIMIT_ENV)
-            .ok()
-            .and_then(|limit| limit.parse::<f64>().ok())
-            .filter(|limit| *limit > 0.0)
-            .unwrap_or(DEFAULT_DEVICE_MEMORY_LIMIT_GB);
-        let (mut free, mut total) = (0, 0);
-        match CudaError::result_from_ffi(unsafe { cuda_mem_get_info(&mut free, &mut total) }) {
-            Ok(()) => total.saturating_sub((limit * (1u64 << 30) as f64) as usize),
-            Err(_) => 0,
-        }
-    })
-}
-
-/// Returns a pair `(free, total)` of the amount of free and total memory on the device, less the
-/// memory that the process leaves unused.
+/// Returns a pair `(free, total)` of the amount of free and total memory on the device.
 pub fn cuda_memory_info() -> Result<(usize, usize), CudaError> {
-    let reserved = cuda_reserved_memory();
     let mut free: usize = 0;
     let mut total: usize = 0;
     CudaError::result_from_ffi(unsafe { cuda_mem_get_info(&mut free, &mut total) })?;
-    Ok((free.saturating_sub(reserved), total.saturating_sub(reserved)))
+    Ok((free, total))
 }
 
-/// Free device memory plus reusable pages in the current CUDA memory pool, less the memory that the
-/// process leaves unused.
+/// Free device memory plus reusable pages in the current CUDA memory pool.
 pub fn cuda_pool_available_memory() -> Result<usize, CudaError> {
-    let reserved = cuda_reserved_memory();
     let mut available = 0;
     CudaError::result_from_ffi(unsafe {
         sp1_gpu_sys::runtime::cuda_pool_available_memory(&mut available)
     })?;
-    Ok(available.saturating_sub(reserved))
+    Ok(available)
 }
 
 /// Returns the name of the CUDA device the calling thread is bound to, e.g. `"NVIDIA L4"`.

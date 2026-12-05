@@ -94,9 +94,7 @@ int sp1_fr_select(void* dst, const void* src, uint8_t* drop, uint64_t n, uint64_
 // Materialize Groth16 QAP rows from the checked witness and packed R1CS terms.
 int sp1_qap_rows(void* a, void* b, void* c, const void* values, const void* coeffs, const uint8_t* terms,
                  const uint32_t* starts, uint32_t width, uint32_t coeff_bits, uint32_t rows, uint32_t n);
-// The free device memory, less what sp1_reserve_memory set aside for the rest of the process's limit.
 int sp1_free_memory(uint64_t* bytes);
-void sp1_reserve_memory(uint64_t bytes);
 int sp1_malloc(void** ptr, uint64_t size, void* stream);
 int sp1_free(void* ptr, void* stream);
 int sp1_host_register(void* ptr, uint64_t size);

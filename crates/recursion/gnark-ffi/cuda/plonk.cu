@@ -1,5 +1,3 @@
-#include <atomic>
-
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
 
@@ -453,15 +451,10 @@ int sp1_qap_rows(void* a, void* b, void* c, const void* values, const void* coef
   return err();
 }
 
-static std::atomic<uint64_t> reserved{0};
-
-void sp1_reserve_memory(uint64_t bytes) { reserved = bytes; }
-
 int sp1_free_memory(uint64_t* bytes) {
   size_t available = 0, total = 0;
   auto result = cudaMemGetInfo(&available, &total);
-  uint64_t unused = reserved;
-  *bytes = available > unused ? available - unused : 0;
+  *bytes = available;
   return (int)result;
 }
 
