@@ -1898,6 +1898,10 @@ pub struct BidHistory {
     /// The bidder name.
     #[prost(string, optional, tag = "4")]
     pub bidder_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// True if the bidder missed the performance bar when it bid. A flagged bid loses
+    /// a tie for the lowest amount. Unset for bids older than this field.
+    #[prost(bool, optional, tag = "5")]
+    pub misses_performance_bar: ::core::option::Option<bool>,
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, ::prost::Message)]
 pub struct GetFilteredBidHistoryRequest {
