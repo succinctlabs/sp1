@@ -35,6 +35,7 @@ use crate::{
 };
 use hashbrown::HashMap;
 use itertools::Itertools;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use slop_algebra::PrimeField32;
 use sp1_core_executor::{ExecutionRecord, RiscvAirId};
 use sp1_curves::weierstrass::{bls12_381::Bls12381BaseField, bn254::Bn254BaseField};
@@ -532,7 +533,7 @@ impl<F: PrimeField32> RiscvAir<F> {
             RiscvAir::ByteLookup(ByteChip::default()),
             RiscvAir::RangeLookup(RangeChip::default()),
         ]
-        .into_iter()
+        .into_par_iter()
         .map(Chip::new)
         .collect::<Vec<_>>();
 

@@ -151,9 +151,9 @@ impl CudaClientInner {
         let socket_path = socket_path(cuda_id);
 
         // Retry a few times, just in case the server hasnt started yet.
-        for _ in 0..10 {
+        for _ in 0..100 {
             let Ok(this) = Self::connect_once(&socket_path).await else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             };
 
