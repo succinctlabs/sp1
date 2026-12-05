@@ -6855,6 +6855,7 @@ dependencies = [
  "itertools 0.14.0",
  "p3-merkle-tree",
  "rand 0.8.6",
+ "rayon",
  "serde",
  "slop-algebra 6.10.0",
  "slop-alloc",

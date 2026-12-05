@@ -161,6 +161,17 @@ pub async fn cuda_worker_builder_with_machine(
 
     let base_builder = SP1WorkerBuilder::new_with_machine(machine)
         .with_core_opts(opts)
+        .with_config(|config| {
+            // A shard gives its record up when it gets the device, and its worker stays with it
+            // until its normalize proof. More workers than records keep the device busy.
+            let core = &mut config.prover_config.core_prover_config;
+            if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
+                core.num_core_workers = 8;
+            }
+            if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
+                core.num_record_slots = 3;
+            }
+        })
         .with_core_air_prover(core_prover, prover_permits.clone())
         .with_compress_air_prover(recursion_prover, prover_permits.clone())
         .with_shrink_air_prover(shrink_prover, prover_permits.clone())

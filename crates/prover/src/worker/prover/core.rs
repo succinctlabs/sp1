@@ -27,7 +27,7 @@ use sp1_prover_types::{
 use sp1_recursion_circuit::shard::RecursiveShardVerifier;
 use sp1_recursion_compiler::{circuit::AsmConfig, config::InnerConfig};
 use sp1_recursion_executor::RecursionProgram;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 use tracing::Instrument;
 
 use crate::{
@@ -262,6 +262,7 @@ pub struct CoreWorker<A, W, C: SP1ProverComponents> {
     pk: Option<CoreProvingKeyCache<C>>,
     verify_intermediates: bool,
     record_write_dir_and_frequency: Option<(String, usize)>,
+    record_slots: Arc<Semaphore>,
 }
 
 impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
@@ -277,6 +278,7 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
         pk: Option<CoreProvingKeyCache<C>>,
         verify_intermediates: bool,
         record_write_dir_and_frequency: Option<(String, usize)>,
+        record_slots: Arc<Semaphore>,
     ) -> Self {
         Self {
             normalize_program_compiler,
@@ -289,6 +291,7 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
             pk,
             verify_intermediates,
             record_write_dir_and_frequency,
+            record_slots,
         }
     }
 
@@ -306,6 +309,14 @@ where
     C: SP1ProverComponents,
 {
     async fn call(&self, input: CoreProvingTask) -> Result<TaskMetadata, TaskError> {
+        // Held until the shard has the device, so that the workers past this limit only normalize.
+        let record_slot = self
+            .record_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| TaskError::Fatal(e.into()))?;
+
         // === Phase 1: Tracing ===
         // Keep the record id for reclamation after the proof is uploaded (below).
         let record_artifact = input.record.clone();
@@ -625,7 +636,7 @@ where
         };
 
         // === Phase 2: Core Proving ===
-        let permits = self.permits.clone();
+        let permits = self.permits.clone().releasing(record_slot);
 
         let (proof, permit) = if let Some(pk_cache) = &self.pk {
             // We have a fixed PK cache - use get_or_init to ensure only one worker does setup
@@ -858,6 +869,8 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
 pub struct SP1CoreProverConfig {
     /// The number of core workers (handles both tracing and proving).
     pub num_core_workers: usize,
+    /// The number of shards that hold an execution record at once.
+    pub num_record_slots: usize,
     /// The buffer size for the core engine.
     pub core_buffer_size: usize,
     /// The number of setup workers.
@@ -911,6 +924,7 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
             record_write_dir.map(|dir| (dir, record_write_frequency));
 
         // Initialize the unified core engine (handles both tracing and proving)
+        let record_slots = Arc::new(Semaphore::new(config.num_record_slots));
         let core_workers = (0..config.num_core_workers)
             .map(|_| {
                 CoreWorker::new(
@@ -924,6 +938,7 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
                     pk_cache.clone(),
                     config.verify_intermediates,
                     record_write_dir_and_frequency.clone(),
+                    record_slots.clone(),
                 )
             })
             .collect::<Vec<_>>();
