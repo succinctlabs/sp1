@@ -133,7 +133,7 @@ impl CoreExecuteTaskRequest {
 #[derive(Serialize, Deserialize)]
 pub enum TraceData {
     /// A core record to be proven.
-    Core(Vec<u8>),
+    Core(#[serde(with = "trace_bytes")] Vec<u8>),
     // Precompile data. Several `PrecompileArtifactSlice`s, and the type of precompile.
     Precompile(Vec<PrecompileArtifactSlice>, SyscallCode),
     /// Memory data.
@@ -665,6 +665,71 @@ fn classify_chunk_error(e: ExecutionError) -> TaskError {
             TaskError::Retryable(err)
         }
         _ => TaskError::Fatal(err),
+    }
+}
+
+// Bincode encodes byte buffers identically to Vec<u8>, but copies them in bulk.
+mod trace_bytes {
+    use serde::{de::Visitor, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+        impl<'de> Visitor<'de> for Bytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a byte buffer")
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(bytes)
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(bytes.to_vec())
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Vec<u8>, A::Error> {
+                Vec::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+            }
+        }
+        deserializer.deserialize_byte_buf(Bytes)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::TraceData;
+        use serde::{Deserialize, Serialize};
+
+        #[test]
+        fn preserves_core_trace_encoding() {
+            #[derive(Serialize, Deserialize)]
+            enum LegacyTraceData {
+                Core(Vec<u8>),
+            }
+            for payload in [vec![], (0..=255).collect::<Vec<u8>>()] {
+                let old = LegacyTraceData::Core(payload.clone());
+                let new = TraceData::Core(payload.clone());
+                let bytes = bincode::serialize(&new).unwrap();
+                assert_eq!(bytes, bincode::serialize(&old).unwrap());
+                let LegacyTraceData::Core(decoded) = bincode::deserialize(&bytes).unwrap();
+                assert_eq!(decoded, payload);
+                let TraceData::Core(decoded) = bincode::deserialize(&bytes).unwrap() else {
+                    panic!("wrong trace variant");
+                };
+                assert_eq!(decoded, payload);
+                let json = serde_json::to_string(&new).unwrap();
+                assert_eq!(json, serde_json::to_string(&old).unwrap());
+                let TraceData::Core(decoded) = serde_json::from_str(&json).unwrap() else {
+                    panic!("wrong trace variant");
+                };
+                assert_eq!(decoded, payload);
+            }
+        }
     }
 }
 
