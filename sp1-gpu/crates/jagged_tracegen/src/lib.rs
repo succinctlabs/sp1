@@ -86,7 +86,7 @@ pub enum Preprocessed<'a, P> {
 
 pub struct CudaShardProverData<GC: IopCtx, Air: MachineAir<GC::F>> {
     /// The preprocessed traces.
-    pub preprocessed_traces: JaggedTraceMle<Felt, TaskScope>,
+    pub preprocessed_traces: Arc<JaggedTraceMle<Felt, TaskScope>>,
     /// The pcs data for the preprocessed traces.
     pub preprocessed_data: Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
     phantom: PhantomData<Air>,
@@ -97,7 +97,11 @@ impl<GC: IopCtx, Air: MachineAir<GC::F>> CudaShardProverData<GC, Air> {
         preprocessed_traces: JaggedTraceMle<Felt, TaskScope>,
         preprocessed_data: Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
     ) -> Self {
-        Self { preprocessed_traces, preprocessed_data, phantom: PhantomData }
+        Self {
+            preprocessed_traces: Arc::new(preprocessed_traces),
+            preprocessed_data,
+            phantom: PhantomData,
+        }
     }
 
     pub fn preprocessed_table_heights(&self) -> BTreeMap<String, usize> {
@@ -785,6 +789,18 @@ pub async fn setup_tracegen_permit<A: CudaTracegenAir<Felt>>(
     (jagged_traces, permit)
 }
 
+/// The sizes of a shard's traces, known before they are on the device.
+pub struct TraceShape {
+    /// The cells of the preprocessed traces, with their padding.
+    pub preprocessed: usize,
+    /// Whether the shard generates its preprocessed traces, or copies those of a setup.
+    pub generates_preprocessed: bool,
+    /// The cells of the main traces, with their padding.
+    pub main: usize,
+    /// The rows of the main traces, counted once for each interaction of their chip.
+    pub interaction_rows: usize,
+}
+
 /// Returns a tuple of (host phase tracegen, shape info).
 #[instrument(skip_all, level = "debug")]
 async fn host_main_tracegen<A>(
@@ -979,7 +995,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
 
     copy_main_jagged_traces(
         traces,
-        &mut jagged_traces.preprocessed_traces,
+        Arc::make_mut(&mut jagged_traces.preprocessed_traces),
         log_stacking_height,
         max_log_row_count,
         global_dependencies_opt,
@@ -1042,7 +1058,8 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
         log_stacking_height,
         max_log_row_count,
         backend,
-        prover_permits,
+        prover_permits.exclusive(),
+        |_| unreachable!("a handle that takes the whole device does not ask for a workspace"),
         global_dependencies_opt,
     )
     .await
@@ -1061,6 +1078,7 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     max_log_row_count: u32,
     backend: &TaskScope,
     prover_permits: ProverSemaphore,
+    workspace: impl FnOnce(TraceShape) -> usize,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
     let preprocessed = match preprocessed {
@@ -1078,8 +1096,39 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
         host_main_tracegen(machine, buffer.as_ptr() as usize, start_idx, record.clone()).await;
 
     // Wait for a prover to be available.
-    let permit =
-        prover_permits.acquire().instrument(tracing::debug_span!("acquire")).await.unwrap();
+    let permit = prover_permits
+        .acquire_for_trace(|| {
+            let stacking = 1 << log_stacking_height;
+            let generates_preprocessed = preprocessed.is_right();
+            let preprocessed = match &preprocessed {
+                Either::Left(prefix) => prefix.dense().preprocessed_offset,
+                Either::Right((program, _)) => machine
+                    .chips()
+                    .iter()
+                    .map(|chip| {
+                        chip.preprocessed_num_rows(program).unwrap_or(0) * chip.preprocessed_width()
+                    })
+                    .sum::<usize>()
+                    .next_multiple_of(stacking),
+            };
+            let rows = |chip: &Chip<Felt, A>| chip.num_rows(record.as_ref()).unwrap_or(0);
+            workspace(TraceShape {
+                preprocessed,
+                generates_preprocessed,
+                main: chip_set
+                    .iter()
+                    .map(|chip| rows(chip) * chip.width())
+                    .sum::<usize>()
+                    .next_multiple_of(stacking),
+                interaction_rows: chip_set
+                    .iter()
+                    .map(|chip| rows(chip) * (chip.sends().len() + chip.receives().len()))
+                    .sum(),
+            })
+        })
+        .instrument(tracing::debug_span!("acquire"))
+        .await
+        .unwrap();
 
     // Now that the permit is acquired, we can begin the following two tasks:
     // - Copying host traces to the device.
