@@ -1,11 +1,14 @@
+FROM golang:1.26 AS go
+
 FROM debian:trixie
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates build-essential clang curl git golang-go libssl-dev pkg-config protobuf-compiler \
+      ca-certificates build-essential clang curl git libssl-dev pkg-config protobuf-compiler \
       libprotobuf-dev python3 xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-ENV PATH="/root/.cargo/bin:${PATH}" \
+COPY --from=go /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:/root/.cargo/bin:${PATH}" \
     GOPROXY="https://proxy.golang.org,https://goproxy.cn,direct" \
     GOSUMDB="sum.golang.org" \
     RUST_BACKTRACE=1 \
