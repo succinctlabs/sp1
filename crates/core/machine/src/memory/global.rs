@@ -80,39 +80,42 @@ impl<F: PrimeField32> MachineAir<F> for MemoryGlobalChip {
             }
         };
 
-        let previous_addr = match self.kind {
-            MemoryChipType::Initialize => input.public_values.previous_init_addr,
-            MemoryChipType::Finalize => input.public_values.previous_finalize_addr,
-        };
-
         memory_events.sort_by_key(|event| event.addr);
+        // The GPU counts the byte/range sends from the generated trace.
+        if !input.byte_lookups_deferred {
+            let previous_addr = match self.kind {
+                MemoryChipType::Initialize => input.public_values.previous_init_addr,
+                MemoryChipType::Finalize => input.public_values.previous_finalize_addr,
+            };
 
-        let chunk_size = std::cmp::max(memory_events.len() / num_cpus::get(), 1);
-        let indices = (0..memory_events.len()).collect::<Vec<_>>();
-        let blu_batches = indices
-            .par_chunks(chunk_size)
-            .map(|chunk| {
-                let mut blu = ByteLookupCounts::default();
-                let mut row = [F::zero(); NUM_MEMORY_INIT_COLS];
-                let cols: &mut MemoryInitCols<F> = row.as_mut_slice().borrow_mut();
-                chunk.iter().for_each(|&i| {
-                    let addr = memory_events[i].addr;
-                    let value = memory_events[i].value;
-                    let prev_addr = if i == 0 { previous_addr } else { memory_events[i - 1].addr };
-                    blu.add_u16_range_checks(&u64_to_u16_limbs(value));
-                    blu.add_u16_range_checks(&u64_to_u16_limbs(prev_addr)[0..3]);
-                    blu.add_u16_range_checks(&u64_to_u16_limbs(addr)[0..3]);
-                    let value_lower = (value >> 32 & 0xFF) as u8;
-                    let value_upper = (value >> 40 & 0xFF) as u8;
-                    blu.add_u8_range_check(value_lower, value_upper);
-                    if i != 0 || prev_addr != 0 {
-                        cols.lt_cols.populate_unsigned(&mut blu, 1, prev_addr, addr);
-                    }
-                });
-                blu.finish()
-            })
-            .collect::<Vec<_>>();
-        output.add_byte_lookup_counts(blu_batches.into_iter().flatten());
+            let chunk_size = std::cmp::max(memory_events.len() / num_cpus::get(), 1);
+            let indices = (0..memory_events.len()).collect::<Vec<_>>();
+            let blu_batches = indices
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut blu = ByteLookupCounts::default();
+                    let mut row = [F::zero(); NUM_MEMORY_INIT_COLS];
+                    let cols: &mut MemoryInitCols<F> = row.as_mut_slice().borrow_mut();
+                    chunk.iter().for_each(|&i| {
+                        let addr = memory_events[i].addr;
+                        let value = memory_events[i].value;
+                        let prev_addr =
+                            if i == 0 { previous_addr } else { memory_events[i - 1].addr };
+                        blu.add_u16_range_checks(&u64_to_u16_limbs(value));
+                        blu.add_u16_range_checks(&u64_to_u16_limbs(prev_addr)[0..3]);
+                        blu.add_u16_range_checks(&u64_to_u16_limbs(addr)[0..3]);
+                        let value_lower = (value >> 32 & 0xFF) as u8;
+                        let value_upper = (value >> 40 & 0xFF) as u8;
+                        blu.add_u8_range_check(value_lower, value_upper);
+                        if i != 0 || prev_addr != 0 {
+                            cols.lt_cols.populate_unsigned(&mut blu, 1, prev_addr, addr);
+                        }
+                    });
+                    blu.finish()
+                })
+                .collect::<Vec<_>>();
+            output.add_byte_lookup_counts(blu_batches.into_iter().flatten());
+        }
 
         let events = memory_events.into_iter().map(|event| {
             let interaction_clk_high = if is_receive { (event.timestamp >> 24) as u32 } else { 0 };

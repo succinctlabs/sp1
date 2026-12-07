@@ -365,6 +365,20 @@ where
 
 /// An AIR that potentially supports device trace generation over the given field.
 pub trait CudaTracegenAir<F: Field>: MachineAir<F> {
+    /// Prepare dependencies for the device trace generator. Recursion and other
+    /// AIRs retain the ordinary dependency path unless they opt in explicitly.
+    fn prepare_record(machine: &Machine<F, Self>, record: &mut Self::Record)
+    where
+        Self: Sized,
+    {
+        machine.generate_dependencies(std::iter::once(record), None);
+    }
+
+    /// Whether producer byte lookups still need to be counted from their traces.
+    fn byte_lookups_deferred(_record: &Self::Record) -> bool {
+        false
+    }
+
     /// Whether this AIR supports preprocessed trace generation on the device.
     fn supports_device_preprocessed_tracegen(&self) -> bool {
         false

@@ -109,8 +109,12 @@ impl<F: PrimeField32> MachineAir<F> for MemoryLocalChip {
         input.get_local_mem_events().for_each(|mem_event| {
             let initial_value_byte0 = ((mem_event.initial_mem_access.value >> 32) & 0xFF) as u32;
             let initial_value_byte1 = ((mem_event.initial_mem_access.value >> 40) & 0xFF) as u32;
-            blu.add_u8_range_check(initial_value_byte0 as u8, initial_value_byte1 as u8);
-            blu.add_u16_range_checks_field::<F>(&Word::from(mem_event.initial_mem_access.value).0);
+            if !input.byte_lookups_deferred {
+                blu.add_u8_range_check(initial_value_byte0 as u8, initial_value_byte1 as u8);
+                blu.add_u16_range_checks_field::<F>(
+                    &Word::from(mem_event.initial_mem_access.value).0,
+                );
+            }
 
             events.push(GlobalInteractionEvent {
                 message: [
@@ -131,8 +135,12 @@ impl<F: PrimeField32> MachineAir<F> for MemoryLocalChip {
 
             let final_value_byte0 = ((mem_event.final_mem_access.value >> 32) & 0xFF) as u32;
             let final_value_byte1 = ((mem_event.final_mem_access.value >> 40) & 0xFF) as u32;
-            blu.add_u8_range_check(final_value_byte0 as u8, final_value_byte1 as u8);
-            blu.add_u16_range_checks_field::<F>(&Word::from(mem_event.final_mem_access.value).0);
+            if !input.byte_lookups_deferred {
+                blu.add_u8_range_check(final_value_byte0 as u8, final_value_byte1 as u8);
+                blu.add_u16_range_checks_field::<F>(
+                    &Word::from(mem_event.final_mem_access.value).0,
+                );
+            }
             events.push(GlobalInteractionEvent {
                 message: [
                     (mem_event.final_mem_access.timestamp >> 24) as u32,
