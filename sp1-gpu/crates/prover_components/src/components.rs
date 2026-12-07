@@ -4,7 +4,7 @@ use sp1_gpu_challenger::{DuplexChallenger, MultiField32Challenger};
 use sp1_gpu_cudart::{PinnedBuffer, TaskScope};
 
 use slop_basefold::BasefoldVerifier;
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 use slop_challenger::IopCtx;
 use slop_futures::queue::WorkerQueue;
 use sp1_core_machine::riscv::RiscvAir;
@@ -51,7 +51,7 @@ impl CudaShardProverComponents<SP1OuterGlobalContext> for CudaProverWrapComponen
     type P = Poseidon2Bn254CudaProver;
     type Air = WrapAir<<SP1OuterGlobalContext as IopCtx>::F>;
     type C = SP1OuterPcs;
-    type DeviceChallenger = MultiField32Challenger<SP1Field, Bn254Fr, TaskScope>;
+    type DeviceChallenger = MultiField32Challenger<SP1Field, Bls12381Fr, TaskScope>;
 }
 
 pub(crate) type TraceBuffers = Arc<WorkerQueue<PinnedBuffer<SP1Field>>>;

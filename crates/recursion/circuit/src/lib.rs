@@ -5,7 +5,7 @@ use challenger::{
 use hash::{FieldHasherVariable, Poseidon2SP1FieldHasherVariable};
 use itertools::izip;
 use slop_algebra::{AbstractExtensionField, AbstractField, PrimeField32};
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 use slop_challenger::IopCtx;
 use slop_koala_bear::{
     KoalaBear_BEGIN_EXT_CONSTS, KoalaBear_END_EXT_CONSTS, KoalaBear_PARTIAL_CONSTS,
@@ -734,7 +734,7 @@ impl<C: CircuitConfig<Bit = Felt<SP1Field>>> SP1FieldConfigVariable<C> for SP1Gl
     }
 }
 
-impl<C: CircuitConfig<N = Bn254Fr, Bit = Var<Bn254Fr>>> SP1FieldConfigVariable<C>
+impl<C: CircuitConfig<N = Bls12381Fr, Bit = Var<Bls12381Fr>>> SP1FieldConfigVariable<C>
     for SP1OuterGlobalContext
 {
     type FriChallengerVariable = MultiField32ChallengerVariable<C>;
