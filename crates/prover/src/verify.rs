@@ -824,14 +824,14 @@ impl SP1Verifier {
             return Err(Groth16VerificationError::InvalidVerificationKey.into());
         }
 
-        // The encoded_proof contains: exit_code(32) + vk_root(32) + proof_nonce(32) + proof(256)
+        // The encoded_proof contains: exit_code(32) + vk_root(32) + proof_nonce(32) + proof(384)
         // We need to extract just the proof bytes (starting at offset 96)
         let encoded_bytes = hex::decode(&proof.encoded_proof)?;
-        if encoded_bytes.len() < 96 + 256 {
+        if encoded_bytes.len() < 96 + 384 {
             return Err(anyhow!(
                 "Invalid encoded_proof length: {} (expected at least {})",
                 encoded_bytes.len(),
-                96 + 256
+                96 + 384
             ));
         }
 
