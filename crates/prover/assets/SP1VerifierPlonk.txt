@@ -38,7 +38,7 @@ contract SP1Verifier is PlonkVerifier, ISP1VerifierWithHash {
         return {VK_ROOT};
     }
 
-    /// @notice Hashes the public values to a field elements inside Bn254.
+    /// @notice Hashes the public values to a field elements inside BLS12-381.
     /// @param publicValues The public values.
     function hashPublicValues(
         bytes calldata publicValues
