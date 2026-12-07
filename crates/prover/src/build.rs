@@ -327,7 +327,7 @@ pub fn build_plonk_bn254_contracts(build_dir: &Path) -> Result<()> {
     let sp1_verifier_str = include_str!("../assets/SP1VerifierPlonk.txt")
         .replace("{SP1_CIRCUIT_VERSION}", SP1_CIRCUIT_VERSION)
         .replace("{VERIFIER_HASH}", format!("0x{}", hex::encode(vkey_hash)).as_str())
-        .replace("{VK_ROOT}", format!("0x00{}", vk_root).as_str()) // Pad with a 0 byte because it's in a bn254.
+        .replace("{VK_ROOT}", format!("0x{}", vk_root).as_str())
         .replace("{PROOF_SYSTEM}", "Plonk");
     std::fs::write(sp1_verifier_path, sp1_verifier_str)?;
     Ok(())
@@ -341,7 +341,7 @@ pub fn build_groth16_bn254_contracts(build_dir: &Path) -> Result<()> {
     let sp1_verifier_str = include_str!("../assets/SP1VerifierGroth16.txt")
         .replace("{SP1_CIRCUIT_VERSION}", SP1_CIRCUIT_VERSION)
         .replace("{VERIFIER_HASH}", format!("0x{}", hex::encode(vkey_hash)).as_str())
-        .replace("{VK_ROOT}", format!("0x00{}", vk_root).as_str()) // Pad with a 0 byte because it's in a bn254.
+        .replace("{VK_ROOT}", format!("0x{}", vk_root).as_str())
         .replace("{PROOF_SYSTEM}", "Groth16");
     std::fs::write(sp1_verifier_path, sp1_verifier_str)?;
     Ok(())
