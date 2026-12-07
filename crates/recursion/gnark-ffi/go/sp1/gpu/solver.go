@@ -352,6 +352,28 @@ func (s *levelSolver) compile(gate func(constraint.PackedInstruction, constraint
 			s.mappings = append(s.mappings, h)
 			continue
 		}
+		if _, ok := b.(*constraint.BlueprintBatchInverse[constraint.U64]); ok {
+			if _, taken := s.MHintsDependencies[batchInverseID]; taken {
+				return errors.New("gpu: a hint has the id that stands for batch inversions")
+			}
+			// The calldata after its size: the number of inputs, then for each one its number of terms and those.
+			cd := inst.Unpack(&s.System).Calldata[1:]
+			h := constraint.HintMapping{HintID: batchInverseID, Inputs: make([]constraint.LinearExpression, cd[0])}
+			h.OutputRange.Start, h.OutputRange.End = inst.WireOffset, inst.WireOffset+cd[0]
+			terms := make([]constraint.Term, 0, (len(cd)-1-len(h.Inputs))/2)
+			cd = cd[1:]
+			for k := range h.Inputs {
+				nb := int(cd[0])
+				for t := range nb {
+					terms = append(terms, constraint.Term{CID: cd[1+2*t], VID: cd[2+2*t]})
+				}
+				h.Inputs[k] = terms[len(terms)-nb:]
+				cd = cd[1+2*nb:]
+			}
+			code[i] = hintCode | uint32(len(s.mappings))
+			s.mappings = append(s.mappings, h)
+			continue
+		}
 		var err error
 		if code[i], err = gate(inst, b); err != nil {
 			return err
@@ -543,6 +565,9 @@ var errNotNative = errors.New("gpu: no native hint for these inputs")
 
 const countHintName = "github.com/consensys/gnark/std/internal/logderivarg.countHint"
 
+// batchInverseID stands for gnark's batch inverse blueprint among the hints, which run it as batchInverse.
+const batchInverseID = csolver.HintID(0)
+
 // solve computes the wire values, which the caller frees. A hint with an entry in native is not called.
 func (s *levelSolver) solve(witness fr.Vector, native map[csolver.HintID]nativeHint, opts ...csolver.Option) error {
 	opt, err := csolver.NewConfig(opts...)
@@ -566,7 +591,7 @@ func (s *levelSolver) solve(witness fr.Vector, native map[csolver.HintID]nativeH
 	if len(missing) > 0 {
 		return fmt.Errorf("solver missing hint(s): %v", missing)
 	}
-	s.hints, s.native = opt.HintFunctions, map[csolver.HintID]nativeHint{}
+	s.hints, s.native = opt.HintFunctions, map[csolver.HintID]nativeHint{batchInverseID: batchInverse}
 	for id, name := range s.MHintsDependencies {
 		// Only stands for gnark's own hint, not for one that the caller put in its place.
 		if f, registered := opt.HintFunctions[id], csolver.GetRegisteredHint(id); name == countHintName &&
@@ -1142,6 +1167,14 @@ func countNative(inputs, outputs []fr.Element) error {
 	for i := range outputs {
 		outputs[i].SetUint64(counts[i])
 	}
+	return nil
+}
+
+// batchInverse mirrors gnark's BlueprintBatchInverse.Solve, which leaves the inverse of zero at zero.
+func batchInverse(inputs, outputs []fr.Element) error {
+	parallelRanges(len(inputs), 4096, func(lo, hi int) {
+		copy(outputs[lo:hi], fr.BatchInvert(inputs[lo:hi]))
+	})
 	return nil
 }
 
