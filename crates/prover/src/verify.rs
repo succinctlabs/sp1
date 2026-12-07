@@ -32,13 +32,11 @@ use crate::SP1CoreProofData;
 
 #[derive(Error, Debug)]
 pub enum PlonkVerificationError {
-    #[error(
-        "the verifying key does not match the inner plonk bn254 proof's committed verifying key"
-    )]
+    #[error("the verifying key does not match the inner plonk proof's committed verifying key")]
     InvalidVerificationKey,
     #[error(
         "the public values in the sp1 proof do not match the public values in the inner plonk
-bn254 proof"
+proof"
     )]
     InvalidPublicValues,
 }
@@ -46,13 +44,13 @@ bn254 proof"
 #[derive(Error, Debug)]
 pub enum Groth16VerificationError {
     #[error(
-        "the verifying key does not match the inner groth16 bn254 proof's committed verifying
+        "the verifying key does not match the inner groth16 proof's committed verifying
 key"
     )]
     InvalidVerificationKey,
     #[error(
         "the public values in the sp1 proof do not match the public values in the inner groth16
-bn254 proof"
+proof"
     )]
     InvalidPublicValues,
 }
@@ -662,7 +660,7 @@ impl SP1Verifier {
         Ok(())
     }
 
-    /// Verify a wrap bn254 proof.
+    /// Verify a wrap proof.
     pub fn verify_wrap_bn254(
         &self,
         proof: &SP1WrapProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
@@ -912,7 +910,7 @@ pub fn verify_public_values(
     Ok(())
 }
 
-/// Parse a BN254 public input string as a BigUint and verify it fits within 32 bytes.
+/// Parse a public input string as a BigUint and verify it fits within 32 bytes.
 fn parse_bn254_public_input(s: &str) -> Result<BigUint> {
     let value = BigUint::from_str(s)?;
     if value.to_bytes_be().len() > 32 {
