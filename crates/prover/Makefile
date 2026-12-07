@@ -7,6 +7,7 @@ build-circuits:
 	mkdir -p build && \
 	mkdir -p build/groth16 && \
 	mkdir -p build/plonk && \
+	cp $(or $(PLONK_SRS),$(error set PLONK_SRS to a BLS12-381 KZG SRS in gnark format)) build/plonk/srs.bin && \
 	RUST_LOG=debug \
 	cargo run -p sp1-prover --release --bin build_groth16_bn254 -- \
 	--build-dir=./build/groth16 && \
