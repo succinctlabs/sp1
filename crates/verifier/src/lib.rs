@@ -19,7 +19,7 @@ lazy_static! {
 }
 
 lazy_static! {
-    /// The VK merkle tree root as 32 bytes (big-endian bn254 representation).
+    /// The VK merkle tree root as 32 big-endian bytes.
     /// Precomputed from the recursion verifying key data for this SP1 version.
     pub static ref VK_ROOT_BYTES: [u8; 32] = [
         0x00, 0x2f, 0x85, 0x0e, 0xe9, 0x98, 0x97, 0x4d, 0x6c, 0xc0, 0x0e, 0x50, 0xcd, 0x08,
