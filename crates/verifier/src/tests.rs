@@ -307,7 +307,8 @@ async fn test_groth16_verifier(#[case] elf: Elf, #[case] groth16_elf: Elf) {
     stdin.write_slice(&public_inputs);
     stdin.write(&vkey_hash);
 
-    let _ = client.execute(groth16_elf, stdin).await.unwrap();
+    let (_, report) = client.execute(groth16_elf, stdin).await.unwrap();
+    assert_eq!(report.exit_code, 0);
 }
 
 #[rstest]
@@ -395,7 +396,8 @@ async fn test_plonk_verifier(#[case] elf: Elf, #[case] plonk_elf: Elf) {
     stdin.write_slice(&public_inputs);
     stdin.write(&vkey_hash);
 
-    let _ = client.execute(plonk_elf, stdin).await.unwrap();
+    let (_, report) = client.execute(plonk_elf, stdin).await.unwrap();
+    assert_eq!(report.exit_code, 0);
 }
 
 #[rstest]
