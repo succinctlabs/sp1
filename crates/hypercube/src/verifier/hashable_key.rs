@@ -20,7 +20,7 @@ pub struct SP1VerifyingKey {
 /// Convert 8 `SP1Field` words into a `Bls12381Fr` field element by shifting by 31 bits each time. The last
 /// word becomes the least significant bits.
 #[must_use]
-pub fn koalabears_to_bn254(digest: &[SP1Field; 8]) -> Bls12381Fr {
+pub fn koalabears_to_bls12_381(digest: &[SP1Field; 8]) -> Bls12381Fr {
     let mut result = Bls12381Fr::zero();
     for word in digest.iter() {
         // Since SP1Field prime is less than 2^31, we can shift by 31 bits each time and still be
@@ -51,24 +51,24 @@ pub trait HashableKey {
     fn hash_u32(&self) -> [u32; DIGEST_SIZE];
 
     /// Hash the key into a `Bls12381Fr` element.
-    fn hash_bn254(&self) -> Bls12381Fr {
-        koalabears_to_bn254(&self.hash_koalabear())
+    fn hash_bls12_381(&self) -> Bls12381Fr {
+        koalabears_to_bls12_381(&self.hash_koalabear())
     }
 
     /// Hash the key into a 32 byte hex string, prefixed with "0x".
     ///
     /// This is ideal for generating a vkey hash for onchain verification.
     fn bytes32(&self) -> String {
-        let vkey_digest_bn254 = self.hash_bn254();
-        format!("0x{:0>64}", vkey_digest_bn254.as_canonical_biguint().to_str_radix(16))
+        let vkey_digest_bls12_381 = self.hash_bls12_381();
+        format!("0x{:0>64}", vkey_digest_bls12_381.as_canonical_biguint().to_str_radix(16))
     }
 
     /// Hash the key into a 32 byte array.
     ///
     /// This has the same value as `bytes32`, but as a raw byte array.
     fn bytes32_raw(&self) -> [u8; 32] {
-        let vkey_digest_bn254 = self.hash_bn254();
-        let vkey_bytes = vkey_digest_bn254.as_canonical_biguint().to_bytes_be();
+        let vkey_digest_bls12_381 = self.hash_bls12_381();
+        let vkey_bytes = vkey_digest_bls12_381.as_canonical_biguint().to_bytes_be();
         let mut result = [0u8; 32];
         result[1..].copy_from_slice(&vkey_bytes);
         result

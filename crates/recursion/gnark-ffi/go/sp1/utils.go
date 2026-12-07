@@ -30,7 +30,7 @@ func writeUint256(buf *bytes.Buffer, v *big.Int) {
 	buf.Write(b)
 }
 
-func NewSP1PlonkBn254Proof(proof *plonk.Proof, witnessInput WitnessInput) Proof {
+func NewSP1PlonkBls12381Proof(proof *plonk.Proof, witnessInput WitnessInput) Proof {
 	var buf bytes.Buffer
 	(*proof).WriteRawTo(&buf)
 	proofBytes := buf.Bytes()

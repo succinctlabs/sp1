@@ -11,7 +11,7 @@ use sp1_hypercube::Machine;
 use sp1_primitives::SP1Field;
 use sp1_prover::{
     worker::{SP1LightNode, SP1NodeCore},
-    Groth16Bn254Proof, PlonkBn254Proof, SP1VerifyingKey,
+    Groth16Bls12381Proof, PlonkBls12381Proof, SP1VerifyingKey,
 };
 
 use crate::{
@@ -83,12 +83,12 @@ impl Prover for MockProver {
         _status_code: Option<StatusCode>,
     ) -> Result<(), SP1VerificationError> {
         match &proof.proof {
-            SP1Proof::Plonk(PlonkBn254Proof { public_inputs, .. }) => {
+            SP1Proof::Plonk(PlonkBls12381Proof { public_inputs, .. }) => {
                 // Verify the mock Plonk proof by checking public inputs match.
                 verify_mock_public_inputs(vkey, &proof.public_values, public_inputs)
                     .map_err(SP1VerificationError::Plonk)
             }
-            SP1Proof::Groth16(Groth16Bn254Proof { public_inputs, .. }) => {
+            SP1Proof::Groth16(Groth16Bls12381Proof { public_inputs, .. }) => {
                 // Verify the mock Groth16 proof by checking public inputs match.
                 verify_mock_public_inputs(vkey, &proof.public_values, public_inputs)
                     .map_err(SP1VerificationError::Groth16)

@@ -83,5 +83,5 @@ func ProvePlonk(dataDir string, witnessPath string) Proof {
 		panic(err)
 	}
 
-	return NewSP1PlonkBn254Proof(&proof, witnessInput)
+	return NewSP1PlonkBls12381Proof(&proof, witnessInput)
 }

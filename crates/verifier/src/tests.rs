@@ -3,7 +3,7 @@ use bls12_381::G2Affine;
 use rstest::rstest;
 use serial_test::serial;
 use slop_algebra::PrimeField;
-use sp1_hypercube::{koalabears_to_bn254, MachineVerifyingKey, SP1PcsProofOuter, ShardProof};
+use sp1_hypercube::{koalabears_to_bls12_381, MachineVerifyingKey, SP1PcsProofOuter, ShardProof};
 use sp1_primitives::SP1OuterGlobalContext;
 use sp1_sdk::{
     install::{try_build_groth16_artifacts_dir, try_build_plonk_artifacts_dir},
@@ -16,7 +16,7 @@ use test_artifacts::{
 
 #[test]
 fn test_vk_root_bytes() {
-    let root = koalabears_to_bn254(&crate::VerifierRecursionVks::default().root());
+    let root = koalabears_to_bls12_381(&crate::VerifierRecursionVks::default().root());
     let root_bytes = root.as_canonical_biguint().to_bytes_be();
     let mut expected = [0u8; 32];
     expected[32 - root_bytes.len()..].copy_from_slice(&root_bytes);

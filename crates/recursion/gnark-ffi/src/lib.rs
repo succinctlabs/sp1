@@ -1,13 +1,13 @@
 mod koalabear;
 
 pub mod ffi;
-pub mod groth16_bn254;
-pub mod plonk_bn254;
+pub mod groth16_bls12_381;
+pub mod plonk_bls12_381;
 pub mod proof;
 pub mod witness;
 
-pub use groth16_bn254::*;
-pub use plonk_bn254::*;
+pub use groth16_bls12_381::*;
+pub use plonk_bls12_381::*;
 pub use proof::*;
 pub use witness::*;
 

@@ -1,5 +1,8 @@
 use crate::{
-    build::{groth16_bn254_artifacts_dev_dir, plonk_bn254_artifacts_dev_dir, use_development_mode},
+    build::{
+        groth16_bls12_381_artifacts_dev_dir, plonk_bls12_381_artifacts_dev_dir,
+        use_development_mode,
+    },
     utils::{is_recursion_public_values_valid, is_root_public_values_valid},
     CoreSC, CpuSP1ProverComponents, RecursionSC, SP1ProverComponents, ShrinkSC, WrapSC,
 };
@@ -10,7 +13,7 @@ use sp1_core_executor::SP1RecursionProof;
 use sp1_core_machine::riscv::{RiscvAir, MAX_LOG_NUMBER_OF_SHARDS};
 use sp1_hypercube::{
     air::{PublicValues, POSEIDON_NUM_WORDS, PV_DIGEST_NUM_WORDS},
-    koalabears_to_bn254, HashableKey, Machine, MachineVerifier, MachineVerifierConfigError,
+    koalabears_to_bls12_381, HashableKey, Machine, MachineVerifier, MachineVerifierConfigError,
     MachineVerifierError, MachineVerifyingKey, SP1InnerPcs, SP1OuterPcs, SP1PcsProofInner,
     SP1PcsProofOuter, SP1VerifyingKey, SP1WrapProof, PROOF_MAX_NUM_PVS,
 };
@@ -21,7 +24,7 @@ use sp1_primitives::{
 use sp1_recursion_circuit::machine::RootPublicValues;
 use sp1_recursion_executor::RecursionPublicValues;
 use sp1_recursion_gnark_ffi::{
-    Groth16Bn254Proof, Groth16Bn254Prover, PlonkBn254Proof, PlonkBn254Prover,
+    Groth16Bls12381Proof, Groth16Bls12381Prover, PlonkBls12381Proof, PlonkBls12381Prover,
 };
 pub use sp1_verifier::VerifierRecursionVks;
 use sp1_verifier::{Groth16Verifier, PlonkVerifier, GROTH16_VK_BYTES, PLONK_VK_BYTES};
@@ -661,7 +664,7 @@ impl SP1Verifier {
     }
 
     /// Verify a wrap proof.
-    pub fn verify_wrap_bn254(
+    pub fn verify_wrap_bls12_381(
         &self,
         proof: &SP1WrapProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
         vk: &SP1VerifyingKey,
@@ -714,26 +717,30 @@ impl SP1Verifier {
     }
 
     /// Verifies a PLONK proof using the circuit artifacts in the build directory.
-    pub fn verify_plonk_bn254(&self, proof: &PlonkBn254Proof, vk: &SP1VerifyingKey) -> Result<()> {
-        let prover = PlonkBn254Prover::new();
+    pub fn verify_plonk_bls12_381(
+        &self,
+        proof: &PlonkBls12381Proof,
+        vk: &SP1VerifyingKey,
+    ) -> Result<()> {
+        let prover = PlonkBls12381Prover::new();
 
-        let vkey_hash = parse_bn254_public_input(&proof.public_inputs[0])?;
-        let committed_values_digest = parse_bn254_public_input(&proof.public_inputs[1])?;
-        let exit_code = parse_bn254_public_input(&proof.public_inputs[2])?;
+        let vkey_hash = parse_bls12_381_public_input(&proof.public_inputs[0])?;
+        let committed_values_digest = parse_bls12_381_public_input(&proof.public_inputs[1])?;
+        let exit_code = parse_bls12_381_public_input(&proof.public_inputs[2])?;
         if !cfg!(feature = "experimental") && exit_code != BigUint::from(0u8) {
             return Err(anyhow!(
                 "Verifying proofs with non-zero exit codes requires the `experimental` feature"
             ));
         }
-        let vk_root = parse_bn254_public_input(&proof.public_inputs[3])?;
-        let proof_nonce = parse_bn254_public_input(&proof.public_inputs[4])?;
-        let expected_vk_root = koalabears_to_bn254(&self.recursion_vks.root());
+        let vk_root = parse_bls12_381_public_input(&proof.public_inputs[3])?;
+        let proof_nonce = parse_bls12_381_public_input(&proof.public_inputs[4])?;
+        let expected_vk_root = koalabears_to_bls12_381(&self.recursion_vks.root());
 
         if vk_root != expected_vk_root.as_canonical_biguint() {
             return Err(anyhow!("vk_root mismatch"));
         }
 
-        if vk.hash_bn254().as_canonical_biguint() != vkey_hash {
+        if vk.hash_bls12_381().as_canonical_biguint() != vkey_hash {
             return Err(PlonkVerificationError::InvalidVerificationKey.into());
         }
 
@@ -766,7 +773,7 @@ impl SP1Verifier {
 
         // Verify the proof with the corresponding public inputs.
         if use_development_mode() {
-            let build_dir = plonk_bn254_artifacts_dev_dir(&self.wrap_vk)?;
+            let build_dir = plonk_bls12_381_artifacts_dev_dir(&self.wrap_vk)?;
             if !build_dir.exists() {
                 return Err(anyhow!("{:?} development plonk build dir does not exist", build_dir));
             }
@@ -795,30 +802,30 @@ impl SP1Verifier {
     }
 
     /// Verifies a Groth16 proof using the circuit artifacts in the build directory.
-    pub fn verify_groth16_bn254(
+    pub fn verify_groth16_bls12_381(
         &self,
-        proof: &Groth16Bn254Proof,
+        proof: &Groth16Bls12381Proof,
         vk: &SP1VerifyingKey,
     ) -> Result<()> {
-        let prover = Groth16Bn254Prover::new();
+        let prover = Groth16Bls12381Prover::new();
 
-        let vkey_hash = parse_bn254_public_input(&proof.public_inputs[0])?;
-        let committed_values_digest = parse_bn254_public_input(&proof.public_inputs[1])?;
-        let exit_code = parse_bn254_public_input(&proof.public_inputs[2])?;
+        let vkey_hash = parse_bls12_381_public_input(&proof.public_inputs[0])?;
+        let committed_values_digest = parse_bls12_381_public_input(&proof.public_inputs[1])?;
+        let exit_code = parse_bls12_381_public_input(&proof.public_inputs[2])?;
         if !cfg!(feature = "experimental") && exit_code != BigUint::from(0u8) {
             return Err(anyhow!(
                 "Verifying proofs with non-zero exit codes requires the `experimental` feature"
             ));
         }
-        let vk_root = parse_bn254_public_input(&proof.public_inputs[3])?;
-        let proof_nonce = parse_bn254_public_input(&proof.public_inputs[4])?;
-        let expected_vk_root = koalabears_to_bn254(&self.recursion_vks.root());
+        let vk_root = parse_bls12_381_public_input(&proof.public_inputs[3])?;
+        let proof_nonce = parse_bls12_381_public_input(&proof.public_inputs[4])?;
+        let expected_vk_root = koalabears_to_bls12_381(&self.recursion_vks.root());
 
         if vk_root != expected_vk_root.as_canonical_biguint() {
             return Err(anyhow!("vk_root mismatch"));
         }
 
-        if vk.hash_bn254().as_canonical_biguint() != vkey_hash {
+        if vk.hash_bls12_381().as_canonical_biguint() != vkey_hash {
             return Err(Groth16VerificationError::InvalidVerificationKey.into());
         }
 
@@ -852,7 +859,7 @@ impl SP1Verifier {
 
         // Verify the proof with the corresponding public inputs.
         if use_development_mode() {
-            let build_dir = groth16_bn254_artifacts_dev_dir(&self.wrap_vk)?;
+            let build_dir = groth16_bls12_381_artifacts_dev_dir(&self.wrap_vk)?;
             if !build_dir.exists() {
                 return Err(anyhow!(
                     "{:?} development groth16 build dir does not exist",
@@ -899,9 +906,9 @@ pub fn verify_public_values(
 ) -> Result<()> {
     // First, check if the public values are hashed with SHA256. If that fails, attempt hashing with
     // Blake3. If neither match, return an error.
-    let sha256_public_values_hash = public_values.hash_bn254();
+    let sha256_public_values_hash = public_values.hash_bls12_381();
     if sha256_public_values_hash != expected_public_values_hash {
-        let blake3_public_values_hash = public_values.hash_bn254_with_fn(blake3_hash);
+        let blake3_public_values_hash = public_values.hash_bls12_381_with_fn(blake3_hash);
         if blake3_public_values_hash != expected_public_values_hash {
             return Err(Groth16VerificationError::InvalidPublicValues.into());
         }
@@ -911,7 +918,7 @@ pub fn verify_public_values(
 }
 
 /// Parse a public input string as a BigUint and verify it fits within 32 bytes.
-fn parse_bn254_public_input(s: &str) -> Result<BigUint> {
+fn parse_bls12_381_public_input(s: &str) -> Result<BigUint> {
     let value = BigUint::from_str(s)?;
     if value.to_bytes_be().len() > 32 {
         return Err(anyhow!("public input exceeds 32 bytes: {}", s));

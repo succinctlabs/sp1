@@ -18,7 +18,7 @@ use sp1_recursion_compiler::{
 };
 use sp1_recursion_executor::{RecursionPublicValues, DIGEST_SIZE, NUM_BITS, PERMUTATION_WIDTH};
 use std::iter::{repeat, zip};
-use utils::{felt_bytes_to_bn254_var, felts_to_bn254_var, words_to_bytes};
+use utils::{felt_bytes_to_bls12_381_var, felts_to_bls12_381_var, words_to_bytes};
 
 use sp1_hypercube::SP1InnerPcs;
 pub mod basefold;
@@ -37,7 +37,7 @@ pub mod zerocheck;
 pub const D: usize = 4;
 use sp1_primitives::{SP1ExtensionField, SP1Field, SP1GlobalContext, SP1OuterGlobalContext};
 
-use crate::utils::felt_proof_nonce_to_bn254_var;
+use crate::utils::felt_proof_nonce_to_bls12_381_var;
 
 pub type Digest<C, SC> = <SC as FieldHasherVariable<C>>::DigestVariable;
 
@@ -750,21 +750,21 @@ impl<C: CircuitConfig<N = Bls12381Fr, Bit = Var<Bls12381Fr>>> SP1FieldConfigVari
         let committed_values_digest_bytes_felts: [Felt<_>; 32] =
             words_to_bytes(&public_values.committed_value_digest).try_into().unwrap();
         let committed_values_digest_bytes: Var<_> =
-            felt_bytes_to_bn254_var(builder, &committed_values_digest_bytes_felts);
+            felt_bytes_to_bls12_381_var(builder, &committed_values_digest_bytes_felts);
         builder.commit_committed_values_digest_circuit(committed_values_digest_bytes);
 
-        let vkey_hash = felts_to_bn254_var(builder, &public_values.sp1_vk_digest);
+        let vkey_hash = felts_to_bls12_381_var(builder, &public_values.sp1_vk_digest);
         builder.commit_vkey_hash_circuit(vkey_hash);
 
         let exit_code = public_values.exit_code;
         let var_exit_code: Var<C::N> = builder.felt2var_circuit(exit_code);
         builder.commit_exit_code_circuit(var_exit_code);
 
-        let vk_root: Var<_> = felts_to_bn254_var(builder, &public_values.vk_root);
+        let vk_root: Var<_> = felts_to_bls12_381_var(builder, &public_values.vk_root);
         builder.commit_vk_root_circuit(vk_root);
 
         let proof_nonce: Var<_> =
-            felt_proof_nonce_to_bn254_var(builder, &public_values.proof_nonce);
+            felt_proof_nonce_to_bls12_381_var(builder, &public_values.proof_nonce);
         builder.commit_proof_nonce_circuit(proof_nonce);
     }
 }
