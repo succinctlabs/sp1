@@ -3,7 +3,7 @@ use std::borrow::Borrow;
 use serde::{Deserialize, Serialize};
 pub use slop_algebra::PrimeField32;
 use slop_algebra::{AbstractField, PrimeField};
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 use slop_challenger::IopCtx;
 use sp1_primitives::{poseidon2_hash, SP1Field, SP1GlobalContext};
 
@@ -17,16 +17,16 @@ pub struct SP1VerifyingKey {
     pub vk: MachineVerifyingKey<SP1GlobalContext>,
 }
 
-/// Convert 8 `SP1Field` words into a `Bn254Fr` field element by shifting by 31 bits each time. The last
+/// Convert 8 `SP1Field` words into a `Bls12381Fr` field element by shifting by 31 bits each time. The last
 /// word becomes the least significant bits.
 #[must_use]
-pub fn koalabears_to_bn254(digest: &[SP1Field; 8]) -> Bn254Fr {
-    let mut result = Bn254Fr::zero();
+pub fn koalabears_to_bn254(digest: &[SP1Field; 8]) -> Bls12381Fr {
+    let mut result = Bls12381Fr::zero();
     for word in digest.iter() {
         // Since SP1Field prime is less than 2^31, we can shift by 31 bits each time and still be
-        // within the Bn254Fr field, so we don't have to truncate the top 3 bits.
-        result *= Bn254Fr::from_canonical_u64(1 << 31);
-        result += Bn254Fr::from_canonical_u32(word.as_canonical_u32());
+        // within the Bls12381Fr field, so we don't have to truncate the top 3 bits.
+        result *= Bls12381Fr::from_canonical_u64(1 << 31);
+        result += Bls12381Fr::from_canonical_u32(word.as_canonical_u32());
     }
     result
 }
@@ -50,8 +50,8 @@ pub trait HashableKey {
     /// Hash the key into a digest of u32 elements.
     fn hash_u32(&self) -> [u32; DIGEST_SIZE];
 
-    /// Hash the key into a `Bn254Fr` element.
-    fn hash_bn254(&self) -> Bn254Fr {
+    /// Hash the key into a `Bls12381Fr` element.
+    fn hash_bn254(&self) -> Bls12381Fr {
         koalabears_to_bn254(&self.hash_koalabear())
     }
 

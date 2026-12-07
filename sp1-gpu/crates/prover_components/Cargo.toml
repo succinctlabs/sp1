@@ -24,7 +24,7 @@ sp1-gpu-jagged-tracegen = { workspace = true }
 slop-air = { workspace = true }
 slop-koala-bear = { workspace = true }
 slop-algebra = { workspace = true }
-slop-bn254 = { workspace = true }
+slop-bls12-381 = { workspace = true }
 slop-challenger = { workspace = true }
 slop-jagged = { workspace = true }
 slop-basefold = { workspace = true }

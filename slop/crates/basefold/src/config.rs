@@ -6,8 +6,8 @@ use slop_baby_bear::{
     baby_bear_poseidon2::{BabyBearDegree4Duplex, Perm},
     BabyBear,
 };
-use slop_bn254::{
-    Bn254Fr, OuterPerm, Poseidon2Bn254GlobalConfig, OUTER_CHALLENGER_RATE,
+use slop_bls12_381::{
+    Bls12381Fr, OuterPerm, Poseidon2Bls12381GlobalConfig, OUTER_CHALLENGER_RATE,
     OUTER_CHALLENGER_STATE_WIDTH,
 };
 use slop_challenger::{DuplexChallenger, MultiField32Challenger};
@@ -46,10 +46,10 @@ pub type Poseidon2KoalaBear16BasefoldConfig = BasefoldConfigImpl<
 pub type Poseidon2Bn254FrBasefoldConfig<F, EF> = BasefoldConfigImpl<
     F,
     BinomialExtensionField<F, 4>,
-    MerkleTreeTcs<Poseidon2Bn254GlobalConfig<F, EF>>,
+    MerkleTreeTcs<Poseidon2Bls12381GlobalConfig<F, EF>>,
     MultiField32Challenger<
         F,
-        Bn254Fr,
+        Bls12381Fr,
         OuterPerm,
         OUTER_CHALLENGER_STATE_WIDTH,
         OUTER_CHALLENGER_RATE,

@@ -4,7 +4,7 @@ use anyhow::{anyhow, Context, Result};
 use itertools::Itertools;
 use sha2::{Digest, Sha256};
 use slop_algebra::{AbstractField, PrimeField32};
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 use sp1_hypercube::{koalabears_to_bn254, MachineVerifyingKey, SP1PcsProofOuter, ShardProof};
 use sp1_primitives::{io::sha256_hash, SP1Field, SP1OuterGlobalContext};
 use sp1_recursion_circuit::{
@@ -367,7 +367,7 @@ pub fn build_constraints_and_witness(
             anyhow!("committed_value_digest has invalid length, expected exactly 32 elements")
         })?;
     let committed_values_digest = koalabear_bytes_to_bn254(&committed_values_digest_bytes);
-    let exit_code = Bn254Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
+    let exit_code = Bls12381Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
     let vk_root = koalabears_to_bn254(&pv.vk_root);
     let proof_nonce = koalabears_proof_nonce_to_bn254(&pv.proof_nonce);
     tracing::info!("building template witness");

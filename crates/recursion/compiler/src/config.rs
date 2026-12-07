@@ -1,4 +1,4 @@
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 
 use crate::{circuit::AsmConfig, prelude::Config};
 
@@ -8,5 +8,5 @@ pub type InnerConfig = AsmConfig;
 pub struct OuterConfig;
 
 impl Config for OuterConfig {
-    type N = Bn254Fr;
+    type N = Bls12381Fr;
 }
