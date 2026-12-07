@@ -3,10 +3,10 @@
 
 use sp1_recursion_gnark_ffi::{
     ffi::{
-        build_groth16_bn254, build_plonk_bn254, test_groth16_bn254, test_plonk_bn254,
-        verify_groth16_bn254, verify_plonk_bn254,
+        build_groth16_bls12_381, build_plonk_bls12_381, test_groth16_bls12_381,
+        test_plonk_bls12_381, verify_groth16_bls12_381, verify_plonk_bls12_381,
     },
-    ProofBn254,
+    ProofBls12381,
 };
 
 use clap::{Args, Parser, Subcommand};
@@ -80,28 +80,34 @@ struct TestArgs {
 
 fn run_build(args: BuildArgs) {
     match args.system.as_str() {
-        "plonk" => build_plonk_bn254(&args.data_dir),
-        "groth16" => build_groth16_bn254(&args.data_dir),
+        "plonk" => build_plonk_bls12_381(&args.data_dir),
+        "groth16" => build_groth16_bls12_381(&args.data_dir),
         _ => panic!("Unsupported system: {}", args.system),
     }
 }
 
 fn run_prove(args: ProveArgs) {
     let proof = match args.system.as_str() {
-        "plonk" => prove_plonk_bn254(&args.data_dir, &args.witness_path),
-        "groth16" => prove_groth16_bn254(&args.data_dir, &args.witness_path),
+        "plonk" => prove_plonk_bls12_381(&args.data_dir, &args.witness_path),
+        "groth16" => prove_groth16_bls12_381(&args.data_dir, &args.witness_path),
         _ => panic!("Unsupported system: {}", args.system),
     };
     let mut file = File::create(&args.output_path).unwrap();
     bincode::serialize_into(&mut file, &proof).unwrap();
 }
 
-fn prove_plonk_bn254(data_dir: &str, witness_path: &str) -> ProofBn254 {
-    ProofBn254::Plonk(sp1_recursion_gnark_ffi::ffi::prove_plonk_bn254(data_dir, witness_path))
+fn prove_plonk_bls12_381(data_dir: &str, witness_path: &str) -> ProofBls12381 {
+    ProofBls12381::Plonk(sp1_recursion_gnark_ffi::ffi::prove_plonk_bls12_381(
+        data_dir,
+        witness_path,
+    ))
 }
 
-fn prove_groth16_bn254(data_dir: &str, witness_path: &str) -> ProofBn254 {
-    ProofBn254::Groth16(sp1_recursion_gnark_ffi::ffi::prove_groth16_bn254(data_dir, witness_path))
+fn prove_groth16_bls12_381(data_dir: &str, witness_path: &str) -> ProofBls12381 {
+    ProofBls12381::Groth16(sp1_recursion_gnark_ffi::ffi::prove_groth16_bls12_381(
+        data_dir,
+        witness_path,
+    ))
 }
 
 fn run_verify(args: VerifyArgs) {
@@ -115,7 +121,7 @@ fn run_verify(args: VerifyArgs) {
     let proof = read_to_string(file).unwrap();
     let exit_code = args.exit_code.to_string();
     let result = match args.system.as_str() {
-        "plonk" => verify_plonk_bn254(
+        "plonk" => verify_plonk_bls12_381(
             &args.data_dir,
             proof.trim(),
             &args.vkey_hash,
@@ -124,7 +130,7 @@ fn run_verify(args: VerifyArgs) {
             &args.vk_root,
             &args.proof_nonce,
         ),
-        "groth16" => verify_groth16_bn254(
+        "groth16" => verify_groth16_bls12_381(
             &args.data_dir,
             proof.trim(),
             &args.vkey_hash,
@@ -145,8 +151,8 @@ fn run_verify(args: VerifyArgs) {
 
 fn run_test(args: TestArgs) {
     match args.system.as_str() {
-        "plonk" => test_plonk_bn254(&args.witness_json, &args.constraints_json),
-        "groth16" => test_groth16_bn254(&args.witness_json, &args.constraints_json),
+        "plonk" => test_plonk_bls12_381(&args.witness_json, &args.constraints_json),
+        "groth16" => test_groth16_bls12_381(&args.witness_json, &args.constraints_json),
         _ => panic!("Unsupported system: {}", args.system),
     }
 }

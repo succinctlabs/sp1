@@ -4,7 +4,7 @@ use clap::Parser;
 use sp1_core_machine::utils::setup_logger;
 use sp1_hypercube::{MachineVerifyingKey, SP1PcsProofOuter, ShardProof};
 use sp1_primitives::SP1OuterGlobalContext;
-use sp1_prover::{build::build_plonk_bn254_artifacts, verify::WRAP_VK_BYTES};
+use sp1_prover::{build::build_plonk_bls12_381_artifacts, verify::WRAP_VK_BYTES};
 
 /// The wrapped proof used as a template for building the circuit.
 const WRAPPED_PROOF_BYTES: &[u8] = include_bytes!("../wrapped_proof.bin");
@@ -27,7 +27,7 @@ pub fn main() {
         bincode::deserialize(WRAPPED_PROOF_BYTES).expect("failed to deserialize wrapped proof");
 
     tracing::info!("building plonk artifacts to {:?}", args.build_dir);
-    build_plonk_bn254_artifacts(&wrap_vk, &wrapped_proof, &args.build_dir)
+    build_plonk_bls12_381_artifacts(&wrap_vk, &wrapped_proof, &args.build_dir)
         .expect("failed to build plonk artifacts");
 
     tracing::info!("done");

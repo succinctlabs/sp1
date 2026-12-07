@@ -1,4 +1,4 @@
-use crate::{Groth16Bn254Proof, PlonkBn254Proof, ProofBn254, SP1_CIRCUIT_VERSION};
+use crate::{Groth16Bls12381Proof, PlonkBls12381Proof, ProofBls12381, SP1_CIRCUIT_VERSION};
 use anyhow::{anyhow, Result};
 use std::{io::Write, process::Command};
 
@@ -82,24 +82,24 @@ fn prove(system: ProofSystem, data_dir: &str, witness_path: &str) -> Result<Vec<
     Ok(std::fs::read(output_file.path())?)
 }
 
-pub fn prove_plonk_bn254(data_dir: &str, witness_path: &str) -> PlonkBn254Proof {
+pub fn prove_plonk_bls12_381(data_dir: &str, witness_path: &str) -> PlonkBls12381Proof {
     let result =
         prove(ProofSystem::Plonk, data_dir, witness_path).expect("failed to prove with docker");
-    let deserialized: ProofBn254 =
+    let deserialized: ProofBls12381 =
         bincode::deserialize(&result).expect("failed to deserialize result");
     match deserialized {
-        ProofBn254::Plonk(proof) => proof,
+        ProofBls12381::Plonk(proof) => proof,
         _ => panic!("unexpected proof type"),
     }
 }
 
-pub fn prove_groth16_bn254(data_dir: &str, witness_path: &str) -> Groth16Bn254Proof {
+pub fn prove_groth16_bls12_381(data_dir: &str, witness_path: &str) -> Groth16Bls12381Proof {
     let result =
         prove(ProofSystem::Groth16, data_dir, witness_path).expect("failed to prove with docker");
-    let deserialized: ProofBn254 =
+    let deserialized: ProofBls12381 =
         bincode::deserialize(&result).expect("failed to deserialize result");
     match deserialized {
-        ProofBn254::Groth16(proof) => proof,
+        ProofBls12381::Groth16(proof) => proof,
         _ => panic!("unexpected proof type"),
     }
 }
@@ -111,11 +111,11 @@ fn build(system: ProofSystem, data_dir: &str) -> Result<()> {
     call_docker(&["build", "--system", system.as_str(), circuit_dir], &mounts)
 }
 
-pub fn build_plonk_bn254(data_dir: &str) {
+pub fn build_plonk_bls12_381(data_dir: &str) {
     build(ProofSystem::Plonk, data_dir).expect("failed to build with docker");
 }
 
-pub fn build_groth16_bn254(data_dir: &str) {
+pub fn build_groth16_bls12_381(data_dir: &str) {
     build(ProofSystem::Groth16, data_dir).expect("failed to build with docker");
 }
 
@@ -173,9 +173,9 @@ fn verify(
 }
 
 /// Low-level Docker entry point; exit-code checks depend on the container image.
-/// Use [`crate::PlonkBn254Prover::verify`] to enforce a zero exit code locally
+/// Use [`crate::PlonkBls12381Prover::verify`] to enforce a zero exit code locally
 /// when `experimental` is disabled.
-pub fn verify_plonk_bn254(
+pub fn verify_plonk_bls12_381(
     data_dir: &str,
     proof: &str,
     vkey_hash: &str,
@@ -197,9 +197,9 @@ pub fn verify_plonk_bn254(
 }
 
 /// Low-level Docker entry point; exit-code checks depend on the container image.
-/// Use [`crate::Groth16Bn254Prover::verify`] to enforce a zero exit code locally
+/// Use [`crate::Groth16Bls12381Prover::verify`] to enforce a zero exit code locally
 /// when `experimental` is disabled.
-pub fn verify_groth16_bn254(
+pub fn verify_groth16_bls12_381(
     data_dir: &str,
     proof: &str,
     vkey_hash: &str,
@@ -226,11 +226,11 @@ fn test(system: ProofSystem, witness_json: &str, constraints_json: &str) -> Resu
     call_docker(&["test", "--system", system.as_str(), "/witness", "/constraints"], &mounts)
 }
 
-pub fn test_plonk_bn254(witness_json: &str, constraints_json: &str) {
+pub fn test_plonk_bls12_381(witness_json: &str, constraints_json: &str) {
     test(ProofSystem::Plonk, witness_json, constraints_json).expect("failed to test with docker");
 }
 
-pub fn test_groth16_bn254(witness_json: &str, constraints_json: &str) {
+pub fn test_groth16_bls12_381(witness_json: &str, constraints_json: &str) {
     test(ProofSystem::Groth16, witness_json, constraints_json).expect("failed to test with docker");
 }
 

@@ -5,12 +5,12 @@ use itertools::Itertools;
 use sha2::{Digest, Sha256};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_bls12_381::Bls12381Fr;
-use sp1_hypercube::{koalabears_to_bn254, MachineVerifyingKey, SP1PcsProofOuter, ShardProof};
+use sp1_hypercube::{koalabears_to_bls12_381, MachineVerifyingKey, SP1PcsProofOuter, ShardProof};
 use sp1_primitives::{io::sha256_hash, SP1Field, SP1OuterGlobalContext};
 use sp1_recursion_circuit::{
     hash::FieldHasherVariable,
     machine::{SP1ShapedWitnessValues, SP1WrapVerifier},
-    utils::{koalabear_bytes_to_bn254, koalabears_proof_nonce_to_bn254},
+    utils::{koalabear_bytes_to_bls12_381, koalabears_proof_nonce_to_bls12_381},
 };
 use sp1_recursion_compiler::{
     config::OuterConfig,
@@ -19,7 +19,7 @@ use sp1_recursion_compiler::{
 };
 use sp1_recursion_executor::RecursionPublicValues;
 use sp1_recursion_gnark_ffi::{
-    ffi::{build_groth16_bn254, build_plonk_bn254},
+    ffi::{build_groth16_bls12_381, build_plonk_bls12_381},
     GnarkWitness,
 };
 use sp1_verifier::VK_ROOT_BYTES;
@@ -51,7 +51,7 @@ async fn get_or_create_plonk_artifacts_dev_build_dir(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
     template_proof: &ShardProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
 ) -> Result<PathBuf> {
-    let dev_dir = plonk_bn254_artifacts_dev_dir(template_vk)?;
+    let dev_dir = plonk_bls12_381_artifacts_dev_dir(template_vk)?;
     if dev_dir.exists() {
         return Ok(dev_dir);
     }
@@ -66,7 +66,7 @@ async fn get_or_create_plonk_artifacts_dev_build_dir(
         }
     }
 
-    crate::build::try_build_plonk_bn254_artifacts_dev(template_vk, template_proof)
+    crate::build::try_build_plonk_bls12_381_artifacts_dev(template_vk, template_proof)
 }
 
 pub async fn try_build_plonk_artifacts_dir(
@@ -84,7 +84,7 @@ async fn get_or_create_groth16_artifacts_dev_build_dir(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
     template_proof: &ShardProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
 ) -> Result<PathBuf> {
-    let dev_dir = groth16_bn254_artifacts_dev_dir(template_vk)?;
+    let dev_dir = groth16_bls12_381_artifacts_dev_dir(template_vk)?;
     if dev_dir.exists() {
         return Ok(dev_dir);
     }
@@ -99,7 +99,7 @@ async fn get_or_create_groth16_artifacts_dev_build_dir(
         }
     }
 
-    crate::build::try_build_groth16_bn254_artifacts_dev(template_vk, template_proof)
+    crate::build::try_build_groth16_bls12_381_artifacts_dev(template_vk, template_proof)
 }
 
 pub async fn try_build_groth16_artifacts_dir(
@@ -114,11 +114,11 @@ pub async fn try_build_groth16_artifacts_dir(
 }
 
 /// Tries to build the PLONK artifacts inside the development directory.
-fn try_build_plonk_bn254_artifacts_dev(
+fn try_build_plonk_bls12_381_artifacts_dev(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
     template_proof: &ShardProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
 ) -> Result<PathBuf> {
-    let build_dir = plonk_bn254_artifacts_dev_dir(template_vk)?;
+    let build_dir = plonk_bls12_381_artifacts_dev_dir(template_vk)?;
     if build_dir.exists() {
         tracing::info!("[sp1] plonk artifacts found (build_dir: {})", build_dir.display());
     } else {
@@ -126,17 +126,17 @@ fn try_build_plonk_bn254_artifacts_dev(
             "[sp1] building plonk artifacts in development mode (build_dir: {})",
             build_dir.display()
         );
-        build_plonk_bn254_artifacts(template_vk, template_proof, &build_dir)?;
+        build_plonk_bls12_381_artifacts(template_vk, template_proof, &build_dir)?;
     }
     Ok(build_dir)
 }
 
 /// Tries to build the groth16 artifacts in the current environment.
-fn try_build_groth16_bn254_artifacts_dev(
+fn try_build_groth16_bls12_381_artifacts_dev(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
     template_proof: &ShardProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
 ) -> Result<PathBuf> {
-    let build_dir = groth16_bn254_artifacts_dev_dir(template_vk)?;
+    let build_dir = groth16_bls12_381_artifacts_dev_dir(template_vk)?;
     if build_dir.exists() {
         tracing::info!("[sp1] groth16 artifacts found (build_dir: {})", build_dir.display());
     } else {
@@ -144,13 +144,13 @@ fn try_build_groth16_bn254_artifacts_dev(
             "[sp1] building groth16 artifacts in development mode (build_dir: {})",
             build_dir.display()
         );
-        build_groth16_bn254_artifacts(template_vk, template_proof, &build_dir)?;
+        build_groth16_bls12_381_artifacts(template_vk, template_proof, &build_dir)?;
     }
     Ok(build_dir)
 }
 
 /// Gets the directory where the PLONK artifacts are installed in development mode.
-pub(crate) fn plonk_bn254_artifacts_dev_dir(
+pub(crate) fn plonk_bls12_381_artifacts_dev_dir(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
 ) -> Result<PathBuf> {
     let serialized_vk = bincode::serialize(template_vk)?;
@@ -160,7 +160,7 @@ pub(crate) fn plonk_bn254_artifacts_dev_dir(
 }
 
 /// Gets the directory where the groth16 artifacts are installed in development mode.
-pub(crate) fn groth16_bn254_artifacts_dev_dir(
+pub(crate) fn groth16_bls12_381_artifacts_dev_dir(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
 ) -> Result<PathBuf> {
     let serialized_vk = bincode::serialize(template_vk)?;
@@ -232,7 +232,7 @@ async fn try_download_dev_artifacts_from_s3(artifact_name: &str, build_dir: &Pat
 
 /// Build the plonk artifacts to the given directory for the given verification key and
 /// template proof.
-pub fn build_plonk_bn254_artifacts(
+pub fn build_plonk_bls12_381_artifacts(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
     template_proof: &ShardProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
     build_dir: impl Into<PathBuf>,
@@ -258,16 +258,16 @@ pub fn build_plonk_bn254_artifacts(
     let build_dir_str = build_dir
         .to_str()
         .ok_or_else(|| anyhow!("failed to convert path to string: {:?}", build_dir))?;
-    build_plonk_bn254(build_dir_str);
+    build_plonk_bls12_381(build_dir_str);
 
     // Build the contracts.
-    build_plonk_bn254_contracts(&build_dir)?;
+    build_plonk_bls12_381_contracts(&build_dir)?;
     Ok(())
 }
 
 /// Build the groth16 artifacts to the given directory for the given verification key and
 /// template proof.
-pub fn build_groth16_bn254_artifacts(
+pub fn build_groth16_bls12_381_artifacts(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
     template_proof: &ShardProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
     build_dir: impl Into<PathBuf>,
@@ -293,10 +293,10 @@ pub fn build_groth16_bn254_artifacts(
     let build_dir_str = build_dir
         .to_str()
         .ok_or_else(|| anyhow!("failed to convert path to string: {:?}", build_dir))?;
-    build_groth16_bn254(build_dir_str);
+    build_groth16_bls12_381(build_dir_str);
 
     // Build the contracts.
-    build_groth16_bn254_contracts(&build_dir)?;
+    build_groth16_bls12_381_contracts(&build_dir)?;
     Ok(())
 }
 
@@ -320,7 +320,7 @@ pub fn get_vk_root() -> String {
 }
 
 /// Build the Plonk contracts.
-pub fn build_plonk_bn254_contracts(build_dir: &Path) -> Result<()> {
+pub fn build_plonk_bls12_381_contracts(build_dir: &Path) -> Result<()> {
     let sp1_verifier_path = build_dir.join("SP1VerifierPlonk.sol");
     let vkey_hash = get_plonk_vkey_hash(build_dir)?;
     let vk_root = get_vk_root();
@@ -334,7 +334,7 @@ pub fn build_plonk_bn254_contracts(build_dir: &Path) -> Result<()> {
 }
 
 /// Build the Groth16 contracts.
-pub fn build_groth16_bn254_contracts(build_dir: &Path) -> Result<()> {
+pub fn build_groth16_bls12_381_contracts(build_dir: &Path) -> Result<()> {
     let sp1_verifier_path = build_dir.join("SP1VerifierGroth16.sol");
     let vkey_hash = get_groth16_vkey_hash(build_dir)?;
     let vk_root = get_vk_root();
@@ -361,15 +361,15 @@ pub fn build_constraints_and_witness(
         tracing::info_span!("wrap circuit").in_scope(|| build_outer_circuit(&template_input));
 
     let pv: &RecursionPublicValues<SP1Field> = template_proof.public_values.as_slice().borrow();
-    let vkey_hash = koalabears_to_bn254(&pv.sp1_vk_digest);
+    let vkey_hash = koalabears_to_bls12_381(&pv.sp1_vk_digest);
     let committed_values_digest_bytes: [SP1Field; 32] =
         words_to_bytes(&pv.committed_value_digest).try_into().map_err(|_| {
             anyhow!("committed_value_digest has invalid length, expected exactly 32 elements")
         })?;
-    let committed_values_digest = koalabear_bytes_to_bn254(&committed_values_digest_bytes);
+    let committed_values_digest = koalabear_bytes_to_bls12_381(&committed_values_digest_bytes);
     let exit_code = Bls12381Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
-    let vk_root = koalabears_to_bn254(&pv.vk_root);
-    let proof_nonce = koalabears_proof_nonce_to_bn254(&pv.proof_nonce);
+    let vk_root = koalabears_to_bls12_381(&pv.vk_root);
+    let proof_nonce = koalabears_proof_nonce_to_bls12_381(&pv.proof_nonce);
     tracing::info!("building template witness");
     let mut witness = OuterWitness::default();
     template_input.write(&mut witness);
