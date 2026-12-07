@@ -1,5 +1,5 @@
 #pragma once
 
-#include "fields/alt_bn128.hpp"
+#include "fields/bls12_381.hpp"
 
 using bn254_t = fr_mont;
