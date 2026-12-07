@@ -1,16 +1,18 @@
-# BN254 Wrapping Circuits
+# BLS12-381 Wrapping Circuits
 
 ## Generating circuits
 
 From this crate, run 
 
 ```bash
-make build-circuits
+make build-circuits PLONK_SRS=<path to srs.bin>
 ```
+
+`PLONK_SRS` is a BLS12-381 KZG SRS in gnark format with at least 2^25 + 3 G1 points. The groth16 keys that this command generates come from a local setup and are not safe to publish.
 
 ## Trusted setup
 
-The groth16 pk and vk were generated with a trusted setup ceremony. To learn more about how the ceremony was organized and how to verify contributions, refer to the the following resources.
+The BLS12-381 circuits have no trusted setup yet. The BN254 groth16 pk and vk up to v6 were generated with a trusted setup ceremony. To learn more about how the ceremony was organized and how to verify contributions, refer to the the following resources.
 
 - The [github repo](https://github.com/succinctlabs/semaphore-gnark-11/commit/6d6ebc3608e609ec879e9ba99abee6b6b97d937d) for coordinating setup. Also includes verification instructions. This exact commit was used to generate v6.0.0 circuits.
 
