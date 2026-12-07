@@ -251,9 +251,33 @@ pub fn get_normalize_program(
     program
 }
 
+/// One parsed program shared by all core workers. Compare the contents, since an artifact ID
+/// can be overwritten. Keep parsing under the blocking mutex so concurrent misses parse only once.
+#[derive(Default)]
+struct ParsedProgramCache {
+    entry: std::sync::Mutex<Option<(Vec<u8>, Arc<Program>)>>,
+}
+
+impl ParsedProgramCache {
+    fn get(&self, elf: Vec<u8>) -> Result<Arc<Program>, TaskError> {
+        let mut entry = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_elf, program)) = entry.as_ref() {
+            if cached_elf == &elf {
+                return Ok(program.clone());
+            }
+        }
+        let program = Arc::new(Program::from(&elf).map_err(|e| {
+            TaskError::Fatal(anyhow::anyhow!("failed to disassemble program: {}", e))
+        })?);
+        *entry = Some((elf, program.clone()));
+        Ok(program)
+    }
+}
+
 /// Unified worker that combines tracing, core proving, and normalize proving.
 pub struct CoreWorker<A, W, C: SP1ProverComponents> {
     normalize_program_compiler: Arc<NormalizeProgramCompiler>,
+    parsed_program_cache: Arc<ParsedProgramCache>,
     opts: SP1CoreOpts,
     artifact_client: A,
     worker_client: W,
@@ -271,6 +295,7 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         normalize_program_compiler: Arc<NormalizeProgramCompiler>,
+        parsed_program_cache: Arc<ParsedProgramCache>,
         opts: SP1CoreOpts,
         artifact_client: A,
         worker_client: W,
@@ -284,6 +309,7 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
     ) -> Self {
         Self {
             normalize_program_compiler,
+            parsed_program_cache,
             opts,
             artifact_client,
             worker_client,
@@ -349,13 +375,11 @@ where
         let (program, mut record, deferred_record, is_precompile) = tokio::task::spawn_blocking({
             let artifact_client = self.artifact_client.clone();
             let opts = self.opts.clone();
+            let parsed_program_cache = self.parsed_program_cache.clone();
             move || {
                 let _guard = span.enter();
                 {
-                    let program = Program::from(&elf).map_err(|e| {
-                        TaskError::Fatal(anyhow::anyhow!("failed to disassemble program: {}", e))
-                    })?;
-                    let program = Arc::new(program);
+                    let program = parsed_program_cache.get(elf)?;
                     let (record, deferred_record, is_precompile) = match record {
                         TraceData::Core(chunk_bytes) => {
                             let chunk: TraceChunk =
@@ -939,12 +963,15 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
         let record_write_dir_and_frequency =
             record_write_dir.map(|dir| (dir, record_write_frequency));
 
+        let parsed_program_cache = Arc::new(ParsedProgramCache::default());
+
         // Initialize the unified core engine (handles both tracing and proving)
         let record_slots = Arc::new(Semaphore::new(config.num_record_slots));
         let core_workers = (0..config.num_core_workers)
             .map(|_| {
                 CoreWorker::new(
                     normalize_program_compiler.clone(),
+                    parsed_program_cache.clone(),
                     opts.clone(),
                     artifact_client.clone(),
                     worker_client.clone(),
@@ -987,6 +1014,24 @@ mod tests {
     };
 
     use super::Artifact;
+
+    #[test]
+    fn parsed_program_cache_invalidates_when_elf_changes() {
+        let cache = super::ParsedProgramCache::default();
+        for elf in [
+            test_artifacts::FIBONACCI_ELF,
+            test_artifacts::KECCAK256_ELF,
+            test_artifacts::FIBONACCI_ELF,
+        ] {
+            let actual = cache.get(elf.to_vec()).unwrap();
+            let expected = super::Program::from(&elf).unwrap();
+            assert_eq!(
+                bincode::serialize(&actual.instructions).unwrap(),
+                bincode::serialize(&expected.instructions).unwrap()
+            );
+            assert_eq!(actual.memory_image, expected.memory_image);
+        }
+    }
 
     fn ctx() -> TaskContext {
         TaskContext {

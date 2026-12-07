@@ -1,10 +1,10 @@
 use itertools::Itertools;
 use std::{marker::PhantomData, sync::Arc};
 
-use slop_algebra::{AbstractExtensionField, AbstractField, ExtensionField, TwoAdicField};
-use slop_alloc::{Buffer, HasBackend};
+use slop_algebra::{AbstractExtensionField, AbstractField, ExtensionField, Field, TwoAdicField};
+use slop_alloc::HasBackend;
 use slop_basefold::{BasefoldProof, FriConfig, BATCH_GRINDING_BITS};
-use slop_basefold_prover::{host_fold_even_odd, BasefoldProverError};
+use slop_basefold_prover::BasefoldProverError;
 use slop_challenger::{CanObserve, CanSampleBits, FieldChallenger, IopCtx};
 use slop_commit::{Message, Rounds};
 use slop_merkle_tree::MerkleTreeOpeningAndProof;
@@ -17,7 +17,7 @@ use sp1_gpu_cudart::{
     sys::{
         basefold::{
             batch_koala_bear_base_ext_kernel, batch_koala_bear_base_ext_kernel_flattened,
-            flatten_to_base_koala_bear_base_ext_kernel,
+            flatten_to_base_koala_bear_base_ext_kernel, fold_codeword_koala_bear_kernel,
             transpose_even_odd_koala_bear_base_ext_kernel,
         },
         runtime::KernelPtr,
@@ -52,6 +52,40 @@ pub unsafe trait RsCodeWordTransposeKernel<F: TwoAdicField, EF: ExtensionField<F
 /// # Safety
 pub unsafe trait MleFlattenKernel<F: TwoAdicField, EF: ExtensionField<F>> {
     fn flatten_to_base_kernel() -> KernelPtr;
+}
+
+fn fold_codeword(codeword: &Tensor<Felt, TaskScope>, beta: Ext) -> Tensor<Felt, TaskScope> {
+    assert_eq!(codeword.sizes().len(), 2);
+    assert_eq!(codeword.sizes()[0], 4);
+    let input_height = codeword.sizes()[1];
+    assert!(input_height >= 2 && input_height.is_power_of_two());
+    let output_height = input_height / 2;
+    let log_output_height = output_height.ilog2();
+    let inverse_generator = Felt::two_adic_generator(input_height.ilog2() as usize).inverse();
+    let half_beta = beta * Felt::two().inverse();
+    let scope = codeword.backend();
+    let mut output = Tensor::with_sizes_in([4, output_height], scope.clone());
+    const BLOCK_SIZE: usize = 256;
+    let args = args!(
+        codeword.as_ptr(),
+        output.as_mut_ptr(),
+        half_beta,
+        inverse_generator,
+        log_output_height
+    );
+    unsafe {
+        output.assume_init();
+        scope
+            .launch_kernel(
+                fold_codeword_koala_bear_kernel(),
+                output_height.div_ceil(BLOCK_SIZE),
+                BLOCK_SIZE,
+                &args,
+                0,
+            )
+            .unwrap();
+    }
+    output
 }
 
 pub struct FriCudaProver<GC, P, F> {
@@ -251,58 +285,7 @@ where
             let device_mle = DeviceMle::from(current_mle);
             device_mle.fold(beta).into()
         };
-        let folded_num_variables = folded_mle.num_variables();
-
-        if folded_num_variables < 4 {
-            let current_codeword_transposed =
-                DeviceTensor::from_raw(current_codeword.clone()).transpose();
-            let current_codeword_vec = current_codeword_transposed.to_host().unwrap();
-            let current_codeword_vec =
-                current_codeword_vec.into_buffer().into_extension::<GC::EF>().into_vec();
-            let folded_codeword_vec = host_fold_even_odd(current_codeword_vec, beta);
-            let folded_codeword_storage =
-                Buffer::from(folded_codeword_vec).flatten_to_base::<GC::F>();
-            let mut new_size = current_codeword.sizes().to_vec();
-            new_size[1] /= 2;
-            let folded_codeword =
-                DeviceBuffer::from_host(&folded_codeword_storage, folded_mle.backend())
-                    .unwrap()
-                    .into_inner();
-            let folded_codeword = Tensor::from(folded_codeword).reshape([new_size[1], new_size[0]]);
-            let folded_codeword = DeviceTensor::from_raw(folded_codeword).transpose().into_inner();
-            return Ok((beta, folded_mle, folded_codeword, commit, leaves, prover_data));
-        }
-
-        let folded_height = 1 << folded_num_variables;
-        let mut folded_mle_flattened = Tensor::<GC::F, TaskScope>::with_sizes_in(
-            [<GC::EF as AbstractExtensionField<GC::F>>::D, folded_height],
-            scope.clone(),
-        );
-
-        // Fully overwritten by `encode_batch`.
-        let mut folded_codeword = Tensor::<GC::F, TaskScope>::with_sizes_in(
-            [<GC::EF as AbstractExtensionField<GC::F>>::D, folded_height << self.config.log_blowup],
-            scope.clone(),
-        );
-
-        let block_dim = 256;
-        let grid_dim = folded_height.div_ceil(block_dim);
-        unsafe {
-            let args =
-                args!(folded_mle.guts().as_ptr(), folded_mle_flattened.as_mut_ptr(), folded_height);
-            folded_mle_flattened.assume_init();
-            scope
-                .launch_kernel(TaskScope::flatten_to_base_kernel(), grid_dim, block_dim, &args, 0)
-                .unwrap();
-        }
-        let encoder = CudaDftKoalaBear::default();
-        encode_batch(
-            encoder,
-            self.config.log_blowup as u32,
-            folded_mle_flattened.as_view(),
-            &mut folded_codeword,
-        )
-        .unwrap();
+        let folded_codeword = fold_codeword(&current_codeword, beta);
 
         Ok((beta, folded_mle, folded_codeword, commit, leaves, prover_data))
     }
@@ -397,12 +380,9 @@ where
         for _ in 0..eval_point.dimension() {
             // Compute claims for `g(X_0, X_1, ..., X_{d-1}, 0)` and `g(X_0, X_1, ..., X_{d-1}, 1)`.
             let last_coord = eval_point.remove_last_coordinate();
-            let zero_values = {
-                use sp1_gpu_cudart::DeviceMle;
-                let device_mle = DeviceMle::from(current_mle.clone());
-                let evals = device_mle.fixed_at_zero(&eval_point);
-                evals.to_host_vec().unwrap()
-            };
+            let device_mle = DeviceMle::from(current_mle);
+            let zero_values = device_mle.fixed_at_zero(&eval_point).to_host_vec().unwrap();
+            current_mle = device_mle.into();
             let zero_val = zero_values[0];
             let one_val = (current_batched_eval_claim - zero_val) / last_coord + zero_val;
             let uni_poly = [zero_val, one_val];
@@ -503,6 +483,7 @@ unsafe impl MleFlattenKernel<SP1Field, SP1ExtensionField> for TaskScope {
 
 #[cfg(test)]
 mod tests {
+    use slop_basefold_prover::host_fold_even_odd;
     use std::sync::Arc;
 
     use slop_alloc::{CpuBackend, ToHost};
@@ -528,6 +509,30 @@ mod tests {
     use sp1_primitives::SP1GlobalContext;
 
     use super::*;
+
+    #[test]
+    fn test_direct_codeword_fold() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(20261008);
+        for log_height in [1, 2, 5, 9, 16, 20] {
+            let height = 1usize << log_height;
+            let input = Tensor::<Felt>::rand(&mut rng, [4, height]);
+            let coefficients: Vec<Ext> = (0..height)
+                .map(|i| Ext::from_base_fn(|k| input.as_slice()[k * height + i]))
+                .collect();
+            let beta: Ext = rng.gen();
+            let expected = host_fold_even_odd(coefficients, beta);
+            let actual = run_sync_in_place(|scope| {
+                let device = DeviceTensor::from_host(&input, &scope).unwrap();
+                DeviceTensor::from_raw(fold_codeword(device.view(), beta)).to_host().unwrap()
+            })
+            .unwrap();
+            for (i, expected) in expected.into_iter().enumerate() {
+                let actual = Ext::from_base_fn(|k| actual.as_slice()[k * (height / 2) + i]);
+                assert_eq!(actual, expected, "log_height={log_height}, index={i}");
+            }
+        }
+    }
 
     #[test]
     fn test_basefold() {
