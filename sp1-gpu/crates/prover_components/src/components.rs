@@ -9,7 +9,9 @@ use slop_challenger::IopCtx;
 use slop_futures::queue::WorkerQueue;
 use sp1_core_machine::riscv::RiscvAir;
 use sp1_gpu_basefold::FriCudaProver;
-use sp1_gpu_merkle_tree::{CudaTcsProver, Poseidon2Bn254CudaProver, Poseidon2SP1Field16CudaProver};
+use sp1_gpu_merkle_tree::{
+    CudaTcsProver, Poseidon2Bls12381CudaProver, Poseidon2SP1Field16CudaProver,
+};
 use sp1_gpu_shard_prover::{CudaShardProver, CudaShardProverComponents};
 use sp1_hypercube::{air::MachineAir, SP1InnerPcs, SP1OuterPcs, SP1SC};
 use sp1_primitives::{SP1ExtensionField, SP1Field, SP1GlobalContext, SP1OuterGlobalContext};
@@ -48,7 +50,7 @@ impl CudaShardProverComponents<SP1GlobalContext> for CudaProverRecursionComponen
 pub struct CudaProverWrapComponents;
 
 impl CudaShardProverComponents<SP1OuterGlobalContext> for CudaProverWrapComponents {
-    type P = Poseidon2Bn254CudaProver;
+    type P = Poseidon2Bls12381CudaProver;
     type Air = WrapAir<<SP1OuterGlobalContext as IopCtx>::F>;
     type C = SP1OuterPcs;
     type DeviceChallenger = MultiField32Challenger<SP1Field, Bls12381Fr, TaskScope>;

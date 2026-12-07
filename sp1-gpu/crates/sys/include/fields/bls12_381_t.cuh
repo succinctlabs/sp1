@@ -2,4 +2,4 @@
 
 #include "fields/bls12_381.hpp"
 
-using bn254_t = fr_mont;
+using bls12_381_t = fr_mont;

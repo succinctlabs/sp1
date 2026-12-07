@@ -91,14 +91,14 @@ The CUDA code is organized into modules under `crates/sys/include/` (headers) an
 | `algebra` | Field arithmetic operations |
 | `basefold` | Basefold commitment kernels |
 | `challenger` | Challenger state management |
-| `fields` | Field type definitions (Koala Bear, BN254) |
+| `fields` | Field type definitions (Koala Bear, BLS12-381) |
 | `jagged_assist` | Helper kernels for jagged traces |
 | `jagged_sumcheck` | Sumcheck over jagged polynomials |
 | `logup_gkr` | LogUp-GKR protocol kernels |
 | `merkle_tree` | Merkle tree leaf hashing and compression |
 | `mle` | Multilinear extension operations |
 | `ntt` | Number Theoretic Transform (via sppark) |
-| `poseidon2` | Poseidon2 hash (Koala Bear 16-width, BN254 3-width) |
+| `poseidon2` | Poseidon2 hash (Koala Bear 16-width, BLS12-381 3-width) |
 | `runtime` | CUDA runtime utilities, error handling |
 | `scan` | Parallel prefix scan |
 | `sum_and_reduce` | Reduction kernels |

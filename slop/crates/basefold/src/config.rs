@@ -43,7 +43,7 @@ pub type Poseidon2KoalaBear16BasefoldConfig = BasefoldConfigImpl<
     DuplexChallenger<KoalaBear, KoalaPerm, 16, 8>,
 >;
 
-pub type Poseidon2Bn254FrBasefoldConfig<F, EF> = BasefoldConfigImpl<
+pub type Poseidon2Bls12381FrBasefoldConfig<F, EF> = BasefoldConfigImpl<
     F,
     BinomialExtensionField<F, 4>,
     MerkleTreeTcs<Poseidon2Bls12381GlobalConfig<F, EF>>,
