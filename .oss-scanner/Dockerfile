@@ -9,8 +9,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=go /usr/local/go /usr/local/go
 ENV PATH="/usr/local/go/bin:/root/.cargo/bin:${PATH}" \
-    GOPROXY="https://proxy.golang.org,https://goproxy.cn,direct" \
-    GOSUMDB="sum.golang.org" \
     RUST_BACKTRACE=1 \
     SP1_CIRCUIT_MODE=release \
     RUSTFLAGS="-Copt-level=3 -Cdebug-assertions -Coverflow-checks=y -Cdebuginfo=line-tables-only"
