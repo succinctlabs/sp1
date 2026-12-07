@@ -15,7 +15,7 @@ Disable default features to use only the Groth16 and Plonk verifiers on constrai
 targets such as `wasm32-unknown-unknown`.
 
 Verification in the SP1 zkVM context is patched in order to make use of the
-[bn254 precompiles](https://blog.succinct.xyz/succinctshipsprecompiles/).
+[BLS12-381 precompiles](https://blog.succinct.xyz/succinctshipsprecompiles/).
 
 ### Pre-generated verification keys
 

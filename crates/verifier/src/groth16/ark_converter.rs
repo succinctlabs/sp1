@@ -1,22 +1,10 @@
-use ark_bn254::{Bn254, Fr, G1Affine, G2Affine};
-use ark_ec::AffineRepr;
+use ark_bls12_381::{Bls12_381, Fr, G1Affine, G2Affine};
 use ark_ff::PrimeField;
 use ark_groth16::{Proof, VerifyingKey};
 use ark_serialize::{CanonicalDeserialize, Compress, Validate};
 use thiserror::Error;
 
-use crate::alloc::borrow::ToOwned;
 use alloc::vec::Vec;
-
-const GNARK_MASK: u8 = 0b11 << 6;
-const GNARK_COMPRESSED_POSITIVE: u8 = 0b10 << 6;
-const GNARK_COMPRESSED_NEGATIVE: u8 = 0b11 << 6;
-const GNARK_COMPRESSED_INFINITY: u8 = 0b01 << 6;
-
-const ARK_MASK: u8 = 0b11 << 6;
-const ARK_COMPRESSED_POSITIVE: u8 = 0b00 << 6;
-const ARK_COMPRESSED_NEGATIVE: u8 = 0b10 << 6;
-const ARK_COMPRESSED_INFINITY: u8 = 0b01 << 6;
 
 #[derive(Error, Debug)]
 pub enum ArkGroth16Error {
@@ -28,152 +16,62 @@ pub enum ArkGroth16Error {
     InvalidInput,
 }
 
-/// Convert the endianness of a byte array, chunk by chunk.
-///
-/// Taken from https://github.com/anza-xyz/agave/blob/c54d840/curves/bn254/src/compression.rs#L176-L189
-fn convert_endianness<const CHUNK_SIZE: usize, const ARRAY_SIZE: usize>(
-    bytes: &[u8; ARRAY_SIZE],
-) -> [u8; ARRAY_SIZE] {
-    let reversed: [_; ARRAY_SIZE] = bytes
-        .as_chunks::<CHUNK_SIZE>()
-        .0
-        .iter()
-        .flat_map(|chunk| chunk.iter().rev().copied())
-        .enumerate()
-        .fold([0u8; ARRAY_SIZE], |mut acc, (i, v)| {
-            acc[i] = v;
-            acc
-        });
-    reversed
-}
-
 /// Decompress a G1 point.
-///
-/// Taken from https://github.com/anza-xyz/agave/blob/c54d840/curves/bn254/src/compression.rs#L219
-fn decompress_g1(g1_bytes: &[u8; 32]) -> Result<G1Affine, ArkGroth16Error> {
-    let g1_bytes = gnark_compressed_x_to_ark_compressed_x(g1_bytes)?;
-    let g1_bytes = convert_endianness::<32, 32>(&g1_bytes.as_slice().try_into().unwrap());
-    let decompressed_g1 = G1Affine::deserialize_with_mode(
-        convert_endianness::<32, 32>(&g1_bytes).as_slice(),
-        Compress::Yes,
-        Validate::No,
-    )
-    .map_err(|_| ArkGroth16Error::G1CompressionError)?;
-    Ok(decompressed_g1)
+fn decompress_g1(g1_bytes: &[u8]) -> Result<G1Affine, ArkGroth16Error> {
+    G1Affine::deserialize_with_mode(g1_bytes, Compress::Yes, Validate::No)
+        .map_err(|_| ArkGroth16Error::G1CompressionError)
 }
 
 /// Decompress a G2 point.
-///
-/// Adapted from https://github.com/anza-xyz/agave/blob/c54d840/curves/bn254/src/compression.rs#L255
-fn decompress_g2(g2_bytes: &[u8; 64]) -> Result<G2Affine, ArkGroth16Error> {
-    let g2_bytes = gnark_compressed_x_to_ark_compressed_x(g2_bytes)?;
-    let g2_bytes = convert_endianness::<64, 64>(&g2_bytes.as_slice().try_into().unwrap());
-    let decompressed_g2 = G2Affine::deserialize_with_mode(
-        convert_endianness::<64, 64>(&g2_bytes).as_slice(),
-        Compress::Yes,
-        Validate::No,
-    )
-    .map_err(|_| ArkGroth16Error::G2CompressionError)?;
-    Ok(decompressed_g2)
+fn decompress_g2(g2_bytes: &[u8]) -> Result<G2Affine, ArkGroth16Error> {
+    G2Affine::deserialize_with_mode(g2_bytes, Compress::Yes, Validate::No)
+        .map_err(|_| ArkGroth16Error::G2CompressionError)
 }
 
-fn gnark_flag_to_ark_flag(msb: u8) -> Result<u8, ArkGroth16Error> {
-    let gnark_flag = msb & GNARK_MASK;
-
-    let ark_flag = match gnark_flag {
-        GNARK_COMPRESSED_POSITIVE => ARK_COMPRESSED_POSITIVE,
-        GNARK_COMPRESSED_NEGATIVE => ARK_COMPRESSED_NEGATIVE,
-        GNARK_COMPRESSED_INFINITY => ARK_COMPRESSED_INFINITY,
-        _ => {
-            return Err(ArkGroth16Error::InvalidInput);
-        }
-    };
-
-    Ok(msb & !ARK_MASK | ark_flag)
-}
-
-fn gnark_compressed_x_to_ark_compressed_x(x: &[u8]) -> Result<Vec<u8>, ArkGroth16Error> {
-    if x.len() != 32 && x.len() != 64 {
-        return Err(ArkGroth16Error::InvalidInput);
-    }
-    let mut x_copy = x.to_owned();
-
-    let msb = gnark_flag_to_ark_flag(x_copy[0])?;
-    x_copy[0] = msb;
-
-    x_copy.reverse();
-    Ok(x_copy)
-}
-
-/// Deserialize a gnark decompressed affine G1 point to an arkworks decompressed affine G1 point.
-fn gnark_decompressed_g1_to_ark_decompressed_g1(
-    buf: &[u8; 64],
-) -> Result<G1Affine, ArkGroth16Error> {
-    let buf = convert_endianness::<32, 64>(buf);
-    if buf == [0u8; 64] {
-        return Ok(G1Affine::zero());
-    }
-    let g1 = G1Affine::deserialize_with_mode(
-        &*[&buf[..], &[0u8][..]].concat(),
-        Compress::No,
-        Validate::Yes,
-    )
-    .map_err(|_| ArkGroth16Error::G1CompressionError)?;
-    Ok(g1)
-}
-
-/// Deserialize a gnark decompressed affine G2 point to an arkworks decompressed affine G2 point.
-fn gnark_decompressed_g2_to_ark_decompressed_g2(
-    buf: &[u8; 128],
-) -> Result<G2Affine, ArkGroth16Error> {
-    let buf = convert_endianness::<64, 128>(buf);
-    if buf == [0u8; 128] {
-        return Ok(G2Affine::zero());
-    }
-    let g2 = G2Affine::deserialize_with_mode(
-        &*[&buf[..], &[0u8][..]].concat(),
-        Compress::No,
-        Validate::Yes,
-    )
-    .map_err(|_| ArkGroth16Error::G2CompressionError)?;
-    Ok(g2)
+// arkworks does not check that an uncompressed BLS12-381 point is on the curve.
+fn checked_uncompressed_point<T: CanonicalDeserialize>(buf: &[u8]) -> Option<T> {
+    let point = T::deserialize_with_mode(buf, Compress::No, Validate::No).ok()?;
+    point.check().ok()?;
+    Some(point)
 }
 
 /// Load a Groth16 proof from bytes in the arkworks format.
-pub fn load_ark_proof_from_bytes(buffer: &[u8]) -> Result<Proof<Bn254>, ArkGroth16Error> {
-    if buffer.len() != 256 {
+pub fn load_ark_proof_from_bytes(buffer: &[u8]) -> Result<Proof<Bls12_381>, ArkGroth16Error> {
+    if buffer.len() != 384 {
         return Err(ArkGroth16Error::InvalidInput);
     }
-    Ok(Proof::<Bn254> {
-        a: gnark_decompressed_g1_to_ark_decompressed_g1(buffer[..64].try_into().unwrap())?,
-        b: gnark_decompressed_g2_to_ark_decompressed_g2(buffer[64..192].try_into().unwrap())?,
-        c: gnark_decompressed_g1_to_ark_decompressed_g1(&buffer[192..256].try_into().unwrap())?,
+    Ok(Proof::<Bls12_381> {
+        a: checked_uncompressed_point(&buffer[..96]).ok_or(ArkGroth16Error::G1CompressionError)?,
+        b: checked_uncompressed_point(&buffer[96..288])
+            .ok_or(ArkGroth16Error::G2CompressionError)?,
+        c: checked_uncompressed_point(&buffer[288..384])
+            .ok_or(ArkGroth16Error::G1CompressionError)?,
     })
 }
 
 /// Load a Groth16 verifying key from bytes in the arkworks format.
 pub fn load_ark_groth16_verifying_key_from_bytes(
     buffer: &[u8],
-) -> Result<VerifyingKey<Bn254>, ArkGroth16Error> {
-    if buffer.len() < 292 {
+) -> Result<VerifyingKey<Bls12_381>, ArkGroth16Error> {
+    if buffer.len() < 436 {
         return Err(ArkGroth16Error::InvalidInput);
     }
     // Note that g1_beta and g1_delta are not used in the verification process.
-    let alpha_g1 = decompress_g1(buffer[..32].try_into().unwrap())?;
-    let beta_g2 = decompress_g2(buffer[64..128].try_into().unwrap())?;
-    let gamma_g2 = decompress_g2(buffer[128..192].try_into().unwrap())?;
-    let delta_g2 = decompress_g2(buffer[224..288].try_into().unwrap())?;
+    let alpha_g1 = decompress_g1(&buffer[..48])?;
+    let beta_g2 = decompress_g2(&buffer[96..192])?;
+    let gamma_g2 = decompress_g2(&buffer[192..288])?;
+    let delta_g2 = decompress_g2(&buffer[336..432])?;
 
-    let num_k = u32::from_be_bytes([buffer[288], buffer[289], buffer[290], buffer[291]]);
+    let num_k = u32::from_be_bytes([buffer[432], buffer[433], buffer[434], buffer[435]]);
     let mut k = Vec::new();
-    let mut offset = 292;
-    if (buffer.len() as u64) < (num_k as u64) * 32 + (offset as u64) + 4 {
+    let mut offset = 436;
+    if (buffer.len() as u64) < (num_k as u64) * 48 + (offset as u64) + 4 {
         return Err(ArkGroth16Error::InvalidInput);
     }
     for _ in 0..num_k {
-        let point = decompress_g1(&buffer[offset..offset + 32].try_into().unwrap())?;
+        let point = decompress_g1(&buffer[offset..offset + 48])?;
         k.push(point);
-        offset += 32;
+        offset += 48;
     }
 
     let num_of_array_of_public_and_commitment_committed = u32::from_be_bytes([
