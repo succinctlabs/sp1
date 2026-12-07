@@ -31,8 +31,9 @@ __device__ Xyzz<F> dbl_affine(const F& x, const F& y) {
   return Xyzz<F>{x3, m * (s - x3) - w * y, v, w};
 }
 
+// dbl and add stay out of line: only cold kernels call them, and inlining them triples the build time.
 template <class F>
-__device__ Xyzz<F> dbl(const Xyzz<F>& p) {
+__device__ __noinline__ Xyzz<F> dbl(const Xyzz<F>& p) {
   if (p.is_inf() || p.y.is_zero()) return Xyzz<F>::inf();
   F u = p.y.dbl(), v = u.sqr(), w = u * v, s = p.x * v;
   F x2 = p.x.sqr();
@@ -55,7 +56,7 @@ __device__ Xyzz<F> add_affine(const Xyzz<F>& p, const Affine<F>& q, bool neg) {
 }
 
 template <class F>
-__device__ Xyzz<F> add(const Xyzz<F>& p, const Xyzz<F>& q) {
+__device__ __noinline__ Xyzz<F> add(const Xyzz<F>& p, const Xyzz<F>& q) {
   if (p.is_inf()) return q;
   if (q.is_inf()) return p;
   F u1 = p.x * q.zz, u2 = q.x * p.zz, s1 = p.y * q.zzz, s2 = q.y * p.zzz;
@@ -210,8 +211,8 @@ int msm(void* windows_out, uint32_t* nwindows, const void* scalars_ptr, const vo
   const Fr* scalars = reinterpret_cast<const Fr*>(scalars_ptr);
   const Affine<F>* points = reinterpret_cast<const Affine<F>*>(points_ptr);
   const uint32_t n = (uint32_t)n64;
-  uint32_t windows = (254 + c - 1) / c;
-  if (254 - (windows - 1) * c > c - 1) windows++;
+  uint32_t windows = (255 + c - 1) / c;
+  if (255 - (windows - 1) * c > c - 1) windows++;
   const uint32_t nbuckets = 1u << (c - 1), sentinel = nbuckets;
   const uint32_t ranges = nbuckets < RANGE ? 1 : nbuckets / RANGE;
 
@@ -317,36 +318,39 @@ int msm(void* windows_out, uint32_t* nwindows, const void* scalars_ptr, const vo
   return err();
 }
 
-// Decodes gnark's compressed G1 points: big-endian x with flags in its top two bits, which give infinity or
-// whether y is the larger of y and -y. Sets *bad when a point is invalid.
+// Decodes gnark's compressed G1 points: big-endian x with flags in its top three bits, which mark the
+// encoding as compressed and give infinity or whether y is the larger of y and -y. Sets *bad when a point
+// is invalid.
 __global__ void k_g1_decompress(Affine<Fp>* out, const uint8_t* in, uint64_t n, int* bad) {
   uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
   if (i >= n) return;
-  const uint8_t* b = in + 32 * i;
-  const uint8_t flags = b[0] & 0xc0;
+  const uint8_t* b = in + 48 * i;
+  const uint8_t flags = b[0] & 0xe0;
   Fp x;
-  for (int l = 0; l < 4; l++) {
+  for (int l = 0; l < 6; l++) {
     uint64_t w = 0;
-    for (int k = 0; k < 8; k++) w = (w << 8) | b[8 * (3 - l) + k];
+    for (int k = 0; k < 8; k++) w = (w << 8) | b[8 * (5 - l) + k];
     x.v[l] = w;
   }
-  x.v[3] &= ~(0xc0ULL << 56);
-  if (flags == 0x40) {
+  x.v[5] &= ~(0xe0ULL << 56);
+  if (flags == 0xc0) {
     if (!x.is_zero()) *bad = 1;
     out[i] = Affine<Fp>{Fp::zero(), Fp::zero()};
     return;
   }
-  if (flags == 0 || Fp::geq_p(reinterpret_cast<const uint32_t*>(x.v))) {
+  if ((flags != 0x80 && flags != 0xa0) || Fp::geq_p(reinterpret_cast<const uint32_t*>(x.v))) {
     *bad = 1;
     return;
   }
-  const Fp r2{{0xf32cfc5b538afa89ULL, 0xb5e71911d44501fbULL, 0x47ab1eff0a417ff6ULL, 0x06d89f71cab8351fULL}};
+  const Fp r2{{0xf4df1f341c341746ULL, 0x0a76e6a609d104f1ULL, 0x8de5476c4c95b6d5ULL, 0x67eb88a9939d83c0ULL,
+               0x9a793e85b519952dULL, 0x11988fe592cae3aaULL}};
   x = x * r2;
-  const Fp rhs = x.sqr() * x + Fp::one() + Fp::one() + Fp::one();
+  const Fp rhs = x.sqr() * x + Fp::one().dbl().dbl();
   // y = rhs^((p + 1) / 4), a square root since p = 3 mod 4.
-  const uint32_t e[8] = {0xb61f3f52, 0x4f082305, 0x5a1c72a3, 0x65e05aa4, 0xa0605617, 0x6e14116d, 0xb84c680a, 0x0c19139c};
+  const uint32_t e[12] = {0xffffeaab, 0xee7fbfff, 0xac54ffff, 0x07aaffff, 0x3dac3d89, 0xd9cc34a8,
+                          0x3ce144af, 0xd91dd2e1, 0x90d2eb35, 0x92c6e9ed, 0x8e5ff9a6, 0x0680447a};
   Fp y = Fp::one();
-  for (int l = 7; l >= 0; l--) {
+  for (int l = 11; l >= 0; l--) {
     for (int k = 31; k >= 0; k--) {
       y = y.sqr();
       if ((e[l] >> k) & 1) y = y * rhs;
@@ -358,13 +362,13 @@ __global__ void k_g1_decompress(Affine<Fp>* out, const uint8_t* in, uint64_t n, 
   }
   const Fp yc = y.to_canonical(), nc = (-y).to_canonical();
   bool larger = false;
-  for (int l = 3; l >= 0; l--) {
+  for (int l = 5; l >= 0; l--) {
     if (yc.v[l] != nc.v[l]) {
       larger = yc.v[l] > nc.v[l];
       break;
     }
   }
-  out[i] = Affine<Fp>{x, larger == (flags == 0xc0) ? y : -y};
+  out[i] = Affine<Fp>{x, larger == (flags == 0xa0) ? y : -y};
 }
 
 }  // namespace

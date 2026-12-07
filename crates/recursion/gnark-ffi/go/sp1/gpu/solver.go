@@ -14,13 +14,13 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark/constraint"
-	cs "github.com/consensys/gnark/constraint/bn254"
+	cs "github.com/consensys/gnark/constraint/bls12-381"
 	csolver "github.com/consensys/gnark/constraint/solver"
 )
 
-// levelSolver mirrors gnark's bn254 solver. It differs in what it settles when the circuit is loaded: the
+// levelSolver mirrors gnark's bls12-381 solver. It differs in what it settles when the circuit is loaded: the
 // levels fix which wire every constraint solves and how a level splits between workers, so a proof neither
 // tracks solved wires nor shares a work counter. It frees the instructions and calldata, reading PLONK gates
 // from the trace and R1CS constraints from packed terms.
@@ -180,9 +180,6 @@ func newSolver(spr *cs.SparseR1CS, n int, trace func() ([]uint32, [5]selector, e
 // newR1CSSolver solves r1cs from its constraints' terms, packed in as few bytes as its wires and coefficients allow.
 // The terms come from the calldata: that of r1cs, or the section of its file when r1cs was read without it.
 func newR1CSSolver(r1cs *cs.R1CS, calldata *io.SectionReader) (*levelSolver, error) {
-	if r1cs.GkrInfo.Is() {
-		return nil, errors.New("gpu: GKR is not supported")
-	}
 	if r1cs.NbConstraints > r1cIndexMask {
 		return nil, errors.New("gpu: R1CS constraints do not fit in a level code")
 	}
@@ -758,7 +755,7 @@ func (s *levelSolver) term(j int) uint64 {
 
 // lazySum accumulates products of field elements by one- or two-word integers without reducing them.
 // Elements are in Montgomery form, which such a sum keeps. A constraint has fewer than 2^32 terms, each
-// below 2^382, so the sum fits.
+// below 2^383, so the sum fits.
 type lazySum [7]uint64
 
 // addMul adds c*v.
