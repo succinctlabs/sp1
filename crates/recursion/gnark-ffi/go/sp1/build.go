@@ -87,14 +87,13 @@ func BuildPlonk(dataDir string) {
 	circuit := NewCircuit(witnessInput)
 
 	// Compile the circuit.
-	scs, err := frontend.Compile(ecc.BN254.ScalarField(), scs.NewBuilder, &circuit)
+	scs, err := frontend.Compile(ecc.BLS12_381.ScalarField(), scs.NewBuilder, &circuit)
 	if err != nil {
 		panic(err)
 	}
 
-	// Download the trusted setup.
-	var srs kzg.SRS = kzg.NewSRS(ecc.BN254)
-	var srsLagrange kzg.SRS = kzg.NewSRS(ecc.BN254)
+	var srs kzg.SRS = kzg.NewSRS(ecc.BLS12_381)
+	var srsLagrange kzg.SRS
 	srsFileName := dataDir + "/" + srsFile
 	srsLagrangeFileName := dataDir + "/" + srsLagrangeFile
 
@@ -106,43 +105,22 @@ func BuildPlonk(dataDir string) {
 	defer srsLagrangeFile.Close()
 
 	if !strings.Contains(dataDir, "dev") {
-		if _, err := os.Stat(srsFileName); os.IsNotExist(err) {
-			fmt.Println("downloading aztec ignition srs")
-			trusted_setup.DownloadAndSaveAztecIgnitionSrs(174, srsFileName)
+		// No public BLS12-381 ceremony is wired in, so the SRS must be supplied.
+		srsFile, err := os.Open(srsFileName)
+		if err != nil {
+			panic(fmt.Errorf("a BLS12-381 KZG SRS is required at %s: %w", srsFileName, err))
+		}
+		defer srsFile.Close()
 
-			srsFile, err := os.Open(srsFileName)
-			if err != nil {
-				panic(err)
-			}
-			defer srsFile.Close()
+		_, err = srs.ReadFrom(srsFile)
+		if err != nil {
+			panic(err)
+		}
 
-			_, err = srs.ReadFrom(srsFile)
-			if err != nil {
-				panic(err)
-			}
-
-			srsLagrange = trusted_setup.ToLagrange(scs, srs)
-			_, err = srsLagrange.WriteTo(srsLagrangeFile)
-			if err != nil {
-				panic(err)
-			}
-		} else {
-			srsFile, err := os.Open(srsFileName)
-			if err != nil {
-				panic(err)
-			}
-			defer srsFile.Close()
-
-			_, err = srs.ReadFrom(srsFile)
-			if err != nil {
-				panic(err)
-			}
-
-			_, err = srsLagrange.ReadFrom(srsLagrangeFile)
-			if err != nil {
-				panic(err)
-			}
-
+		srsLagrange = trusted_setup.ToLagrange(scs, srs)
+		_, err = srsLagrange.WriteTo(srsLagrangeFile)
+		if err != nil {
+			panic(err)
 		}
 	} else {
 		srs, srsLagrange, err = unsafekzg.NewSRS(scs)
@@ -175,7 +153,7 @@ func BuildPlonk(dataDir string) {
 
 	// Generate proof.
 	assignment := NewCircuit(witnessInput)
-	witness, err := frontend.NewWitness(&assignment, ecc.BN254.ScalarField())
+	witness, err := frontend.NewWitness(&assignment, ecc.BLS12_381.ScalarField())
 	if err != nil {
 		panic(err)
 	}
@@ -268,7 +246,7 @@ func BuildGroth16(dataDir string) {
 	circuit := NewCircuit(witnessInput)
 
 	// Compile the circuit.
-	r1cs, err := frontend.Compile(ecc.BN254.ScalarField(), r1cs.NewBuilder, &circuit)
+	r1cs, err := frontend.Compile(ecc.BLS12_381.ScalarField(), r1cs.NewBuilder, &circuit)
 	if err != nil {
 		panic(err)
 	}
@@ -281,7 +259,7 @@ func BuildGroth16(dataDir string) {
 
 	// Generate proof.
 	assignment := NewCircuit(witnessInput)
-	witness, err := frontend.NewWitness(&assignment, ecc.BN254.ScalarField())
+	witness, err := frontend.NewWitness(&assignment, ecc.BLS12_381.ScalarField())
 	if err != nil {
 		panic(err)
 	}
