@@ -71,10 +71,10 @@ impl SP1NodeCore {
                 self.inner.verifier.verify_compressed(proof, vk)?;
             }
             SP1Proof::Plonk(proof) => {
-                self.inner.verifier.verify_plonk_bn254(proof, vk)?;
+                self.inner.verifier.verify_plonk_bls12_381(proof, vk)?;
             }
             SP1Proof::Groth16(proof) => {
-                self.inner.verifier.verify_groth16_bn254(proof, vk)?;
+                self.inner.verifier.verify_groth16_bls12_381(proof, vk)?;
             }
         }
 

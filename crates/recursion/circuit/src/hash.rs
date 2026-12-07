@@ -170,7 +170,7 @@ impl<C: CircuitConfig> Poseidon2SP1FieldHasherVariable<C> for SP1OuterGlobalCont
     }
 }
 
-pub const BN254_DIGEST_SIZE: usize = 1;
+pub const BLS12_381_DIGEST_SIZE: usize = 1;
 
 impl FieldHasher for SP1OuterGlobalContext {
     fn constant_compress(input: [Self::Digest; 2]) -> Self::Digest {
@@ -180,7 +180,7 @@ impl FieldHasher for SP1OuterGlobalContext {
             Bls12381Fr::zero(),
         ];
         outer_perm().permute_mut(&mut state);
-        [state[0]; BN254_DIGEST_SIZE].into()
+        [state[0]; BLS12_381_DIGEST_SIZE].into()
     }
 
     fn hash_slice(input: &[SP1Field]) -> Self::Digest {
@@ -191,7 +191,7 @@ impl FieldHasher for SP1OuterGlobalContext {
 impl<C: CircuitConfig<N = Bls12381Fr, Bit = Var<Bls12381Fr>>> FieldHasherVariable<C>
     for SP1OuterGlobalContext
 {
-    type DigestVariable = [Var<Bls12381Fr>; BN254_DIGEST_SIZE];
+    type DigestVariable = [Var<Bls12381Fr>; BLS12_381_DIGEST_SIZE];
 
     fn hash(builder: &mut Builder<C>, input: &[Felt<SP1Field>]) -> Self::DigestVariable {
         assert!(C::N::bits() == Bls12381Fr::bits());
@@ -207,7 +207,7 @@ impl<C: CircuitConfig<N = Bls12381Fr, Bit = Var<Bls12381Fr>>> FieldHasherVariabl
             builder.push_op(DslIr::CircuitPoseidon2Permute(state))
         }
 
-        [state[0]; BN254_DIGEST_SIZE]
+        [state[0]; BLS12_381_DIGEST_SIZE]
     }
 
     fn compress(
@@ -217,7 +217,7 @@ impl<C: CircuitConfig<N = Bls12381Fr, Bit = Var<Bls12381Fr>>> FieldHasherVariabl
         let state: [Var<C::N>; OUTER_CHALLENGER_STATE_WIDTH] =
             [builder.eval(input[0][0]), builder.eval(input[1][0]), builder.eval(C::N::zero())];
         builder.push_op(DslIr::CircuitPoseidon2Permute(state));
-        [state[0]; BN254_DIGEST_SIZE]
+        [state[0]; BLS12_381_DIGEST_SIZE]
     }
 
     fn assert_digest_eq(
@@ -233,12 +233,12 @@ impl<C: CircuitConfig<N = Bls12381Fr, Bit = Var<Bls12381Fr>>> FieldHasherVariabl
         should_swap: <C as CircuitConfig>::Bit,
         input: [Self::DigestVariable; 2],
     ) -> [Self::DigestVariable; 2] {
-        let result0: [Var<_>; BN254_DIGEST_SIZE] = core::array::from_fn(|j| {
+        let result0: [Var<_>; BLS12_381_DIGEST_SIZE] = core::array::from_fn(|j| {
             let result = builder.uninit();
             builder.push_op(DslIr::CircuitSelectV(should_swap, input[1][j], input[0][j], result));
             result
         });
-        let result1: [Var<_>; BN254_DIGEST_SIZE] = core::array::from_fn(|j| {
+        let result1: [Var<_>; BLS12_381_DIGEST_SIZE] = core::array::from_fn(|j| {
             let result = builder.uninit();
             builder.push_op(DslIr::CircuitSelectV(should_swap, input[0][j], input[1][j], result));
             result

@@ -5,7 +5,7 @@ use sp1_primitives::SP1Field;
 use sp1_recursion_compiler::ir::{Builder, Config, Felt, Var};
 use sp1_recursion_executor::DIGEST_SIZE;
 
-pub fn koalabears_proof_nonce_to_bn254(nonce: &[SP1Field; 4]) -> Bls12381Fr {
+pub fn koalabears_proof_nonce_to_bls12_381(nonce: &[SP1Field; 4]) -> Bls12381Fr {
     let mut result = Bls12381Fr::zero();
     for word in nonce.iter() {
         // Since SP1Field prime is less than 2^31, we can shift by 31 bits each time and still be
@@ -18,7 +18,7 @@ pub fn koalabears_proof_nonce_to_bn254(nonce: &[SP1Field; 4]) -> Bls12381Fr {
 
 /// Convert 32 SP1Field bytes into a Bls12381Fr field element. The first byte's most significant 3 bits
 /// (which would become the 3 most significant bits) are truncated.
-pub fn koalabear_bytes_to_bn254(bytes: &[SP1Field; 32]) -> Bls12381Fr {
+pub fn koalabear_bytes_to_bls12_381(bytes: &[SP1Field; 32]) -> Bls12381Fr {
     let mut result = Bls12381Fr::zero();
     for (i, byte) in bytes.iter().enumerate() {
         debug_assert!(byte < &SP1Field::from_canonical_u32(256));
@@ -33,7 +33,7 @@ pub fn koalabear_bytes_to_bn254(bytes: &[SP1Field; 32]) -> Bls12381Fr {
     result
 }
 
-pub fn felts_to_bn254_var<C: Config>(
+pub fn felts_to_bls12_381_var<C: Config>(
     builder: &mut Builder<C>,
     digest: &[Felt<SP1Field>; DIGEST_SIZE],
 ) -> Var<C::N> {
@@ -50,7 +50,7 @@ pub fn felts_to_bn254_var<C: Config>(
     result
 }
 
-pub fn felt_proof_nonce_to_bn254_var<C: Config>(
+pub fn felt_proof_nonce_to_bls12_381_var<C: Config>(
     builder: &mut Builder<C>,
     nonce: &[Felt<SP1Field>; 4],
 ) -> Var<C::N> {
@@ -67,7 +67,7 @@ pub fn felt_proof_nonce_to_bn254_var<C: Config>(
     result
 }
 
-pub fn felt_bytes_to_bn254_var<C: Config>(
+pub fn felt_bytes_to_bls12_381_var<C: Config>(
     builder: &mut Builder<C>,
     bytes: &[Felt<SP1Field>; 32],
 ) -> Var<C::N> {

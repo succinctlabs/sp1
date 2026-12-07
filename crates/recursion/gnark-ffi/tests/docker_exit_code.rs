@@ -2,7 +2,7 @@
 
 #![cfg(not(feature = "native"))]
 
-use sp1_recursion_gnark_ffi::ffi::{verify_groth16_bn254, verify_plonk_bn254};
+use sp1_recursion_gnark_ffi::ffi::{verify_groth16_bls12_381, verify_plonk_bls12_381};
 use std::{fs, path::Path, process::Command};
 
 type Verify = fn(&str, &str, &str, &str, &str, &str, &str) -> anyhow::Result<()>;
@@ -23,7 +23,7 @@ fn docker_verification_exit_code_policy() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 
     for (system, verify) in
-        [("plonk", verify_plonk_bn254 as Verify), ("groth16", verify_groth16_bn254)]
+        [("plonk", verify_plonk_bls12_381 as Verify), ("groth16", verify_groth16_bls12_381)]
     {
         for code in [0, 1, 3] {
             let proof =

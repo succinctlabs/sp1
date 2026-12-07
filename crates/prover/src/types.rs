@@ -7,7 +7,7 @@ use sp1_primitives::{io::SP1PublicValues, SP1GlobalContext};
 use sp1_recursion_circuit::machine::{
     SP1CompressWithVKeyWitnessValues, SP1DeferredWitnessValues, SP1NormalizeWitnessValues,
 };
-pub use sp1_recursion_gnark_ffi::proof::{Groth16Bn254Proof, PlonkBn254Proof};
+pub use sp1_recursion_gnark_ffi::proof::{Groth16Bls12381Proof, PlonkBls12381Proof};
 use std::{fs::File, path::Path};
 use thiserror::Error;
 
@@ -48,13 +48,13 @@ pub type SP1CoreProof = SP1ProofWithMetadata<SP1CoreProofData>;
 pub type SP1ReducedProof = SP1ProofWithMetadata<SP1ReducedProofData>;
 
 /// An SP1 proof that has been wrapped into a single PLONK proof and can be verified onchain.
-pub type SP1PlonkBn254Proof = SP1ProofWithMetadata<SP1PlonkBn254ProofData>;
+pub type SP1PlonkBls12381Proof = SP1ProofWithMetadata<SP1PlonkBls12381ProofData>;
 
 /// An SP1 proof that has been wrapped into a single Groth16 proof and can be verified onchain.
-pub type SP1Groth16Bn254Proof = SP1ProofWithMetadata<SP1Groth16Bn254ProofData>;
+pub type SP1Groth16Bls12381Proof = SP1ProofWithMetadata<SP1Groth16Bls12381ProofData>;
 
 /// An SP1 proof that has been wrapped into a single proof and can be verified onchain.
-pub type SP1Proof = SP1ProofWithMetadata<SP1Bn254ProofData>;
+pub type SP1Proof = SP1ProofWithMetadata<SP1Bls12381ProofData>;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SP1CoreProofData(pub Vec<ShardProof<SP1GlobalContext, SP1PcsProofInner>>);
@@ -63,29 +63,29 @@ pub struct SP1CoreProofData(pub Vec<ShardProof<SP1GlobalContext, SP1PcsProofInne
 pub struct SP1ReducedProofData(pub ShardProof<SP1GlobalContext, SP1PcsProofInner>);
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct SP1PlonkBn254ProofData(pub PlonkBn254Proof);
+pub struct SP1PlonkBls12381ProofData(pub PlonkBls12381Proof);
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct SP1Groth16Bn254ProofData(pub Groth16Bn254Proof);
+pub struct SP1Groth16Bls12381ProofData(pub Groth16Bls12381Proof);
 
 #[derive(Serialize, Deserialize, Clone)]
-pub enum SP1Bn254ProofData {
-    Plonk(PlonkBn254Proof),
-    Groth16(Groth16Bn254Proof),
+pub enum SP1Bls12381ProofData {
+    Plonk(PlonkBls12381Proof),
+    Groth16(Groth16Bls12381Proof),
 }
 
-impl SP1Bn254ProofData {
+impl SP1Bls12381ProofData {
     pub fn get_proof_system(&self) -> ProofSystem {
         match self {
-            SP1Bn254ProofData::Plonk(_) => ProofSystem::Plonk,
-            SP1Bn254ProofData::Groth16(_) => ProofSystem::Groth16,
+            SP1Bls12381ProofData::Plonk(_) => ProofSystem::Plonk,
+            SP1Bls12381ProofData::Groth16(_) => ProofSystem::Groth16,
         }
     }
 
     pub fn get_raw_proof(&self) -> &str {
         match self {
-            SP1Bn254ProofData::Plonk(proof) => &proof.raw_proof,
-            SP1Bn254ProofData::Groth16(proof) => &proof.raw_proof,
+            SP1Bls12381ProofData::Plonk(proof) => &proof.raw_proof,
+            SP1Bls12381ProofData::Groth16(proof) => &proof.raw_proof,
         }
     }
 }
