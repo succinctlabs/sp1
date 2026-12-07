@@ -1011,11 +1011,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "slop-bn254"
+name = "slop-bls12-381"
 version = "6.10.0"
 dependencies = [
  "ff",
- "p3-bn254-fr",
+ "num-bigint 0.4.6",
  "serde",
  "slop-algebra 6.10.0",
  "slop-challenger 6.10.0",
@@ -1162,7 +1162,7 @@ dependencies = [
  "serde",
  "sha2 0.10.9 (registry+https://github.com/rust-lang/crates.io-index)",
  "slop-algebra 6.10.0",
- "slop-bn254 6.10.0",
+ "slop-bls12-381",
  "slop-challenger 6.10.0",
  "slop-koala-bear 6.10.0",
  "slop-poseidon2 6.10.0",
@@ -1186,7 +1186,7 @@ dependencies = [
  "serde",
  "sha2 0.10.9 (registry+https://github.com/rust-lang/crates.io-index)",
  "slop-algebra 6.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "slop-bn254 6.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "slop-bn254",
  "slop-challenger 6.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "slop-koala-bear 6.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "slop-poseidon2 6.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
