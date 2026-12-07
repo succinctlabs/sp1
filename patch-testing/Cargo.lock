@@ -2966,21 +2966,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "p3-bn254-fr"
-version = "0.4.3-succinct"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2077757c7cb514202ccb5368f521f23f5709c720599e6545c683c66e0a52d2d8"
-dependencies = [
- "ff",
- "num-bigint 0.4.6",
- "p3-field",
- "p3-poseidon2",
- "p3-symmetric",
- "rand 0.8.5",
- "serde",
-]
-
-[[package]]
 name = "p3-challenger"
 version = "0.4.3-succinct"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4503,7 +4488,7 @@ dependencies = [
  "slop-algebra",
  "slop-alloc",
  "slop-baby-bear",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-koala-bear",
  "slop-merkle-tree",
@@ -4539,11 +4524,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "slop-bn254"
+name = "slop-bls12-381"
 version = "6.10.0"
 dependencies = [
  "ff",
- "p3-bn254-fr",
+ "num-bigint 0.4.6",
  "serde",
  "slop-algebra",
  "slop-challenger",
@@ -4616,7 +4601,7 @@ dependencies = [
  "slop-baby-bear",
  "slop-basefold",
  "slop-basefold-prover",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-commit",
  "slop-koala-bear",
@@ -4671,11 +4656,12 @@ version = "6.10.0"
 dependencies = [
  "itertools 0.14.0",
  "p3-merkle-tree",
+ "rayon",
  "serde",
  "slop-algebra",
  "slop-alloc",
  "slop-baby-bear",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-commit",
  "slop-futures",
@@ -5043,7 +5029,7 @@ dependencies = [
  "slop-algebra",
  "slop-alloc",
  "slop-basefold",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-commit",
  "slop-futures",
@@ -5108,7 +5094,7 @@ dependencies = [
  "serde",
  "sha2 0.10.9 (registry+https://github.com/rust-lang/crates.io-index)",
  "slop-algebra",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-koala-bear",
  "slop-poseidon2",
@@ -5145,7 +5131,7 @@ dependencies = [
  "slop-air",
  "slop-algebra",
  "slop-basefold",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-futures",
  "slop-symmetric",
@@ -5208,7 +5194,7 @@ dependencies = [
  "slop-alloc",
  "slop-basefold",
  "slop-basefold-prover",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-commit",
  "slop-jagged",
@@ -5241,7 +5227,7 @@ dependencies = [
  "itertools 0.14.0",
  "serde",
  "slop-algebra",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-symmetric",
  "sp1-core-machine",
  "sp1-hypercube",
