@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark/constraint"
-	cs "github.com/consensys/gnark/constraint/bn254"
+	cs "github.com/consensys/gnark/constraint/bls12-381"
 	"github.com/consensys/gnark/frontend"
 	"github.com/consensys/gnark/frontend/cs/r1cs"
 	"github.com/consensys/gnark/frontend/cs/scs"
@@ -188,7 +188,7 @@ func TestPlonkSolverMatchesGnark(t *testing.T) {
 }
 
 func compileLanes(t *testing.T, builder frontend.NewBuilder) (*cs.SparseR1CS, fr.Vector, any) {
-	system, err := frontend.Compile(ecc.BN254.ScalarField(), builder, &lanes{})
+	system, err := frontend.Compile(ecc.BLS12_381.ScalarField(), builder, &lanes{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func compileLanes(t *testing.T, builder frontend.NewBuilder) (*cs.SparseR1CS, fr
 	for k := range assignment.X {
 		assignment.X[k] = k + 2
 	}
-	witness, err := frontend.NewWitness(&assignment, ecc.BN254.ScalarField())
+	witness, err := frontend.NewWitness(&assignment, ecc.BLS12_381.ScalarField())
 	if err != nil {
 		t.Fatal(err)
 	}

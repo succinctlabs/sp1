@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-// Device vectors hold BN254 field elements in gnark-crypto's layout: Montgomery form, four little-endian
+// Device vectors hold BLS12-381 scalars in gnark-crypto's layout: Montgomery form, four little-endian
 // 64-bit limbs. Points are gnark affine points, with (0, 0) for infinity. Scalar arguments passed by
 // pointer are host values in the same form. Power tables hold c^i for i < 2^12 followed by c^(2^12 * i)
 // for i < 2^14.
