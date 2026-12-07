@@ -30,7 +30,7 @@ func modifyPlonkVerifier(file *os.File) {
 	modifiedContent := strings.Replace(
 		string(content),
 		"pragma solidity ^0.8.0;",
-		"pragma solidity ^0.8.20;",
+		"pragma solidity ^0.8.24;",
 		1,
 	)
 
