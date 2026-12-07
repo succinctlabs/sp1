@@ -23,7 +23,7 @@ pub fn koalabear_bytes_to_bn254(bytes: &[SP1Field; 32]) -> Bls12381Fr {
     for (i, byte) in bytes.iter().enumerate() {
         debug_assert!(byte < &SP1Field::from_canonical_u32(256));
         if i == 0 {
-            // 32 bytes is more than Bn254 prime, so we need to truncate the top 3 bits.
+            // 32 bytes is more than the Fr prime, so we need to truncate the top 3 bits.
             result = Bls12381Fr::from_canonical_u32(byte.as_canonical_u32() & 0x1f);
         } else {
             result *= Bls12381Fr::from_canonical_u32(256);
@@ -77,7 +77,7 @@ pub fn felt_bytes_to_bn254_var<C: Config>(
     for (i, byte) in bytes.iter().enumerate() {
         let byte_bits = builder.num2bits_f_circuit(*byte);
         if i == 0 {
-            // Since 32 bytes doesn't fit into Bn254, we need to truncate the top 3 bits.
+            // Since 32 bytes doesn't fit into C::N, we need to truncate the top 3 bits.
             // For first byte, zero out 3 most significant bits.
             for i in 0..3 {
                 builder.assign(byte_bits[8 - i - 1], zero_var);

@@ -120,10 +120,10 @@ fn try_build_plonk_bn254_artifacts_dev(
 ) -> Result<PathBuf> {
     let build_dir = plonk_bn254_artifacts_dev_dir(template_vk)?;
     if build_dir.exists() {
-        tracing::info!("[sp1] plonk bn254 found (build_dir: {})", build_dir.display());
+        tracing::info!("[sp1] plonk artifacts found (build_dir: {})", build_dir.display());
     } else {
         tracing::info!(
-            "[sp1] building plonk bn254 artifacts in development mode (build_dir: {})",
+            "[sp1] building plonk artifacts in development mode (build_dir: {})",
             build_dir.display()
         );
         build_plonk_bn254_artifacts(template_vk, template_proof, &build_dir)?;
@@ -131,17 +131,17 @@ fn try_build_plonk_bn254_artifacts_dev(
     Ok(build_dir)
 }
 
-/// Tries to build the groth16 bn254 artifacts in the current environment.
+/// Tries to build the groth16 artifacts in the current environment.
 fn try_build_groth16_bn254_artifacts_dev(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
     template_proof: &ShardProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
 ) -> Result<PathBuf> {
     let build_dir = groth16_bn254_artifacts_dev_dir(template_vk)?;
     if build_dir.exists() {
-        tracing::info!("[sp1] groth16 bn254 found (build_dir: {})", build_dir.display());
+        tracing::info!("[sp1] groth16 artifacts found (build_dir: {})", build_dir.display());
     } else {
         tracing::info!(
-            "[sp1] building groth16 bn254 artifacts in development mode (build_dir: {})",
+            "[sp1] building groth16 artifacts in development mode (build_dir: {})",
             build_dir.display()
         );
         build_groth16_bn254_artifacts(template_vk, template_proof, &build_dir)?;
@@ -230,7 +230,7 @@ async fn try_download_dev_artifacts_from_s3(artifact_name: &str, build_dir: &Pat
     Ok(())
 }
 
-/// Build the plonk bn254 artifacts to the given directory for the given verification key and
+/// Build the plonk artifacts to the given directory for the given verification key and
 /// template proof.
 pub fn build_plonk_bn254_artifacts(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,
@@ -265,7 +265,7 @@ pub fn build_plonk_bn254_artifacts(
     Ok(())
 }
 
-/// Build the groth16 bn254 artifacts to the given directory for the given verification key and
+/// Build the groth16 artifacts to the given directory for the given verification key and
 /// template proof.
 pub fn build_groth16_bn254_artifacts(
     template_vk: &MachineVerifyingKey<SP1OuterGlobalContext>,

@@ -26,7 +26,7 @@ pub fn main() {
     let wrapped_proof: ShardProof<SP1OuterGlobalContext, SP1PcsProofOuter> =
         bincode::deserialize(WRAPPED_PROOF_BYTES).expect("failed to deserialize wrapped proof");
 
-    tracing::info!("building groth16 bn254 artifacts to {:?}", args.build_dir);
+    tracing::info!("building groth16 artifacts to {:?}", args.build_dir);
     build_groth16_bn254_artifacts(&wrap_vk, &wrapped_proof, &args.build_dir)
         .expect("failed to build groth16 artifacts");
 
