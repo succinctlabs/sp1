@@ -8,10 +8,9 @@ use slop_air::{Air, AirBuilder, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
 use sp1_core_executor::{
-    events::{ByteLookupEvent, ByteRecord},
-    get_msb, get_quotient_and_remainder, is_signed_64bit_operation, is_signed_word_operation,
-    is_unsigned_64bit_operation, is_unsigned_word_operation, is_word_operation, ExecutionRecord,
-    Opcode, Program, CLK_INC, PC_INC,
+    events::ByteRecord, get_msb, get_quotient_and_remainder, is_signed_64bit_operation,
+    is_signed_word_operation, is_unsigned_64bit_operation, is_unsigned_word_operation,
+    is_word_operation, ExecutionRecord, Opcode, Program, CLK_INC, PC_INC,
 };
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::{air::MachineAir, Word};
@@ -228,10 +227,34 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for DivRemChip<M> {
         Some(nb_rows)
     }
 
+    fn included(&self, shard: &Self::Record) -> bool {
+        if let Some(shape) = shard.shape.as_ref() {
+            shape.included::<F, _>(self)
+        } else {
+            !shard.divrem_events.is_empty()
+                && (M::IS_TRUSTED != shard.program.enable_untrusted_programs)
+        }
+    }
+
     fn generate_trace_into(
         &self,
         input: &ExecutionRecord,
         output: &mut ExecutionRecord,
+        buffer: &mut [MaybeUninit<F>],
+    ) {
+        if input.byte_lookups_deferred {
+            self.populate_trace(input, &mut (), buffer);
+        } else {
+            self.populate_trace(input, output, buffer);
+        }
+    }
+}
+
+impl<M: TrustMode> DivRemChip<M> {
+    fn populate_trace<F: PrimeField32, B: ByteRecord>(
+        &self,
+        input: &ExecutionRecord,
+        output: &mut B,
         buffer: &mut [MaybeUninit<F>],
     ) {
         if input.program.enable_untrusted_programs == M::IS_TRUSTED {
@@ -244,7 +267,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for DivRemChip<M> {
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * width) };
 
-        let divrem_events = input.divrem_events.clone();
+        let divrem_events = &input.divrem_events;
         for (row_idx, event_record) in divrem_events.iter().enumerate() {
             let event = event_record.0;
             let r_record = event_record.1;
@@ -271,10 +294,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for DivRemChip<M> {
             let cols: &mut DivRemCols<F, M> = row.borrow_mut();
 
             {
-                let mut blu = vec![];
-                cols.state.populate(&mut blu, event.clk, event.pc);
-                cols.adapter.populate(&mut blu, r_record);
-                output.add_byte_lookup_events(blu);
+                cols.state.populate(output, event.clk, event.pc);
+                cols.adapter.populate(output, r_record);
             }
 
             // Get the correct computational values of `b`.
@@ -389,62 +410,48 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for DivRemChip<M> {
 
                 // Populate the c_neg_operation and rem_neg_operation.
                 {
-                    let mut blu_events = vec![];
                     if cols.abs_c_alu_event.is_one() {
-                        cols.c_neg_operation.populate(
-                            &mut blu_events,
-                            cols.c.to_u64(),
-                            cols.abs_c.to_u64(),
-                        );
+                        cols.c_neg_operation.populate(output, cols.c.to_u64(), cols.abs_c.to_u64());
                     }
                     if cols.abs_rem_alu_event.is_one() {
                         cols.rem_neg_operation.populate(
-                            &mut blu_events,
+                            output,
                             cols.remainder.to_u64(),
                             cols.abs_remainder.to_u64(),
                         );
                     }
-                    output.add_byte_lookup_events(blu_events);
                 }
 
                 // Insert the MSB lookup events.
                 {
-                    let mut blu_events: Vec<ByteLookupEvent> = vec![];
-
                     if is_word_operation(event.opcode) {
-                        cols.b_msb.populate_msb(&mut blu_events, (event.b >> 16) as u16);
-                        cols.c_msb.populate_msb(&mut blu_events, (event.c >> 16) as u16);
-                        cols.rem_msb.populate_msb(&mut blu_events, (remainder >> 16) as u16);
-                        cols.quot_msb.populate_msb(&mut blu_events, (quotient >> 16) as u16);
+                        cols.b_msb.populate_msb(output, (event.b >> 16) as u16);
+                        cols.c_msb.populate_msb(output, (event.c >> 16) as u16);
+                        cols.rem_msb.populate_msb(output, (remainder >> 16) as u16);
+                        cols.quot_msb.populate_msb(output, (quotient >> 16) as u16);
                     } else {
-                        cols.b_msb.populate_msb(&mut blu_events, (b >> 48) as u16);
-                        cols.c_msb.populate_msb(&mut blu_events, (c >> 48) as u16);
-                        cols.rem_msb.populate_msb(&mut blu_events, (remainder >> 48) as u16);
+                        cols.b_msb.populate_msb(output, (b >> 48) as u16);
+                        cols.c_msb.populate_msb(output, (c >> 48) as u16);
+                        cols.rem_msb.populate_msb(output, (remainder >> 48) as u16);
                     }
-
-                    output.add_byte_lookup_events(blu_events);
                 }
             }
 
             // Calculate the modified multiplicity
             {
-                let mut blu_events = vec![];
                 cols.remainder_check_multiplicity = cols.is_real * (F::one() - cols.is_c_0.result);
                 if cols.remainder_check_multiplicity.is_one() {
                     cols.remainder_lt_operation.populate_unsigned(
-                        &mut blu_events,
+                        output,
                         1u64,
                         cols.abs_remainder.to_u64(),
                         cols.max_abs_c_or_1.to_u64(),
                     );
                 }
-
-                output.add_byte_lookup_events(blu_events);
             }
 
             // Calculate c * quotient + remainder.
             {
-                let mut blu_events = vec![];
                 let mut c_times_quotient_byte = [0u8; 16];
 
                 let c_times_quotient_byte_lower =
@@ -472,18 +479,11 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for DivRemChip<M> {
 
                 cols.c_times_quotient = c_times_quotient_u16.map(F::from_canonical_u16);
 
-                cols.c_times_quotient_lower.populate(
-                    &mut blu_events,
-                    quotient_comp,
-                    c,
-                    false,
-                    false,
-                    false,
-                );
+                cols.c_times_quotient_lower.populate(output, quotient_comp, c, false, false, false);
 
                 if is_signed_64bit_operation(event.opcode) {
                     cols.c_times_quotient_upper.populate(
-                        &mut blu_events,
+                        output,
                         quotient_comp,
                         c,
                         true,
@@ -493,7 +493,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for DivRemChip<M> {
                 }
                 if is_unsigned_64bit_operation(event.opcode) {
                     cols.c_times_quotient_upper.populate(
-                        &mut blu_events,
+                        output,
                         quotient_comp,
                         c,
                         false,
@@ -501,8 +501,6 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for DivRemChip<M> {
                         false,
                     );
                 }
-
-                output.add_byte_lookup_events(blu_events);
 
                 let mut remainder_u16 = [0u32; 8];
                 for i in 0..4 {
@@ -566,15 +564,6 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for DivRemChip<M> {
             cols.b_not_neg_not_overflow = F::one();
 
             cols.is_c_0.populate(1);
-        }
-    }
-
-    fn included(&self, shard: &Self::Record) -> bool {
-        if let Some(shape) = shard.shape.as_ref() {
-            shape.included::<F, _>(self)
-        } else {
-            !shard.divrem_events.is_empty()
-                && (M::IS_TRUSTED != shard.program.enable_untrusted_programs)
         }
     }
 }
