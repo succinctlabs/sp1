@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include "poseidon2/poseidon2_kb31_16.cuh"
 #include "poseidon2/poseidon2.cuh"
-#include "poseidon2/poseidon2_bn254_3.cuh"
+#include "poseidon2/poseidon2_bls12_381_3.cuh"
 
 template <typename Hasher_t, typename HashParams, typename HasherState_t>
 __global__ void leafHash(
@@ -73,9 +73,11 @@ extern "C" void* leaf_hash_merkle_tree_koala_bear_16_kernel() {
     return (void*)leafHashPacked<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
 }
 
-extern "C" void* leaf_hash_merkle_tree_bn254_kernel() {
-    return (void*)
-        leafHash<poseidon2::Bn254Hasher, poseidon2_bn254_3::Bn254, poseidon2::Bn254HasherState>;
+extern "C" void* leaf_hash_merkle_tree_bls12_381_kernel() {
+    return (void*)leafHash<
+        poseidon2::Bls12381Hasher,
+        poseidon2_bls12_381_3::Bls12381,
+        poseidon2::Bls12381HasherState>;
 }
 
 template <typename Hasher_t, typename HashParams, typename HasherState_t>
@@ -100,9 +102,11 @@ extern "C" void* compress_merkle_tree_koala_bear_16_kernel() {
         poseidon2::KoalaBearHasherState>;
 }
 
-extern "C" void* compress_merkle_tree_bn254_kernel() {
-    return (void*)
-        compress<poseidon2::Bn254Hasher, poseidon2_bn254_3::Bn254, poseidon2::Bn254HasherState>;
+extern "C" void* compress_merkle_tree_bls12_381_kernel() {
+    return (void*)compress<
+        poseidon2::Bls12381Hasher,
+        poseidon2_bls12_381_3::Bls12381,
+        poseidon2::Bls12381HasherState>;
 }
 
 
@@ -209,9 +213,11 @@ extern "C" void* compute_paths_merkle_tree_koala_bear_16_kernel() {
         poseidon2::KoalaBearHasherState>;
 }
 
-extern "C" void* compute_paths_merkle_tree_bn254_kernel() {
-    return (void*)
-        computePaths<poseidon2::Bn254Hasher, poseidon2_bn254_3::Bn254, poseidon2::Bn254HasherState>;
+extern "C" void* compute_paths_merkle_tree_bls12_381_kernel() {
+    return (void*)computePaths<
+        poseidon2::Bls12381Hasher,
+        poseidon2_bls12_381_3::Bls12381,
+        poseidon2::Bls12381HasherState>;
 }
 
 extern "C" void* recompute_bottom_paths_merkle_tree_koala_bear_16_kernel() {
@@ -221,11 +227,11 @@ extern "C" void* recompute_bottom_paths_merkle_tree_koala_bear_16_kernel() {
         poseidon2::KoalaBearHasherState>;
 }
 
-extern "C" void* recompute_bottom_paths_merkle_tree_bn254_kernel() {
+extern "C" void* recompute_bottom_paths_merkle_tree_bls12_381_kernel() {
     return (void*)recomputeBottomPaths<
-        poseidon2::Bn254Hasher,
-        poseidon2_bn254_3::Bn254,
-        poseidon2::Bn254HasherState>;
+        poseidon2::Bls12381Hasher,
+        poseidon2_bls12_381_3::Bls12381,
+        poseidon2::Bls12381HasherState>;
 }
 
 
@@ -263,9 +269,9 @@ extern "C" void* compute_openings_merkle_tree_koala_bear_16_kernel() {
         poseidon2::KoalaBearHasherState>;
 }
 
-extern "C" void* compute_openings_merkle_tree_bn254_kernel() {
+extern "C" void* compute_openings_merkle_tree_bls12_381_kernel() {
     return (void*)computeOpenings<
-        poseidon2::Bn254Hasher,
-        poseidon2_bn254_3::Bn254,
-        poseidon2::Bn254HasherState>;
+        poseidon2::Bls12381Hasher,
+        poseidon2_bls12_381_3::Bls12381,
+        poseidon2::Bls12381HasherState>;
 }

@@ -15,7 +15,7 @@ pub type BabyBearStackedBasefoldVerifier = StackedPcsVerifier<BabyBearDegree4Dup
 
 pub type KoalaBearStackedBasefoldVerifier = StackedPcsVerifier<KoalaBearDegree4Duplex>;
 
-pub type Bn254StackedBasefoldVerifier<F, EF> = StackedPcsVerifier<BLSGC<F, EF>>;
+pub type Bls12381StackedBasefoldVerifier<F, EF> = StackedPcsVerifier<BLSGC<F, EF>>;
 
 impl<GC> JaggedPcsVerifier<GC, StackedPcsVerifier<GC>>
 where
@@ -83,7 +83,7 @@ mod tests {
     use slop_challenger::CanObserve;
     use slop_commit::Rounds;
     use slop_koala_bear::KoalaBear;
-    use slop_merkle_tree::{BnProver, Poseidon2BabyBear16Prover, Poseidon2KoalaBear16Prover};
+    use slop_merkle_tree::{BlsProver, Poseidon2BabyBear16Prover, Poseidon2KoalaBear16Prover};
     use slop_multilinear::{Evaluations, Mle, MleEval, MultilinearPcsProver, PaddedMle, Point};
 
     use super::*;
@@ -103,18 +103,18 @@ mod tests {
     }
 
     #[test]
-    fn test_bn254_jagged_basefold() {
+    fn test_bls12_381_jagged_basefold() {
         test_jagged_basefold::<
             BLSGC<BabyBear, BinomialExtensionField<BabyBear, 4>>,
-            StackedPcsProver<BnProver<BabyBear, BinomialExtensionField<BabyBear, 4>>, _>,
+            StackedPcsProver<BlsProver<BabyBear, BinomialExtensionField<BabyBear, 4>>, _>,
         >();
     }
 
     #[test]
-    fn test_bn254_jagged_kb_basefold() {
+    fn test_bls12_381_jagged_kb_basefold() {
         test_jagged_basefold::<
             BLSGC<KoalaBear, BinomialExtensionField<KoalaBear, 4>>,
-            StackedPcsProver<BnProver<KoalaBear, BinomialExtensionField<KoalaBear, 4>>, _>,
+            StackedPcsProver<BlsProver<KoalaBear, BinomialExtensionField<KoalaBear, 4>>, _>,
         >();
     }
 

@@ -12,12 +12,13 @@ use sp1_gpu_cudart::{
     args,
     sys::{
         merkle_tree::{
-            compress_merkle_tree_bn254_kernel, compress_merkle_tree_koala_bear_16_kernel,
-            compute_openings_merkle_tree_bn254_kernel,
+            compress_merkle_tree_bls12_381_kernel, compress_merkle_tree_koala_bear_16_kernel,
+            compute_openings_merkle_tree_bls12_381_kernel,
             compute_openings_merkle_tree_koala_bear_16_kernel,
-            compute_paths_merkle_tree_bn254_kernel, compute_paths_merkle_tree_koala_bear_16_kernel,
-            leaf_hash_merkle_tree_bn254_kernel, leaf_hash_merkle_tree_koala_bear_16_kernel,
-            recompute_bottom_paths_merkle_tree_bn254_kernel,
+            compute_paths_merkle_tree_bls12_381_kernel,
+            compute_paths_merkle_tree_koala_bear_16_kernel, leaf_hash_merkle_tree_bls12_381_kernel,
+            leaf_hash_merkle_tree_koala_bear_16_kernel,
+            recompute_bottom_paths_merkle_tree_bls12_381_kernel,
             recompute_bottom_paths_merkle_tree_koala_bear_16_kernel,
         },
         runtime::{Dim3, KernelPtr},
@@ -315,7 +316,7 @@ where
 pub struct Poseidon2SP1Field16Kernels;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Poseidon2Bn254Kernels;
+pub struct Poseidon2Bls12381Kernels;
 
 pub type Poseidon2SP1Field16CudaProver = MerkleTreeSingleLayerProver<
     SP1GlobalContext,
@@ -325,11 +326,11 @@ pub type Poseidon2SP1Field16CudaProver = MerkleTreeSingleLayerProver<
     16,
 >;
 
-pub type Poseidon2Bn254CudaProver = MerkleTreeSingleLayerProver<
+pub type Poseidon2Bls12381CudaProver = MerkleTreeSingleLayerProver<
     BLSGC<SP1Field, SP1ExtensionField>,
     Bls12381Fr,
-    Poseidon2Bn254Kernels,
-    Poseidon2Bn254Hasher,
+    Poseidon2Bls12381Kernels,
+    Poseidon2Bls12381Hasher,
     3,
 >;
 
@@ -337,7 +338,7 @@ pub type Poseidon2Bn254CudaProver = MerkleTreeSingleLayerProver<
 pub struct Poseidon2SP1Field16Hasher;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Poseidon2Bn254Hasher;
+pub struct Poseidon2Bls12381Hasher;
 
 impl Hasher<SP1Field, 16> for Poseidon2SP1Field16Hasher {
     fn hasher() -> MerkleTreeHasher<SP1Field, CpuBackend, 16> {
@@ -345,10 +346,10 @@ impl Hasher<SP1Field, 16> for Poseidon2SP1Field16Hasher {
     }
 }
 
-impl Hasher<Bls12381Fr, 3> for Poseidon2Bn254Hasher {
+impl Hasher<Bls12381Fr, 3> for Poseidon2Bls12381Hasher {
     fn hasher() -> MerkleTreeHasher<Bls12381Fr, CpuBackend, 3> {
         let (internal_round_constants, external_round_constants, diffusion_matrix_m1) =
-            poseidon2_bn254_3_constants();
+            poseidon2_bls12_381_3_constants();
         MerkleTreeHasher::new(
             internal_round_constants.into(),
             external_round_constants.into(),
@@ -358,7 +359,8 @@ impl Hasher<Bls12381Fr, 3> for Poseidon2Bn254Hasher {
     }
 }
 
-pub fn poseidon2_bn254_3_constants() -> (Vec<Bls12381Fr>, Vec<[Bls12381Fr; 3]>, Vec<Bls12381Fr>) {
+pub fn poseidon2_bls12_381_3_constants() -> (Vec<Bls12381Fr>, Vec<[Bls12381Fr; 3]>, Vec<Bls12381Fr>)
+{
     const ROUNDS_F: usize = 8;
     const ROUNDS_P: usize = 56;
     let mut round_constants = bls12_381_poseidon2_rc3();
@@ -399,31 +401,31 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
 }
 
 unsafe impl MerkleTreeSingleLayerKernels<BLSGC<SP1Field, SP1ExtensionField>>
-    for Poseidon2Bn254Kernels
+    for Poseidon2Bls12381Kernels
 {
     #[inline]
     fn leaf_hash_kernel() -> KernelPtr {
-        unsafe { leaf_hash_merkle_tree_bn254_kernel() }
+        unsafe { leaf_hash_merkle_tree_bls12_381_kernel() }
     }
 
     #[inline]
     fn compress_layer_kernel() -> KernelPtr {
-        unsafe { compress_merkle_tree_bn254_kernel() }
+        unsafe { compress_merkle_tree_bls12_381_kernel() }
     }
 
     #[inline]
     fn compute_paths_kernel() -> KernelPtr {
-        unsafe { compute_paths_merkle_tree_bn254_kernel() }
+        unsafe { compute_paths_merkle_tree_bls12_381_kernel() }
     }
 
     #[inline]
     fn recompute_bottom_paths_kernel() -> KernelPtr {
-        unsafe { recompute_bottom_paths_merkle_tree_bn254_kernel() }
+        unsafe { recompute_bottom_paths_merkle_tree_bls12_381_kernel() }
     }
 
     #[inline]
     fn compute_openings_kernel() -> KernelPtr {
-        unsafe { compute_openings_merkle_tree_bn254_kernel() }
+        unsafe { compute_openings_merkle_tree_bls12_381_kernel() }
     }
 }
 
@@ -450,11 +452,11 @@ mod tests {
 
     #[test]
     fn outer_poseidon2_matches_cpu_across_packed_limb_boundaries() {
-        use slop_merkle_tree::BnProver;
+        use slop_merkle_tree::BlsProver;
 
         sp1_gpu_cudart::run_sync_in_place(|scope| {
-            let cpu = BnProver::<SP1Field, SP1ExtensionField>::default();
-            let gpu = Poseidon2Bn254CudaProver::new(&scope);
+            let cpu = BlsProver::<SP1Field, SP1ExtensionField>::default();
+            let gpu = Poseidon2Bls12381CudaProver::new(&scope);
             for width in 1..=17 {
                 // Four strided rows exercise zero, maximal, single-bit and mixed digits.
                 let rows = (0..4 * width)

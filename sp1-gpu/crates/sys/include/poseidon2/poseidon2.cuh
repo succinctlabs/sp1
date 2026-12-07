@@ -1,7 +1,7 @@
 #pragma once
 
 #include "poseidon2/poseidon2_kb31_16.cuh"
-#include "poseidon2/poseidon2_bn254_3.cuh"
+#include "poseidon2/poseidon2_bls12_381_3.cuh"
 
 namespace poseidon2 {
 
@@ -232,11 +232,11 @@ struct MultiFieldHasherState : public HasherState<Params, Hasher_t> {
     using F_t = typename Params::F_t;
 
     static_assert(
-        std::is_same<F_t, bn254_t>::value,
-        "MultiFieldHasherState only supports bb31 reduction to bn254");
+        std::is_same<F_t, bls12_381_t>::value,
+        "MultiFieldHasherState only supports bb31 reduction to bls12_381");
     static_assert(
         std::is_same<P_t, kb31_t>::value,
-        "MultiFieldHasherState only supports bb31 reduction to bn254");
+        "MultiFieldHasherState only supports bb31 reduction to bls12_381");
 
     P_t overhang[R];
     size_t overhangSize;
@@ -246,7 +246,7 @@ struct MultiFieldHasherState : public HasherState<Params, Hasher_t> {
     __device__ void finalize(Hasher_t hasher, F_t out[Params::DIGEST_WIDTH]) {
         if (overhangSize > 0) {
             F_t value =
-                poseidon2_bn254_3::reduceKoalaBear(overhang, nullptr, overhangSize, 0, 1, 0);
+                poseidon2_bls12_381_3::reduceKoalaBear(overhang, nullptr, overhangSize, 0, 1, 0);
             absorb(hasher, &value, 1);
         }
         HasherState<Params, Hasher_t>::finalize(hasher, out);
@@ -254,7 +254,7 @@ struct MultiFieldHasherState : public HasherState<Params, Hasher_t> {
 };
 
 using KoalaBearHasher = StaticHasher<poseidon2_kb31_16::KoalaBear>;
-using Bn254Hasher = StaticHasher<poseidon2_bn254_3::Bn254>;
+using Bls12381Hasher = StaticHasher<poseidon2_bls12_381_3::Bls12381>;
 
 class KoalaBearHasherState : public HasherState<poseidon2_kb31_16::KoalaBear, KoalaBearHasher> {
   public:
@@ -271,14 +271,14 @@ class KoalaBearHasherState : public HasherState<poseidon2_kb31_16::KoalaBear, Ko
     }
 };
 
-class Bn254HasherState
-    : public MultiFieldHasherState<poseidon2_bn254_3::Bn254, Bn254Hasher, kb31_t, 8> {
+class Bls12381HasherState
+    : public MultiFieldHasherState<poseidon2_bls12_381_3::Bls12381, Bls12381Hasher, kb31_t, 8> {
   public:
     __device__ void
-    absorbRow(Bn254Hasher hasher, kb31_t* in, int rowIdx, size_t width, size_t height) {
-        poseidon2_bn254_3::absorbRow<
-            Bn254Hasher,
-            MultiFieldHasherState<poseidon2_bn254_3::Bn254, Bn254Hasher, kb31_t, 8>>(
+    absorbRow(Bls12381Hasher hasher, kb31_t* in, int rowIdx, size_t width, size_t height) {
+        poseidon2_bls12_381_3::absorbRow<
+            Bls12381Hasher,
+            MultiFieldHasherState<poseidon2_bls12_381_3::Bls12381, Bls12381Hasher, kb31_t, 8>>(
             hasher,
             in,
             rowIdx,
