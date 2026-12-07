@@ -15,7 +15,7 @@ pub struct FieldMerkleTreeProver<P, PW, GC: IopCtx, const DIGEST_ELEMS: usize> {
     _phantom: PhantomData<(P, PW)>,
 }
 
-pub type BnProver<F, EF> = FieldMerkleTreeProver<F, Bls12381Fr, BLSGC<F, EF>, OUTER_DIGEST_SIZE>;
+pub type BlsProver<F, EF> = FieldMerkleTreeProver<F, Bls12381Fr, BLSGC<F, EF>, OUTER_DIGEST_SIZE>;
 
 impl<P, PW, GC: IopCtx, const DIGEST_ELEMS: usize> std::fmt::Debug
     for FieldMerkleTreeProver<P, PW, GC, DIGEST_ELEMS>
