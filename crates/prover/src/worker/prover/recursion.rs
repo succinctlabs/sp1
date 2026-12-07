@@ -15,7 +15,7 @@ use crate::{
 use core::sync::atomic::AtomicBool;
 use slop_algebra::PrimeField32;
 use slop_algebra::{AbstractField, PrimeField};
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 use slop_challenger::IopCtx;
 use slop_futures::pipeline::{
     AsyncEngine, AsyncWorker, BlockingEngine, BlockingWorker, Chain, Pipeline, SubmitError,
@@ -764,7 +764,7 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                     )
                 })?;
             let committed_values_digest = koalabear_bytes_to_bn254(&committed_values_digest_bytes);
-            let exit_code = Bn254Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
+            let exit_code = Bls12381Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
             let proof_nonce = koalabears_proof_nonce_to_bn254(&pv.proof_nonce);
             let vk_root = koalabears_to_bn254(&pv.vk_root);
             let witness = {
@@ -833,7 +833,7 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                     )
                 })?;
             let committed_values_digest = koalabear_bytes_to_bn254(&committed_values_digest_bytes);
-            let exit_code = Bn254Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
+            let exit_code = Bls12381Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
             let vk_root = koalabears_to_bn254(&pv.vk_root);
             let proof_nonce = koalabears_proof_nonce_to_bn254(&pv.proof_nonce);
             let witness = {

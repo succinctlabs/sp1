@@ -32,7 +32,6 @@ slop-koala-bear = { workspace = true }
 slop-futures = { workspace = true }
 slop-basefold-prover = { workspace = true }
 slop-merkle-tree = { workspace = true }
-slop-bn254 = { workspace = true }
 slop-symmetric = { workspace = true }
 slop-dft = { workspace = true }
 # sp1

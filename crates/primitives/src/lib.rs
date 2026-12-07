@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use lazy_static::lazy_static;
 use slop_algebra::{extension::BinomialExtensionField, AbstractField};
-use slop_bn254::BNGC;
+use slop_bls12_381::BLSGC;
 use slop_challenger::IopCtx;
 #[allow(clippy::disallowed_types)]
 use slop_koala_bear::KoalaBear;
@@ -35,7 +35,7 @@ pub type SP1GlobalContext = KoalaBearDegree4Duplex;
 
 /// The `IopCtx` used for outer recursion (wrap and SNARK stages).
 pub type SP1OuterGlobalContext =
-    BNGC<<SP1GlobalContext as IopCtx>::F, <SP1GlobalContext as IopCtx>::EF>;
+    BLSGC<<SP1GlobalContext as IopCtx>::F, <SP1GlobalContext as IopCtx>::EF>;
 
 lazy_static! {
     // These constants are created by a RNG.

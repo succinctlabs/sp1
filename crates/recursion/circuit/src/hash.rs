@@ -5,7 +5,7 @@ use std::{
 
 use itertools::Itertools;
 use slop_algebra::{AbstractField, Field};
-use slop_bn254::{outer_perm, Bn254Fr, OUTER_CHALLENGER_STATE_WIDTH};
+use slop_bls12_381::{outer_perm, Bls12381Fr, OUTER_CHALLENGER_STATE_WIDTH};
 use slop_challenger::IopCtx;
 use slop_symmetric::{CryptographicHasher, Permutation};
 use sp1_hypercube::{inner_perm, SP1InnerPcs};
@@ -175,9 +175,9 @@ pub const BN254_DIGEST_SIZE: usize = 1;
 impl FieldHasher for SP1OuterGlobalContext {
     fn constant_compress(input: [Self::Digest; 2]) -> Self::Digest {
         let mut state = [
-            Borrow::<[Bn254Fr; 1]>::borrow(&input[0])[0],
-            Borrow::<[Bn254Fr; 1]>::borrow(&input[1])[0],
-            Bn254Fr::zero(),
+            Borrow::<[Bls12381Fr; 1]>::borrow(&input[0])[0],
+            Borrow::<[Bls12381Fr; 1]>::borrow(&input[1])[0],
+            Bls12381Fr::zero(),
         ];
         outer_perm().permute_mut(&mut state);
         [state[0]; BN254_DIGEST_SIZE].into()
@@ -188,13 +188,13 @@ impl FieldHasher for SP1OuterGlobalContext {
     }
 }
 
-impl<C: CircuitConfig<N = Bn254Fr, Bit = Var<Bn254Fr>>> FieldHasherVariable<C>
+impl<C: CircuitConfig<N = Bls12381Fr, Bit = Var<Bls12381Fr>>> FieldHasherVariable<C>
     for SP1OuterGlobalContext
 {
-    type DigestVariable = [Var<Bn254Fr>; BN254_DIGEST_SIZE];
+    type DigestVariable = [Var<Bls12381Fr>; BN254_DIGEST_SIZE];
 
     fn hash(builder: &mut Builder<C>, input: &[Felt<SP1Field>]) -> Self::DigestVariable {
-        assert!(C::N::bits() == slop_bn254::Bn254Fr::bits());
+        assert!(C::N::bits() == Bls12381Fr::bits());
         assert!(SP1Field::bits() == sp1_primitives::SP1Field::bits());
         let num_f_elms = C::N::bits() / SP1Field::bits();
         let mut state: [Var<C::N>; OUTER_CHALLENGER_STATE_WIDTH] =

@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use slop_algebra::{AbstractField, Field};
 use slop_alloc::CpuBackend;
 use slop_alloc::{mem::CopyError, Buffer, HasBackend};
-use slop_bn254::{bn254_poseidon2_rc3, Bn254Fr, BNGC};
+use slop_bls12_381::{bls12_381_poseidon2_rc3, Bls12381Fr, BLSGC};
 use slop_challenger::IopCtx;
 use slop_merkle_tree::MerkleTreeTcsProof;
 use slop_symmetric::{CryptographicHasher, PseudoCompressionFunction};
@@ -326,8 +326,8 @@ pub type Poseidon2SP1Field16CudaProver = MerkleTreeSingleLayerProver<
 >;
 
 pub type Poseidon2Bn254CudaProver = MerkleTreeSingleLayerProver<
-    BNGC<SP1Field, SP1ExtensionField>,
-    Bn254Fr,
+    BLSGC<SP1Field, SP1ExtensionField>,
+    Bls12381Fr,
     Poseidon2Bn254Kernels,
     Poseidon2Bn254Hasher,
     3,
@@ -345,29 +345,29 @@ impl Hasher<SP1Field, 16> for Poseidon2SP1Field16Hasher {
     }
 }
 
-impl Hasher<Bn254Fr, 3> for Poseidon2Bn254Hasher {
-    fn hasher() -> MerkleTreeHasher<Bn254Fr, CpuBackend, 3> {
+impl Hasher<Bls12381Fr, 3> for Poseidon2Bn254Hasher {
+    fn hasher() -> MerkleTreeHasher<Bls12381Fr, CpuBackend, 3> {
         let (internal_round_constants, external_round_constants, diffusion_matrix_m1) =
             poseidon2_bn254_3_constants();
         MerkleTreeHasher::new(
             internal_round_constants.into(),
             external_round_constants.into(),
             diffusion_matrix_m1.into(),
-            Bn254Fr::one(),
+            Bls12381Fr::one(),
         )
     }
 }
 
-pub fn poseidon2_bn254_3_constants() -> (Vec<Bn254Fr>, Vec<[Bn254Fr; 3]>, Vec<Bn254Fr>) {
+pub fn poseidon2_bn254_3_constants() -> (Vec<Bls12381Fr>, Vec<[Bls12381Fr; 3]>, Vec<Bls12381Fr>) {
     const ROUNDS_F: usize = 8;
     const ROUNDS_P: usize = 56;
-    let mut round_constants = bn254_poseidon2_rc3();
+    let mut round_constants = bls12_381_poseidon2_rc3();
     let internal_start = ROUNDS_F / 2;
     let internal_end = (ROUNDS_F / 2) + ROUNDS_P;
     let internal_round_constants =
         round_constants.drain(internal_start..internal_end).map(|vec| vec[0]).collect::<Vec<_>>();
     let external_round_constants = round_constants;
-    let diffusion_matrix_m1 = [Bn254Fr::one(), Bn254Fr::one(), Bn254Fr::two()].to_vec();
+    let diffusion_matrix_m1 = [Bls12381Fr::one(), Bls12381Fr::one(), Bls12381Fr::two()].to_vec();
     (internal_round_constants, external_round_constants, diffusion_matrix_m1)
 }
 
@@ -398,7 +398,7 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
     }
 }
 
-unsafe impl MerkleTreeSingleLayerKernels<BNGC<SP1Field, SP1ExtensionField>>
+unsafe impl MerkleTreeSingleLayerKernels<BLSGC<SP1Field, SP1ExtensionField>>
     for Poseidon2Bn254Kernels
 {
     #[inline]

@@ -20,7 +20,7 @@ slop-baby-bear = { workspace = true }
 slop-primitives = { workspace = true }
 slop-koala-bear = { workspace = true }
 slop-merkle-tree = { workspace = true }
-slop-bn254 = { workspace = true }
+slop-bls12-381 = { workspace = true }
 
 thiserror = { workspace = true }
 itertools = { workspace = true }
