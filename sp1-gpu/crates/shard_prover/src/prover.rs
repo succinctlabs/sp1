@@ -428,6 +428,9 @@ where
 // The shrinking materialized layers add about 33 bytes per row. Round up for
 // padding and leave room for kernel scratch before deciding to re-encode the trace.
 const LOGUP_BYTES_PER_ROW: usize = 56;
+// A proof that makes its first layer again holds it beside the second layer, which is half of
+// the materialized layers.
+const LOGUP_AGAIN_BYTES_PER_ROW: usize = 38;
 pub(crate) const SCRATCH_BYTES: usize = 256 << 20;
 
 /// The most device memory that the phases of a shard's proof take beside its traces, in bytes.
@@ -438,8 +441,8 @@ struct ShardWorkspace {
     setup_codeword: usize,
     /// LogUp GKR with its first layer.
     logup: usize,
-    /// The first layer of LogUp GKR.
-    first_layer: usize,
+    /// LogUp GKR that makes its first layer again.
+    logup_again: usize,
     /// The openings of a proof that has its codeword.
     openings: usize,
     /// The zerocheck.
@@ -455,7 +458,7 @@ impl ShardWorkspace {
             codeword,
             setup_codeword,
             logup: interaction_rows * LOGUP_BYTES_PER_ROW + SCRATCH_BYTES,
-            first_layer: interaction_rows * 21,
+            logup_again: interaction_rows * LOGUP_AGAIN_BYTES_PER_ROW + SCRATCH_BYTES,
             // Measured on core and recursion shards: 12 bytes a trace cell at the most.
             openings: cells * 13 + SCRATCH_BYTES,
             // Measured the same way: 5 bytes a trace cell at the most.
@@ -465,7 +468,7 @@ impl ShardWorkspace {
 
     /// The peak of a proof that keeps its codeword and its first LogUp layer, or not.
     fn peak(&self, codeword: bool, first_layer: bool) -> usize {
-        let logup = if first_layer { self.logup } else { self.logup - self.first_layer };
+        let logup = if first_layer { self.logup } else { self.logup_again };
         if codeword {
             self.codeword + logup.max(self.openings)
         } else {
@@ -933,6 +936,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         if interaction_rows >= ShardWorkspace::LARGE {
             let workspace =
                 interaction_rows.saturating_mul(LOGUP_BYTES_PER_ROW).saturating_add(SCRATCH_BYTES);
+            let again = interaction_rows * LOGUP_AGAIN_BYTES_PER_ROW + SCRATCH_BYTES;
             if let Ok(mut available) = cuda_pool_available_memory() {
                 if permit.shares_device() {
                     // What is free now is not this proof's own: other proofs allocate later, up
@@ -954,6 +958,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                     let least = parts.peak(false, false);
                     let own = if permit.try_grow(parts.peak(true, true) - least) {
                         workspace
+                    } else if permit.try_grow(parts.peak(true, false) - least) {
+                        again
                     } else if permit.try_grow(parts.peak(false, true) - least) {
                         workspace.saturating_sub(codeword_bytes)
                     } else {
@@ -961,7 +967,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                     };
                     available = available.min(own);
                 }
-                if available < workspace {
+                // A proof makes its first layer again for less than it encodes its codeword again.
+                if available < again {
                     if let Some(codeword) = main_data.pcs_prover_data.codeword_mle.take() {
                         let codeword_bytes = codeword.total_len() * size_of::<Felt>();
                         tracing::debug!(
@@ -972,8 +979,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                         );
                         available = available.saturating_add(codeword_bytes);
                     }
-                    recompute_first_layer |= available < workspace;
                 }
+                recompute_first_layer |= available < workspace;
             }
         }
         let logup_gkr_proof = tracing::debug_span!("logup gkr proof").in_scope(|| {
