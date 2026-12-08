@@ -615,7 +615,7 @@ where
         }
 
         let mut query_phase_openings_and_proofs = Vec::with_capacity(commit_phase_values.len());
-        for (leaves, data) in commit_phase_values.into_iter().zip(commit_phase_data.into_iter()) {
+        for (leaves, data) in commit_phase_values.into_iter().zip(commit_phase_data) {
             let width = leaves.sizes()[0];
             let open_len = num_queries * width;
             let values = Tensor::from(

@@ -199,6 +199,9 @@ extern "C" {
     pub fn logup_gkr_two_round_fix_and_sum_circuit_layer() -> KernelPtr;
     pub fn logup_gkr_two_round_fix_and_sum_first_layer() -> KernelPtr;
 
+    // Logup GKR kernels - Single-block fused tail sumcheck
+    pub fn logup_gkr_fused_tail_sumcheck_duplex() -> KernelPtr;
+
     // ******** Jagged sumcheck kernels ********
     pub fn jagged_two_round_sum_as_poly() -> KernelPtr;
     pub fn jagged_two_round_fix_and_sum() -> KernelPtr;

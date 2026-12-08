@@ -1,5 +1,7 @@
 //! Gkr is composed of rounds. Each round corresponds to a layer. Each round is a sumcheck.
 //! For the first layer, the numerator is a base field element and the denominator over extension field elements, so it requires some special treatment.
+use std::any::Any;
+
 use itertools::Itertools;
 use slop_algebra::{
     interpolate_univariate_polynomial, AbstractExtensionField, AbstractField, Field,
@@ -10,6 +12,7 @@ use slop_challenger::{FieldChallenger, IopCtx};
 use slop_multilinear::{Mle, Point};
 use slop_sumcheck::PartialSumcheckProof;
 use slop_tensor::Tensor;
+use sp1_gpu_challenger::KoalaBearDuplexChallenger;
 use sp1_gpu_cudart::DevicePoint;
 use sp1_gpu_cudart::{
     args,
@@ -22,6 +25,7 @@ use sp1_gpu_cudart::{
             logup_gkr_fix_and_sum_last_circuit_layer as fix_and_sum_last_circuit_layer_kernel,
             logup_gkr_fix_last_variable_interactions_layer as fix_last_variable_interactions_layer_kernel,
             logup_gkr_fix_last_variable_last_circuit_layer as fix_last_row_last_circuit_layer_kernel,
+            logup_gkr_fused_tail_sumcheck_duplex as fused_tail_sumcheck_duplex_kernel,
             logup_gkr_sum_as_poly_circuit_layer as sum_as_poly_circuit_layer_kernel,
             logup_gkr_sum_as_poly_first_layer as sum_as_poly_first_layer_kernel,
             logup_gkr_two_round_fix_and_sum_circuit_layer as two_round_fix_and_sum_circuit_layer_kernel,
@@ -43,8 +47,439 @@ use crate::{
 };
 use rayon::prelude::*;
 use slop_sumcheck::partially_verify_sumcheck_proof;
-use sp1_gpu_utils::{fold_jagged_metadata_n_dev, DenseData, Ext, Felt, JaggedMle};
+use sp1_gpu_utils::{
+    fold_jagged_metadata_n_dev, DenseData, DenseDataMut, Ext, Felt, JaggedMle, JaggedMleMutRaw,
+    JaggedMleRaw,
+};
 
+pub(crate) const LOGUP_FUSED_MAX_ROW_VARS: usize = 12;
+pub(crate) const LOGUP_FUSED_MAX_INT_VARS: usize = 12;
+pub(crate) const LOGUP_FUSED_MAX_TOTAL_VARS: usize = 24;
+pub(crate) const LOGUP_FUSED_MAX_PAIRS: usize = 2048;
+pub(crate) const LOGUP_FUSED_WORKSPACE_EXTS: usize = 2 * 16384 + 2 * 4096 + 2 * 4096;
+const MAX_GKR_REDUCE_BLOCKS_10: usize = 256;
+const MAX_GKR_REDUCE_BLOCKS_3: usize = 384;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PackedDuplexState {
+    sponge_state: [Felt; 16],
+    input_buffer: [Felt; 8],
+    output_buffer: [Felt; 8],
+    in_len: u32,
+    out_len: u32,
+}
+
+impl PackedDuplexState {
+    fn from_challenger(ch: &KoalaBearDuplexChallenger) -> Self {
+        let mut input_buffer = [Felt::zero(); 8];
+        let in_len = ch.input_buffer.len();
+        debug_assert!(in_len <= 8);
+        input_buffer[..in_len].copy_from_slice(&ch.input_buffer);
+        let mut output_buffer = [Felt::zero(); 8];
+        let out_len = ch.output_buffer.len();
+        debug_assert!(out_len <= 8);
+        output_buffer[..out_len].copy_from_slice(&ch.output_buffer);
+        Self {
+            sponge_state: ch.sponge_state,
+            input_buffer,
+            output_buffer,
+            in_len: in_len as u32,
+            out_len: out_len as u32,
+        }
+    }
+
+    fn write_back(&self, ch: &mut KoalaBearDuplexChallenger) {
+        ch.sponge_state = self.sponge_state;
+        ch.input_buffer.clear();
+        ch.input_buffer.extend_from_slice(&self.input_buffer[..self.in_len as usize]);
+        ch.output_buffer.clear();
+        ch.output_buffer.extend_from_slice(&self.output_buffer[..self.out_len as usize]);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FusedDepthMetaC {
+    col_idx: [*const u32; LOGUP_FUSED_MAX_ROW_VARS + 1],
+    start_idx: [*const u32; LOGUP_FUSED_MAX_ROW_VARS + 1],
+    heights: [u32; LOGUP_FUSED_MAX_ROW_VARS + 1],
+    _pad: u32,
+}
+
+impl Default for FusedDepthMetaC {
+    fn default() -> Self {
+        Self {
+            col_idx: [std::ptr::null(); LOGUP_FUSED_MAX_ROW_VARS + 1],
+            start_idx: [std::ptr::null(); LOGUP_FUSED_MAX_ROW_VARS + 1],
+            heights: [0; LOGUP_FUSED_MAX_ROW_VARS + 1],
+            _pad: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FusedPointArgC {
+    coords: [Ext; LOGUP_FUSED_MAX_TOTAL_VARS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FusedTailOutputC {
+    polys: [Ext; LOGUP_FUSED_MAX_TOTAL_VARS * 4],
+    alphas: [Ext; LOGUP_FUSED_MAX_TOTAL_VARS],
+    evals: [Ext; 4],
+    final_claim: Ext,
+    challenger: PackedDuplexState,
+}
+
+pub(crate) struct CachedDepthMeta {
+    pub col_index: Buffer<u32, TaskScope>,
+    pub start_indices: Buffer<u32, TaskScope>,
+    pub column_heights: Buffer<u32, TaskScope>,
+    pub height: usize,
+}
+
+pub(crate) struct FusedTailWorkspace {
+    pub scratch: Buffer<Ext, TaskScope>,
+    pub output_bytes: Buffer<u8, TaskScope>,
+}
+
+impl FusedTailWorkspace {
+    pub(crate) fn new(backend: &TaskScope) -> Self {
+        let mut scratch =
+            Buffer::<Ext, TaskScope>::with_capacity_in(LOGUP_FUSED_WORKSPACE_EXTS, backend.clone());
+        let mut output_bytes = Buffer::<u8, TaskScope>::with_capacity_in(
+            std::mem::size_of::<FusedTailOutputC>(),
+            backend.clone(),
+        );
+        unsafe {
+            scratch.assume_init();
+            output_bytes.assume_init();
+        }
+        Self { scratch, output_bytes }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_fused_tail_duplex(
+    backend: &TaskScope,
+    init_layer: *const Ext,
+    init_eq_row: *const Ext,
+    init_eq_int: *const Ext,
+    init_height: usize,
+    init_num_row_vars: u32,
+    init_num_int_vars: u32,
+    lambda: Ext,
+    claim: Ext,
+    eq_adjustment: Ext,
+    padding_adjustment: Ext,
+    pending_alpha: Option<Ext>,
+    eval_point: &Point<Ext>,
+    cached_meta: &[Option<CachedDepthMeta>],
+    cur_depth_override: Option<(*const u32, *const u32, u32)>,
+    challenger: &mut KoalaBearDuplexChallenger,
+    ws: &mut FusedTailWorkspace,
+    univariate_poly_msgs: &mut Vec<UnivariatePolynomial<Ext>>,
+    point_out: &mut Vec<Ext>,
+) -> (Ext, Vec<Ext>) {
+    let total_vars = (init_num_row_vars + init_num_int_vars) as usize;
+    debug_assert_eq!(eval_point.dimension(), total_vars);
+    debug_assert!(total_vars <= LOGUP_FUSED_MAX_TOTAL_VARS);
+
+    let mut point_arg = FusedPointArgC { coords: [Ext::zero(); LOGUP_FUSED_MAX_TOTAL_VARS] };
+    for (i, &c) in eval_point.iter().enumerate() {
+        point_arg.coords[i] = c;
+    }
+
+    let mut meta_c = FusedDepthMetaC::default();
+    #[allow(clippy::needless_range_loop)]
+    for d in 1..=(init_num_row_vars as usize) {
+        if d == init_num_row_vars as usize {
+            if let Some((col_ptr, start_ptr, h)) = cur_depth_override {
+                meta_c.col_idx[d] = col_ptr;
+                meta_c.start_idx[d] = start_ptr;
+                meta_c.heights[d] = h;
+                continue;
+            }
+        }
+        let m = cached_meta[d].as_ref().expect("cached GKR depth metadata missing");
+        meta_c.col_idx[d] = m.col_index.as_ptr();
+        meta_c.start_idx[d] = m.start_indices.as_ptr();
+        meta_c.heights[d] = m.height as u32;
+    }
+
+    let packed_ch = PackedDuplexState::from_challenger(challenger);
+    let has_pending: u32 = u32::from(pending_alpha.is_some());
+    let pending_val = pending_alpha.unwrap_or_else(Ext::zero);
+    let num_rounds = if pending_alpha.is_some() { total_vars - 1 } else { total_vars };
+
+    unsafe {
+        let out_ptr = ws.output_bytes.as_mut_ptr() as *mut FusedTailOutputC;
+        let args = args!(
+            init_layer,
+            init_eq_row,
+            init_eq_int,
+            init_height as u32,
+            init_num_row_vars,
+            init_num_int_vars,
+            lambda,
+            claim,
+            eq_adjustment,
+            padding_adjustment,
+            has_pending,
+            pending_val,
+            point_arg,
+            meta_c,
+            packed_ch,
+            ws.scratch.as_mut_ptr(),
+            out_ptr
+        );
+        backend
+            .launch_kernel(fused_tail_sumcheck_duplex_kernel(), 1usize, 256usize, &args, 0)
+            .unwrap();
+    }
+
+    let host_bytes: Vec<u8> = unsafe { ws.output_bytes.copy_into_host_vec() };
+    let out: FusedTailOutputC =
+        unsafe { std::ptr::read_unaligned(host_bytes.as_ptr() as *const FusedTailOutputC) };
+
+    for r in 0..num_rounds {
+        univariate_poly_msgs.push(UnivariatePolynomial::new(vec![
+            out.polys[r * 4],
+            out.polys[r * 4 + 1],
+            out.polys[r * 4 + 2],
+            out.polys[r * 4 + 3],
+        ]));
+        point_out.insert(0, out.alphas[r]);
+    }
+    out.challenger.write_back(challenger);
+    (out.final_claim, out.evals.to_vec())
+}
+
+pub(crate) fn can_use_fused_fresh_layer(
+    num_row_vars: u32,
+    num_int_vars: u32,
+    height: usize,
+    cached_meta: &[Option<CachedDepthMeta>],
+) -> bool {
+    let d = num_row_vars as usize;
+    let k = num_int_vars as usize;
+    if d == 0
+        || d > LOGUP_FUSED_MAX_ROW_VARS
+        || k > LOGUP_FUSED_MAX_INT_VARS
+        || height > LOGUP_FUSED_MAX_PAIRS
+    {
+        return false;
+    }
+    (1..=d).all(|depth| cached_meta.get(depth).is_some_and(Option::is_some))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_prove_fused_fresh_layer<C: FieldChallenger<Felt> + 'static>(
+    backend: &TaskScope,
+    dense_data: &JaggedGkrLayer,
+    num_row_vars: u32,
+    num_int_vars: u32,
+    eval_point: &Point<Ext>,
+    lambda: Ext,
+    claim: Ext,
+    cached_meta: &[Option<CachedDepthMeta>],
+    challenger: &mut C,
+    ws: &mut FusedTailWorkspace,
+) -> Option<(PartialSumcheckProof<Ext>, Vec<Ext>)> {
+    if !can_use_fused_fresh_layer(num_row_vars, num_int_vars, dense_data.height, cached_meta) {
+        return None;
+    }
+    let duplex = downcast_duplex_mut(challenger)?;
+    let num_vars = (num_row_vars + num_int_vars) as usize;
+    let mut univariate_poly_msgs = Vec::with_capacity(num_vars);
+    let mut point = Vec::with_capacity(num_vars);
+    let (final_claim, evals) = launch_fused_tail_duplex(
+        backend,
+        dense_data.layer.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        dense_data.height,
+        num_row_vars,
+        num_int_vars,
+        lambda,
+        claim,
+        Ext::one(),
+        Ext::one(),
+        None,
+        eval_point,
+        cached_meta,
+        None,
+        duplex,
+        ws,
+        &mut univariate_poly_msgs,
+        &mut point,
+    );
+    Some((
+        PartialSumcheckProof {
+            univariate_polys: univariate_poly_msgs,
+            claimed_sum: claim,
+            point_and_eval: (point.into(), final_claim),
+        },
+        evals,
+    ))
+}
+
+pub(crate) fn downcast_duplex_mut<C: FieldChallenger<Felt> + 'static>(
+    challenger: &mut C,
+) -> Option<&mut KoalaBearDuplexChallenger> {
+    (challenger as &mut dyn Any).downcast_mut::<KoalaBearDuplexChallenger>()
+}
+
+enum LayerMeta<'a> {
+    Owned {
+        col_index: Buffer<u32, TaskScope>,
+        start_indices: Buffer<u32, TaskScope>,
+        column_heights: Buffer<u32, TaskScope>,
+    },
+    Cached(&'a CachedDepthMeta),
+}
+
+impl<'a> LayerMeta<'a> {
+    fn col_index_ptr(&self) -> *const u32 {
+        match self {
+            Self::Owned { col_index, .. } => col_index.as_ptr(),
+            Self::Cached(m) => m.col_index.as_ptr(),
+        }
+    }
+
+    fn start_indices_ptr(&self) -> *const u32 {
+        match self {
+            Self::Owned { start_indices, .. } => start_indices.as_ptr(),
+            Self::Cached(m) => m.start_indices.as_ptr(),
+        }
+    }
+
+    fn column_heights(&self) -> &Buffer<u32, TaskScope> {
+        match self {
+            Self::Owned { column_heights, .. } => column_heights,
+            Self::Cached(m) => &m.column_heights,
+        }
+    }
+}
+
+pub(crate) struct ActiveCircuitLayer<'a> {
+    pub(crate) dense_data: JaggedGkrLayer,
+    meta: LayerMeta<'a>,
+    pub(crate) num_row_variables: u32,
+    pub(crate) num_interaction_variables: u32,
+}
+
+impl<'a> ActiveCircuitLayer<'a> {
+    pub(crate) fn from_cached(
+        dense_data: JaggedGkrLayer,
+        meta: &'a CachedDepthMeta,
+        num_row_variables: u32,
+        num_interaction_variables: u32,
+    ) -> Self {
+        Self {
+            dense_data,
+            meta: LayerMeta::Cached(meta),
+            num_row_variables,
+            num_interaction_variables,
+        }
+    }
+
+    fn from_gkr_layer(layer: GkrLayer) -> Self {
+        let GkrLayer { jagged_mle, num_row_variables, num_interaction_variables } = layer;
+        let JaggedMle { col_index, start_indices, column_heights, dense_data } = jagged_mle;
+        Self {
+            dense_data,
+            meta: LayerMeta::Owned { col_index, start_indices, column_heights },
+            num_row_variables,
+            num_interaction_variables,
+        }
+    }
+
+    fn as_raw(&self) -> JaggedMleRaw<JaggedGkrLayer, TaskScope> {
+        JaggedMleRaw {
+            col_index: self.meta.col_index_ptr(),
+            start_indices: self.meta.start_indices_ptr(),
+            dense_data: self.dense_data.as_ptr(),
+        }
+    }
+
+    fn backend(&self) -> &TaskScope {
+        self.dense_data.layer.backend()
+    }
+}
+
+enum ActiveLayer<'a> {
+    Circuit(ActiveCircuitLayer<'a>),
+    Interactions(Tensor<Ext, TaskScope>),
+}
+
+pub(crate) struct ActiveRoundPoly<'a> {
+    layer: ActiveLayer<'a>,
+    eq_row: DeviceMle<Ext>,
+    eq_interaction: DeviceMle<Ext>,
+    lambda: Ext,
+    point: Point<Ext>,
+    eq_adjustment: Ext,
+    padding_adjustment: Ext,
+}
+
+impl<'a> ActiveRoundPoly<'a> {
+    pub(crate) fn new_circuit(
+        layer: ActiveCircuitLayer<'a>,
+        eq_row: DeviceMle<Ext>,
+        eq_interaction: DeviceMle<Ext>,
+        lambda: Ext,
+        point: Point<Ext>,
+    ) -> Self {
+        Self {
+            layer: ActiveLayer::Circuit(layer),
+            eq_row,
+            eq_interaction,
+            lambda,
+            point,
+            eq_adjustment: Ext::one(),
+            padding_adjustment: Ext::one(),
+        }
+    }
+
+    fn from_logup_poly(poly: LogupRoundPolynomial) -> Self {
+        let LogupRoundPolynomial {
+            layer,
+            eq_row,
+            eq_interaction,
+            lambda,
+            point,
+            eq_adjustment,
+            padding_adjustment,
+        } = poly;
+        let layer = match layer {
+            PolynomialLayer::CircuitLayer(c) => {
+                ActiveLayer::Circuit(ActiveCircuitLayer::from_gkr_layer(c))
+            }
+            PolynomialLayer::InteractionsLayer(g) => ActiveLayer::Interactions(g),
+        };
+        Self { layer, eq_row, eq_interaction, lambda, point, eq_adjustment, padding_adjustment }
+    }
+
+    fn num_variables(&self) -> u32 {
+        self.point.dimension() as u32
+    }
+
+    fn component_poly_evals(&self) -> Vec<Ext> {
+        match &self.layer {
+            ActiveLayer::Interactions(guts) => {
+                debug_assert_eq!(guts.sizes(), [4, 1]);
+                DeviceBuffer::from_raw(guts.as_buffer().clone()).to_host().unwrap().to_vec()
+            }
+            ActiveLayer::Circuit(_) => unreachable!(),
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn get_component_poly_evals(poly: &LogupRoundPolynomial) -> Vec<Ext> {
     match &poly.layer {
         PolynomialLayer::InteractionsLayer(guts) => {
@@ -91,32 +526,34 @@ fn interpolate_gkr(z: Ext, y0: Ext, y1: Ext, yh: Ext) -> UnivariatePolynomial<Ex
     gkr_interpolator(z)(y0, y1, yh)
 }
 
-fn reduce_gkr_evals(evals: Tensor<Ext, TaskScope>) -> Tensor<Ext> {
-    // A single block has already computed the full sums. Reshape without
-    // launching a reduction, allocating its output, or zeroing that output.
-    if evals.sizes()[1] == 1 {
-        let width = evals.sizes()[0];
-        DeviceTensor::from_raw(evals.reshape([width])).to_host().unwrap()
+fn reduce_gkr_evals(evals: Tensor<Ext, TaskScope>) -> Vec<Ext> {
+    let rows = evals.sizes()[0];
+    let cols = evals.sizes()[1];
+    let host = DeviceTensor::from_raw(evals).to_host().unwrap();
+    let slice = host.as_slice();
+    if cols == 1 {
+        slice.to_vec()
     } else {
-        DeviceTensor::from_raw(evals).sum_dim(1).to_host().unwrap()
+        (0..rows).map(|r| slice[r * cols..(r + 1) * cols].iter().copied().sum()).collect()
     }
 }
 
-fn finalize_univariate(
-    poly: &LogupRoundPolynomial,
+fn finalize_univariate_parts(
+    point_last: Ext,
+    eq_adjustment: Ext,
+    padding_adjustment: Ext,
     univariate_evals: Tensor<Ext, TaskScope>,
     claim: Ext,
 ) -> UnivariatePolynomial<Ext> {
     let evals = reduce_gkr_evals(univariate_evals);
-    let mut eval_zero: Ext = *evals[[0]];
-    let mut eval_half: Ext = *evals[[1]];
-    let eq_sum = *evals[[2]];
-    let point_last = *poly.point.last().unwrap();
+    let mut eval_zero: Ext = evals[0];
+    let mut eval_half: Ext = evals[1];
+    let eq_sum = evals[2];
 
     // Correct the evaluations by the sum of the eq polynomial, which accounts for the
     // contribution of padded row for the denominator expression
     // `\Sum_i eq * denominator_0 * denominator_1`.
-    let eq_correction_term = poly.padding_adjustment - eq_sum;
+    let eq_correction_term = padding_adjustment - eq_sum;
     // The evaluation at zero just gets the eq correction term.
     eval_zero += eq_correction_term * (Ext::one() - point_last);
     // The evaluation at 1/2 gets the eq correction term times 4, since the denominators
@@ -127,52 +564,59 @@ fn finalize_univariate(
     // 8 = 2^3 to account for the evaluations at 1/2 to be double their true value.
     let eval_half = eval_half * Ext::from_canonical_u16(8).inverse();
 
-    let eval_zero = eval_zero * poly.eq_adjustment;
-    let eval_half = eval_half * poly.eq_adjustment;
+    let eval_zero = eval_zero * eq_adjustment;
+    let eval_half = eval_half * eq_adjustment;
 
     interpolate_gkr(point_last, eval_zero, claim - eval_zero, eval_half)
 }
 
+fn finalize_univariate_active(
+    poly: &ActiveRoundPoly<'_>,
+    univariate_evals: Tensor<Ext, TaskScope>,
+    claim: Ext,
+) -> UnivariatePolynomial<Ext> {
+    finalize_univariate_parts(
+        *poly.point.last().unwrap(),
+        poly.eq_adjustment,
+        poly.padding_adjustment,
+        univariate_evals,
+        claim,
+    )
+}
+
 /// One pass over a circuit or leaf layer accumulating the two-round polynomial
 /// `h(X, Y) = Σ_i eq·(λ·(n₀d₁ + n₁d₀) + d₀d₁)` on the grid `{0, 1, ½}²`, where `Y` is the
-/// round-1 (last) row variable and `X` the round-2 variable. Returns the 8 grid values in
-/// the kernel's order — `h(1, 1)` is omitted since it is deduced from the round claim, and
-/// midpoint entries carry the unscaled sums (2³ per half axis, 2⁶ for the center) — followed
-/// by the eq masses of the materialized rows at `Y = 0` and `Y = 1`, which the host-side
-/// padding corrections of both rounds need.
-fn two_round_sum_as_poly<D: DenseData<TaskScope>>(
-    jagged_mle: &JaggedMle<D, TaskScope>,
+/// round-1 (last) row variable and `X` the round-2 variable.
+#[allow(clippy::too_many_arguments)]
+fn two_round_sum_as_poly_raw<D: DenseData<TaskScope>>(
+    scope: &TaskScope,
+    raw_mle: JaggedMleRaw<D, TaskScope>,
     height: usize,
     eq_row: &DeviceMle<Ext>,
     eq_interaction: &DeviceMle<Ext>,
     lambda: Ext,
     kernel: unsafe extern "C" fn() -> KernelPtr,
 ) -> [Ext; 10] {
-    let scope = jagged_mle.backend();
-
     const BLOCK_SIZE: usize = 256;
-    const STRIDE: usize = 32;
     // Each iteration consumes one quad (two pairs).
-    let grid_dim = height.div_ceil(BLOCK_SIZE * STRIDE * 2);
+    let num_quads = height >> 1;
+    let grid_dim = num_quads.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_10);
     let mut output = Tensor::<Ext, TaskScope>::with_sizes_in([10, grid_dim], scope.clone());
-
-    let num_tiles = BLOCK_SIZE.checked_div(STRIDE).unwrap_or(1);
-    let shared_mem = num_tiles * std::mem::size_of::<Ext>();
 
     unsafe {
         output.assume_init();
         let args = args!(
             output.as_mut_ptr(),
-            jagged_mle.as_raw(),
+            raw_mle,
             eq_row.guts().as_ptr(),
             eq_interaction.guts().as_ptr(),
             lambda
         );
-        scope.launch_kernel(kernel(), grid_dim, BLOCK_SIZE, &args, shared_mem).unwrap();
+        scope.launch_kernel(kernel(), grid_dim, BLOCK_SIZE, &args, 0).unwrap();
     }
 
     let evals = reduce_gkr_evals(output);
-    evals.as_slice().try_into().unwrap()
+    evals.try_into().unwrap()
 }
 
 /// Derives the first two round messages from the two-round grid, mirroring
@@ -238,82 +682,106 @@ fn two_round_univariates<C: FieldChallenger<Felt>>(
 }
 
 /// Folds the first two sumcheck challenges into the layer in a single pass, materializing
-/// the next circuit layer at a quarter of the input height (the jagged metadata advanced
-/// two folds), and accumulates the third-round univariate evaluations from the doubly-folded
+/// the next circuit layer at a quarter of the input height (reusing cached metadata when
+/// available), and accumulates the third-round univariate evaluations from the doubly-folded
 /// values. `eq_row` must already be folded by both challenges.
 #[allow(clippy::too_many_arguments)]
-fn two_round_fix_and_sum<D: DenseData<TaskScope>>(
-    jagged_mle: &JaggedMle<D, TaskScope>,
+fn two_round_fix_and_sum_active<'a, D: DenseData<TaskScope>>(
+    backend: &TaskScope,
+    raw_in: JaggedMleRaw<D, TaskScope>,
+    column_heights_in: &Buffer<u32, TaskScope>,
     height: usize,
+    next_depth: usize,
     eq_row: &DeviceMle<Ext>,
     eq_interaction: &DeviceMle<Ext>,
     lambda: Ext,
     alphas: (Ext, Ext),
     kernel: unsafe extern "C" fn() -> KernelPtr,
-    known_height: Option<u32>,
-) -> (JaggedMle<JaggedGkrLayer, TaskScope>, Tensor<Ext, TaskScope>) {
-    let backend = jagged_mle.backend();
+    heights: &[Option<usize>],
+    cached_meta: &'a [Option<CachedDepthMeta>],
+) -> (JaggedGkrLayer, LayerMeta<'a>, Tensor<Ext, TaskScope>) {
+    let cached = cached_meta.get(next_depth).and_then(Option::as_ref);
+    let (output_height, mut owned_col_index, mut owned_start_indices, owned_column_heights) =
+        if let Some(meta) = cached {
+            (meta.height, None, None, None)
+        } else {
+            let known_height = heights
+                .get(next_depth)
+                .copied()
+                .flatten()
+                .map(|h| u32::try_from(h).expect("GKR layer exceeds u32 height"));
+            let (start_idx, col_heights, out_h) =
+                fold_jagged_metadata_n_dev(column_heights_in, 2, known_height);
+            let out_h = out_h as usize;
+            let col_idx = Buffer::<u32, TaskScope>::with_capacity_in(out_h, backend.clone());
+            (out_h, Some(col_idx), Some(start_idx), Some(col_heights))
+        };
 
-    // Advance the jagged metadata two folds; the intermediate layer is never materialized.
-    let (output_interaction_start_indices, output_interaction_row_counts, output_height_u32) =
-        fold_jagged_metadata_n_dev(jagged_mle.column_heights(), 2, known_height);
-    let output_height = output_height_u32 as usize;
-
-    // Create the doubly-folded layer.
+    // Create the doubly-folded dense layer.
     let output_layer: Tensor<Ext, TaskScope> =
         Tensor::with_sizes_in([4, 1, output_height * 2], backend.clone());
-    let output_col_index: Buffer<u32, TaskScope> =
-        Buffer::with_capacity_in(output_height, backend.clone());
+    let mut output_dense = JaggedGkrLayer::new(output_layer, output_height);
 
-    let output_jagged_layer = JaggedGkrLayer::new(output_layer, output_height);
-    let mut output_jagged_mle = JaggedMle::new(
-        output_jagged_layer,
-        output_col_index,
-        output_interaction_start_indices,
-        output_interaction_row_counts,
-    );
-
-    // populate the new layer
     const BLOCK_SIZE: usize = 256;
-    const STRIDE: usize = 32;
-    let grid_size_x = height.div_ceil(BLOCK_SIZE * STRIDE);
+    let num_quads = height >> 1;
+    let grid_size_x = num_quads.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
     let grid_size = (grid_size_x, 1, 1);
 
     let mut univariate_evals =
         Tensor::<Ext, TaskScope>::with_sizes_in([3, grid_size_x], backend.clone());
-    let num_tiles = BLOCK_SIZE.checked_div(32).unwrap_or(1);
-    let shared_mem = num_tiles * std::mem::size_of::<Ext>();
 
     let (alpha_1, alpha_2) = alphas;
     unsafe {
         univariate_evals.assume_init();
-        output_jagged_mle.dense_data.assume_init();
-        output_jagged_mle.col_index.assume_init();
+        output_dense.assume_init();
+        let (out_col_ptr, out_start_ptr) = if let Some(meta) = cached {
+            (std::ptr::null_mut(), meta.start_indices.as_ptr() as *mut u32)
+        } else {
+            let ci = owned_col_index.as_mut().unwrap();
+            ci.assume_init();
+            (ci.as_mut_ptr(), owned_start_indices.as_mut().unwrap().as_mut_ptr())
+        };
+        let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
+            col_index: out_col_ptr,
+            start_indices: out_start_ptr,
+            dense_data: output_dense.as_mut_ptr(),
+        };
         let args = args!(
             univariate_evals.as_mut_ptr(),
-            jagged_mle.as_raw(),
-            output_jagged_mle.as_mut_raw(),
+            raw_in,
+            output_raw,
             alpha_1,
             alpha_2,
             eq_row.guts().as_ptr(),
             eq_interaction.guts().as_ptr(),
             lambda
         );
-        backend.launch_kernel(kernel(), grid_size, BLOCK_SIZE, &args, shared_mem).unwrap();
+        backend.launch_kernel(kernel(), grid_size, BLOCK_SIZE, &args, 0).unwrap();
     }
 
-    (output_jagged_mle, univariate_evals)
+    let meta = if let Some(meta) = cached {
+        LayerMeta::Cached(meta)
+    } else {
+        LayerMeta::Owned {
+            col_index: owned_col_index.unwrap(),
+            start_indices: owned_start_indices.unwrap(),
+            column_heights: owned_column_heights.unwrap(),
+        }
+    };
+
+    (output_dense, meta, univariate_evals)
 }
 
 // returns (round-3 univariate, next round polynomial)
-fn two_round_fix_and_sum_circuit_layer(
-    poly: LogupRoundPolynomial,
+fn two_round_fix_and_sum_circuit_active<'a>(
+    poly: ActiveRoundPoly<'a>,
     alpha_1: Ext,
     alpha_2: Ext,
     claim: Ext,
     heights: &[Option<usize>],
-) -> (UnivariatePolynomial<Ext>, LogupRoundPolynomial) {
-    let LogupRoundPolynomial {
+    cached_meta: &'a [Option<CachedDepthMeta>],
+) -> (UnivariatePolynomial<Ext>, ActiveRoundPoly<'a>) {
+    let ActiveRoundPoly {
         layer,
         eq_row,
         eq_interaction,
@@ -322,44 +790,44 @@ fn two_round_fix_and_sum_circuit_layer(
         eq_adjustment,
         padding_adjustment,
     } = poly;
-    let PolynomialLayer::CircuitLayer(circuit) = layer else {
+    let ActiveLayer::Circuit(circuit) = layer else {
         unreachable!("the two-round lookahead only runs on circuit layers")
     };
 
-    // Remove the last two coordinates from the point and apply both rounds' updates.
     let z_y = point.remove_last_coordinate();
     let z_x = point.remove_last_coordinate();
     let padding_adjustment = padding_adjustment
         * (z_y * alpha_1 + (Ext::one() - z_y) * (Ext::one() - alpha_1))
         * (z_x * alpha_2 + (Ext::one() - z_x) * (Ext::one() - alpha_2));
 
-    // Fold the eq_row by both challenges before the kernel reads it.
     let eq_row = eq_row.fix_last_variable_constant_padding(alpha_1, Ext::zero());
     let eq_row = eq_row.fix_last_variable_constant_padding(alpha_2, Ext::zero());
 
-    let (output_jagged_mle, univariate_evals) = two_round_fix_and_sum(
-        &circuit.jagged_mle,
-        circuit.jagged_mle.dense_data.height,
+    let next_depth = (circuit.num_row_variables - 2) as usize;
+    let (output_dense, output_meta, univariate_evals) = two_round_fix_and_sum_active(
+        circuit.backend(),
+        circuit.as_raw(),
+        circuit.meta.column_heights(),
+        circuit.dense_data.height,
+        next_depth,
         &eq_row,
         &eq_interaction,
         lambda,
         (alpha_1, alpha_2),
         two_round_fix_and_sum_circuit_layer_kernel,
-        heights
-            .get((circuit.num_row_variables - 2) as usize)
-            .copied()
-            .flatten()
-            .map(|h| u32::try_from(h).expect("GKR layer exceeds u32 height")),
+        heights,
+        cached_meta,
     );
 
-    let output_layer = GkrLayer {
-        jagged_mle: output_jagged_mle,
+    let output_layer = ActiveCircuitLayer {
+        dense_data: output_dense,
+        meta: output_meta,
         num_row_variables: circuit.num_row_variables - 2,
         num_interaction_variables: circuit.num_interaction_variables,
     };
 
-    let poly = LogupRoundPolynomial {
-        layer: PolynomialLayer::CircuitLayer(output_layer),
+    let poly = ActiveRoundPoly {
+        layer: ActiveLayer::Circuit(output_layer),
         eq_row,
         eq_interaction,
         lambda,
@@ -368,54 +836,54 @@ fn two_round_fix_and_sum_circuit_layer(
         padding_adjustment,
     };
 
-    let univariate = finalize_univariate(&poly, univariate_evals, claim);
+    let univariate = finalize_univariate_active(&poly, univariate_evals, claim);
     (univariate, poly)
 }
 
 // returns (round-3 univariate, next round polynomial)
-fn two_round_fix_and_sum_first_layer(
+fn two_round_fix_and_sum_first_active<'a>(
     poly: FirstLayerPolynomial,
     alpha_1: Ext,
     alpha_2: Ext,
     claim: Ext,
     heights: &[Option<usize>],
-) -> (UnivariatePolynomial<Ext>, LogupRoundPolynomial) {
+    cached_meta: &'a [Option<CachedDepthMeta>],
+) -> (UnivariatePolynomial<Ext>, ActiveRoundPoly<'a>) {
     let FirstLayerPolynomial { layer, eq_row, eq_interaction, lambda, mut point } = poly;
 
-    // Remove the last two coordinates from the point and apply both rounds' updates (the
-    // leaf starts from a unit padding adjustment, cf. `fix_and_sum_first_layer`).
     let z_y = point.remove_last_coordinate();
     let z_x = point.remove_last_coordinate();
     let padding_adjustment = (z_y * alpha_1 + (Ext::one() - z_y) * (Ext::one() - alpha_1))
         * (z_x * alpha_2 + (Ext::one() - z_x) * (Ext::one() - alpha_2));
 
-    // Fold the eq_row by both challenges before the kernel reads it.
     let eq_row = eq_row.fix_last_variable_constant_padding(alpha_1, Ext::zero());
     let eq_row = eq_row.fix_last_variable_constant_padding(alpha_2, Ext::zero());
 
-    let (output_jagged_mle, univariate_evals) = two_round_fix_and_sum(
-        &layer.jagged_mle,
+    let next_depth = (layer.num_row_variables - 2) as usize;
+    let (output_dense, output_meta, univariate_evals) = two_round_fix_and_sum_active(
+        layer.jagged_mle.backend(),
+        layer.jagged_mle.as_raw(),
+        layer.jagged_mle.column_heights(),
         layer.jagged_mle.dense_data.height,
+        next_depth,
         &eq_row,
         &eq_interaction,
         lambda,
         (alpha_1, alpha_2),
         two_round_fix_and_sum_first_layer_kernel,
-        heights
-            .get((layer.num_row_variables - 2) as usize)
-            .copied()
-            .flatten()
-            .map(|h| u32::try_from(h).expect("GKR layer exceeds u32 height")),
+        heights,
+        cached_meta,
     );
 
-    let output_layer = GkrLayer {
-        jagged_mle: output_jagged_mle,
+    let output_layer = ActiveCircuitLayer {
+        dense_data: output_dense,
+        meta: output_meta,
         num_row_variables: layer.num_row_variables - 2,
         num_interaction_variables: layer.num_interaction_variables,
     };
 
-    let result_poly = LogupRoundPolynomial {
-        layer: PolynomialLayer::CircuitLayer(output_layer),
+    let result_poly = ActiveRoundPoly {
+        layer: ActiveLayer::Circuit(output_layer),
         eq_row,
         eq_interaction,
         lambda,
@@ -424,26 +892,19 @@ fn two_round_fix_and_sum_first_layer(
         padding_adjustment,
     };
 
-    let univariate = finalize_univariate(&result_poly, univariate_evals, claim);
+    let univariate = finalize_univariate_active(&result_poly, univariate_evals, claim);
     (univariate, result_poly)
 }
 
 /// Evaluates the first layer polynomial and eq polynomial at 0 and 1/2.
 fn sum_as_poly_first_layer(poly: &FirstLayerPolynomial, claim: Ext) -> UnivariatePolynomial<Ext> {
     let circuit = &poly.layer.jagged_mle;
-
-    let height = circuit.dense_data.height >> 1;
-
+    let height = circuit.dense_data.height;
     let scope = circuit.backend();
 
     const BLOCK_SIZE: usize = 256;
-    const STRIDE: usize = 32;
-
-    let grid_dim = height.div_ceil(BLOCK_SIZE).div_ceil(STRIDE);
+    let grid_dim = height.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
     let mut output = Tensor::<Ext, TaskScope>::with_sizes_in([3, grid_dim], scope.clone());
-
-    let num_tiles = BLOCK_SIZE.checked_div(STRIDE).unwrap_or(1);
-    let shared_mem = num_tiles * std::mem::size_of::<Ext>();
 
     unsafe {
         output.assume_init();
@@ -455,49 +916,19 @@ fn sum_as_poly_first_layer(poly: &FirstLayerPolynomial, claim: Ext) -> Univariat
             poly.lambda
         );
         scope
-            .launch_kernel(
-                sum_as_poly_first_layer_kernel(),
-                grid_dim,
-                BLOCK_SIZE,
-                &args,
-                shared_mem,
-            )
+            .launch_kernel(sum_as_poly_first_layer_kernel(), grid_dim, BLOCK_SIZE, &args, 0)
             .unwrap();
     }
-    let evals = reduce_gkr_evals(output);
-
-    let mut eval_zero: Ext = *evals[[0]];
-    let mut eval_half: Ext = *evals[[1]];
-    let eq_sum = *evals[[2]];
-
-    // Correct the evaluations by the sum of the eq polynomial, which accounts for the
-    // contribution of padded row for the denominator expression
-    // `\Sum_i eq * denominator_0 * denominator_1`.
-    let eq_correction_term = Ext::one() - eq_sum;
-    // The evaluation at zero just gets the eq correction term.
-    eval_zero += eq_correction_term * (Ext::one() - *poly.point.last().unwrap());
-    // The evaluation at 1/2 gets the eq correction term times 4, since the denominators
-    // have a 1/2 in them for the rest of the evaluations (so we multiply by 2 twice).
-    eval_half += eq_correction_term * Ext::from_canonical_u16(4);
-
-    // Since the sumcheck polynomial is homogeneous of degree 3, we need to divide by
-    // 8 = 2^3 to account for the evaluations at 1/2 to be double their true value.
-    let eval_half = eval_half * Ext::from_canonical_u16(8).inverse();
-
-    interpolate_gkr(*poly.point.last().unwrap(), eval_zero, claim - eval_zero, eval_half)
+    finalize_univariate_parts(*poly.point.last().unwrap(), Ext::one(), Ext::one(), output, claim)
 }
 
-fn fix_last_variable_materialized_round(
-    mut poly: LogupRoundPolynomial,
-    alpha: Ext,
-) -> LogupRoundPolynomial {
-    // Remove the last coordinate from the point
+fn fix_last_variable_active<'a>(mut poly: ActiveRoundPoly<'a>, alpha: Ext) -> ActiveRoundPoly<'a> {
     let last_coordinate = poly.point.remove_last_coordinate();
     let padding_adjustment = poly.padding_adjustment
         * (last_coordinate * alpha + (Ext::one() - last_coordinate) * (Ext::one() - alpha));
 
     match &poly.layer {
-        PolynomialLayer::InteractionsLayer(guts) => {
+        ActiveLayer::Interactions(guts) => {
             let height = guts.sizes()[1];
             let output_height = height.div_ceil(2);
             let backend = guts.backend();
@@ -505,8 +936,7 @@ fn fix_last_variable_materialized_round(
             let mut output = Tensor::with_sizes_in([4, output_height], backend.clone());
 
             const BLOCK_SIZE: usize = 256;
-            const STRIDE: usize = 32;
-            let grid_size_x = height.div_ceil(BLOCK_SIZE * STRIDE);
+            let grid_size_x = output_height.div_ceil(BLOCK_SIZE).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
             let grid_size = (grid_size_x, 1, 1);
 
             unsafe {
@@ -523,13 +953,11 @@ fn fix_last_variable_materialized_round(
                     .unwrap();
             }
 
-            let layer = PolynomialLayer::InteractionsLayer(output);
-
             let eq_interaction =
                 poly.eq_interaction.fix_last_variable_constant_padding(alpha, Ext::zero());
 
-            LogupRoundPolynomial {
-                layer,
+            ActiveRoundPoly {
+                layer: ActiveLayer::Interactions(output),
                 eq_row: poly.eq_row,
                 eq_interaction,
                 lambda: poly.lambda,
@@ -538,23 +966,24 @@ fn fix_last_variable_materialized_round(
                 padding_adjustment,
             }
         }
-        PolynomialLayer::CircuitLayer(circuit) => {
-            let backend = circuit.jagged_mle.backend();
-            let height = circuit.jagged_mle.dense_data.height;
-            // If this is the last layer, we need to fix the last variable and create an
-            // interaction layer.
+        ActiveLayer::Circuit(circuit) => {
+            let backend = circuit.backend();
+            let height = circuit.dense_data.height;
             if circuit.num_row_variables == 1 {
                 let height = height >> 1;
                 let mut output: Tensor<Ext, TaskScope> =
                     Tensor::with_sizes_in([4, height], backend.clone());
 
                 const BLOCK_SIZE: usize = 256;
-                const STRIDE: usize = 32;
-                let stride = height.div_ceil(STRIDE);
-                let grid_size_x = height.div_ceil(BLOCK_SIZE * stride);
+                let grid_size_x = height.div_ceil(BLOCK_SIZE).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
                 let grid_size = (grid_size_x, 1, 1);
                 unsafe {
-                    let args = args!(circuit.jagged_mle.dense_data.as_ptr(), output.as_mut_ptr());
+                    let args = args!(
+                        circuit.dense_data.layer.as_ptr(),
+                        alpha,
+                        output.as_mut_ptr(),
+                        height
+                    );
                     output.assume_init();
                     backend
                         .launch_kernel(
@@ -568,8 +997,8 @@ fn fix_last_variable_materialized_round(
                 }
                 let eq_row = poly.eq_row.fix_last_variable_constant_padding(alpha, Ext::zero());
 
-                return LogupRoundPolynomial {
-                    layer: PolynomialLayer::InteractionsLayer(output),
+                return ActiveRoundPoly {
+                    layer: ActiveLayer::Interactions(output),
                     eq_row,
                     eq_interaction: poly.eq_interaction,
                     lambda: poly.lambda,
@@ -583,93 +1012,98 @@ fn fix_last_variable_materialized_round(
     }
 }
 
-fn fix_and_sum_first_layer(
+fn fix_and_sum_first_active<'a>(
     mut poly: FirstLayerPolynomial,
     alpha: Ext,
     claim: Ext,
     heights: &[Option<usize>],
-) -> (UnivariatePolynomial<Ext>, LogupRoundPolynomial) {
+    cached_meta: &'a [Option<CachedDepthMeta>],
+) -> (UnivariatePolynomial<Ext>, ActiveRoundPoly<'a>) {
     let last_coordinate = poly.point.remove_last_coordinate();
     let padding_adjustment =
         last_coordinate * alpha + (Ext::one() - last_coordinate) * (Ext::one() - alpha);
 
     let backend = poly.layer.jagged_mle.backend();
     let height = poly.layer.jagged_mle.dense_data.height >> 1;
+    let next_depth = (poly.layer.num_row_variables - 1) as usize;
+    let cached = cached_meta.get(next_depth).and_then(Option::as_ref);
 
-    // Compute the next layer's start indices and column heights on device.
-    let (output_interaction_start_indices, output_interaction_row_counts, output_height_u32) =
-        fold_jagged_metadata_n_dev(
-            poly.layer.jagged_mle.column_heights(),
-            1,
-            heights
-                .get((poly.layer.num_row_variables - 1) as usize)
+    let (output_height, mut owned_col_index, mut owned_start_indices, owned_column_heights) =
+        if let Some(meta) = cached {
+            (meta.height, None, None, None)
+        } else {
+            let known_height = heights
+                .get(next_depth)
                 .copied()
                 .flatten()
-                .map(|h| u32::try_from(h).expect("GKR layer exceeds u32 height")),
-        );
-    let output_height = output_height_u32 as usize;
+                .map(|h| u32::try_from(h).expect("GKR layer exceeds u32 height"));
+            let (start_idx, col_heights, out_h) =
+                fold_jagged_metadata_n_dev(poly.layer.jagged_mle.column_heights(), 1, known_height);
+            let out_h = out_h as usize;
+            let col_idx = Buffer::<u32, TaskScope>::with_capacity_in(out_h, backend.clone());
+            (out_h, Some(col_idx), Some(start_idx), Some(col_heights))
+        };
 
-    // Create a new layer
     let output_layer: Tensor<Ext, TaskScope> =
         Tensor::with_sizes_in([4, 1, output_height * 2], backend.clone());
-    let output_col_index: Buffer<u32, TaskScope> =
-        Buffer::with_capacity_in(output_height, backend.clone());
+    let mut output_dense = JaggedGkrLayer::new(output_layer, output_height);
 
-    let output_jagged_layer = JaggedGkrLayer::new(output_layer, output_height);
-    let mut output_jagged_mle = JaggedMle::new(
-        output_jagged_layer,
-        output_col_index,
-        output_interaction_start_indices,
-        output_interaction_row_counts,
-    );
-
-    // Fix the eq_row variables
     let eq_row = poly.eq_row.fix_last_variable_constant_padding(alpha, Ext::zero());
 
-    // populate the new layer
     const BLOCK_SIZE: usize = 256;
-    const STRIDE: usize = 32;
-    let grid_size_x = height.div_ceil(BLOCK_SIZE * STRIDE);
+    let grid_size_x = height.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
     let mut univariate_evals =
         Tensor::<Ext, TaskScope>::with_sizes_in([3, grid_size_x], backend.clone());
     let grid_size = (grid_size_x, 1, 1);
-    let block_dim = BLOCK_SIZE;
-
-    let num_tiles = BLOCK_SIZE.checked_div(STRIDE).unwrap_or(1);
-    let shared_mem = num_tiles * std::mem::size_of::<Ext>();
 
     unsafe {
         univariate_evals.assume_init();
-        output_jagged_mle.dense_data.assume_init();
-        output_jagged_mle.col_index.assume_init();
+        output_dense.assume_init();
+        let (out_col_ptr, out_start_ptr) = if let Some(meta) = cached {
+            (std::ptr::null_mut(), meta.start_indices.as_ptr() as *mut u32)
+        } else {
+            let ci = owned_col_index.as_mut().unwrap();
+            ci.assume_init();
+            (ci.as_mut_ptr(), owned_start_indices.as_mut().unwrap().as_mut_ptr())
+        };
+        let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
+            col_index: out_col_ptr,
+            start_indices: out_start_ptr,
+            dense_data: output_dense.as_mut_ptr(),
+        };
         let args = args!(
             univariate_evals.as_mut_ptr(),
             poly.layer.jagged_mle.as_raw(),
-            output_jagged_mle.as_mut_raw(),
+            output_raw,
             eq_row.guts().as_ptr(),
             poly.eq_interaction.guts().as_ptr(),
             poly.lambda,
             alpha
         );
         backend
-            .launch_kernel(
-                fix_and_sum_first_layer_kernel(),
-                grid_size,
-                block_dim,
-                &args,
-                shared_mem,
-            )
+            .launch_kernel(fix_and_sum_first_layer_kernel(), grid_size, BLOCK_SIZE, &args, 0)
             .unwrap();
     }
 
-    let output_layer = GkrLayer {
-        jagged_mle: output_jagged_mle,
+    let output_meta = if let Some(meta) = cached {
+        LayerMeta::Cached(meta)
+    } else {
+        LayerMeta::Owned {
+            col_index: owned_col_index.unwrap(),
+            start_indices: owned_start_indices.unwrap(),
+            column_heights: owned_column_heights.unwrap(),
+        }
+    };
+
+    let output_layer = ActiveCircuitLayer {
+        dense_data: output_dense,
+        meta: output_meta,
         num_row_variables: poly.layer.num_row_variables - 1,
         num_interaction_variables: poly.layer.num_interaction_variables,
     };
 
-    let result_poly = LogupRoundPolynomial {
-        layer: PolynomialLayer::CircuitLayer(output_layer),
+    let result_poly = ActiveRoundPoly {
+        layer: ActiveLayer::Circuit(output_layer),
         eq_row,
         eq_interaction: poly.eq_interaction,
         lambda: poly.lambda,
@@ -677,27 +1111,23 @@ fn fix_and_sum_first_layer(
         eq_adjustment: Ext::one(),
         padding_adjustment,
     };
-    let univariate_evals = finalize_univariate(&result_poly, univariate_evals, claim);
+    let univariate_evals = finalize_univariate_active(&result_poly, univariate_evals, claim);
     (univariate_evals, result_poly)
 }
 
-fn sum_as_poly_materialized_round(
-    poly: &LogupRoundPolynomial,
-    claim: Ext,
-) -> UnivariatePolynomial<Ext> {
+fn sum_as_poly_active(poly: &ActiveRoundPoly<'_>, claim: Ext) -> UnivariatePolynomial<Ext> {
     let univariate_evals = match &poly.layer {
-        PolynomialLayer::CircuitLayer(circuit) => {
-            let height = circuit.jagged_mle.dense_data.height;
-            let scope = circuit.jagged_mle.backend();
+        ActiveLayer::Circuit(circuit) => {
+            let height = circuit.dense_data.height;
+            let scope = circuit.backend();
 
             const BLOCK_SIZE: usize = 256;
-            const STRIDE: usize = 32;
-            let grid_dim = height.div_ceil(BLOCK_SIZE).div_ceil(STRIDE);
+            let is_first = poly.eq_row.guts().total_len() == 2;
+            let work = if is_first { height >> 1 } else { height };
+            let grid_dim = work.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
             let mut output = Tensor::<Ext, TaskScope>::with_sizes_in([3, grid_dim], scope.clone());
-            let num_tiles = BLOCK_SIZE.checked_div(STRIDE).unwrap_or(1);
-            let shared_mem = num_tiles * std::mem::size_of::<Ext>();
             unsafe {
-                let kernel = if poly.eq_row.guts().total_len() == 2 {
+                let kernel = if is_first {
                     first_sum_as_poly_layer_circuit_layer_kernel()
                 } else {
                     sum_as_poly_circuit_layer_kernel()
@@ -705,38 +1135,37 @@ fn sum_as_poly_materialized_round(
                 output.assume_init();
                 let args = args!(
                     output.as_mut_ptr(),
-                    circuit.jagged_mle.as_raw(),
+                    circuit.as_raw(),
                     poly.eq_row.guts().as_ptr(),
                     poly.eq_interaction.guts().as_ptr(),
                     poly.lambda
                 );
-                scope.launch_kernel(kernel, grid_dim, BLOCK_SIZE, &args, shared_mem).unwrap();
+                scope.launch_kernel(kernel, grid_dim, BLOCK_SIZE, &args, 0).unwrap();
             }
             output
         }
-        PolynomialLayer::InteractionsLayer(_guts) => {
+        ActiveLayer::Interactions(_guts) => {
             unreachable!("first sum_as_poly should always be circuit layer")
         }
     };
 
-    finalize_univariate(poly, univariate_evals, claim)
+    finalize_univariate_active(poly, univariate_evals, claim)
 }
 
 // returns (next univariate, next round polynomial)
-fn fix_and_sum_materialized_round(
-    mut poly: LogupRoundPolynomial,
+fn fix_and_sum_active<'a>(
+    mut poly: ActiveRoundPoly<'a>,
     alpha: Ext,
     claim: Ext,
     heights: &[Option<usize>],
-) -> (UnivariatePolynomial<Ext>, LogupRoundPolynomial) {
-    // Remove the last coordinate from the point
+    cached_meta: &'a [Option<CachedDepthMeta>],
+) -> (UnivariatePolynomial<Ext>, ActiveRoundPoly<'a>) {
     let last_coordinate = poly.point.remove_last_coordinate();
     let padding_adjustment = poly.padding_adjustment
         * (last_coordinate * alpha + (Ext::one() - last_coordinate) * (Ext::one() - alpha));
 
     match &poly.layer {
-        PolynomialLayer::InteractionsLayer(guts) => {
-            // First, fix_last_variable on the eq_interaction
+        ActiveLayer::Interactions(guts) => {
             let eq_interaction =
                 poly.eq_interaction.fix_last_variable_constant_padding(alpha, Ext::zero());
             let height = guts.sizes()[1];
@@ -746,13 +1175,11 @@ fn fix_and_sum_materialized_round(
             let mut output = Tensor::with_sizes_in([4, output_height], backend.clone());
 
             const BLOCK_SIZE: usize = 256;
-            const STRIDE: usize = 32;
-            let grid_size_x = height.div_ceil(BLOCK_SIZE).div_ceil(STRIDE);
+            let work = output_height.div_ceil(2);
+            let grid_size_x = work.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
             let grid_size = (grid_size_x, 1, 1);
             let mut univariate_evals =
                 Tensor::<Ext, TaskScope>::with_sizes_in([3, grid_size_x], backend.clone());
-            let num_tiles = BLOCK_SIZE.checked_div(32).unwrap_or(1);
-            let shared_mem = num_tiles * std::mem::size_of::<Ext>();
 
             unsafe {
                 univariate_evals.assume_init();
@@ -773,15 +1200,13 @@ fn fix_and_sum_materialized_round(
                         grid_size,
                         BLOCK_SIZE,
                         &args,
-                        shared_mem,
+                        0,
                     )
                     .unwrap();
             }
 
-            let layer = PolynomialLayer::InteractionsLayer(output);
-
-            let poly = LogupRoundPolynomial {
-                layer,
+            let poly = ActiveRoundPoly {
+                layer: ActiveLayer::Interactions(output),
                 eq_row: poly.eq_row,
                 eq_interaction,
                 lambda: poly.lambda,
@@ -789,14 +1214,12 @@ fn fix_and_sum_materialized_round(
                 eq_adjustment: poly.eq_adjustment,
                 padding_adjustment,
             };
-            let univariate_evals = finalize_univariate(&poly, univariate_evals, claim);
+            let univariate_evals = finalize_univariate_active(&poly, univariate_evals, claim);
             (univariate_evals, poly)
         }
-        PolynomialLayer::CircuitLayer(circuit) => {
-            let backend = circuit.jagged_mle.backend();
-            let height = circuit.jagged_mle.dense_data.height;
-            // If this is the last layer, we need to fix the last variable and create an
-            // interaction layer.
+        ActiveLayer::Circuit(circuit) => {
+            let backend = circuit.backend();
+            let height = circuit.dense_data.height;
             if circuit.num_row_variables == 1 {
                 let height = height >> 1;
                 let mut output: Tensor<Ext, TaskScope> =
@@ -805,20 +1228,18 @@ fn fix_and_sum_materialized_round(
                 let eq_row = poly.eq_row.fix_last_variable_constant_padding(alpha, Ext::zero());
 
                 const BLOCK_SIZE: usize = 256;
-                const STRIDE: usize = 32;
-                let grid_size_x = height.div_ceil(BLOCK_SIZE).div_ceil(STRIDE);
+                let work = height.div_ceil(2);
+                let grid_size_x = work.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
                 let grid_size = (grid_size_x, 1, 1);
                 let mut univariate_evals =
                     Tensor::<Ext, TaskScope>::with_sizes_in([3, grid_size_x], backend.clone());
-                let num_tiles = BLOCK_SIZE.checked_div(32).unwrap_or(1);
-                let shared_mem = num_tiles * std::mem::size_of::<Ext>();
 
                 unsafe {
                     univariate_evals.assume_init();
                     output.assume_init();
                     let args = args!(
                         univariate_evals.as_mut_ptr(),
-                        circuit.jagged_mle.dense_data.as_ptr(),
+                        circuit.dense_data.as_ptr(),
                         alpha,
                         output.as_mut_ptr(),
                         poly.eq_interaction.guts().as_ptr(),
@@ -830,12 +1251,12 @@ fn fix_and_sum_materialized_round(
                             grid_size,
                             BLOCK_SIZE,
                             &args,
-                            shared_mem,
+                            0,
                         )
                         .unwrap();
                 }
-                let poly = LogupRoundPolynomial {
-                    layer: PolynomialLayer::InteractionsLayer(output),
+                let poly = ActiveRoundPoly {
+                    layer: ActiveLayer::Interactions(output),
                     eq_row,
                     eq_interaction: poly.eq_interaction,
                     lambda: poly.lambda,
@@ -843,60 +1264,65 @@ fn fix_and_sum_materialized_round(
                     eq_adjustment: padding_adjustment,
                     padding_adjustment: Ext::one(),
                 };
-                let univariate_evals = finalize_univariate(&poly, univariate_evals, claim);
+                let univariate_evals = finalize_univariate_active(&poly, univariate_evals, claim);
                 (univariate_evals, poly)
             } else {
                 let eq_row = poly.eq_row.fix_last_variable_constant_padding(alpha, Ext::zero());
+                let next_depth = (circuit.num_row_variables - 1) as usize;
+                let cached = cached_meta.get(next_depth).and_then(Option::as_ref);
 
                 let (
-                    output_interaction_start_indices,
-                    output_interaction_row_counts,
-                    output_height_u32,
-                ) = fold_jagged_metadata_n_dev(
-                    circuit.jagged_mle.column_heights(),
-                    1,
-                    heights
-                        .get((circuit.num_row_variables - 1) as usize)
+                    output_height,
+                    mut owned_col_index,
+                    mut owned_start_indices,
+                    owned_column_heights,
+                ) = if let Some(meta) = cached {
+                    (meta.height, None, None, None)
+                } else {
+                    let known_height = heights
+                        .get(next_depth)
                         .copied()
                         .flatten()
-                        .map(|h| u32::try_from(h).expect("GKR layer exceeds u32 height")),
-                );
-                let output_height = output_height_u32 as usize;
+                        .map(|h| u32::try_from(h).expect("GKR layer exceeds u32 height"));
+                    let (start_idx, col_heights, out_h) =
+                        fold_jagged_metadata_n_dev(circuit.meta.column_heights(), 1, known_height);
+                    let out_h = out_h as usize;
+                    let col_idx =
+                        Buffer::<u32, TaskScope>::with_capacity_in(out_h, backend.clone());
+                    (out_h, Some(col_idx), Some(start_idx), Some(col_heights))
+                };
 
-                // Create a new layer
                 let output_layer: Tensor<Ext, TaskScope> =
                     Tensor::with_sizes_in([4, 1, output_height * 2], backend.clone());
-                let output_col_index: Buffer<u32, TaskScope> =
-                    Buffer::with_capacity_in(output_height, backend.clone());
+                let mut output_dense = JaggedGkrLayer::new(output_layer, output_height);
 
-                let output_jagged_layer = JaggedGkrLayer::new(output_layer, output_height);
-                let mut output_jagged_mle = JaggedMle::new(
-                    output_jagged_layer,
-                    output_col_index,
-                    output_interaction_start_indices,
-                    output_interaction_row_counts,
-                );
-
-                // populate the new layer
                 const BLOCK_SIZE: usize = 256;
-                const STRIDE: usize = 32;
-                let grid_size_x = height.div_ceil(BLOCK_SIZE).div_ceil(STRIDE);
+                let work = height >> 1;
+                let grid_size_x = work.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
                 let grid_size = (grid_size_x, 1, 1);
-                let block_dim = BLOCK_SIZE;
 
                 let mut univariate_evals =
                     Tensor::<Ext, TaskScope>::with_sizes_in([3, grid_size_x], backend.clone());
-                let num_tiles = BLOCK_SIZE.checked_div(32).unwrap_or(1);
-                let shared_mem = num_tiles * std::mem::size_of::<Ext>();
 
                 unsafe {
                     univariate_evals.assume_init();
-                    output_jagged_mle.dense_data.assume_init();
-                    output_jagged_mle.col_index.assume_init();
+                    output_dense.assume_init();
+                    let (out_col_ptr, out_start_ptr) = if let Some(meta) = cached {
+                        (std::ptr::null_mut(), meta.start_indices.as_ptr() as *mut u32)
+                    } else {
+                        let ci = owned_col_index.as_mut().unwrap();
+                        ci.assume_init();
+                        (ci.as_mut_ptr(), owned_start_indices.as_mut().unwrap().as_mut_ptr())
+                    };
+                    let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
+                        col_index: out_col_ptr,
+                        start_indices: out_start_ptr,
+                        dense_data: output_dense.as_mut_ptr(),
+                    };
                     let args = args!(
                         univariate_evals.as_mut_ptr(),
-                        circuit.jagged_mle.as_raw(),
-                        output_jagged_mle.as_mut_raw(),
+                        circuit.as_raw(),
+                        output_raw,
                         alpha,
                         eq_row.guts().as_ptr(),
                         poly.eq_interaction.guts().as_ptr(),
@@ -906,21 +1332,32 @@ fn fix_and_sum_materialized_round(
                         .launch_kernel(
                             fix_and_sum_circuit_layer_kernel(),
                             grid_size,
-                            block_dim,
+                            BLOCK_SIZE,
                             &args,
-                            shared_mem,
+                            0,
                         )
                         .unwrap();
                 }
 
-                let output_layer = GkrLayer {
-                    jagged_mle: output_jagged_mle,
+                let output_meta = if let Some(meta) = cached {
+                    LayerMeta::Cached(meta)
+                } else {
+                    LayerMeta::Owned {
+                        col_index: owned_col_index.unwrap(),
+                        start_indices: owned_start_indices.unwrap(),
+                        column_heights: owned_column_heights.unwrap(),
+                    }
+                };
+
+                let output_layer = ActiveCircuitLayer {
+                    dense_data: output_dense,
+                    meta: output_meta,
                     num_row_variables: circuit.num_row_variables - 1,
                     num_interaction_variables: circuit.num_interaction_variables,
                 };
 
-                let poly = LogupRoundPolynomial {
-                    layer: PolynomialLayer::CircuitLayer(output_layer),
+                let poly = ActiveRoundPoly {
+                    layer: ActiveLayer::Circuit(output_layer),
                     eq_row,
                     eq_interaction: poly.eq_interaction,
                     lambda: poly.lambda,
@@ -929,7 +1366,7 @@ fn fix_and_sum_materialized_round(
                     padding_adjustment,
                 };
 
-                let univariate = finalize_univariate(&poly, univariate_evals, claim);
+                let univariate = finalize_univariate_active(&poly, univariate_evals, claim);
                 (univariate, poly)
             }
         }
@@ -956,46 +1393,200 @@ where
     alpha
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_handoff_fused_tail<C: FieldChallenger<Felt> + 'static>(
+    poly: &ActiveRoundPoly<'_>,
+    pending_alpha: Ext,
+    round_claim: Ext,
+    cached_meta: &[Option<CachedDepthMeta>],
+    challenger: &mut C,
+    ws: &mut FusedTailWorkspace,
+    univariate_poly_msgs: &mut Vec<UnivariatePolynomial<Ext>>,
+    point: &mut Vec<Ext>,
+) -> Option<(Ext, Vec<Ext>)> {
+    match &poly.layer {
+        ActiveLayer::Circuit(c) => {
+            let d = c.num_row_variables as usize;
+            let k = c.num_interaction_variables as usize;
+            if d == 0 || d > LOGUP_FUSED_MAX_ROW_VARS || k > LOGUP_FUSED_MAX_INT_VARS {
+                return None;
+            }
+            if d == 1 {
+                if (c.dense_data.height >> 1) > (1 << LOGUP_FUSED_MAX_INT_VARS) {
+                    return None;
+                }
+            } else {
+                if !(1..d).all(|depth| cached_meta.get(depth).is_some_and(Option::is_some)) {
+                    return None;
+                }
+                if cached_meta[d - 1].as_ref().unwrap().height > LOGUP_FUSED_MAX_PAIRS {
+                    return None;
+                }
+            }
+            let duplex = downcast_duplex_mut(challenger)?;
+            let res = launch_fused_tail_duplex(
+                c.backend(),
+                c.dense_data.layer.as_ptr(),
+                poly.eq_row.guts().as_ptr(),
+                poly.eq_interaction.guts().as_ptr(),
+                c.dense_data.height,
+                c.num_row_variables,
+                c.num_interaction_variables,
+                poly.lambda,
+                round_claim,
+                poly.eq_adjustment,
+                poly.padding_adjustment,
+                Some(pending_alpha),
+                &poly.point,
+                cached_meta,
+                Some((
+                    c.meta.col_index_ptr(),
+                    c.meta.start_indices_ptr(),
+                    c.dense_data.height as u32,
+                )),
+                duplex,
+                ws,
+                univariate_poly_msgs,
+                point,
+            );
+            Some(res)
+        }
+        ActiveLayer::Interactions(guts) => {
+            let k = poly.point.dimension();
+            let h = guts.sizes()[1];
+            if k == 0
+                || k > LOGUP_FUSED_MAX_INT_VARS
+                || h.div_ceil(2) > (1 << LOGUP_FUSED_MAX_INT_VARS)
+            {
+                return None;
+            }
+            let duplex = downcast_duplex_mut(challenger)?;
+            let res = launch_fused_tail_duplex(
+                guts.backend(),
+                guts.as_ptr(),
+                std::ptr::null(),
+                poly.eq_interaction.guts().as_ptr(),
+                h,
+                0,
+                k as u32,
+                poly.lambda,
+                round_claim,
+                poly.eq_adjustment,
+                poly.padding_adjustment,
+                Some(pending_alpha),
+                &poly.point,
+                cached_meta,
+                None,
+                duplex,
+                ws,
+                univariate_poly_msgs,
+                point,
+            );
+            Some(res)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_active_round_loop<'a, C: FieldChallenger<Felt> + 'static>(
+    mut poly: ActiveRoundPoly<'a>,
+    initial_claim: Ext,
+    mut round_claim: Ext,
+    rounds_processed: usize,
+    num_variables: usize,
+    mut univariate_poly_msgs: Vec<UnivariatePolynomial<Ext>>,
+    mut point: Vec<Ext>,
+    challenger: &mut C,
+    heights: &[Option<usize>],
+    cached_meta: &'a [Option<CachedDepthMeta>],
+    mut fused_ws: Option<&mut FusedTailWorkspace>,
+) -> (PartialSumcheckProof<Ext>, Vec<Ext>) {
+    for _round in rounds_processed..num_variables {
+        if let Some(ws) = fused_ws.as_deref_mut() {
+            if let Some((final_claim, evals)) = try_handoff_fused_tail(
+                &poly,
+                point[0],
+                round_claim,
+                cached_meta,
+                challenger,
+                ws,
+                &mut univariate_poly_msgs,
+                &mut point,
+            ) {
+                return (
+                    PartialSumcheckProof {
+                        univariate_polys: univariate_poly_msgs,
+                        claimed_sum: initial_claim,
+                        point_and_eval: (point.into(), final_claim),
+                    },
+                    evals,
+                );
+            }
+        }
+
+        let (uni_poly, next_poly) =
+            fix_and_sum_active(poly, point[0], round_claim, heights, cached_meta);
+        poly = next_poly;
+
+        let alpha = process_univariate_polynomial(
+            uni_poly,
+            challenger,
+            &mut univariate_poly_msgs,
+            &mut point,
+        );
+        round_claim = univariate_poly_msgs.last().unwrap().eval_at_point(alpha);
+    }
+
+    poly = fix_last_variable_active(poly, point[0]);
+
+    let eval = univariate_poly_msgs.last().unwrap().eval_at_point(point[0]);
+    let component_poly_evals = poly.component_poly_evals();
+
+    (
+        PartialSumcheckProof {
+            univariate_polys: univariate_poly_msgs,
+            claimed_sum: initial_claim,
+            point_and_eval: (point.into(), eval),
+        },
+        component_poly_evals,
+    )
+}
+
 pub fn first_round_sumcheck<C>(
     poly: FirstLayerPolynomial,
     challenger: &mut C,
     claim: Ext,
 ) -> (PartialSumcheckProof<Ext>, Vec<Ext>)
 where
-    C: FieldChallenger<Felt>,
+    C: FieldChallenger<Felt> + 'static,
 {
-    first_round_sumcheck_with_heights(poly, challenger, claim, &[])
+    first_round_sumcheck_with_context(poly, challenger, claim, &[], &[], None)
 }
 
-pub(crate) fn first_round_sumcheck_with_heights<C>(
+pub(crate) fn first_round_sumcheck_with_context<C>(
     poly: FirstLayerPolynomial,
     challenger: &mut C,
     claim: Ext,
     heights: &[Option<usize>],
+    cached_meta: &[Option<CachedDepthMeta>],
+    fused_ws: Option<&mut FusedTailWorkspace>,
 ) -> (PartialSumcheckProof<Ext>, Vec<Ext>)
 where
-    C: FieldChallenger<Felt>,
+    C: FieldChallenger<Felt> + 'static,
 {
-    // Check that all the polynomials have the same number of variables.
     let num_variables = poly.num_variables();
-
-    // The first round will process the first t variables, so we need to ensure that there are at least t variables.
     assert!(num_variables >= 1_u32);
 
-    // The point at which the reduced sumcheck proof should be evaluated.
-    let mut point = vec![];
+    let mut point = Vec::with_capacity(num_variables as usize);
+    let mut univariate_poly_msgs: Vec<UnivariatePolynomial<Ext>> =
+        Vec::with_capacity(num_variables as usize);
 
-    // The univariate poly messages.  This will be a rlc of the polys' univariate polys.
-    let mut univariate_poly_msgs: Vec<UnivariatePolynomial<Ext>> = vec![];
-
-    // The leaf gets the two-round lookahead whenever it is tall enough: its first fold
-    // materializes the first all-extension layer, so folding both challenges at once
-    // halves that allocation on top of saving a pass over the leaf.
     let use_lookahead = poly.layer.num_row_variables > 2;
 
-    let (mut alpha, mut poly, rounds_processed) = if use_lookahead {
-        let grid = two_round_sum_as_poly(
-            &poly.layer.jagged_mle,
+    let (alpha, next_poly, rounds_processed) = if use_lookahead {
+        let grid = two_round_sum_as_poly_raw(
+            poly.layer.jagged_mle.backend(),
+            poly.layer.jagged_mle.as_raw(),
             poly.layer.jagged_mle.dense_data.height,
             &poly.eq_row,
             &poly.eq_interaction,
@@ -1005,7 +1596,6 @@ where
         let mut last_coordinates = poly.point.iter().rev();
         let z_y = *last_coordinates.next().unwrap();
         let z_x = *last_coordinates.next().unwrap();
-        // The leaf polynomial starts with unit eq and padding adjustments.
         let (alpha_1, alpha_2, claim_3) = two_round_univariates(
             grid,
             (z_y, z_x),
@@ -1015,8 +1605,14 @@ where
             &mut univariate_poly_msgs,
             &mut point,
         );
-        let (uni_poly, next_poly) =
-            two_round_fix_and_sum_first_layer(poly, alpha_1, alpha_2, claim_3, heights);
+        let (uni_poly, next_poly) = two_round_fix_and_sum_first_active(
+            poly,
+            alpha_1,
+            alpha_2,
+            claim_3,
+            heights,
+            cached_meta,
+        );
         let alpha = process_univariate_polynomial(
             uni_poly,
             challenger,
@@ -1026,19 +1622,16 @@ where
         (alpha, next_poly, 3)
     } else {
         let uni_poly = sum_as_poly_first_layer(&poly, claim);
-
         let alpha = process_univariate_polynomial(
             uni_poly,
             challenger,
             &mut univariate_poly_msgs,
             &mut point,
         );
-
         let round_claim =
             univariate_poly_msgs.last().unwrap().eval_at_point(*point.first().unwrap());
-
-        let (uni_poly, next_poly) = fix_and_sum_first_layer(poly, alpha, round_claim, heights);
-
+        let (uni_poly, next_poly) =
+            fix_and_sum_first_active(poly, alpha, round_claim, heights, cached_meta);
         let alpha = process_univariate_polynomial(
             uni_poly,
             challenger,
@@ -1048,51 +1641,44 @@ where
         (alpha, next_poly, 2)
     };
 
-    for _ in rounds_processed..num_variables as usize {
-        // Get the round claims from the last round's univariate poly messages.
-        let round_claim = univariate_poly_msgs.last().unwrap().eval_at_point(alpha);
-
-        let (uni_poly, next_poly) =
-            fix_and_sum_materialized_round(poly, alpha, round_claim, heights);
-        poly = next_poly;
-
-        alpha = process_univariate_polynomial(
-            uni_poly,
-            challenger,
-            &mut univariate_poly_msgs,
-            &mut point,
-        );
-    }
-
-    poly = fix_last_variable_materialized_round(poly, *point.first().unwrap());
-
-    let evals = univariate_poly_msgs.last().unwrap().eval_at_point(*point.first().unwrap());
-
-    let component_poly_evals = get_component_poly_evals(&poly);
-
-    (
-        PartialSumcheckProof {
-            univariate_polys: univariate_poly_msgs,
-            claimed_sum: claim,
-            point_and_eval: (point.into(), evals),
-        },
-        component_poly_evals,
+    let round_claim = univariate_poly_msgs.last().unwrap().eval_at_point(alpha);
+    finish_active_round_loop(
+        next_poly,
+        claim,
+        round_claim,
+        rounds_processed,
+        num_variables as usize,
+        univariate_poly_msgs,
+        point,
+        challenger,
+        heights,
+        cached_meta,
+        fused_ws,
     )
 }
 
-pub fn materialized_round_sumcheck<C: FieldChallenger<Felt>>(
+pub fn materialized_round_sumcheck<C: FieldChallenger<Felt> + 'static>(
     poly: LogupRoundPolynomial,
     challenger: &mut C,
     claim: Ext,
 ) -> (PartialSumcheckProof<Ext>, Vec<Ext>) {
-    materialized_round_sumcheck_with_heights(poly, challenger, claim, &[])
+    active_round_sumcheck_with_context(
+        ActiveRoundPoly::from_logup_poly(poly),
+        challenger,
+        claim,
+        &[],
+        &[],
+        None,
+    )
 }
 
-pub(crate) fn materialized_round_sumcheck_with_heights<C: FieldChallenger<Felt>>(
-    mut poly: LogupRoundPolynomial,
+pub(crate) fn active_round_sumcheck_with_context<'a, C: FieldChallenger<Felt> + 'static>(
+    mut poly: ActiveRoundPoly<'a>,
     challenger: &mut C,
     claim: Ext,
     heights: &[Option<usize>],
+    cached_meta: &'a [Option<CachedDepthMeta>],
+    fused_ws: Option<&mut FusedTailWorkspace>,
 ) -> (PartialSumcheckProof<Ext>, Vec<Ext>) {
     let num_variables = poly.num_variables();
     assert!(num_variables >= 1_u32);
@@ -1100,21 +1686,17 @@ pub(crate) fn materialized_round_sumcheck_with_heights<C: FieldChallenger<Felt>>
     let mut point = Vec::with_capacity(num_variables as usize);
     let mut univariate_poly_msgs = Vec::with_capacity(num_variables as usize);
 
-    // The first two rounds of a tall enough circuit layer are fused: one pass over the
-    // layer yields both round messages, and a second pass folds both challenges at once,
-    // materializing the next layer at a quarter (instead of half) of the input height.
     let use_lookahead = matches!(
         &poly.layer,
-        PolynomialLayer::CircuitLayer(circuit) if circuit.num_row_variables > 2
+        ActiveLayer::Circuit(circuit) if circuit.num_row_variables > 2
     );
 
-    let mut round_claim;
-    let rounds_processed;
-    if use_lookahead {
-        let PolynomialLayer::CircuitLayer(circuit) = &poly.layer else { unreachable!() };
-        let grid = two_round_sum_as_poly(
-            &circuit.jagged_mle,
-            circuit.jagged_mle.dense_data.height,
+    let (round_claim, rounds_processed) = if use_lookahead {
+        let ActiveLayer::Circuit(circuit) = &poly.layer else { unreachable!() };
+        let grid = two_round_sum_as_poly_raw(
+            circuit.backend(),
+            circuit.as_raw(),
+            circuit.dense_data.height,
             &poly.eq_row,
             &poly.eq_interaction,
             poly.lambda,
@@ -1132,8 +1714,14 @@ pub(crate) fn materialized_round_sumcheck_with_heights<C: FieldChallenger<Felt>>
             &mut univariate_poly_msgs,
             &mut point,
         );
-        let (uni_poly, next_poly) =
-            two_round_fix_and_sum_circuit_layer(poly, alpha_1, alpha_2, claim_3, heights);
+        let (uni_poly, next_poly) = two_round_fix_and_sum_circuit_active(
+            poly,
+            alpha_1,
+            alpha_2,
+            claim_3,
+            heights,
+            cached_meta,
+        );
         poly = next_poly;
         let alpha = process_univariate_polynomial(
             uni_poly,
@@ -1141,11 +1729,9 @@ pub(crate) fn materialized_round_sumcheck_with_heights<C: FieldChallenger<Felt>>
             &mut univariate_poly_msgs,
             &mut point,
         );
-        round_claim = univariate_poly_msgs.last().unwrap().eval_at_point(alpha);
-        rounds_processed = 3;
+        (univariate_poly_msgs.last().unwrap().eval_at_point(alpha), 3)
     } else {
-        // First round: compute initial univariate polynomial
-        let uni_poly = sum_as_poly_materialized_round(&poly, claim);
+        let uni_poly = sum_as_poly_active(&poly, claim);
         let alpha = process_univariate_polynomial(
             uni_poly,
             challenger,
@@ -1153,11 +1739,10 @@ pub(crate) fn materialized_round_sumcheck_with_heights<C: FieldChallenger<Felt>>
             &mut point,
         );
 
-        // Early return for single variable case
         if num_variables == 1 {
-            poly = fix_last_variable_materialized_round(poly, alpha);
+            poly = fix_last_variable_active(poly, alpha);
             let eval = univariate_poly_msgs[0].eval_at_point(alpha);
-            let component_poly_evals = get_component_poly_evals(&poly);
+            let component_poly_evals = poly.component_poly_evals();
 
             return (
                 PartialSumcheckProof {
@@ -1169,39 +1754,21 @@ pub(crate) fn materialized_round_sumcheck_with_heights<C: FieldChallenger<Felt>>
             );
         }
 
-        round_claim = univariate_poly_msgs[0].eval_at_point(alpha);
-        rounds_processed = 1;
-    }
+        (univariate_poly_msgs[0].eval_at_point(alpha), 1)
+    };
 
-    // Process remaining rounds
-    for _round in rounds_processed..num_variables as usize {
-        let (uni_poly, next_poly) =
-            fix_and_sum_materialized_round(poly, point[0], round_claim, heights);
-        poly = next_poly;
-
-        let alpha = process_univariate_polynomial(
-            uni_poly,
-            challenger,
-            &mut univariate_poly_msgs,
-            &mut point,
-        );
-        round_claim = univariate_poly_msgs.last().unwrap().eval_at_point(alpha);
-    }
-
-    // Final fix_last_variable
-    poly = fix_last_variable_materialized_round(poly, point[0]);
-
-    // Compute final evaluation
-    let eval = univariate_poly_msgs.last().unwrap().eval_at_point(point[0]);
-    let component_poly_evals = get_component_poly_evals(&poly);
-
-    (
-        PartialSumcheckProof {
-            univariate_polys: univariate_poly_msgs,
-            claimed_sum: claim,
-            point_and_eval: (point.into(), eval),
-        },
-        component_poly_evals,
+    finish_active_round_loop(
+        poly,
+        claim,
+        round_claim,
+        rounds_processed,
+        num_variables as usize,
+        univariate_poly_msgs,
+        point,
+        challenger,
+        heights,
+        cached_meta,
+        fused_ws,
     )
 }
 
@@ -1210,7 +1777,7 @@ pub fn bench_materialized_sumcheck<GC: IopCtx>(
     rng: &mut impl rand::Rng,
     num_row_variables: Option<u32>,
 ) where
-    GC::Challenger: FieldChallenger<Felt>,
+    GC::Challenger: FieldChallenger<Felt> + 'static,
 {
     let get_challenger = move || GC::default_challenger();
     let now = std::time::Instant::now();
@@ -1382,7 +1949,7 @@ mod tests {
 
             let layer = GkrLayer { jagged_mle, num_interaction_variables, num_row_variables };
 
-            let mut polynomial = LogupRoundPolynomial {
+            let mut polynomial = ActiveRoundPoly::from_logup_poly(LogupRoundPolynomial {
                 layer: PolynomialLayer::CircuitLayer(layer),
                 eq_row,
                 eq_interaction,
@@ -1390,7 +1957,7 @@ mod tests {
                 eq_adjustment: Ext::one(),
                 padding_adjustment: Ext::one(),
                 point: poly_point,
-            };
+            });
 
             // Get the expected evaluations using host-side computation
             let numerator_0_eval = numerator_0.eval_at(&random_point)[0];
@@ -1401,9 +1968,9 @@ mod tests {
             for alpha in random_point.iter().rev() {
                 let _uni_poly;
                 (_uni_poly, polynomial) =
-                    fix_and_sum_materialized_round(polynomial, *alpha, Ext::zero(), &[]);
+                    fix_and_sum_active(polynomial, *alpha, Ext::zero(), &[], &[]);
             }
-            let component_poly_evals = get_component_poly_evals(&polynomial);
+            let component_poly_evals = polynomial.component_poly_evals();
 
             // Get the values from the sumcheck polynomial
             let [n_0, n_1, d_0, d_1] = component_poly_evals.try_into().unwrap();
