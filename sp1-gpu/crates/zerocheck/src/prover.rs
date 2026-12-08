@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use itertools::Itertools;
 use slop_air::{Air, BaseAir};
@@ -19,7 +19,6 @@ use slop_alloc::{Buffer, HasBackend};
 use slop_challenger::{FieldChallenger, VariableLengthChallenger};
 use slop_multilinear::Point;
 use slop_sumcheck::PartialSumcheckProof;
-use slop_tensor::Tensor;
 
 use sp1_gpu_air::ir::{
     analyze_constraints, build_dag, chunk_dag, enumerate_lowerings, lower_column_tile,
@@ -28,25 +27,34 @@ use sp1_gpu_air::ir::{
 use sp1_gpu_cudart::sys::kernels::{
     zerocheck_aggregate_partials_kernel, zerocheck_aggregate_partials_strided_kernel,
     zerocheck_column_tile_ext_kernel, zerocheck_column_tile_kb_kernel,
-    zerocheck_fix_geq_state_kernel, zerocheck_fused_sequential_bivariate_kb_1024_kernel,
+    zerocheck_fix_geq_state_kernel, zerocheck_fold_partial_lagrange_kernel,
+    zerocheck_fused_sequential_bivariate_kb_1024_kernel,
     zerocheck_fused_sequential_bivariate_kb_128_kernel,
+    zerocheck_fused_sequential_bivariate_kb_16_kernel,
     zerocheck_fused_sequential_bivariate_kb_256_kernel,
     zerocheck_fused_sequential_bivariate_kb_32_kernel,
     zerocheck_fused_sequential_bivariate_kb_512_kernel,
-    zerocheck_fused_sequential_bivariate_kb_64_kernel, zerocheck_fused_sequential_ext_1024_kernel,
-    zerocheck_fused_sequential_ext_128_kernel, zerocheck_fused_sequential_ext_256_kernel,
-    zerocheck_fused_sequential_ext_32_kernel, zerocheck_fused_sequential_ext_512_kernel,
-    zerocheck_fused_sequential_ext_64_kernel, zerocheck_fused_sequential_kb_1024_kernel,
-    zerocheck_fused_sequential_kb_128_kernel, zerocheck_fused_sequential_kb_256_kernel,
-    zerocheck_fused_sequential_kb_32_kernel, zerocheck_fused_sequential_kb_512_kernel,
-    zerocheck_fused_sequential_kb_64_kernel, zerocheck_geq_corrections_bivariate_kernel,
+    zerocheck_fused_sequential_bivariate_kb_64_kernel,
+    zerocheck_fused_sequential_bivariate_kb_8_kernel, zerocheck_fused_sequential_ext_1024_kernel,
+    zerocheck_fused_sequential_ext_128_kernel, zerocheck_fused_sequential_ext_16_kernel,
+    zerocheck_fused_sequential_ext_256_kernel, zerocheck_fused_sequential_ext_32_kernel,
+    zerocheck_fused_sequential_ext_512_kernel, zerocheck_fused_sequential_ext_64_kernel,
+    zerocheck_fused_sequential_ext_8_kernel, zerocheck_fused_sequential_fused3_ext_16_kernel,
+    zerocheck_fused_sequential_fused3_ext_8_kernel, zerocheck_fused_sequential_fused3_kb_16_kernel,
+    zerocheck_fused_sequential_fused3_kb_8_kernel, zerocheck_fused_sequential_kb_1024_kernel,
+    zerocheck_fused_sequential_kb_128_kernel, zerocheck_fused_sequential_kb_16_kernel,
+    zerocheck_fused_sequential_kb_256_kernel, zerocheck_fused_sequential_kb_32_kernel,
+    zerocheck_fused_sequential_kb_512_kernel, zerocheck_fused_sequential_kb_64_kernel,
+    zerocheck_fused_sequential_kb_8_kernel, zerocheck_geq_corrections_bivariate_kernel,
     zerocheck_geq_corrections_kernel, zerocheck_gkr_corner_sweep_kb_kernel,
     zerocheck_gkr_sweep_ext_kernel, zerocheck_gkr_sweep_kb_kernel, zerocheck_pad_adj_1024_kernel,
-    zerocheck_pad_adj_128_kernel, zerocheck_pad_adj_256_kernel, zerocheck_pad_adj_32_kernel,
-    zerocheck_pad_adj_512_kernel, zerocheck_pad_adj_64_kernel,
+    zerocheck_pad_adj_128_kernel, zerocheck_pad_adj_16_kernel, zerocheck_pad_adj_256_kernel,
+    zerocheck_pad_adj_32_kernel, zerocheck_pad_adj_512_kernel, zerocheck_pad_adj_64_kernel,
+    zerocheck_pad_adj_8_kernel, zerocheck_reduce_pad_adj_kernel,
 };
+use sp1_gpu_cudart::sys::mle::partial_lagrange_koala_bear_extension;
 use sp1_gpu_cudart::sys::runtime::KernelPtr;
-use sp1_gpu_cudart::{args, DeviceBuffer, DeviceCopy, DevicePoint, TaskScope};
+use sp1_gpu_cudart::{args, DeviceBuffer, TaskScope};
 use sp1_gpu_utils::{Ext, Felt, JaggedTraceMle};
 use sp1_hypercube::air::MachineAir;
 use sp1_hypercube::prover::ZerocheckAir;
@@ -63,6 +71,7 @@ use crate::primitives::{
     evaluate_jagged_fix_last_two_variables, evaluate_jagged_fix_last_variable,
     JaggedFixLastVariableKernel,
 };
+use crate::ptx_jit::{self, BucketChunkSpec, JitBlockDispatchC, JitChunkSlot, JitUberBucket};
 
 // ============================================================================
 // Compiled per-chip data — built once per session, reused across all rounds
@@ -170,7 +179,7 @@ where
                         air.name(),
                         bc.max_reg,
                         bc.instrs.len(),
-                        bc.asserts.len()
+                        bc.n_constraints
                     );
                 }
                 compiled_chunks.push(CompiledChunk::Sequential(bc));
@@ -473,6 +482,25 @@ pub(crate) struct CompiledChipDevice {
 /// `ChunkDeviceBufs`. This replaces the old per-shard, per-chunk upload
 /// (~7 tiny allocations × every chunk × every shard) with 7 allocations
 /// uploaded exactly once per machine.
+/// Per-chip host source retained until lazy bucketed PTX JIT compilation runs once.
+type JitChipSource = (String, u32, u32, Vec<ChunkBytecode>);
+
+struct JitMachineState {
+    sources: Vec<Option<JitChipSource>>,
+    buckets: Vec<Arc<JitUberBucket>>,
+    /// Per machine chip: `None` = not yet attempted; `Some(None)` = interpreter fallback;
+    /// `Some(Some(slots))` = each Sequential chunk's `(global_bucket_idx, local_chunk_id)`.
+    chip_slots: Vec<Option<Option<Vec<JitChunkSlot>>>>,
+}
+
+/// Active PTX JIT uber-bucket plan for one shard's chip subset.
+pub(crate) struct ShardJitPlan {
+    pub buckets: Vec<Arc<JitUberBucket>>,
+    pub chip_is_jit: Vec<bool>,
+    /// Per local bucket `b`: `(shard_chip_idx, local_chunk_id)` pairs.
+    pub bucket_chunks: Vec<Vec<(u32, u32)>>,
+}
+
 pub struct MachineBytecode {
     // Flat buffers — own the device memory the `ChunkDeviceBufs` views point
     // into. Never read directly; kept alive for the views' sake.
@@ -487,6 +515,223 @@ pub struct MachineBytecode {
     pub(crate) chips: Vec<CompiledChipDevice>,
     /// Chip name → index into `chips`, for per-shard subset selection.
     pub(crate) chip_index: BTreeMap<String, usize>,
+    /// Lazily populated bucketed PTX JIT state.
+    jit_state: Mutex<JitMachineState>,
+}
+
+const JIT_BUCKET_MAX_INSTRS: usize = 750;
+const JIT_BUCKET_MAX_CHUNKS: usize = 10;
+
+/// Deterministically pack a list of eligible `(machine_chip_idx, source)` pairs
+/// into 4 register-tiered uber-buckets bounded by `JIT_BUCKET_MAX_INSTRS` and
+/// `JIT_BUCKET_MAX_CHUNKS` so every `ptxas` job stays <= ~550 KB PTX (< 1 s).
+fn pack_jit_buckets(eligible_sources: &[(usize, JitChipSource)]) -> Vec<Vec<(usize, usize)>> {
+    let mut tier_items: [Vec<(usize, usize)>; 4] = Default::default();
+    for (src_idx, (_, (_, _, _, seq_bcs))) in eligible_sources.iter().enumerate() {
+        for (c_idx, bc) in seq_bcs.iter().enumerate() {
+            let tier = if bc.max_reg <= 16 {
+                0
+            } else if bc.max_reg <= 32 {
+                1
+            } else if bc.max_reg <= 64 {
+                2
+            } else {
+                3
+            };
+            tier_items[tier].push((src_idx, c_idx));
+        }
+    }
+
+    let mut packed_buckets: Vec<Vec<(usize, usize)>> = Vec::new();
+    for items in &tier_items {
+        let mut cur: Vec<(usize, usize)> = Vec::new();
+        let mut cur_instrs: usize = 0;
+        for &(src_idx, c_idx) in items {
+            let n_instrs = eligible_sources[src_idx].1 .3[c_idx].instrs.len();
+            if !cur.is_empty()
+                && (cur.len() >= JIT_BUCKET_MAX_CHUNKS
+                    || cur_instrs + n_instrs > JIT_BUCKET_MAX_INSTRS)
+            {
+                packed_buckets.push(std::mem::take(&mut cur));
+                cur_instrs = 0;
+            }
+            cur.push((src_idx, c_idx));
+            cur_instrs += n_instrs;
+        }
+        if !cur.is_empty() {
+            packed_buckets.push(cur);
+        }
+    }
+    packed_buckets
+}
+
+impl MachineBytecode {
+    /// Pre-compile CUBINs for compact all-active machines (e.g. Recursion,
+    /// Compress, Shrink, Wrap: <= 20 chips) in a background CPU thread while
+    /// setup/tracegen runs, populating the in-process PTX->CUBIN cache without
+    /// making any CUDA calls or blocking `prover_init`.
+    pub fn warm_jit_in_background(self: &Arc<Self>) {
+        if !ptx_jit::jit_enabled_for_machine(self.chips.len()) || self.chips.len() > 20 {
+            return;
+        }
+        let cloned_sources: Vec<(usize, JitChipSource)> = {
+            let state = self.jit_state.lock().unwrap();
+            state
+                .sources
+                .iter()
+                .enumerate()
+                .filter_map(|(m, opt)| {
+                    let s = opt.as_ref()?;
+                    if ptx_jit::chip_is_jit_eligible(&s.3) {
+                        Some((m, s.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if cloned_sources.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let packed = pack_jit_buckets(&cloned_sources);
+            let specs: Vec<Vec<BucketChunkSpec<'_>>> = packed
+                .iter()
+                .map(|bucket| {
+                    bucket
+                        .iter()
+                        .map(|&(src_idx, c_idx)| {
+                            let (_, (_, main_w, prep_w, seq_bcs)) = &cloned_sources[src_idx];
+                            BucketChunkSpec {
+                                bc: &seq_bcs[c_idx],
+                                main_width: *main_w,
+                                prep_width: *prep_w,
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            ptx_jit::precompile_uber_buckets_to_cache(&specs);
+        });
+    }
+
+    /// Ensure all JIT-eligible chips in `machine_indices` have been packed into
+    /// register-tiered uber-buckets and compiled via parallel `ptxas`, then
+    /// return this shard's compact bucket plan.
+    pub(crate) fn get_or_compile_jit_plan(&self, machine_indices: &[usize]) -> ShardJitPlan {
+        if !ptx_jit::jit_enabled_for_machine(self.chips.len()) {
+            return ShardJitPlan {
+                buckets: Vec::new(),
+                chip_is_jit: vec![false; machine_indices.len()],
+                bucket_chunks: Vec::new(),
+            };
+        }
+
+        let mut state = self.jit_state.lock().unwrap();
+
+        // Collect unseen machine chips from this shard.
+        let mut unseen: Vec<usize> = Vec::new();
+        for &m in machine_indices {
+            if state.chip_slots[m].is_none() && !unseen.contains(&m) {
+                unseen.push(m);
+            }
+        }
+
+        if !unseen.is_empty() {
+            // Take host sources for unseen eligible chips; mark ineligible chips as fallback.
+            let mut eligible_sources: Vec<(usize, JitChipSource)> = Vec::new();
+            for m in unseen {
+                let src = state.sources[m].take();
+                match src {
+                    Some(s) if ptx_jit::chip_is_jit_eligible(&s.3) => {
+                        eligible_sources.push((m, s));
+                    }
+                    _ => {
+                        state.chip_slots[m] = Some(None);
+                    }
+                }
+            }
+
+            if !eligible_sources.is_empty() {
+                let packed_buckets = pack_jit_buckets(&eligible_sources);
+
+                let specs: Vec<Vec<BucketChunkSpec<'_>>> = packed_buckets
+                    .iter()
+                    .map(|bucket| {
+                        bucket
+                            .iter()
+                            .map(|&(src_idx, c_idx)| {
+                                let (_, (_, main_w, prep_w, seq_bcs)) = &eligible_sources[src_idx];
+                                BucketChunkSpec {
+                                    bc: &seq_bcs[c_idx],
+                                    main_width: *main_w,
+                                    prep_width: *prep_w,
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                let compiled_buckets = ptx_jit::compile_uber_buckets(&specs);
+
+                // Assign per-chip chunk slots; if any bucket containing a chip fails,
+                // mark that entire chip as fallback so no chip is split across modes.
+                let mut per_src_slots: Vec<Option<Vec<JitChunkSlot>>> = eligible_sources
+                    .iter()
+                    .map(|(_, (_, _, _, seq_bcs))| {
+                        Some(vec![JitChunkSlot { bucket_idx: 0, local_chunk_id: 0 }; seq_bcs.len()])
+                    })
+                    .collect();
+
+                for (bucket_items, compiled_opt) in packed_buckets.into_iter().zip(compiled_buckets)
+                {
+                    if let Some(bucket_arc) = compiled_opt {
+                        let global_b = state.buckets.len();
+                        state.buckets.push(bucket_arc);
+                        for (local_cid, (src_idx, c_idx)) in bucket_items.into_iter().enumerate() {
+                            if let Some(slots) = &mut per_src_slots[src_idx] {
+                                slots[c_idx] = JitChunkSlot {
+                                    bucket_idx: global_b,
+                                    local_chunk_id: local_cid as u32,
+                                };
+                            }
+                        }
+                    } else {
+                        for (src_idx, _) in bucket_items {
+                            per_src_slots[src_idx] = None;
+                        }
+                    }
+                }
+
+                for ((m, _), slots_opt) in eligible_sources.into_iter().zip(per_src_slots) {
+                    state.chip_slots[m] = Some(slots_opt);
+                }
+            }
+        }
+
+        // Build compact shard plan referencing only buckets touched by `machine_indices`.
+        let mut global_to_local: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut buckets: Vec<Arc<JitUberBucket>> = Vec::new();
+        let mut bucket_chunks: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut chip_is_jit = vec![false; machine_indices.len()];
+
+        for (shard_idx, &m) in machine_indices.iter().enumerate() {
+            if let Some(Some(slots)) = &state.chip_slots[m] {
+                chip_is_jit[shard_idx] = true;
+                for slot in slots {
+                    let local_b = *global_to_local.entry(slot.bucket_idx).or_insert_with(|| {
+                        let idx = buckets.len();
+                        buckets.push(state.buckets[slot.bucket_idx].clone());
+                        bucket_chunks.push(Vec::new());
+                        idx
+                    });
+                    bucket_chunks[local_b].push((shard_idx as u32, slot.local_chunk_id));
+                }
+            }
+        }
+
+        ShardJitPlan { buckets, chip_is_jit, bucket_chunks }
+    }
 }
 
 // SAFETY: `ChunkDeviceBufs`/`CompiledChipDevice` hold raw device pointers
@@ -632,9 +877,11 @@ pub(crate) fn upload_compiled_bytecode(
     let assert_alphas_base = flat_assert_alphas_buf.as_ptr();
     let terms_base = flat_terms_buf.as_ptr();
 
+    let retain_jit_sources = ptx_jit::jit_enabled_for_machine(compiled.len());
     let mut device_chips = Vec::with_capacity(compiled.len());
     let mut chip_index = BTreeMap::new();
-    for (chip, offsets) in compiled.iter().zip(chip_offsets.iter()) {
+    let mut jit_sources = Vec::with_capacity(compiled.len());
+    for (chip, offsets) in compiled.into_iter().zip(chip_offsets.iter()) {
         // SAFETY: each `o.<arr>.0` is the start offset into its corresponding
         // flat buffer, computed during the upload pass above by running a
         // prefix-sum over per-chunk lengths. By construction every offset
@@ -668,7 +915,21 @@ pub(crate) fn upload_compiled_bytecode(
             prep_width: chip.prep_width,
             chunks,
         });
+        if retain_jit_sources {
+            let seq_bcs: Vec<ChunkBytecode> = chip
+                .chunks
+                .into_iter()
+                .filter_map(|c| match c {
+                    CompiledChunk::Sequential(bc) => Some(bc),
+                    CompiledChunk::ColumnTile(_) => None,
+                })
+                .collect();
+            jit_sources.push(Some((chip.name, chip.main_width, chip.prep_width, seq_bcs)));
+        } else {
+            jit_sources.push(None);
+        }
     }
+    let chip_slots = vec![None; device_chips.len()];
 
     MachineBytecode {
         _flat_instrs: flat_instrs_buf,
@@ -680,6 +941,11 @@ pub(crate) fn upload_compiled_bytecode(
         _flat_terms: flat_terms_buf,
         chips: device_chips,
         chip_index,
+        jit_state: Mutex::new(JitMachineState {
+            sources: jit_sources,
+            buckets: Vec::new(),
+            chip_slots,
+        }),
     }
 }
 
@@ -687,126 +953,157 @@ pub(crate) fn upload_compiled_bytecode(
 // Per-round poly state (parallel to v1's ZeroCheckJaggedPoly).
 // ============================================================================
 
+/// Number of `MAX_REGS` dispatch tiers:
+///   tier 0: max_reg <= 16 (runs MAX_REGS=8 if actual max <= 8, else 16)
+///   tier 1: 17 <= max_reg <= 32
+///   tier 2: 33 <= max_reg <= 64
+///   tier 3: max_reg > 64 (128 / 256 / 512 / 1024)
+const NUM_SEQ_TIERS: usize = 4;
+
+/// A `(offset, len)` range into the shard's flat precomputed `BlockDispatchC` array.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DispatchRange {
+    pub offset: usize,
+    pub len: u32,
+}
+
+/// Precomputed dispatch plan for a single univariate sumcheck round.
+///
+/// On large rounds, non-empty tiers launch separately (tier 0 uses 3-point SIMD
+/// `fused3` when saturated; tiers 1..3 use 1-point parallel `grid.z = 3`).
+/// On small/tail rounds (`merged_bs != 0`), all chunks from all tiers are merged
+/// into ONE single `grid.z = 3` launch (`merged_seq`) to eliminate serial tier
+/// wave latency.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UnivarRoundDispatch {
+    pub seq_tiers: [DispatchRange; NUM_SEQ_TIERS],
+    pub seq_tier_bs: [u32; NUM_SEQ_TIERS],
+    pub seq_tier_fused3: [bool; NUM_SEQ_TIERS],
+    pub merged_seq: DispatchRange,
+    pub merged_bs: u32,
+    pub gkr: DispatchRange,
+}
+
+/// Precomputed dispatch slices for the fused first-two-rounds bivariate pass.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BivRoundDispatch {
+    pub seq_tiers: [DispatchRange; NUM_SEQ_TIERS],
+    pub corner: DispatchRange,
+}
+
+/// 16-byte-aligned flat byte packer for batching all shard-init host→device
+/// transfers into ONE single H2D copy + stream sync.
+struct FlatPacker {
+    bytes: Vec<u8>,
+}
+
+impl FlatPacker {
+    fn new() -> Self {
+        Self { bytes: Vec::with_capacity(1 << 18) }
+    }
+
+    fn push_slice<T: Copy>(&mut self, slice: &[T]) -> usize {
+        let rem = self.bytes.len() & 15;
+        if rem != 0 {
+            self.bytes.resize(self.bytes.len() + (16 - rem), 0);
+        }
+        let off = self.bytes.len();
+        let byte_len = std::mem::size_of_val(slice);
+        if byte_len > 0 {
+            // SAFETY: `T: Copy` POD `#[repr(C)]` types; reading raw bytes from an
+            // initialized slice is valid for H2D upload of matching C structs.
+            let src = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, byte_len) };
+            self.bytes.extend_from_slice(src);
+        }
+        off
+    }
+}
+
 pub(crate) struct ZeroCheckJaggedPoly<'b, K: Field> {
     pub data: Cow<'b, JaggedTraceMle<K, TaskScope>>,
     /// This shard's chips, as pointer-views into `machine_bytecode`.
     pub compiled: Vec<CompiledChipDevice>,
-    /// The machine-wide flat bytecode the `compiled` views point into. Held
-    /// here so the device buffers outlive every round of this shard.
+    /// Active fused PTX JIT uber-buckets for this shard.
+    pub jit_buckets: Vec<Arc<JitUberBucket>>,
+    /// The machine-wide flat bytecode the `compiled` views point into.
     pub machine_bytecode: Arc<MachineBytecode>,
     pub eq_adjustment: Ext,
     pub zeta: Point<Ext>,
     pub claim: Ext,
-    pub padded_row_adjustment_host: Vec<Ext>,
-    pub public_values: Buffer<Felt, TaskScope>,
-    pub powers_of_alpha: Buffer<Ext, TaskScope>,
-    pub gkr_powers: Buffer<Ext, TaskScope>,
-    pub powers_of_lambda: Buffer<Ext, TaskScope>,
-    /// Structural tracker of `column_heights` for everything the *host*
-    /// derives per round (input_length, new_total_length, chip_heights for
-    /// dispatch). Not a per-element shadow — see `ShardLayoutTracker` for
-    /// the storage shape and invariants. Initialised by a single setup-
-    /// time download; advanced per fold via `fold()` (constant work per
-    /// chip plus a tiny padding loop).
+    /// Single flat device buffer owning ALL shard-static arrays, mutable
+    /// `chip_geq_state`, and precomputed dispatch tables across all rounds.
+    _shard_init_buf: Buffer<u8, TaskScope>,
+    pub public_values_ptr: *const Felt,
+    pub powers_of_alpha_ptr: *const Ext,
+    pub gkr_powers_ptr: *const Ext,
+    pub powers_of_lambda_ptr: *const Ext,
+    pub chip_column_layouts_ptr: *const ChipColumnLayoutEntry,
+    pub chip_gkr_info_ptr: *const ChipGkrInfoC,
+    pub chip_geq_state_ptr: *mut VirtualGeqStateC,
+    pub geq_chip_indices_ptr: *const u32,
+    pub dispatch_base_ptr: *const BlockDispatchC,
+    pub jit_dispatch_base_ptr: *const JitBlockDispatchC,
+    /// Structural tracker of `column_heights` for fold lengths.
     pub layout_tracker: ShardLayoutTracker,
-    /// Shard-static per-chip column layout (prep/main col indices + widths).
-    /// Uploaded once at setup; consumed by the device chip-layouts kernel
-    /// every round to compute `chip_layouts_dev`.
-    pub chip_column_layouts_dev: Buffer<ChipColumnLayoutEntry, TaskScope>,
-    /// Device-resident `ChipLayoutC[chip_idx]` consumed directly by every
-    /// per-chip kernel (sequential / column_tile / gkr_sweep / geq). Written
-    /// by the device chip-layouts kernel each round from the device-side
-    /// `start_indices` + `column_heights` + shard-static
-    /// `chip_column_layouts_dev`. Never round-trips to host.
+    /// Device-resident `ChipLayoutC[chip_idx]` updated on device after each fold.
     pub chip_layouts_dev: Buffer<ChipLayoutC, TaskScope>,
-    /// Per-chip shift into the cluster's reversed `powers_of_alpha` table:
-    /// `max_num_constraints - chip.num_constraints`. The compiled bytecode
-    /// stores chip-relative alpha indices; this shift is applied at launch
-    /// (see `compile_chips`). Indexed by `chip_idx`.
+    /// Per-chip shift into the cluster's reversed `powers_of_alpha` table.
     pub chip_alpha_offset: Vec<u32>,
-    /// Per-shard, per-tier precomputed kernel-launch state.
-    pub seq_tiers: [SeqTierStatic; 2],
-    /// Per-chip geq state on device. One entry per active chip, indexed by
-    /// `chip_idx`. Uploaded at shard init then mutated in place by the
-    /// `zerocheck_fix_geq_state` kernel after each fold — no host iteration
-    /// per round.
-    pub chip_geq_state_dev: Buffer<VirtualGeqStateC, TaskScope>,
-    /// Per-chip padded-row adjustment on device, indexed by `chip_idx`.
-    /// Shard-static (computed once via the CPU folder against a zero trace).
+    /// Per-shard, per-tier static metadata and device pointers.
+    pub seq_tiers: [SeqTierStatic; NUM_SEQ_TIERS],
+    /// Contiguous pointer to all sequential chunks (tier 0..3 back-to-back) and
+    /// worst-case `max_reg` across the shard, used for merged tail launches.
+    pub all_seq_static_ptr: *const ChunkStaticC,
+    pub shard_max_reg: u16,
+    /// Per-chip padded-row adjustment computed on device at shard init.
     pub chip_pad_adj_dev: Buffer<Ext, TaskScope>,
-    /// Chip indices that should receive a geq correction this shard —
-    /// chips with at least one Sequential carrier and a non-zero `pad_adj`.
-    /// Shard-static; `None` iff `n_geq_chips == 0`.
-    pub geq_chip_indices_dev: Option<Buffer<u32, TaskScope>>,
-    /// Number of chips in `geq_chip_indices_dev`. Drives the grid size of
-    /// `zerocheck_geq_corrections`.
+    /// Number of sequential chips launched in `zerocheck_geq_corrections`.
     pub n_geq_chips: usize,
-    /// Per-chip GKR widths on device, indexed by `chip_idx`. Shard-static.
-    pub chip_gkr_info_dev: Buffer<ChipGkrInfoC, TaskScope>,
-    /// Chips that participate in GKR (any chip with main_width > 0 or
-    /// prep_width > 0). Used as the per-row mapping for the GKR dispatch
-    /// table built each round.
-    pub gkr_active_chips: Vec<u32>,
-
-    // ---- Per-round buffer caches (grow-only) ----
-    //
-    // The launcher's per-round host→device uploads (chip layouts, dispatch
-    // tables) used to allocate a fresh `DeviceBuffer` every round. With
-    // device-side allocator pools off, that's a CUDA malloc per upload per
-    // round — small at current scale but linear in chips × rounds and pure
-    // waste relative to reusing one buffer with `clear()` +
-    // `extend_from_host_slice()`. These caches hold the prior round's
-    // buffer and refill in place; only re-allocate when the new payload
-    // exceeds the cached capacity.
-    pub cached_seq_dispatch: [Option<Buffer<BlockDispatchC, TaskScope>>; 2],
-    pub cached_gkr_dispatch: Option<Buffer<BlockDispatchC, TaskScope>>,
-
-    // ---- Fold-metadata scan bookkeeping (per-shard, sized once) ----
-    //
-    // `jagged_fold_metadata` is a multi-block decoupled-lookback scan; it
-    // needs three small auxiliary buffers (`block_counter`, `flags`,
-    // `scan_values`). Sized once for `ceil(n_columns / SECTION_SIZE)` and
-    // reset in place per fold. The fold transforms column heights but
-    // leaves `n_columns` itself unchanged across rounds, so this single
-    // allocation suffices for the whole shard.
+    /// Precomputed bivariate dispatch slices (used on round 0 when fused).
+    pub biv_dispatch: BivRoundDispatch,
+    /// Precomputed JIT bivariate dispatch `(range, block_size)` per bucket.
+    pub jit_biv_dispatches: Vec<(DispatchRange, u32)>,
+    /// Precomputed univariate dispatch slices indexed by `univar_round`.
+    pub univar_dispatches: Vec<UnivarRoundDispatch>,
+    /// Precomputed JIT univariate dispatch `(range, block_size)` per `[univar_round][bucket]`.
+    pub jit_univar_dispatches: Vec<Vec<(DispatchRange, u32)>>,
+    /// Current univariate round index (starts at 0; advances by 1 per univariate fold).
+    pub univar_round: usize,
+    /// Ping-pong device buffers holding the current round's `partial_lagrange`
+    /// table, computed once at init and halved in place via pairwise addition.
+    pub eq_buf_a: Buffer<Ext, TaskScope>,
+    pub eq_buf_b: Buffer<Ext, TaskScope>,
+    pub eq_cur_dim: u32,
+    pub eq_in_a: bool,
+    /// Reusable per-round partials scratch buffer (sized once at init).
+    pub shared_output: Buffer<Ext, TaskScope>,
+    /// Reusable 16-element totals scratch buffer (sized once at init).
+    pub totals_buf: Buffer<Ext, TaskScope>,
+    /// Fold-metadata scan bookkeeping (sized once per shard).
     pub scan_block_counter: Buffer<u32, TaskScope>,
     pub scan_flags: Buffer<u32, TaskScope>,
     pub scan_values: Buffer<u32, TaskScope>,
 }
 
-/// Shard-static data for one fused-kernel tier (low-reg / high-reg).
-///
-/// The `ChunkStaticC` array is built once when the shard's chips are known
-/// and uploaded once — the kernel reads from it every round without further
-/// host involvement. `chip_indices` mirrors the static array so the per-round
-/// dispatch builder can look up each chunk's current `chip_height` cheaply.
+/// Shard-static data for one fused-kernel tier.
+#[derive(Clone, Copy)]
 pub(crate) struct SeqTierStatic {
-    /// Per-chunk static descriptors in tier order. Index `i` here corresponds
-    /// to `chunk_id = i` in `BlockDispatchC`.
-    pub static_host: Vec<ChunkStaticC>,
-    /// Same length as `static_host`; the chip_idx for chunk `i`, kept in
-    /// host memory so dispatch building can look up `chip_heights[chip_idx]`.
-    pub chip_indices: Vec<u32>,
-    /// Worst-case `max_reg` across all chunks in this tier — drives the
-    /// kernel template choice at launch.
+    /// Device pointer into `_shard_init_buf` holding this tier's `ChunkStaticC` array.
+    pub static_ptr: *const ChunkStaticC,
+    /// Number of chunks in this tier.
+    pub n_chunks: u32,
+    /// Worst-case `max_reg` across all chunks in this tier.
     pub max_reg: u16,
-    /// Device buffer holding `static_host`; uploaded once per shard, reused
-    /// every round.
-    pub static_buf: Option<Buffer<ChunkStaticC, TaskScope>>,
 }
 
 /// Per-trace-element-type kernel selection. Round 0 uses `K = Felt`; rounds
 /// 1+ use `K = Ext` after the trace is folded into the extension field.
 pub(crate) trait EvalKernels<K: Field> {
     fn column_tile_kernel() -> KernelPtr;
-    /// Tiered fused dispatch kernel. The launcher partitions chunks into
-    /// tiers by their `max_reg` and launches one kernel per non-empty
-    /// tier so each kernel's local register array is sized to its tier's
-    /// worst case.
     fn fused_sequential_kernel_for(max_reg_in_tier: u16) -> KernelPtr;
-    /// Per-chip GKR column sweep — one block per (chip, row-tile), warp-
-    /// per-row with lane-strided column reduction so wide chips scale.
+    fn fused_sequential_fused3_kernel_for(max_reg_in_tier: u16) -> KernelPtr;
     fn gkr_sweep_kernel() -> KernelPtr;
+    fn as_ext_ptr(ptr: *const K) -> Option<*const Ext>;
 }
 
 impl EvalKernels<Felt> for TaskScope {
@@ -815,7 +1112,11 @@ impl EvalKernels<Felt> for TaskScope {
     }
     fn fused_sequential_kernel_for(max_reg_in_tier: u16) -> KernelPtr {
         unsafe {
-            if max_reg_in_tier <= 32 {
+            if max_reg_in_tier <= 8 {
+                zerocheck_fused_sequential_kb_8_kernel()
+            } else if max_reg_in_tier <= 16 {
+                zerocheck_fused_sequential_kb_16_kernel()
+            } else if max_reg_in_tier <= 32 {
                 zerocheck_fused_sequential_kb_32_kernel()
             } else if max_reg_in_tier <= 64 {
                 zerocheck_fused_sequential_kb_64_kernel()
@@ -830,8 +1131,21 @@ impl EvalKernels<Felt> for TaskScope {
             }
         }
     }
+    fn fused_sequential_fused3_kernel_for(max_reg_in_tier: u16) -> KernelPtr {
+        unsafe {
+            if max_reg_in_tier <= 8 {
+                zerocheck_fused_sequential_fused3_kb_8_kernel()
+            } else {
+                debug_assert!(max_reg_in_tier <= 16);
+                zerocheck_fused_sequential_fused3_kb_16_kernel()
+            }
+        }
+    }
     fn gkr_sweep_kernel() -> KernelPtr {
         unsafe { zerocheck_gkr_sweep_kb_kernel() }
+    }
+    fn as_ext_ptr(_ptr: *const Felt) -> Option<*const Ext> {
+        None
     }
 }
 
@@ -841,7 +1155,11 @@ impl EvalKernels<Ext> for TaskScope {
     }
     fn fused_sequential_kernel_for(max_reg_in_tier: u16) -> KernelPtr {
         unsafe {
-            if max_reg_in_tier <= 32 {
+            if max_reg_in_tier <= 8 {
+                zerocheck_fused_sequential_ext_8_kernel()
+            } else if max_reg_in_tier <= 16 {
+                zerocheck_fused_sequential_ext_16_kernel()
+            } else if max_reg_in_tier <= 32 {
                 zerocheck_fused_sequential_ext_32_kernel()
             } else if max_reg_in_tier <= 64 {
                 zerocheck_fused_sequential_ext_64_kernel()
@@ -856,10 +1174,70 @@ impl EvalKernels<Ext> for TaskScope {
             }
         }
     }
+    fn fused_sequential_fused3_kernel_for(max_reg_in_tier: u16) -> KernelPtr {
+        unsafe {
+            if max_reg_in_tier <= 8 {
+                zerocheck_fused_sequential_fused3_ext_8_kernel()
+            } else {
+                debug_assert!(max_reg_in_tier <= 16);
+                zerocheck_fused_sequential_fused3_ext_16_kernel()
+            }
+        }
+    }
     fn gkr_sweep_kernel() -> KernelPtr {
         unsafe { zerocheck_gkr_sweep_ext_kernel() }
     }
+    fn as_ext_ptr(ptr: *const Ext) -> Option<*const Ext> {
+        Some(ptr)
+    }
 }
+
+#[inline]
+fn jit_biv_block_size(max_reg: u16, max_quad: u32) -> u32 {
+    if max_quad <= 32 {
+        32
+    } else if max_quad <= 64 {
+        64
+    } else if max_reg <= 16 {
+        256
+    } else {
+        128
+    }
+}
+
+#[inline]
+fn jit_ext_block_size(max_row: u32) -> u32 {
+    if max_row <= 32 {
+        32
+    } else if max_row <= 64 {
+        64
+    } else {
+        128
+    }
+}
+
+#[inline]
+fn univar_block_size_for(max_reg: u16) -> u32 {
+    if max_reg > 32 {
+        64
+    } else {
+        128
+    }
+}
+
+#[inline]
+fn biv_block_size_for(max_reg: u16) -> u32 {
+    if max_reg > 32 {
+        64
+    } else if max_reg > 16 {
+        128
+    } else {
+        256
+    }
+}
+
+const BIV_ROWS_PER_THREAD: u32 = 1;
+const GKR_BLOCK_SIZE: u32 = 256;
 
 // ============================================================================
 // Build the initial poly state for round 0.
@@ -870,7 +1248,9 @@ pub(crate) fn initialize_zerocheck_poly<'b, A>(
     data: &'b JaggedTraceMle<Felt, TaskScope>,
     chips: &BTreeSet<Chip<Felt, A>>,
     compiled_chips_dev: Vec<CompiledChipDevice>,
+    jit_plan: ShardJitPlan,
     machine_bytecode: Arc<MachineBytecode>,
+    data_input_heights: &[u32],
     initial_heights: Vec<u32>,
     public_values: Vec<Felt>,
     powers_of_alpha: Vec<Ext>,
@@ -878,72 +1258,32 @@ pub(crate) fn initialize_zerocheck_poly<'b, A>(
     powers_of_lambda: Vec<Ext>,
     zeta: Point<Ext>,
     claim: Ext,
+    use_fused_first_rounds: bool,
+    max_log_row_count: u32,
 ) -> ZeroCheckJaggedPoly<'b, Felt>
 where
     A: MachineAir<Felt>,
 {
     let scope = data.dense().backend();
+    let n_chips = chips.len();
 
-    // Build the per-chip host tracker once and derive the initial round's
-    // chip_layouts from it. The tracker is updated per fold via the
-    // `h.div_ceil(4)*2` recurrence — same transformation the device's fold
-    // applies to `column_heights` element-wise — so the host stays in
-    // lockstep without ever downloading from device.
-    // Structural tracker of `column_heights` for the small amount of
-    // per-round host work (length + dispatch heights). One setup download;
-    // every subsequent fold advances it via `h.div_ceil(4)*2` on a few
-    // KB-scale vectors — no per-round GPU sync.
-    let layout_tracker = build_layout_tracker(chips, data);
-
-    // Shard-static per-chip column layout entries, uploaded once. The
-    // device chip-layouts kernel consumes them every round to write
-    // `chip_layouts_dev` from the post-fold `start_indices` /
-    // `column_heights` — keeping the per-chip ptr/height derivation
-    // entirely on device.
+    let layout_tracker = build_layout_tracker(chips, data, data_input_heights);
     let chip_column_layouts_host = build_chip_column_layouts(chips);
-    let chip_column_layouts_dev =
-        DeviceBuffer::from_host_slice(&chip_column_layouts_host, scope).unwrap().into_inner();
-    let mut chip_layouts_dev =
-        Buffer::<ChipLayoutC, _>::with_capacity_in(chips.len(), scope.clone());
-    // SAFETY: the chip-layouts kernel writes every slot before any
-    // downstream kernel reads `chip_layouts_dev[chip_idx]`.
-    unsafe { chip_layouts_dev.assume_init() };
-    launch_chip_layouts_kernel(data, &chip_column_layouts_dev, &mut chip_layouts_dev);
 
-    // Per-chip launch-time shift into the reversed `powers_of_alpha` table.
     let max_num_constraints =
         chips.iter().map(|c| c.num_constraints).max().unwrap_or(1).max(1) as u32;
     let chip_alpha_offset: Vec<u32> =
         chips.iter().map(|c| max_num_constraints - c.num_constraints as u32).collect();
 
-    let public_values_device =
-        DeviceBuffer::from_host(&Buffer::from(public_values), scope).unwrap().into_inner();
-    let powers_of_alpha_device =
-        DeviceBuffer::from_host(&Buffer::from(powers_of_alpha), scope).unwrap().into_inner();
-    let gkr_powers_device =
-        DeviceBuffer::from_host(&Buffer::from(gkr_powers), scope).unwrap().into_inner();
-    let powers_of_lambda_device =
-        DeviceBuffer::from_host(&Buffer::from(powers_of_lambda), scope).unwrap().into_inner();
+    // ---- Partition Sequential chunks into 4 MAX_REGS tiers ----
+    let (tier_statics_host, tier_chip_indices, tier_max_regs) =
+        build_seq_tiers_host(&compiled_chips_dev, &chip_alpha_offset);
 
-    let seq_tiers = build_seq_tiers(&compiled_chips_dev, &chip_alpha_offset, scope);
-
-    // ---- Per-chip GKR info on device ----
-    //
-    // The GKR column sweep (formerly inlined in the carrier chunk) is now
-    // its own kernel that runs uniformly for every chip with non-zero
-    // width. This also fixes the latent gap where ColumnTile-only chips
-    // never got GKR.
+    // ---- Per-chip GKR info & active chips ----
     let chip_gkr_info_host: Vec<ChipGkrInfoC> = compiled_chips_dev
         .iter()
         .map(|chip| ChipGkrInfoC { main_width: chip.main_width, prep_width: chip.prep_width })
         .collect();
-    let chip_gkr_info_dev =
-        DeviceBuffer::from_host_slice(&chip_gkr_info_host, scope).unwrap().into_inner();
-    // The decoupled GKR kernel runs for any chip whose carrier-chunk inline
-    // GKR doesn't (or can't) fire: wide chips (`build_seq_tiers` zeroed
-    // their inline widths) and chips that lack a Sequential carrier
-    // entirely (ColumnTile-only — narrow or wide, neither path runs
-    // otherwise). Both groups need decoupled coverage.
     let gkr_active_chips: Vec<u32> = compiled_chips_dev
         .iter()
         .filter(|chip| chip.main_width + chip.prep_width > 0)
@@ -955,11 +1295,7 @@ where
         .map(|chip| chip.chip_idx)
         .collect();
 
-    // ---- Per-chip geq state on device ----
-    //
-    // Initial state matches `VirtualGeq::new(initial_height, 1, 0, num_vars)`
-    // per chip. The state is mutated in place by `zerocheck_fix_geq_state`
-    // each round, never touched by the host again.
+    // ---- Per-chip geq state & candidate chips ----
     let num_vars = zeta.dimension() as u32;
     let geq_state_host: Vec<VirtualGeqStateC> = initial_heights
         .iter()
@@ -970,167 +1306,615 @@ where
             eq_coefficient: Ext::zero(),
         })
         .collect();
-    let chip_geq_state_dev =
-        DeviceBuffer::from_host_slice(&geq_state_host, scope).unwrap().into_inner();
-
-    // ---- padded_row_adjustment on device ----
-    //
-    // Replaces the per-chip CPU `chip.air.eval` loop that used to run at
-    // shard init. The bytecode interpreter knows how to evaluate every
-    // chip's constraints; we just run it at the all-zero trace and sum
-    // asserts. ColumnTile chunks contribute exactly zero at the zero trace
-    // (every term is `coeff · 0`), so summing only Sequential chunks is
-    // mathematically exact.
-    let padded_row_adjustment = compute_padded_row_adjustment(
-        compiled_chips_dev.len(),
-        &seq_tiers,
-        &public_values_device,
-        &powers_of_alpha_device,
-        scope,
-    );
-    let chip_pad_adj_dev =
-        DeviceBuffer::from_host_slice(&padded_row_adjustment, scope).unwrap().into_inner();
-
-    // Filter chips that should get a geq correction: must have a Sequential
-    // carrier (matches the predicate the old in-kernel geq gated on) and a
-    // non-zero `pad_adj` (otherwise the contribution is identically zero).
+    // Every chip with a Sequential carrier is included; chips whose pad_adj
+    // evaluates to zero early-exit immediately inside the geq kernel.
     let geq_chip_indices_host: Vec<u32> = compiled_chips_dev
         .iter()
-        .filter(|chip| {
-            chip.chunks.iter().any(|c| matches!(c.kind, ChunkKind::Sequential))
-                && padded_row_adjustment[chip.chip_idx as usize] != Ext::zero()
-        })
+        .filter(|chip| chip.chunks.iter().any(|c| matches!(c.kind, ChunkKind::Sequential)))
         .map(|chip| chip.chip_idx)
         .collect();
     let n_geq_chips = geq_chip_indices_host.len();
-    let geq_chip_indices_dev = if n_geq_chips > 0 {
-        Some(DeviceBuffer::from_host_slice(&geq_chip_indices_host, scope).unwrap().into_inner())
-    } else {
-        None
+
+    // ---- Chip -> flat sequential chunk index map for on-device pad_adj reduction ----
+    // Concatenate tier 0..3 `ChunkStaticC` into ONE contiguous array so small tail
+    // rounds can launch all tiers in a single merged `grid.z = 3` kernel call.
+    let mut tier_chunk_off = [0u32; NUM_SEQ_TIERS];
+    let mut total_seq_chunks = 0u32;
+    let mut all_seq_statics_host: Vec<ChunkStaticC> = Vec::new();
+    let mut all_seq_chip_indices: Vec<u32> = Vec::new();
+    let mut per_chip_chunks: Vec<Vec<u32>> = vec![Vec::new(); n_chips];
+    let shard_max_reg: u16 = tier_max_regs.iter().copied().max().unwrap_or(0);
+    for t in 0..NUM_SEQ_TIERS {
+        tier_chunk_off[t] = total_seq_chunks;
+        for (local_idx, &chip_idx) in tier_chip_indices[t].iter().enumerate() {
+            per_chip_chunks[chip_idx as usize].push(total_seq_chunks + local_idx as u32);
+        }
+        all_seq_statics_host.extend_from_slice(&tier_statics_host[t]);
+        all_seq_chip_indices.extend_from_slice(&tier_chip_indices[t]);
+        total_seq_chunks += tier_statics_host[t].len() as u32;
+    }
+    let mut chip_chunk_offsets: Vec<u32> = Vec::with_capacity(n_chips + 1);
+    let mut chip_chunk_indices: Vec<u32> = Vec::with_capacity(total_seq_chunks as usize);
+    chip_chunk_offsets.push(0);
+    for list in &per_chip_chunks {
+        chip_chunk_indices.extend_from_slice(list);
+        chip_chunk_offsets.push(chip_chunk_indices.len() as u32);
+    }
+
+    // ---- Precompute ALL rounds' BlockDispatchC tables deterministically ----
+    //
+    // `ShardLayoutTracker::fold()` depends only on the initial heights, so
+    // every round's dispatch table is known up front. Packing all of them into
+    // the single shard-init upload eliminates 40+ per-round H2D stream syncs.
+    let mut all_dispatches: Vec<BlockDispatchC> = Vec::new();
+    let mut all_jit_dispatches: Vec<JitBlockDispatchC> = Vec::new();
+    let mut max_slots: usize = 0;
+
+    let mut sim_tracker = ShardLayoutTracker {
+        chip_prep_h_pair: layout_tracker.chip_prep_h_pair.clone(),
+        chip_main_h_pair: layout_tracker.chip_main_h_pair.clone(),
+        prep_padding_h_pair: layout_tracker.prep_padding_h_pair.clone(),
+        main_padding_h_pair: layout_tracker.main_padding_h_pair.clone(),
+        chip_prep_w: layout_tracker.chip_prep_w.clone(),
+        chip_main_w: layout_tracker.chip_main_w.clone(),
     };
 
-    // Fold-metadata scan bookkeeping. `n_columns` is invariant across
-    // folds (the fold transforms column heights but leaves the column
-    // count unchanged), so a single allocation sized for it suffices for
-    // every round.
+    let n_jit_buckets = jit_plan.buckets.len();
+    let mut biv_dispatch = BivRoundDispatch::default();
+    let mut jit_biv_dispatches: Vec<(DispatchRange, u32)> = Vec::with_capacity(n_jit_buckets);
+    if use_fused_first_rounds {
+        let mut node_slots = 0usize;
+        // Precompute fused PTX JIT uber-bucket dispatches for round 0 bivariate.
+        for b in 0..n_jit_buckets {
+            let start = all_jit_dispatches.len();
+            let max_quad = jit_plan.bucket_chunks[b]
+                .iter()
+                .map(|&(chip_idx, _)| {
+                    sim_tracker.chip_height_elements(chip_idx as usize).div_ceil(4)
+                })
+                .max()
+                .unwrap_or(0);
+            let bs = jit_biv_block_size(jit_plan.buckets[b].max_reg, max_quad);
+            let tile = bs;
+            for &(chip_idx, local_cid) in &jit_plan.bucket_chunks[b] {
+                let quad_count = sim_tracker.chip_height_elements(chip_idx as usize).div_ceil(4);
+                if quad_count == 0 {
+                    continue;
+                }
+                let alpha_offset = chip_alpha_offset[chip_idx as usize];
+                let mut row_offset = 0u32;
+                while row_offset < quad_count {
+                    let n_rows = (quad_count - row_offset).min(tile);
+                    all_jit_dispatches.push(JitBlockDispatchC {
+                        local_chunk_id: local_cid,
+                        chip_idx,
+                        row_offset,
+                        n_rows,
+                        alpha_offset,
+                    });
+                    row_offset += tile;
+                }
+            }
+            let len = (all_jit_dispatches.len() - start) as u32;
+            jit_biv_dispatches.push((DispatchRange { offset: start, len }, bs));
+            node_slots += len as usize * 12;
+        }
+        // Fallback interpreter tiers only include non-JIT chips.
+        for t in 0..NUM_SEQ_TIERS {
+            let start = all_dispatches.len();
+            let tile = biv_block_size_for(tier_max_regs[t]) * BIV_ROWS_PER_THREAD;
+            for (chunk_idx_in_tier, &chip_idx) in tier_chip_indices[t].iter().enumerate() {
+                if jit_plan.chip_is_jit[chip_idx as usize] {
+                    continue;
+                }
+                let quad_count = sim_tracker.chip_height_elements(chip_idx as usize).div_ceil(4);
+                if quad_count == 0 {
+                    continue;
+                }
+                let mut row_offset = 0u32;
+                while row_offset < quad_count {
+                    let n_rows = (quad_count - row_offset).min(tile);
+                    all_dispatches.push(BlockDispatchC {
+                        chunk_id: chunk_idx_in_tier as u32,
+                        row_offset,
+                        n_rows,
+                    });
+                    row_offset += tile;
+                }
+            }
+            let len = (all_dispatches.len() - start) as u32;
+            biv_dispatch.seq_tiers[t] = DispatchRange { offset: start, len };
+            node_slots += len as usize * 12;
+        }
+        node_slots += n_geq_chips * 12;
+
+        let corner_start = all_dispatches.len();
+        let gkr_tile = GKR_BLOCK_SIZE * BIV_ROWS_PER_THREAD;
+        for chip in compiled_chips_dev.iter() {
+            if chip.main_width + chip.prep_width == 0 {
+                continue;
+            }
+            let quad_count = sim_tracker.chip_height_elements(chip.chip_idx as usize).div_ceil(4);
+            if quad_count == 0 {
+                continue;
+            }
+            let mut row_offset = 0u32;
+            while row_offset < quad_count {
+                let n_rows = (quad_count - row_offset).min(gkr_tile);
+                all_dispatches.push(BlockDispatchC { chunk_id: chip.chip_idx, row_offset, n_rows });
+                row_offset += gkr_tile;
+            }
+        }
+        let corner_len = (all_dispatches.len() - corner_start) as u32;
+        biv_dispatch.corner = DispatchRange { offset: corner_start, len: corner_len };
+        max_slots = max_slots.max(node_slots + corner_len as usize * 4);
+
+        sim_tracker.fold();
+        sim_tracker.fold();
+    }
+
+    let num_univar_rounds = if use_fused_first_rounds {
+        max_log_row_count.saturating_sub(2) as usize
+    } else {
+        max_log_row_count as usize
+    };
+    let mut univar_dispatches = Vec::with_capacity(num_univar_rounds);
+    let mut jit_univar_dispatches: Vec<Vec<(DispatchRange, u32)>> =
+        Vec::with_capacity(num_univar_rounds);
+    const CT_BLOCK_SIZE: u32 = 128;
+    const CT_MAX_GRID: u32 = 4096;
+    for round_idx in 0..num_univar_rounds {
+        let mut rd = UnivarRoundDispatch::default();
+        let mut slots = 0usize;
+        // JIT univariate kernels are `ext_t` (`K = Ext`); when legacy round 0
+        // runs with `K = Felt`, round_idx == 0 uses the interpreter tiers.
+        // Also, on tiny tail rounds of many-bucket shards (e.g. Core with 14+
+        // buckets at row_count <= 128), one single merged interpreter launch
+        // beats launching 14+ tiny 1-block JIT buckets sequentially.
+        let all_chips_max_row: u32 =
+            (0..n_chips).map(|c| sim_tracker.chip_height_elements(c) / 2).max().unwrap_or(0);
+        let use_jit_this_round = (use_fused_first_rounds || round_idx > 0)
+            && !(n_jit_buckets > 6 && all_chips_max_row <= 128);
+        let mut round_jit_disps =
+            Vec::with_capacity(if use_jit_this_round { n_jit_buckets } else { 0 });
+        if use_jit_this_round {
+            for b in 0..n_jit_buckets {
+                let start = all_jit_dispatches.len();
+                let max_row = jit_plan.bucket_chunks[b]
+                    .iter()
+                    .map(|&(chip_idx, _)| sim_tracker.chip_height_elements(chip_idx as usize) / 2)
+                    .max()
+                    .unwrap_or(0);
+                let bs = jit_ext_block_size(max_row);
+                for &(chip_idx, local_cid) in &jit_plan.bucket_chunks[b] {
+                    let row_count = sim_tracker.chip_height_elements(chip_idx as usize) / 2;
+                    if row_count == 0 {
+                        continue;
+                    }
+                    let tile = if row_count >= 8192 { bs * 2 } else { bs };
+                    let alpha_offset = chip_alpha_offset[chip_idx as usize];
+                    let mut row_offset = 0u32;
+                    while row_offset < row_count {
+                        let n_rows = (row_count - row_offset).min(tile);
+                        all_jit_dispatches.push(JitBlockDispatchC {
+                            local_chunk_id: local_cid,
+                            chip_idx,
+                            row_offset,
+                            n_rows,
+                            alpha_offset,
+                        });
+                        row_offset += tile;
+                    }
+                }
+                let len = (all_jit_dispatches.len() - start) as u32;
+                round_jit_disps.push((DispatchRange { offset: start, len }, bs));
+                slots += len as usize * 3;
+            }
+        }
+        jit_univar_dispatches.push(round_jit_disps);
+
+        let max_row_count: u32 = (0..n_chips)
+            .filter(|&c| !(use_jit_this_round && jit_plan.chip_is_jit[c]))
+            .map(|c| sim_tracker.chip_height_elements(c) / 2)
+            .max()
+            .unwrap_or(0);
+
+        // Estimate total blocks across all fallback interpreter tiers at 1 row/thread
+        // to decide between a single merged `grid.z = 3` launch vs per-tier launches.
+        let merged_bs = if max_row_count <= 32 {
+            32
+        } else if max_row_count <= 64 {
+            64
+        } else {
+            univar_block_size_for(shard_max_reg)
+        };
+        let mut est_merged_blocks = 0u32;
+        for &chip_idx in &all_seq_chip_indices {
+            if use_jit_this_round && jit_plan.chip_is_jit[chip_idx as usize] {
+                continue;
+            }
+            let row_count = sim_tracker.chip_height_elements(chip_idx as usize) / 2;
+            est_merged_blocks += row_count.div_ceil(merged_bs);
+        }
+
+        if est_merged_blocks > 0 && (max_row_count <= 256 || est_merged_blocks <= 96) {
+            let start = all_dispatches.len();
+            let tile = merged_bs;
+            for (flat_chunk_id, &chip_idx) in all_seq_chip_indices.iter().enumerate() {
+                if use_jit_this_round && jit_plan.chip_is_jit[chip_idx as usize] {
+                    continue;
+                }
+                let row_count = sim_tracker.chip_height_elements(chip_idx as usize) / 2;
+                if row_count == 0 {
+                    continue;
+                }
+                let mut row_offset = 0u32;
+                while row_offset < row_count {
+                    let n_rows = (row_count - row_offset).min(tile);
+                    all_dispatches.push(BlockDispatchC {
+                        chunk_id: flat_chunk_id as u32,
+                        row_offset,
+                        n_rows,
+                    });
+                    row_offset += tile;
+                }
+            }
+            let len = (all_dispatches.len() - start) as u32;
+            rd.merged_seq = DispatchRange { offset: start, len };
+            rd.merged_bs = merged_bs;
+            slots += len as usize * 3;
+        } else if est_merged_blocks > 0 {
+            for t in 0..NUM_SEQ_TIERS {
+                let start = all_dispatches.len();
+                let bs = univar_block_size_for(tier_max_regs[t]);
+                for (chunk_idx_in_tier, &chip_idx) in tier_chip_indices[t].iter().enumerate() {
+                    if use_jit_this_round && jit_plan.chip_is_jit[chip_idx as usize] {
+                        continue;
+                    }
+                    let row_count = sim_tracker.chip_height_elements(chip_idx as usize) / 2;
+                    if row_count == 0 {
+                        continue;
+                    }
+                    // Use 2 rows/thread only when row_count is large enough to
+                    // saturate SMs; drop to 1 row/thread below 8192 so we never
+                    // serialize rows on idle SMs.
+                    let tile = if row_count >= 8192 { bs * 2 } else { bs };
+                    let mut row_offset = 0u32;
+                    while row_offset < row_count {
+                        let n_rows = (row_count - row_offset).min(tile);
+                        all_dispatches.push(BlockDispatchC {
+                            chunk_id: chunk_idx_in_tier as u32,
+                            row_offset,
+                            n_rows,
+                        });
+                        row_offset += tile;
+                    }
+                }
+                let len = (all_dispatches.len() - start) as u32;
+                rd.seq_tiers[t] = DispatchRange { offset: start, len };
+                rd.seq_tier_bs[t] = bs;
+                // Use 3-point SIMD fused3 for small-reg tier 0 (max_reg <= 16)
+                // when there are enough blocks to saturate SMs; otherwise use
+                // 1-pt parallel `grid.z = 3`.
+                rd.seq_tier_fused3[t] = t == 0 && tier_max_regs[t] <= 16 && len >= 128;
+                slots += len as usize * 3;
+            }
+        }
+        // Account for any ColumnTile chunks in slot budget.
+        for chip in compiled_chips_dev.iter() {
+            let row_count = sim_tracker.chip_height_elements(chip.chip_idx as usize) / 2;
+            if row_count == 0 {
+                continue;
+            }
+            for chunk in chip.chunks.iter() {
+                if let ChunkKind::ColumnTile = chunk.kind {
+                    let total = chunk.n_terms as u64 * row_count as u64;
+                    let n_blocks = if total == 0 {
+                        0
+                    } else {
+                        total.div_ceil(CT_BLOCK_SIZE as u64).min(CT_MAX_GRID as u64).max(1) as usize
+                    };
+                    slots += n_blocks * 3;
+                }
+            }
+        }
+        slots += n_geq_chips * 3;
+
+        let gkr_start = all_dispatches.len();
+        for &chip_idx in gkr_active_chips.iter() {
+            let row_count = sim_tracker.chip_height_elements(chip_idx as usize) / 2;
+            if row_count == 0 {
+                continue;
+            }
+            let gkr_tile = if row_count >= 8192 { GKR_BLOCK_SIZE * 2 } else { GKR_BLOCK_SIZE };
+            let mut row_offset = 0u32;
+            while row_offset < row_count {
+                let n_rows = (row_count - row_offset).min(gkr_tile);
+                all_dispatches.push(BlockDispatchC { chunk_id: chip_idx, row_offset, n_rows });
+                row_offset += gkr_tile;
+            }
+        }
+        let gkr_len = (all_dispatches.len() - gkr_start) as u32;
+        rd.gkr = DispatchRange { offset: gkr_start, len: gkr_len };
+        slots += gkr_len as usize * 3;
+        max_slots = max_slots.max(slots);
+
+        univar_dispatches.push(rd);
+        sim_tracker.fold();
+    }
+
+    // ---- Pack ALL shard-init host slices into ONE single H2D upload ----
+    let mut packer = FlatPacker::new();
+    let off_chip_col_layouts = packer.push_slice(&chip_column_layouts_host);
+    let off_public_values = packer.push_slice(&public_values);
+    let off_powers_of_alpha = packer.push_slice(&powers_of_alpha);
+    let off_gkr_powers = packer.push_slice(&gkr_powers);
+    let off_powers_of_lambda = packer.push_slice(&powers_of_lambda);
+    let off_zeta = packer.push_slice(zeta.values());
+    let off_all_seq_statics = packer.push_slice(&all_seq_statics_host);
+    let off_chip_gkr_info = packer.push_slice(&chip_gkr_info_host);
+    let off_geq_state = packer.push_slice(&geq_state_host);
+    let off_geq_chip_indices = packer.push_slice(&geq_chip_indices_host);
+    let off_chip_chunk_offsets = packer.push_slice(&chip_chunk_offsets);
+    let off_chip_chunk_indices = packer.push_slice(&chip_chunk_indices);
+    let off_dispatches = packer.push_slice(&all_dispatches);
+    let off_jit_dispatches = packer.push_slice(&all_jit_dispatches);
+    if packer.bytes.is_empty() {
+        packer.bytes.resize(16, 0);
+    }
+
+    let shard_init_buf = DeviceBuffer::from_host_slice(&packer.bytes, scope).unwrap().into_inner();
+    let base = shard_init_buf.as_ptr();
+    let base_mut = base as *mut u8;
+
+    let chip_column_layouts_ptr =
+        unsafe { base.add(off_chip_col_layouts) as *const ChipColumnLayoutEntry };
+    let public_values_ptr = unsafe { base.add(off_public_values) as *const Felt };
+    let powers_of_alpha_ptr = unsafe { base.add(off_powers_of_alpha) as *const Ext };
+    let gkr_powers_ptr = unsafe { base.add(off_gkr_powers) as *const Ext };
+    let powers_of_lambda_ptr = unsafe { base.add(off_powers_of_lambda) as *const Ext };
+    let zeta_dev_ptr = unsafe { base.add(off_zeta) as *const Ext };
+    let all_seq_static_ptr = unsafe { base.add(off_all_seq_statics) as *const ChunkStaticC };
+    let chip_gkr_info_ptr = unsafe { base.add(off_chip_gkr_info) as *const ChipGkrInfoC };
+    let chip_geq_state_ptr = unsafe { base_mut.add(off_geq_state) as *mut VirtualGeqStateC };
+    let geq_chip_indices_ptr = unsafe { base.add(off_geq_chip_indices) as *const u32 };
+    let chip_chunk_offsets_ptr = unsafe { base.add(off_chip_chunk_offsets) as *const u32 };
+    let chip_chunk_indices_ptr = unsafe { base.add(off_chip_chunk_indices) as *const u32 };
+    let dispatch_base_ptr = unsafe { base.add(off_dispatches) as *const BlockDispatchC };
+    let jit_dispatch_base_ptr = unsafe { base.add(off_jit_dispatches) as *const JitBlockDispatchC };
+
+    let seq_tiers: [SeqTierStatic; NUM_SEQ_TIERS] = std::array::from_fn(|t| SeqTierStatic {
+        static_ptr: unsafe { all_seq_static_ptr.add(tier_chunk_off[t] as usize) },
+        n_chunks: tier_statics_host[t].len() as u32,
+        max_reg: tier_max_regs[t],
+    });
+
+    // ---- Launch initial chip layouts kernel ----
+    let mut chip_layouts_dev =
+        Buffer::<ChipLayoutC, _>::with_capacity_in(n_chips.max(1), scope.clone());
+    unsafe { chip_layouts_dev.assume_init() };
+    launch_chip_layouts_kernel(
+        data,
+        chip_column_layouts_ptr,
+        n_chips as u32,
+        &mut chip_layouts_dev,
+    );
+
+    // ---- Compute per-chip `padded_row_adjustment` completely on device ----
+    let mut chip_pad_adj_dev = Buffer::<Ext, _>::with_capacity_in(n_chips.max(1), scope.clone());
+    unsafe { chip_pad_adj_dev.assume_init() };
+    if n_chips > 0 {
+        let mut per_chunk_pad_adj =
+            Buffer::<Ext, _>::with_capacity_in((total_seq_chunks as usize).max(1), scope.clone());
+        unsafe { per_chunk_pad_adj.assume_init() };
+        const PAD_ADJ_BLOCK_SIZE: u32 = 64;
+        for t in 0..NUM_SEQ_TIERS {
+            let n_chunks = seq_tiers[t].n_chunks;
+            if n_chunks == 0 {
+                continue;
+            }
+            let n_blocks = n_chunks.div_ceil(PAD_ADJ_BLOCK_SIZE);
+            unsafe {
+                let out_ptr = per_chunk_pad_adj.as_mut_ptr().add(tier_chunk_off[t] as usize);
+                let args = args!(
+                    seq_tiers[t].static_ptr,
+                    n_chunks,
+                    public_values_ptr,
+                    powers_of_alpha_ptr,
+                    out_ptr
+                );
+                scope
+                    .launch_kernel(
+                        pad_adj_kernel_for(seq_tiers[t].max_reg),
+                        (n_blocks, 1u32, 1u32),
+                        (PAD_ADJ_BLOCK_SIZE, 1u32, 1u32),
+                        &args,
+                        0,
+                    )
+                    .unwrap();
+            }
+        }
+        const REDUCE_BS: u32 = 128;
+        let reduce_blocks = (n_chips as u32).div_ceil(REDUCE_BS);
+        unsafe {
+            let args = args!(
+                per_chunk_pad_adj.as_ptr(),
+                chip_chunk_offsets_ptr,
+                chip_chunk_indices_ptr,
+                (n_chips as u32),
+                chip_pad_adj_dev.as_mut_ptr()
+            );
+            scope
+                .launch_kernel(
+                    zerocheck_reduce_pad_adj_kernel(),
+                    (reduce_blocks, 1u32, 1u32),
+                    (REDUCE_BS, 1u32, 1u32),
+                    &args,
+                    0,
+                )
+                .unwrap();
+        }
+    }
+
+    // ---- Compute initial `partial_lagrange` table once on device ----
+    let initial_eq_dim: u32 = if use_fused_first_rounds {
+        num_vars.saturating_sub(2)
+    } else {
+        num_vars.saturating_sub(1)
+    };
+    let eq_len_a = 1usize << initial_eq_dim;
+    let eq_len_b = (eq_len_a >> 1).max(1);
+    let mut eq_buf_a = Buffer::<Ext, _>::with_capacity_in(eq_len_a, scope.clone());
+    let mut eq_buf_b = Buffer::<Ext, _>::with_capacity_in(eq_len_b, scope.clone());
+    unsafe {
+        eq_buf_a.assume_init();
+        eq_buf_b.assume_init();
+        let dim = initial_eq_dim as usize;
+        let grid_dim = if dim <= 10 { 1u32 } else { 1u32 << (dim - 10) };
+        let args = args!(eq_buf_a.as_mut_ptr(), zeta_dev_ptr, dim);
+        scope
+            .launch_kernel(partial_lagrange_koala_bear_extension(), grid_dim, 256u32, &args, 0)
+            .unwrap();
+    }
+
+    // ---- Reusable per-round output & totals scratch buffers ----
+    let mut shared_output = Buffer::<Ext, _>::with_capacity_in(max_slots.max(1), scope.clone());
+    let mut totals_buf = Buffer::<Ext, _>::with_capacity_in(16, scope.clone());
+    unsafe {
+        shared_output.assume_init();
+        totals_buf.assume_init();
+    }
+
+    // ---- Fold-metadata scan bookkeeping ----
     let section_size =
         unsafe { sp1_gpu_cudart::sys::kernels::jagged_fold_metadata_section_size() } as usize;
     let initial_n_blocks = data.column_heights.len().div_ceil(section_size).max(1);
-    let scan_block_counter = {
-        let mut b = Buffer::<u32, _>::with_capacity_in(1, scope.clone());
-        b.write_bytes(0, std::mem::size_of::<u32>()).unwrap();
-        b
-    };
+    let scan_block_counter = Buffer::<u32, _>::with_capacity_in(1, scope.clone());
     let scan_flags = Buffer::<u32, _>::with_capacity_in(initial_n_blocks + 1, scope.clone());
     let scan_values = Buffer::<u32, _>::with_capacity_in(initial_n_blocks + 1, scope.clone());
 
     ZeroCheckJaggedPoly {
         data: Cow::Borrowed(data),
         compiled: compiled_chips_dev,
+        jit_buckets: jit_plan.buckets,
         machine_bytecode,
         eq_adjustment: Ext::one(),
         zeta,
         claim,
-        padded_row_adjustment_host: padded_row_adjustment,
-        public_values: public_values_device,
-        powers_of_alpha: powers_of_alpha_device,
-        gkr_powers: gkr_powers_device,
-        powers_of_lambda: powers_of_lambda_device,
+        _shard_init_buf: shard_init_buf,
+        public_values_ptr,
+        powers_of_alpha_ptr,
+        gkr_powers_ptr,
+        powers_of_lambda_ptr,
+        chip_column_layouts_ptr,
+        chip_gkr_info_ptr,
+        chip_geq_state_ptr,
+        geq_chip_indices_ptr,
+        dispatch_base_ptr,
+        jit_dispatch_base_ptr,
         layout_tracker,
-        chip_column_layouts_dev,
         chip_layouts_dev,
         chip_alpha_offset,
         seq_tiers,
-        chip_geq_state_dev,
+        all_seq_static_ptr,
+        shard_max_reg,
         chip_pad_adj_dev,
-        geq_chip_indices_dev,
         n_geq_chips,
-        chip_gkr_info_dev,
-        gkr_active_chips,
-        cached_seq_dispatch: [None, None],
-        cached_gkr_dispatch: None,
+        biv_dispatch,
+        jit_biv_dispatches,
+        univar_dispatches,
+        jit_univar_dispatches,
+        univar_round: 0,
+        eq_buf_a,
+        eq_buf_b,
+        eq_cur_dim: initial_eq_dim,
+        eq_in_a: true,
+        shared_output,
+        totals_buf,
         scan_block_counter,
         scan_flags,
         scan_values,
     }
 }
 
-// ============================================================================
-// Per-shard tier construction. Decides the tier-split heuristic once per
-// shard (it depends only on the chip max_reg distribution, which is shard-
-// static) and uploads the per-tier ChunkStaticC arrays. The per-round
-// launcher just builds dispatch tables on top of these.
-// ============================================================================
+/// Halve the device-resident `partial_lagrange` table via pairwise sums until
+/// its dimension matches `target_dim`, returning its device pointer.
+fn ensure_eq_for_dim<K: Field>(
+    poly: &mut ZeroCheckJaggedPoly<'_, K>,
+    target_dim: u32,
+) -> *const Ext {
+    while poly.eq_cur_dim > target_dim {
+        let out_len = 1u32 << (poly.eq_cur_dim - 1);
+        let (src_ptr, dst_ptr) = if poly.eq_in_a {
+            (poly.eq_buf_a.as_ptr(), poly.eq_buf_b.as_mut_ptr())
+        } else {
+            (poly.eq_buf_b.as_ptr(), poly.eq_buf_a.as_mut_ptr())
+        };
+        const BS: u32 = 256;
+        let n_blocks = out_len.div_ceil(BS).clamp(1, 1024);
+        let backend = poly.data.backend();
+        unsafe {
+            let args = args!(src_ptr, dst_ptr, out_len);
+            backend
+                .launch_kernel(
+                    zerocheck_fold_partial_lagrange_kernel(),
+                    (n_blocks, 1u32, 1u32),
+                    (BS, 1u32, 1u32),
+                    &args,
+                    0,
+                )
+                .unwrap();
+        }
+        poly.eq_in_a = !poly.eq_in_a;
+        poly.eq_cur_dim -= 1;
+    }
+    debug_assert_eq!(poly.eq_cur_dim, target_dim);
+    if poly.eq_in_a {
+        poly.eq_buf_a.as_ptr()
+    } else {
+        poly.eq_buf_b.as_ptr()
+    }
+}
 
-/// Tier-split threshold and minority-ratio heuristic — see
-/// `evaluate_zerocheck`'s old in-line decision for the motivation. Tier-split
-/// only when the high-`max_reg` chunks are a small minority of all
-/// Sequential chunks, otherwise the launch fragmentation cost outweighs the
-/// per-thread footprint win.
-const TIER_SPLIT_MAX_REG: u16 = 256;
+// ============================================================================
+// Per-shard 4-tier construction (host-side, packed into `_shard_init_buf`).
+// ============================================================================
 
 /// Per-chip total GKR width (`main_width + prep_width`) above which we use
-/// the dedicated `zerocheck_gkr_sweep` kernel (warp-per-row, lane-strided
-/// columns) instead of the inline carrier-chunk loop. Narrow chips below
-/// the threshold keep their inline GKR for L1 locality with constraint
-/// reads; wide chips need column parallelism to scale.
-///
-/// Measured on RTX 5090: at 32 the kernel hand-off cost out-weighs the
-/// column-parallel win until widths reach ~hundreds; 128 keeps the current
-/// SP1 chip set (max width ~70) on the inline path while still routing
-/// future regime-2 chips (widths 100-10k) through the decoupled kernel.
+/// the dedicated `zerocheck_gkr_sweep` kernel instead of the inline carrier loop.
 pub(crate) const WIDE_GKR_THRESHOLD: u32 = 256;
 
-/// True iff this chip's GKR work should run in the dedicated decoupled
-/// kernel. Stays false for typical SP1 chips today; flips to true for the
-/// regime-2 case of chips with widths in the hundreds-to-thousands.
-fn chip_uses_decoupled_gkr(main_width: u32, prep_width: u32) -> bool {
+pub(crate) fn chip_uses_decoupled_gkr(main_width: u32, prep_width: u32) -> bool {
     main_width + prep_width > WIDE_GKR_THRESHOLD
 }
 
-fn build_seq_tiers(
+fn build_seq_tiers_host(
     compiled: &[CompiledChipDevice],
     chip_alpha_offset: &[u32],
-    scope: &TaskScope,
-) -> [SeqTierStatic; 2] {
-    let mut tier1_candidate_count = 0usize;
-    let mut total_seq_count = 0usize;
-    for chip in compiled.iter() {
-        for chunk in chip.chunks.iter() {
-            if matches!(chunk.kind, ChunkKind::Sequential) {
-                total_seq_count += 1;
-                if chunk.max_reg > TIER_SPLIT_MAX_REG {
-                    tier1_candidate_count += 1;
-                }
-            }
-        }
-    }
-    let do_tier_split = total_seq_count > 0
-        && tier1_candidate_count > 0
-        && tier1_candidate_count * 10 <= total_seq_count;
-
-    let mut tiers: [SeqTierStatic; 2] = std::array::from_fn(|_| SeqTierStatic {
-        static_host: Vec::new(),
-        chip_indices: Vec::new(),
-        max_reg: 0,
-        static_buf: None,
-    });
+) -> ([Vec<ChunkStaticC>; NUM_SEQ_TIERS], [Vec<u32>; NUM_SEQ_TIERS], [u16; NUM_SEQ_TIERS]) {
+    let mut statics: [Vec<ChunkStaticC>; NUM_SEQ_TIERS] = std::array::from_fn(|_| Vec::new());
+    let mut chip_indices: [Vec<u32>; NUM_SEQ_TIERS] = std::array::from_fn(|_| Vec::new());
+    let mut max_regs = [0u16; NUM_SEQ_TIERS];
 
     for chip in compiled.iter() {
         let chip_idx = chip.chip_idx;
-        // Decoupled-GKR chips have their inline widths zeroed so the
-        // sequential kernel skips the in-line column sweep (the decoupled
-        // kernel handles them).
         let decoupled = chip_uses_decoupled_gkr(chip.main_width, chip.prep_width);
         for chunk in chip.chunks.iter() {
             if !matches!(chunk.kind, ChunkKind::Sequential) {
                 continue;
             }
-            let tier: usize =
-                if do_tier_split && chunk.max_reg > TIER_SPLIT_MAX_REG { 1 } else { 0 };
-            tiers[tier].max_reg = tiers[tier].max_reg.max(chunk.max_reg);
-            tiers[tier].chip_indices.push(chip_idx);
-            tiers[tier].static_host.push(ChunkStaticC {
+            let tier: usize = if chunk.max_reg <= 16 {
+                0
+            } else if chunk.max_reg <= 32 {
+                1
+            } else if chunk.max_reg <= 64 {
+                2
+            } else {
+                3
+            };
+            max_regs[tier] = max_regs[tier].max(chunk.max_reg);
+            chip_indices[tier].push(chip_idx);
+            statics[tier].push(ChunkStaticC {
                 instrs: chunk.instrs,
                 leaves: chunk.leaves,
                 consts: chunk.consts,
@@ -1147,44 +1931,18 @@ fn build_seq_tiers(
         }
     }
 
-    for tier in tiers.iter_mut() {
-        if !tier.static_host.is_empty() {
-            tier.static_buf =
-                Some(DeviceBuffer::from_host_slice(&tier.static_host, scope).unwrap().into_inner());
-        }
-    }
-    tiers
-}
-
-/// Refill a cached device buffer in place from a host slice, growing the
-/// allocation only when capacity is insufficient. Returns a reference to
-/// the (now-refilled) buffer.
-fn refill_buffer<'a, T: Copy + DeviceCopy>(
-    cache: &'a mut Option<Buffer<T, TaskScope>>,
-    host_data: &[T],
-    scope: &TaskScope,
-) -> &'a Buffer<T, TaskScope> {
-    let needed = host_data.len().max(1);
-    if cache.as_ref().is_none_or(|b| b.capacity() < needed) {
-        *cache = Some(Buffer::with_capacity_in(needed, scope.clone()));
-    }
-    let buf = cache.as_mut().unwrap();
-    // SAFETY: set_len(0) shrinks the buffer's effective length to zero before
-    // we refill via extend_from_host_slice. Shrinking len is always safe (no
-    // new bytes claimed); the previous bytes are not dropped, but T: Copy so
-    // there's nothing to drop.
-    unsafe {
-        buf.set_len(0);
-    }
-    buf.extend_from_host_slice(host_data).unwrap();
-    cache.as_ref().unwrap()
+    (statics, chip_indices, max_regs)
 }
 
 /// Pick the `zerocheck_pad_adj` template that covers a tier's worst-case
-/// register footprint. Mirrors the `fused_sequential_kernel_for` ladder.
+/// register footprint.
 fn pad_adj_kernel_for(max_reg_in_tier: u16) -> KernelPtr {
     unsafe {
-        if max_reg_in_tier <= 32 {
+        if max_reg_in_tier <= 8 {
+            zerocheck_pad_adj_8_kernel()
+        } else if max_reg_in_tier <= 16 {
+            zerocheck_pad_adj_16_kernel()
+        } else if max_reg_in_tier <= 32 {
             zerocheck_pad_adj_32_kernel()
         } else if max_reg_in_tier <= 64 {
             zerocheck_pad_adj_64_kernel()
@@ -1200,79 +1958,7 @@ fn pad_adj_kernel_for(max_reg_in_tier: u16) -> KernelPtr {
     }
 }
 
-/// Compute the per-chip `padded_row_adjustment` on device: run the bytecode
-/// interpreter at the all-zero trace for each chunk, sum asserts, then sum
-/// per chip on the host (`chip_indices` tells us which chip each tier slot
-/// belongs to).
-///
-/// Replaces the CPU `chip.air.eval` loop that used to run at shard init —
-/// the device already has the bytecode and the alpha powers it needs.
-/// ColumnTile chunks contribute exactly zero at the zero trace (every term
-/// is `coeff · 0`), so summing only Sequential chunks is exact.
-fn compute_padded_row_adjustment(
-    n_chips: usize,
-    seq_tiers: &[SeqTierStatic; 2],
-    public_values: &Buffer<Felt, TaskScope>,
-    powers_of_alpha: &Buffer<Ext, TaskScope>,
-    scope: &TaskScope,
-) -> Vec<Ext> {
-    let mut padded_row_adjustment = vec![Ext::zero(); n_chips];
-    const PAD_ADJ_BLOCK_SIZE: u32 = 64;
-    for tier in seq_tiers.iter() {
-        let n_chunks = tier.static_host.len();
-        if n_chunks == 0 {
-            continue;
-        }
-        let static_buf = tier.static_buf.as_ref().unwrap();
-        let mut output: Tensor<Ext, TaskScope> = Tensor::with_sizes_in([n_chunks], scope.clone());
-        // SAFETY: the kernel below writes exactly `n_chunks` `Ext` values into
-        // `output`; we promise to read no slot the kernel hasn't written.
-        unsafe {
-            output.assume_init();
-        }
-        let n_blocks = (n_chunks as u32).div_ceil(PAD_ADJ_BLOCK_SIZE);
-        // SAFETY: the `args!` tuple matches `zerocheck_pad_adj_*`'s C
-        // signature in `sys/include/zerocheck/pad_adj.cuh` — five pointer/u32
-        // arguments in this order. Every pointer is live for the duration of
-        // the launch (held by the surrounding `&Buffer` / `Tensor` borrows).
-        unsafe {
-            let args = args!(
-                static_buf.as_ptr(),
-                (n_chunks as u32),
-                public_values.as_ptr(),
-                powers_of_alpha.as_ptr(),
-                output.as_mut_ptr()
-            );
-            scope
-                .launch_kernel(
-                    pad_adj_kernel_for(tier.max_reg),
-                    (n_blocks, 1u32, 1u32),
-                    (PAD_ADJ_BLOCK_SIZE, 1u32, 1u32),
-                    &args,
-                    0,
-                )
-                .unwrap();
-        }
-        // SAFETY: the `pad_adj` kernel above fully wrote `output`; the
-        // host-side copy synchronizes on `scope`.
-        let per_chunk: Vec<Ext> = unsafe { output.into_buffer().copy_into_host_vec() };
-        for (i, &chip_idx) in tier.chip_indices.iter().enumerate() {
-            padded_row_adjustment[chip_idx as usize] += per_chunk[i];
-        }
-    }
-    padded_row_adjustment
-}
-
-/// Build the shard-static `ChipColumnLayoutEntry` array — per-chip
-/// column indices + widths within the flat `column_heights` array. Chip
-/// widths don't change across rounds, so this runs once and lives on device
-/// for every subsequent fold.
-///
-/// Layout convention (matching v1's evaluate_zerocheck): all chip prep
-/// columns at the front, then one prep-padding column, then all chip main
-/// columns. The padding column's height is data-dependent but it doesn't
-/// belong to any chip; the device chip-layouts kernel reads its prefix-sum
-/// contribution implicitly via `start_indices[main_col_idx]`.
+/// Build the shard-static `ChipColumnLayoutEntry` array.
 fn build_chip_column_layouts<A>(chips: &BTreeSet<Chip<Felt, A>>) -> Vec<ChipColumnLayoutEntry>
 where
     A: MachineAir<Felt>,
@@ -1303,12 +1989,10 @@ where
 /// `chip_layouts_dev[chip_idx]`. Async on the stream; no host sync.
 fn launch_chip_layouts_kernel<K: Field>(
     data: &JaggedTraceMle<K, TaskScope>,
-    chip_column_layouts_dev: &Buffer<ChipColumnLayoutEntry, TaskScope>,
+    chip_column_layouts_ptr: *const ChipColumnLayoutEntry,
+    n_chips: u32,
     chip_layouts_dev: &mut Buffer<ChipLayoutC, TaskScope>,
 ) {
-    let n_chips = chip_column_layouts_dev.len() as u32;
-    // CUDA rejects grid_dim = 0; an empty chip set means no per-chip work
-    // anywhere downstream, so there's nothing to compute.
     if n_chips == 0 {
         return;
     }
@@ -1319,7 +2003,7 @@ fn launch_chip_layouts_kernel<K: Field>(
         let args = args!(
             data.0.start_indices.as_ptr(),
             data.0.column_heights.as_ptr(),
-            chip_column_layouts_dev.as_ptr(),
+            chip_column_layouts_ptr,
             n_chips,
             chip_layouts_dev.as_mut_ptr()
         );
@@ -1335,18 +2019,12 @@ fn launch_chip_layouts_kernel<K: Field>(
     }
 }
 
-/// Build the initial `ShardLayoutTracker` for a shard.
-///
-/// Chip widths are shard-static. Per-chip prep / main heights come from the
-/// trace's table indices (host-known, no device sync). Padding column
-/// heights need a single setup-time download of `column_heights` — the
-/// padding section is data-dependent but small in column count, and the
-/// download happens alongside other setup-time syncs (no extra cost).
-/// From this point on the tracker advances entirely on host via the
-/// `h.div_ceil(4)*2` recurrence — zero per-round device round-trips.
+/// Build the initial `ShardLayoutTracker` using the already-downloaded
+/// `column_heights` slice (no duplicate D2H sync).
 fn build_layout_tracker<A>(
     chips: &BTreeSet<Chip<Felt, A>>,
     data: &JaggedTraceMle<Felt, TaskScope>,
+    column_heights: &[u32],
 ) -> ShardLayoutTracker
 where
     A: MachineAir<Felt>,
@@ -1376,21 +2054,11 @@ where
         })
         .collect();
 
-    // Padding column counts come from `TraceDenseData`'s explicit
-    // `{prep,main}_padding_col_count` fields — both construction paths
-    // (real `jagged_tracegen` and `from_chip_layout`) set them at trace
-    // build time, so the host doesn't have to guess at the structure
-    // (the real path emits more than one padding column when the "fill to
-    // next stacking-multiple" loop allocates several).
     let n_prep_padding = data.dense_data.prep_padding_col_count;
     let n_main_padding = data.dense_data.main_padding_col_count;
     let total_prep_w: usize = chip_prep_w.iter().sum::<u32>() as usize;
     let total_main_w: usize = chip_main_w.iter().sum::<u32>() as usize;
 
-    // One setup-time download to seed the padding sections. Per-fold work
-    // is the tiny `h.div_ceil(4)*2` recurrence in `ShardLayoutTracker::fold`
-    // — no further round-trips.
-    let column_heights: Vec<u32> = unsafe { data.0.column_heights.copy_into_host_vec() };
     debug_assert_eq!(
         column_heights.len(),
         total_prep_w + n_prep_padding + total_main_w + n_main_padding,
@@ -1417,90 +2085,26 @@ where
 // Per-round kernel launcher.
 // ============================================================================
 
-// SAFETY contract for the `unsafe` blocks in this function:
-//
-// * **Slot pointer arithmetic** (`shared_output_ptr.add(slot)`): every `slot`
-//   is computed by the slot-counting pass above (`tier_slot[t]`, `ct_slots[i]`,
-//   `geq_slot`, `gkr_slot`) which reserves exactly that many `Ext` cells in
-//   `shared_output` via `total_slots`. `shared_output` is sized to
-//   `total_slots.max(1)`; offsets are by construction in-bounds.
-// * **`args!` tuples**: each tuple matches the C signature of the kernel it
-//   feeds (`fused_sequential_kernel_for(max_reg)`, `zerocheck_geq_corrections`,
-//   the GKR sweep, the per-chunk ColumnTile fallback) — these signatures are
-//   declared in `sys/include/zerocheck/*.cuh`. Every pointer in the tuple is
-//   live for the launch (kept alive by the borrows on `poly` and the local
-//   buffers above the launch).
-// * **`Tensor::assume_init`**: the matching kernel writes every reserved slot
-//   before we read back; subsequent reads of `shared_output` only touch
-//   slots reserved for already-launched kernels in this function.
-// * **`copy_into_host_vec`**: all device writes are sequenced via `backend`'s
-//   stream, so the final host copy at the end of the function reads only
-//   initialized memory.
 pub(crate) fn evaluate_zerocheck<'b, K: Field>(
     poly: &mut ZeroCheckJaggedPoly<'b, K>,
 ) -> UnivariatePolynomial<Ext>
 where
     TaskScope: EvalKernels<K>,
 {
-    let backend = poly.data.backend();
-    // Three evaluation points per univariate round (degree-2 polynomial
-    // recovered by Lagrange interpolation downstream).
     const NUM_EVAL_POINT: usize = 3;
-    // Cap on grid x-dim for the ColumnTile fallback. Beyond this, blocks
-    // oversubscribe SMs and the per-block reduce overhead dominates.
     const MAX_GRID: u32 = 4096;
-    // Block size per tier, keyed off the tier's worst-case `max_reg`: above
-    // 128 the per-thread `regs[]` array crosses into a bigger MAX_REGS
-    // template and we need a smaller block so enough warps still fit per SM
-    // for latency hiding.
-    const BLOCK_SIZE_LOW_REG: u32 = 256;
-    const BLOCK_SIZE_HIGH_REG: u32 = 64;
-    // Each thread handles this many rows from its tile (matches the old
-    // grid-stride loop's `GRID_STRIDE_ROWS_PER_THREAD` so the reduce
-    // overhead is amortised the same way). Tile size = block_size * this.
-    const ROWS_PER_THREAD: u32 = 4;
 
     let (rest, last) = poly.zeta.split_at(poly.zeta.dimension() - 1);
     let last = *last[0];
-    let rest_point = DevicePoint::from_host(&rest, backend).unwrap();
-    let partial_lagrange = rest_point.partial_lagrange();
     let rest_point_dim = rest.dimension() as u32;
+    let partial_lagrange_ptr = ensure_eq_for_dim(poly, rest_point_dim);
 
+    let backend = poly.data.backend();
     let trace_ptr = poly.data.as_ref().dense_data.dense.as_ptr();
-
-    let block_size_for = |tier: usize| -> u32 {
-        if poly.seq_tiers[tier].max_reg > 128 {
-            BLOCK_SIZE_HIGH_REG
-        } else {
-            BLOCK_SIZE_LOW_REG
-        }
-    };
-
-    // ---- Build per-round chip layouts (one entry per active chip) ----
-    //
-    // The kernel reads `chip_layouts[chunk_static.chip_idx]` to get the
-    // current trace pointers + height. Indexed by the shard-relative
-    // `chip_idx` ∈ 0..n_active_chips. Empty chips still get a slot (with
-    // zeroed height), but the dispatch builder below emits no entries for
-    // them, so the kernel never reads those slots.
-    //
-    // `chip_layouts_dev` is the source of truth — written each round by
-    // the device chip-layouts kernel from the post-fold `start_indices` +
-    // `column_heights`. Every per-chip kernel (sequential / column_tile /
-    // gkr_sweep / geq) reads it by `chip_idx` with no host round-trip.
     let chip_layouts_ptr = poly.chip_layouts_dev.as_ptr();
+    let rd = poly.univar_dispatches[poly.univar_round];
 
-    // ---- Walk active chips for ColumnTile fallback launches ----
-    //
-    // The Sequential dispatch table is built off `poly.seq_tiers` below.
-    // Geq inputs all live on device — built at shard init in
-    // `initialize_zerocheck_poly`, mutated in place by
-    // `zerocheck_fix_geq_state` each round — so no per-round host iteration.
-    //
-    // ColumnTile now reads `(main_ptr, preprocessed_ptr, height)` directly
-    // from `chip_layouts_dev[chip_idx]` inside the kernel — host only needs
-    // per-chip `row_count` to decide whether to emit a launch and to size
-    // the grid.
+    // ---- ColumnTile fallback launches (typically empty) ----
     let mut ct_launches: Vec<(u32, &ChunkDeviceBufs, u32)> = Vec::new();
     for chip in poly.compiled.iter() {
         let chip_idx = chip.chip_idx;
@@ -1515,74 +2119,27 @@ where
         }
     }
 
-    // ---- Per-tier dispatch tables ----
-    //
-    // For each Sequential chunk in the tier, emit `ceil(row_count / tile)`
-    // BlockDispatch entries. The kernel reads one entry per block and
-    // strides through `n_rows` rows of `chunk_id`.
-    let mut dispatch_tiers: [Vec<BlockDispatchC>; 2] = [Vec::new(), Vec::new()];
-    for (t, tier) in poly.seq_tiers.iter().enumerate() {
-        let tile = block_size_for(t) * ROWS_PER_THREAD;
-        for (chunk_idx_in_tier, &chip_idx) in tier.chip_indices.iter().enumerate() {
-            let row_count = poly.layout_tracker.chip_height_elements(chip_idx as usize) / 2;
-            if row_count == 0 {
-                continue;
-            }
-            let mut row_offset = 0u32;
-            while row_offset < row_count {
-                let n_rows = (row_count - row_offset).min(tile);
-                dispatch_tiers[t].push(BlockDispatchC {
-                    chunk_id: chunk_idx_in_tier as u32,
-                    row_offset,
-                    n_rows,
-                });
-                row_offset += tile;
-            }
-        }
-    }
-
-    // ---- GKR dispatch table ----
-    //
-    // One block per (active chip, row-tile). The chip's `chip_idx` is
-    // packed into `BlockDispatchC.chunk_id` (the GKR kernel reuses the
-    // same descriptor struct, just with different field semantics).
-    // Block size for GKR is fixed (256, 8 warps); wide column sweeps
-    // use shorter row tiles to expose more independent work.
-    const GKR_BLOCK_SIZE: u32 = 256;
-    const WIDE_CHIP_MIN_COLUMNS: u32 = 256;
-    const WIDE_ROWS_PER_WARP: u32 = 8;
-    const WARP_SIZE: u32 = 32;
-
-    let mut gkr_dispatch: Vec<BlockDispatchC> = Vec::new();
-    for &chip_idx in poly.gkr_active_chips.iter() {
-        let chip = &poly.compiled[chip_idx as usize];
-        // Wide rows need more blocks to distribute their long column loops.
-        let gkr_tile = if chip.main_width + chip.prep_width >= WIDE_CHIP_MIN_COLUMNS {
-            (GKR_BLOCK_SIZE / WARP_SIZE) * WIDE_ROWS_PER_WARP
-        } else {
-            GKR_BLOCK_SIZE * ROWS_PER_THREAD
-        };
-        let row_count = poly.layout_tracker.chip_height_elements(chip_idx as usize) / 2;
-        if row_count == 0 {
-            continue;
-        }
-        let mut row_offset = 0u32;
-        while row_offset < row_count {
-            let n_rows = (row_count - row_offset).min(gkr_tile);
-            gkr_dispatch.push(BlockDispatchC { chunk_id: chip_idx, row_offset, n_rows });
-            row_offset += gkr_tile;
-        }
-    }
-
-    // ---- Slot allocation in the shared output ----
-    let mut tier_slot: [usize; 2] = [0, 0];
+    // ---- Slot offsets inside reusable `poly.shared_output` ----
+    let ext_trace_ptr = <TaskScope as EvalKernels<K>>::as_ext_ptr(trace_ptr);
+    let jit_disps = &poly.jit_univar_dispatches[poly.univar_round];
     let mut total_slots: usize = 0;
-    for t in 0..2 {
-        tier_slot[t] = total_slots;
-        total_slots += dispatch_tiers[t].len() * NUM_EVAL_POINT;
+    if ext_trace_ptr.is_some() {
+        for &(range, _) in jit_disps {
+            total_slots += range.len as usize * NUM_EVAL_POINT;
+        }
+    }
+    let merged_slot = total_slots;
+    let mut tier_slot = [0usize; NUM_SEQ_TIERS];
+    if rd.merged_bs != 0 {
+        total_slots += rd.merged_seq.len as usize * NUM_EVAL_POINT;
+    } else {
+        for (slot, tier_range) in tier_slot.iter_mut().zip(rd.seq_tiers.iter()) {
+            *slot = total_slots;
+            total_slots += tier_range.len as usize * NUM_EVAL_POINT;
+        }
     }
     let mut ct_slots: Vec<(usize, u32)> = Vec::with_capacity(ct_launches.len());
-    let ct_block_size: u32 = 128; // unchanged for ColumnTile fallback
+    let ct_block_size: u32 = 128;
     for &(_, chunk, row_count) in &ct_launches {
         let total = chunk.n_terms as u64 * row_count as u64;
         let n_blocks = if total == 0 {
@@ -1593,65 +2150,116 @@ where
         ct_slots.push((total_slots, n_blocks));
         total_slots += (n_blocks as usize) * NUM_EVAL_POINT;
     }
-    // Per-chip geq correction slots: one (chip, eval_point) per active geq
-    // chip, each holding the already-negated `λ · pad_adj · S(e)` so the
-    // host aggregation pass below adds them straight into totals.
     let geq_slot = total_slots;
     total_slots += poly.n_geq_chips * NUM_EVAL_POINT;
-    // GKR sweep slots: one (block, eval_point) per GKR dispatch entry.
     let gkr_slot = total_slots;
-    total_slots += gkr_dispatch.len() * NUM_EVAL_POINT;
+    total_slots += rd.gkr.len as usize * NUM_EVAL_POINT;
 
-    let mut shared_output: Tensor<Ext, TaskScope> =
-        Tensor::with_sizes_in([total_slots.max(1)], backend.clone());
-    unsafe {
-        shared_output.assume_init();
-    }
-    let shared_output_ptr = shared_output.as_mut_ptr();
+    let shared_output_ptr = poly.shared_output.as_mut_ptr();
 
-    // ---- Launch one fused kernel per non-empty tier ----
-    //
-    // Per-tier dispatch buffers are pooled in `poly.cached_seq_dispatch`
-    // (grow-only) so we don't pay a CUDA malloc per round per tier.
-    for t in 0..2 {
-        if dispatch_tiers[t].is_empty() {
-            continue;
-        }
-        let bs = block_size_for(t);
-        let dispatch_ptr =
-            refill_buffer(&mut poly.cached_seq_dispatch[t], &dispatch_tiers[t], backend).as_ptr();
-        let static_ptr = poly.seq_tiers[t].static_buf.as_ref().unwrap().as_ptr();
-        let max_reg = poly.seq_tiers[t].max_reg;
-        let out_ptr = unsafe { shared_output_ptr.add(tier_slot[t]) };
-        let shmem_bytes = (bs as usize / 32).max(1) * std::mem::size_of::<Ext>();
-        unsafe {
-            let args = args!(
-                dispatch_ptr,
-                static_ptr,
-                chip_layouts_ptr,
-                trace_ptr,
-                poly.public_values.as_ptr(),
-                poly.powers_of_alpha.as_ptr(),
-                partial_lagrange.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
-                poly.gkr_powers.as_ptr(),
-                rest_point_dim,
-                out_ptr
-            );
-            backend
-                .launch_kernel(
-                    <TaskScope as EvalKernels<K>>::fused_sequential_kernel_for(max_reg),
-                    (dispatch_tiers[t].len() as u32, 1, 3),
-                    (bs, 1, 1),
-                    &args,
-                    shmem_bytes,
-                )
-                .unwrap();
+    // ---- Launch fused PTX JIT uber-bucket kernels (`K = Ext`) ----
+    if let Some(ext_trace) = ext_trace_ptr {
+        let row_limit = 1u32 << rest_point_dim;
+        let mut jit_slot = 0usize;
+        for (b, &(range, bs)) in jit_disps.iter().enumerate() {
+            if range.len == 0 {
+                continue;
+            }
+            unsafe {
+                let disp_ptr = poly.jit_dispatch_base_ptr.add(range.offset);
+                let out_ptr = shared_output_ptr.add(jit_slot);
+                ptx_jit::launch_jit_uber_ext(
+                    backend,
+                    poly.jit_buckets[b].ext_fn,
+                    range.len,
+                    bs,
+                    disp_ptr,
+                    chip_layouts_ptr,
+                    ext_trace,
+                    poly.public_values_ptr,
+                    poly.powers_of_alpha_ptr,
+                    partial_lagrange_ptr,
+                    poly.powers_of_lambda_ptr,
+                    poly.gkr_powers_ptr,
+                    out_ptr,
+                    row_limit,
+                );
+            }
+            jit_slot += range.len as usize * NUM_EVAL_POINT;
         }
     }
 
-    // Launch any remaining ColumnTile chunks individually (typically zero
-    // for current SP1 workloads).
+    // ---- Launch fallback interpreter sequential constraint kernels ----
+    if rd.merged_bs != 0 {
+        if rd.merged_seq.len > 0 {
+            let dispatch_ptr = unsafe { poly.dispatch_base_ptr.add(rd.merged_seq.offset) };
+            let out_ptr = unsafe { shared_output_ptr.add(merged_slot) };
+            unsafe {
+                let args = args!(
+                    dispatch_ptr,
+                    poly.all_seq_static_ptr,
+                    chip_layouts_ptr,
+                    trace_ptr,
+                    poly.public_values_ptr,
+                    poly.powers_of_alpha_ptr,
+                    partial_lagrange_ptr,
+                    poly.powers_of_lambda_ptr,
+                    poly.gkr_powers_ptr,
+                    rest_point_dim,
+                    out_ptr
+                );
+                backend
+                    .launch_kernel(
+                        <TaskScope as EvalKernels<K>>::fused_sequential_kernel_for(
+                            poly.shard_max_reg,
+                        ),
+                        (rd.merged_seq.len, 1u32, 3u32),
+                        (rd.merged_bs, 1u32, 1u32),
+                        &args,
+                        0,
+                    )
+                    .unwrap();
+            }
+        }
+    } else {
+        for (t, &slot) in tier_slot.iter().enumerate() {
+            let range = rd.seq_tiers[t];
+            if range.len == 0 {
+                continue;
+            }
+            let max_reg = poly.seq_tiers[t].max_reg;
+            let bs = rd.seq_tier_bs[t];
+            let use_fused3 = rd.seq_tier_fused3[t];
+            let dispatch_ptr = unsafe { poly.dispatch_base_ptr.add(range.offset) };
+            let static_ptr = poly.seq_tiers[t].static_ptr;
+            let out_ptr = unsafe { shared_output_ptr.add(slot) };
+            let (kernel, grid_z) = if use_fused3 {
+                (<TaskScope as EvalKernels<K>>::fused_sequential_fused3_kernel_for(max_reg), 1u32)
+            } else {
+                (<TaskScope as EvalKernels<K>>::fused_sequential_kernel_for(max_reg), 3u32)
+            };
+            unsafe {
+                let args = args!(
+                    dispatch_ptr,
+                    static_ptr,
+                    chip_layouts_ptr,
+                    trace_ptr,
+                    poly.public_values_ptr,
+                    poly.powers_of_alpha_ptr,
+                    partial_lagrange_ptr,
+                    poly.powers_of_lambda_ptr,
+                    poly.gkr_powers_ptr,
+                    rest_point_dim,
+                    out_ptr
+                );
+                backend
+                    .launch_kernel(kernel, (range.len, 1u32, grid_z), (bs, 1u32, 1u32), &args, 0)
+                    .unwrap();
+            }
+        }
+    }
+
+    // ---- Launch any ColumnTile fallback chunks ----
     for (i, &(chip_idx, chunk, row_count)) in ct_launches.iter().enumerate() {
         let (slot, n_blocks) = ct_slots[i];
         if n_blocks == 0 {
@@ -1663,11 +2271,11 @@ where
             chunk,
             trace_ptr,
             chip_layouts_ptr,
-            &poly.public_values,
-            &poly.powers_of_alpha,
+            poly.public_values_ptr,
+            poly.powers_of_alpha_ptr,
             poly.chip_alpha_offset[chip_idx as usize],
-            partial_lagrange.as_ptr(),
-            &poly.powers_of_lambda,
+            partial_lagrange_ptr,
+            poly.powers_of_lambda_ptr,
             chip_idx,
             rest_point_dim,
             0,
@@ -1678,97 +2286,70 @@ where
         );
     }
 
-    // Launch the per-chip geq corrections kernel — one block per active geq
-    // chip, all inputs already on device (see `chip_geq_state_dev`,
-    // `chip_pad_adj_dev`, `geq_chip_indices_dev`, `chip_layouts_buf`).
+    // ---- Per-chip geq corrections ----
     if poly.n_geq_chips > 0 {
         const GEQ_BLOCK_SIZE: u32 = 256;
-        let geq_indices = poly.geq_chip_indices_dev.as_ref().unwrap();
         let out_ptr = unsafe { shared_output_ptr.add(geq_slot) };
-        let shmem_bytes = (GEQ_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
         unsafe {
             let args = args!(
-                geq_indices.as_ptr(),
+                poly.geq_chip_indices_ptr,
                 (poly.n_geq_chips as u32),
-                poly.chip_geq_state_dev.as_ptr(),
+                poly.chip_geq_state_ptr as *const VirtualGeqStateC,
                 poly.chip_pad_adj_dev.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
+                poly.powers_of_lambda_ptr,
                 chip_layouts_ptr,
-                partial_lagrange.as_ptr(),
+                partial_lagrange_ptr,
                 rest_point_dim,
                 out_ptr
             );
             backend
                 .launch_kernel(
                     zerocheck_geq_corrections_kernel(),
-                    (poly.n_geq_chips as u32, 1, 1),
-                    (GEQ_BLOCK_SIZE, 1, 1),
+                    (poly.n_geq_chips as u32, 1u32, 1u32),
+                    (GEQ_BLOCK_SIZE, 1u32, 1u32),
                     &args,
-                    shmem_bytes,
+                    0,
                 )
                 .unwrap();
         }
     }
 
-    // ---- GKR column sweep ----
-    //
-    // Replaces the carrier-chunk piggyback that used to live inside the
-    // sequential kernel. One block per (chip, row-tile); the kernel uses
-    // warp-per-row + lane-strided column reduction so chips with widths in
-    // the thousands parallelise across the warp's lanes instead of running
-    // a O(width) column loop in a single thread.
-    if !gkr_dispatch.is_empty() {
-        let gkr_ptr = refill_buffer(&mut poly.cached_gkr_dispatch, &gkr_dispatch, backend).as_ptr();
+    // ---- GKR column sweep (single pass for all 3 eval points, grid.z == 1) ----
+    if rd.gkr.len > 0 {
+        let gkr_ptr = unsafe { poly.dispatch_base_ptr.add(rd.gkr.offset) };
         let out_ptr = unsafe { shared_output_ptr.add(gkr_slot) };
-        let shmem_bytes = (GKR_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
         unsafe {
             let args = args!(
                 gkr_ptr,
                 chip_layouts_ptr,
-                poly.chip_gkr_info_dev.as_ptr(),
+                poly.chip_gkr_info_ptr,
                 trace_ptr,
-                poly.gkr_powers.as_ptr(),
-                partial_lagrange.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
+                poly.gkr_powers_ptr,
+                partial_lagrange_ptr,
+                poly.powers_of_lambda_ptr,
                 rest_point_dim,
                 out_ptr
             );
             backend
                 .launch_kernel(
                     <TaskScope as EvalKernels<K>>::gkr_sweep_kernel(),
-                    (gkr_dispatch.len() as u32, 1, 1),
-                    (GKR_BLOCK_SIZE, 1, 1),
+                    (rd.gkr.len, 1u32, 1u32),
+                    (GKR_BLOCK_SIZE, 1u32, 1u32),
                     &args,
-                    shmem_bytes,
+                    0,
                 )
                 .unwrap();
         }
     }
 
-    // ---- Device-side aggregation ----
-    //
-    // Every producer wrote `[block][e]` triples into `shared_output`. The
-    // host used to download the whole buffer and sum it per eval point;
-    // instead we launch a single-block reduction kernel that emits the 3
-    // totals directly and download only those. Saves O(total_slots) host
-    // work + O(total_slots) PCIe per round (at scale that's MBs per round
-    // → KBs).
-    //
-    // `total_slots` is guaranteed a multiple of 3 (every slot range above
-    // is `n * NUM_EVAL_POINT`).
-    let mut totals_buf: Tensor<Ext, TaskScope> =
-        Tensor::with_sizes_in([NUM_EVAL_POINT], backend.clone());
-    unsafe {
-        totals_buf.assume_init();
-    }
+    // ---- Device-side aggregation into 3 totals ----
     {
         const AGG_BLOCK_SIZE: u32 = 256;
-        let shmem_bytes = (AGG_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
         unsafe {
             let args = args!(
                 shared_output_ptr as *const Ext,
                 (total_slots as u32),
-                totals_buf.as_mut_ptr()
+                poly.totals_buf.as_mut_ptr()
             );
             backend
                 .launch_kernel(
@@ -1776,20 +2357,21 @@ where
                     (1u32, 1u32, 1u32),
                     (AGG_BLOCK_SIZE, 1u32, 1u32),
                     &args,
-                    shmem_bytes,
+                    0,
                 )
                 .unwrap();
         }
     }
 
-    // ---- Single host sync + copy of 3 totals ----
-    let totals_vec: Vec<Ext> = unsafe { totals_buf.into_buffer().copy_into_host_vec() };
-    let totals: [Ext; NUM_EVAL_POINT] = [totals_vec[0], totals_vec[1], totals_vec[2]];
-    // `shared_output` is no longer needed; drop it after the sync so the
-    // device allocation can be freed.
-    drop(shared_output);
+    // ---- Single host sync + 48-byte copy of 3 totals ----
+    let totals: [Ext; NUM_EVAL_POINT] = unsafe {
+        poly.totals_buf.set_len(NUM_EVAL_POINT);
+        let mut raw = [std::mem::MaybeUninit::<Ext>::uninit(); NUM_EVAL_POINT];
+        poly.totals_buf.copy_into_host(&mut raw).unwrap();
+        [raw[0].assume_init(), raw[1].assume_init(), raw[2].assume_init()]
+    };
 
-    // Apply last_var_eq and eq_adjustment (mirror v1's evaluate_zerocheck).
+    // Apply last_var_eq and eq_adjustment.
     let mut xs =
         vec![Ext::from_canonical_u32(0), Ext::from_canonical_u32(2), Ext::from_canonical_u32(4)];
     let mut ys: Vec<Ext> = xs
@@ -1810,20 +2392,18 @@ where
     interpolate_univariate_polynomial(&xs, &ys)
 }
 
-/// Launch a chunk against a caller-provided device output pointer.
-/// All launches in a round write into one shared buffer; the caller does a
-/// single sync + copy_into_host at the end.
+/// Launch a ColumnTile chunk against a caller-provided device output pointer.
 #[allow(clippy::too_many_arguments)]
 fn launch_chunk_into<K: Field>(
     scope: &TaskScope,
     chunk: &ChunkDeviceBufs,
     trace_ptr: *const K,
     chip_layouts_ptr: *const ChipLayoutC,
-    public_values: &Buffer<Felt, TaskScope>,
-    powers_of_alpha: &Buffer<Ext, TaskScope>,
+    public_values_ptr: *const Felt,
+    powers_of_alpha_ptr: *const Ext,
     chip_alpha_offset: u32,
     partial_lagrange_ptr: *const Ext,
-    powers_of_lambda: &Buffer<Ext, TaskScope>,
+    powers_of_lambda_ptr: *const Ext,
     chip_idx: u32,
     rest_point_dim: u32,
     row_start: u32,
@@ -1836,23 +2416,11 @@ fn launch_chunk_into<K: Field>(
 {
     let shmem_bytes = (block_size as usize / 32) * std::mem::size_of::<Ext>();
     match chunk.kind {
-        // Sequential chunks are dispatched through the fused kernel
-        // (`evaluate_zerocheck`); `launch_chunk_into` only ever sees ColumnTile.
         ChunkKind::Sequential => {
             unreachable!("Sequential chunks go through the fused kernel, not launch_chunk_into")
         }
-        // SAFETY: `chip_alpha_offset` ≤ `powers_of_alpha.len()` — it is
-        // `max_num_constraints - chip.num_constraints`, a slot index into
-        // the reversed alpha table sized `max_num_constraints`. The shifted
-        // pointer is only dereferenced on the GPU through the kernel's
-        // `alpha_idx`-bounded reads. `args!` matches
-        // `zerocheck_column_tile_<kb|ext>_kernel`'s C signature in
-        // `sys/include/zerocheck/column_tile.cuh`; every pointer in the
-        // tuple borrows from a caller-owned buffer that outlives the launch.
         ChunkKind::ColumnTile => unsafe {
-            // ColumnTile chunks store chip-relative `alpha_idx`; shift the
-            // `powers_of_alpha` base by the per-chip offset.
-            let powers_of_alpha_shifted = powers_of_alpha.as_ptr().add(chip_alpha_offset as usize);
+            let powers_of_alpha_shifted = powers_of_alpha_ptr.add(chip_alpha_offset as usize);
             let args = args!(
                 chunk.terms,
                 chunk.n_terms,
@@ -1861,10 +2429,10 @@ fn launch_chunk_into<K: Field>(
                 chunk.publics,
                 trace_ptr,
                 chip_layouts_ptr,
-                public_values.as_ptr(),
+                public_values_ptr,
                 powers_of_alpha_shifted,
                 partial_lagrange_ptr,
-                powers_of_lambda.as_ptr(),
+                powers_of_lambda_ptr,
                 chip_idx,
                 rest_point_dim,
                 row_start,
@@ -1888,10 +2456,14 @@ fn launch_chunk_into<K: Field>(
 // Fused first-two-rounds ("bivariate") evaluation.
 // ============================================================================
 
-/// The tiered bivariate fused-sequential kernel for the first round's base-field trace.
+/// The tiered 4-wide SIMD bivariate fused-sequential kernel for round 0.
 fn bivariate_sequential_kernel_for(max_reg_in_tier: u16) -> KernelPtr {
     unsafe {
-        if max_reg_in_tier <= 32 {
+        if max_reg_in_tier <= 8 {
+            zerocheck_fused_sequential_bivariate_kb_8_kernel()
+        } else if max_reg_in_tier <= 16 {
+            zerocheck_fused_sequential_bivariate_kb_16_kernel()
+        } else if max_reg_in_tier <= 32 {
             zerocheck_fused_sequential_bivariate_kb_32_kernel()
         } else if max_reg_in_tier <= 64 {
             zerocheck_fused_sequential_bivariate_kb_64_kernel()
@@ -1907,154 +2479,97 @@ fn bivariate_sequential_kernel_for(max_reg_in_tier: u16) -> KernelPtr {
     }
 }
 
-/// Evaluates the bivariate round polynomial of the fused first two rounds on the interpolation
-/// grid `{0, 1, 2, 4}^2` of the last two variables, in a single pass over the base-field trace.
-///
-/// Returns `grid[ix][iy]` — the eq-weighted, lambda-RLC'ed sums over the trace quadruples at node
-/// `(ZEROCHECK_NODE_XS[ix], ZEROCHECK_NODE_XS[iy])`, excluding the eq factors in the last two
-/// variables and the `eq_adjustment` (which the message assembly applies). The four boolean
-/// corners hold only the GKR opening batch: constraint values vanish on real rows there and the
-/// padded rows' values cancel exactly against the geq correction, so neither is computed. The 12
-/// non-boolean nodes hold constraint sums (via the bivariate bytecode kernel), the bilinearly
-/// extended GKR batch, and the geq corrections.
-///
-/// The caller must ensure no active chip has a ColumnTile chunk — those only have a univariate
-/// kernel — and that the poly has at least two variables.
 pub(crate) fn evaluate_zerocheck_bivariate(
     poly: &mut ZeroCheckJaggedPoly<'_, Felt>,
 ) -> [[Ext; 4]; 4] {
-    let backend = poly.data.backend();
-    // The 12 non-boolean grid nodes evaluated by the constraint + geq kernels, and the 4 boolean
-    // corners swept by the GKR corner kernel. Must match `bivariate.cuh`.
     const NUM_NODES: usize = 12;
     const NUM_CORNERS: usize = 4;
-    const BLOCK_SIZE_LOW_REG: u32 = 256;
-    const BLOCK_SIZE_HIGH_REG: u32 = 64;
-    // One quadruple per thread; adjacent blocks evaluate the twelve nodes of each tile.
-    const ROWS_PER_THREAD: u32 = 1;
 
     debug_assert!(poly.zeta.dimension() >= 2);
-    let (rest, _) = poly.zeta.split_at(poly.zeta.dimension() - 2);
-    let rest_point = DevicePoint::from_host(&rest, backend).unwrap();
-    let partial_lagrange = rest_point.partial_lagrange();
-    let rest_point_dim = rest.dimension() as u32;
+    let rest_point_dim = (poly.zeta.dimension() - 2) as u32;
+    let partial_lagrange_ptr = ensure_eq_for_dim(poly, rest_point_dim);
 
+    let backend = poly.data.backend();
     let trace_ptr = poly.data.as_ref().dense_data.dense.as_ptr();
     let chip_layouts_ptr = poly.chip_layouts_dev.as_ptr();
+    let bd = poly.biv_dispatch;
 
-    let block_size_for = |tier: usize| -> u32 {
-        if poly.seq_tiers[tier].max_reg > 128 {
-            BLOCK_SIZE_HIGH_REG
-        } else {
-            BLOCK_SIZE_LOW_REG
-        }
-    };
-
-    // ---- Per-tier dispatch tables over row QUADRUPLES ----
-    let mut dispatch_tiers: [Vec<BlockDispatchC>; 2] = [Vec::new(), Vec::new()];
-    for (t, tier) in poly.seq_tiers.iter().enumerate() {
-        let tile = block_size_for(t) * ROWS_PER_THREAD;
-        for (chunk_idx_in_tier, &chip_idx) in tier.chip_indices.iter().enumerate() {
-            let quad_count =
-                poly.layout_tracker.chip_height_elements(chip_idx as usize).div_ceil(4);
-            if quad_count == 0 {
-                continue;
-            }
-            let mut row_offset = 0u32;
-            while row_offset < quad_count {
-                let n_rows = (quad_count - row_offset).min(tile);
-                dispatch_tiers[t].push(BlockDispatchC {
-                    chunk_id: chunk_idx_in_tier as u32,
-                    row_offset,
-                    n_rows,
-                });
-                row_offset += tile;
-            }
-        }
-    }
-
-    // ---- GKR corner-sweep dispatch: EVERY chip with non-zero width ----
-    //
-    // The bivariate sequential kernel has no inline GKR path, so the corner
-    // sweep covers narrow and wide chips uniformly.
-    const GKR_BLOCK_SIZE: u32 = 256;
-    let gkr_tile: u32 = GKR_BLOCK_SIZE * ROWS_PER_THREAD;
-    let mut corner_dispatch: Vec<BlockDispatchC> = Vec::new();
-    for chip in poly.compiled.iter() {
-        if chip.main_width + chip.prep_width == 0 {
-            continue;
-        }
-        let quad_count =
-            poly.layout_tracker.chip_height_elements(chip.chip_idx as usize).div_ceil(4);
-        if quad_count == 0 {
-            continue;
-        }
-        let mut row_offset = 0u32;
-        while row_offset < quad_count {
-            let n_rows = (quad_count - row_offset).min(gkr_tile);
-            corner_dispatch.push(BlockDispatchC { chunk_id: chip.chip_idx, row_offset, n_rows });
-            row_offset += gkr_tile;
-        }
-    }
-
-    // ---- Slot allocation ----
-    //
-    // Two shared buffers by output stride: the node buffer ([group][e] with
-    // 12 slots per group — sequential tiers + geq chips) and the corner
-    // buffer (4 slots per corner-sweep block).
-    let mut tier_slot: [usize; 2] = [0, 0];
     let mut node_slots: usize = 0;
-    for t in 0..2 {
-        tier_slot[t] = node_slots;
-        node_slots += dispatch_tiers[t].len() * NUM_NODES;
+    for &(range, _) in &poly.jit_biv_dispatches {
+        node_slots += range.len as usize * NUM_NODES;
+    }
+    let mut tier_slot = [0usize; NUM_SEQ_TIERS];
+    for (slot, tier_range) in tier_slot.iter_mut().zip(bd.seq_tiers.iter()) {
+        *slot = node_slots;
+        node_slots += tier_range.len as usize * NUM_NODES;
     }
     let geq_slot = node_slots;
     node_slots += poly.n_geq_chips * NUM_NODES;
-    let corner_slots = corner_dispatch.len() * NUM_CORNERS;
+    let corner_slots = bd.corner.len as usize * NUM_CORNERS;
 
-    let mut node_partials: Tensor<Ext, TaskScope> =
-        Tensor::with_sizes_in([node_slots.max(1)], backend.clone());
-    let mut corner_partials: Tensor<Ext, TaskScope> =
-        Tensor::with_sizes_in([corner_slots.max(1)], backend.clone());
-    unsafe {
-        node_partials.assume_init();
-        corner_partials.assume_init();
-    }
-    let node_partials_ptr = node_partials.as_mut_ptr();
-    let corner_partials_ptr = corner_partials.as_mut_ptr();
+    let node_partials_ptr = poly.shared_output.as_mut_ptr();
+    let corner_partials_ptr = unsafe { node_partials_ptr.add(node_slots) };
 
-    // ---- Launch one bivariate fused kernel per non-empty tier ----
-    for t in 0..2 {
-        if dispatch_tiers[t].is_empty() {
+    // ---- Launch fused PTX JIT bivariate uber-bucket kernels ----
+    let quad_limit = 1u32 << rest_point_dim;
+    let mut jit_slot = 0usize;
+    for (b, &(range, bs)) in poly.jit_biv_dispatches.iter().enumerate() {
+        if range.len == 0 {
             continue;
         }
-        let bs = block_size_for(t);
-        let dispatch_ptr =
-            refill_buffer(&mut poly.cached_seq_dispatch[t], &dispatch_tiers[t], backend).as_ptr();
-        let static_ptr = poly.seq_tiers[t].static_buf.as_ref().unwrap().as_ptr();
+        unsafe {
+            let disp_ptr = poly.jit_dispatch_base_ptr.add(range.offset);
+            let out_ptr = node_partials_ptr.add(jit_slot);
+            ptx_jit::launch_jit_uber_bivariate(
+                backend,
+                poly.jit_buckets[b].biv_fn,
+                range.len,
+                bs,
+                disp_ptr,
+                chip_layouts_ptr,
+                trace_ptr,
+                poly.public_values_ptr,
+                poly.powers_of_alpha_ptr,
+                partial_lagrange_ptr,
+                poly.powers_of_lambda_ptr,
+                out_ptr,
+                quad_limit,
+            );
+        }
+        jit_slot += range.len as usize * NUM_NODES;
+    }
+
+    // ---- Launch one 4-wide SIMD bivariate fallback kernel per non-empty tier ----
+    for (t, &slot) in tier_slot.iter().enumerate() {
+        let range = bd.seq_tiers[t];
+        if range.len == 0 {
+            continue;
+        }
         let max_reg = poly.seq_tiers[t].max_reg;
-        let out_ptr = unsafe { node_partials_ptr.add(tier_slot[t]) };
-        let shmem_bytes = (bs as usize / 32).max(1) * std::mem::size_of::<Ext>();
+        let bs = biv_block_size_for(max_reg);
+        let dispatch_ptr = unsafe { poly.dispatch_base_ptr.add(range.offset) };
+        let static_ptr = poly.seq_tiers[t].static_ptr;
+        let out_ptr = unsafe { node_partials_ptr.add(slot) };
         unsafe {
             let args = args!(
                 dispatch_ptr,
                 static_ptr,
                 chip_layouts_ptr,
                 trace_ptr,
-                poly.public_values.as_ptr(),
-                poly.powers_of_alpha.as_ptr(),
-                partial_lagrange.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
+                poly.public_values_ptr,
+                poly.powers_of_alpha_ptr,
+                partial_lagrange_ptr,
+                poly.powers_of_lambda_ptr,
                 rest_point_dim,
                 out_ptr
             );
             backend
                 .launch_kernel(
                     bivariate_sequential_kernel_for(max_reg),
-                    ((dispatch_tiers[t].len() * NUM_NODES) as u32, 1, 1),
-                    (bs, 1, 1),
+                    (range.len, 1u32, 1u32),
+                    (bs, 1u32, 1u32),
                     &args,
-                    shmem_bytes,
+                    0,
                 )
                 .unwrap();
         }
@@ -2063,117 +2578,104 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     // ---- Per-chip bivariate geq corrections ----
     if poly.n_geq_chips > 0 {
         const GEQ_BLOCK_SIZE: u32 = 256;
-        let geq_indices = poly.geq_chip_indices_dev.as_ref().unwrap();
         let out_ptr = unsafe { node_partials_ptr.add(geq_slot) };
-        let shmem_bytes = (GEQ_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
         unsafe {
             let args = args!(
-                geq_indices.as_ptr(),
+                poly.geq_chip_indices_ptr,
                 (poly.n_geq_chips as u32),
-                poly.chip_geq_state_dev.as_ptr(),
+                poly.chip_geq_state_ptr as *const VirtualGeqStateC,
                 poly.chip_pad_adj_dev.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
+                poly.powers_of_lambda_ptr,
                 chip_layouts_ptr,
-                partial_lagrange.as_ptr(),
+                partial_lagrange_ptr,
                 rest_point_dim,
                 out_ptr
             );
             backend
                 .launch_kernel(
                     zerocheck_geq_corrections_bivariate_kernel(),
-                    (poly.n_geq_chips as u32, 1, 1),
-                    (GEQ_BLOCK_SIZE, 1, 1),
+                    (poly.n_geq_chips as u32, 1u32, 1u32),
+                    (GEQ_BLOCK_SIZE, 1u32, 1u32),
                     &args,
-                    shmem_bytes,
+                    0,
                 )
                 .unwrap();
         }
     }
 
     // ---- GKR corner sweep ----
-    if !corner_dispatch.is_empty() {
-        let gkr_ptr =
-            refill_buffer(&mut poly.cached_gkr_dispatch, &corner_dispatch, backend).as_ptr();
-        let shmem_bytes = (GKR_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
+    if bd.corner.len > 0 {
+        let gkr_ptr = unsafe { poly.dispatch_base_ptr.add(bd.corner.offset) };
         unsafe {
             let args = args!(
                 gkr_ptr,
                 chip_layouts_ptr,
-                poly.chip_gkr_info_dev.as_ptr(),
+                poly.chip_gkr_info_ptr,
                 trace_ptr,
-                poly.gkr_powers.as_ptr(),
-                partial_lagrange.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
+                poly.gkr_powers_ptr,
+                partial_lagrange_ptr,
+                poly.powers_of_lambda_ptr,
                 rest_point_dim,
                 corner_partials_ptr
             );
             backend
                 .launch_kernel(
                     zerocheck_gkr_corner_sweep_kb_kernel(),
-                    (corner_dispatch.len() as u32, 1, 1),
-                    (GKR_BLOCK_SIZE, 1, 1),
+                    (bd.corner.len, 1u32, 1u32),
+                    (GKR_BLOCK_SIZE, 1u32, 1u32),
                     &args,
-                    shmem_bytes,
+                    0,
                 )
                 .unwrap();
         }
     }
 
     // ---- Device-side aggregation into 16 totals ----
-    //
-    // `totals[0..12]` are the node totals (constraint + geq), `totals[12..16]`
-    // the corner GKR totals.
-    let mut totals_buf: Tensor<Ext, TaskScope> =
-        Tensor::with_sizes_in([NUM_NODES + NUM_CORNERS], backend.clone());
-    unsafe {
-        totals_buf.assume_init();
-    }
     {
         const AGG_BLOCK_SIZE: u32 = 256;
-        let shmem_bytes = (AGG_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
         unsafe {
             let args = args!(
                 node_partials_ptr as *const Ext,
                 (node_slots as u32),
                 (NUM_NODES as u32),
-                totals_buf.as_mut_ptr()
+                poly.totals_buf.as_mut_ptr()
             );
             backend
                 .launch_kernel(
                     zerocheck_aggregate_partials_strided_kernel(),
-                    (NUM_NODES as u32, 1, 1),
-                    (AGG_BLOCK_SIZE, 1, 1),
+                    (NUM_NODES as u32, 1u32, 1u32),
+                    (AGG_BLOCK_SIZE, 1u32, 1u32),
                     &args,
-                    shmem_bytes,
+                    0,
                 )
                 .unwrap();
             let args = args!(
                 corner_partials_ptr as *const Ext,
                 (corner_slots as u32),
                 (NUM_CORNERS as u32),
-                totals_buf.as_mut_ptr().add(NUM_NODES)
+                poly.totals_buf.as_mut_ptr().add(NUM_NODES)
             );
             backend
                 .launch_kernel(
                     zerocheck_aggregate_partials_strided_kernel(),
-                    (NUM_CORNERS as u32, 1, 1),
-                    (AGG_BLOCK_SIZE, 1, 1),
+                    (NUM_CORNERS as u32, 1u32, 1u32),
+                    (AGG_BLOCK_SIZE, 1u32, 1u32),
                     &args,
-                    shmem_bytes,
+                    0,
                 )
                 .unwrap();
         }
     }
 
-    // ---- Single host sync + copy of the 16 totals ----
-    let totals: Vec<Ext> = unsafe { totals_buf.into_buffer().copy_into_host_vec() };
-    drop(node_partials);
-    drop(corner_partials);
+    // ---- Single host sync + 256-byte copy of 16 totals ----
+    let totals: [Ext; NUM_NODES + NUM_CORNERS] = unsafe {
+        poly.totals_buf.set_len(NUM_NODES + NUM_CORNERS);
+        let mut raw = [std::mem::MaybeUninit::<Ext>::uninit(); NUM_NODES + NUM_CORNERS];
+        poly.totals_buf.copy_into_host(&mut raw).unwrap();
+        std::array::from_fn(|i| raw[i].assume_init())
+    };
 
     // ---- Assemble the grid ----
-    //
-    // Corner order: `c = 2x + y`, matching both the corner-sweep kernel's
-    // row offset within the quadruple and the CPU prover's corner sums.
     let corner = &totals[NUM_NODES..];
     let (gkr_00, gkr_01, gkr_10, gkr_11) = (corner[0], corner[1], corner[2], corner[3]);
     let gkr_x = gkr_10 - gkr_00;
@@ -2210,10 +2712,6 @@ where
     let (rest, last) = input.zeta.split_at(input.zeta.dimension() - 1);
     let last = *last[0];
 
-    // Per-fold lengths derived from the structural host tracker — no GPU
-    // sync. The tracker holds per-chip prep/main heights + the few padding
-    // column heights; `total_length_pair()` is O(n_chips) and matches
-    // `Σ column_heights` exactly given the per-chip uniformity invariant.
     let input_length = input.layout_tracker.total_length_pair();
     let mut layout_tracker = input.layout_tracker;
     layout_tracker.fold();
@@ -2236,15 +2734,13 @@ where
     let eq = (Ext::one() - last) * (Ext::one() - point) + last * point;
     let eq_adjustment = input.eq_adjustment * eq;
 
-    // Mutate the device-resident per-chip geq state in place. One thread per
-    // chip; pure ext arithmetic so we just hand it `point` as a kernel arg.
     let n_chips = input.compiled.len() as u32;
     if n_chips > 0 {
         const BS: u32 = 128;
         let n_blocks = n_chips.div_ceil(BS);
         let scope = new_data.dense().backend();
         unsafe {
-            let args = args!(input.chip_geq_state_dev.as_ptr(), n_chips, point);
+            let args = args!(input.chip_geq_state_ptr, n_chips, point);
             scope
                 .launch_kernel(
                     zerocheck_fix_geq_state_kernel(),
@@ -2257,53 +2753,58 @@ where
         }
     }
 
-    // Re-derive `chip_layouts_dev` on the device from the post-fold
-    // `start_indices` + `column_heights`. The fold-metadata kernel above
-    // has already updated those; this one-launch step writes
-    // `chip_layouts_dev[chip_idx]` for every per-chip kernel to consume —
-    // no host involvement after the metadata launches.
     let mut chip_layouts_dev = input.chip_layouts_dev;
-    launch_chip_layouts_kernel(&new_data, &input.chip_column_layouts_dev, &mut chip_layouts_dev);
+    launch_chip_layouts_kernel(
+        &new_data,
+        input.chip_column_layouts_ptr,
+        n_chips,
+        &mut chip_layouts_dev,
+    );
 
     ZeroCheckJaggedPoly {
         data: Cow::Owned(new_data),
         compiled: input.compiled,
+        jit_buckets: input.jit_buckets,
         machine_bytecode: input.machine_bytecode,
         eq_adjustment,
         zeta: rest,
         claim,
-        padded_row_adjustment_host: input.padded_row_adjustment_host,
-        public_values: input.public_values,
-        powers_of_alpha: input.powers_of_alpha,
-        gkr_powers: input.gkr_powers,
-        powers_of_lambda: input.powers_of_lambda,
+        _shard_init_buf: input._shard_init_buf,
+        public_values_ptr: input.public_values_ptr,
+        powers_of_alpha_ptr: input.powers_of_alpha_ptr,
+        gkr_powers_ptr: input.gkr_powers_ptr,
+        powers_of_lambda_ptr: input.powers_of_lambda_ptr,
+        chip_column_layouts_ptr: input.chip_column_layouts_ptr,
+        chip_gkr_info_ptr: input.chip_gkr_info_ptr,
+        chip_geq_state_ptr: input.chip_geq_state_ptr,
+        geq_chip_indices_ptr: input.geq_chip_indices_ptr,
+        dispatch_base_ptr: input.dispatch_base_ptr,
+        jit_dispatch_base_ptr: input.jit_dispatch_base_ptr,
         layout_tracker,
-        chip_column_layouts_dev: input.chip_column_layouts_dev,
         chip_layouts_dev,
         chip_alpha_offset: input.chip_alpha_offset,
         seq_tiers: input.seq_tiers,
-        chip_geq_state_dev: input.chip_geq_state_dev,
+        all_seq_static_ptr: input.all_seq_static_ptr,
+        shard_max_reg: input.shard_max_reg,
         chip_pad_adj_dev: input.chip_pad_adj_dev,
-        geq_chip_indices_dev: input.geq_chip_indices_dev,
         n_geq_chips: input.n_geq_chips,
-        chip_gkr_info_dev: input.chip_gkr_info_dev,
-        gkr_active_chips: input.gkr_active_chips,
-        cached_seq_dispatch: input.cached_seq_dispatch,
-        cached_gkr_dispatch: input.cached_gkr_dispatch,
+        biv_dispatch: input.biv_dispatch,
+        jit_biv_dispatches: input.jit_biv_dispatches,
+        univar_dispatches: input.univar_dispatches,
+        jit_univar_dispatches: input.jit_univar_dispatches,
+        univar_round: input.univar_round + 1,
+        eq_buf_a: input.eq_buf_a,
+        eq_buf_b: input.eq_buf_b,
+        eq_cur_dim: input.eq_cur_dim,
+        eq_in_a: input.eq_in_a,
+        shared_output: input.shared_output,
+        totals_buf: input.totals_buf,
         scan_block_counter,
         scan_flags,
         scan_values,
     }
 }
 
-/// Fixes the last TWO variables in a single pass over the base-field trace —
-/// used by the fused first-two-rounds driver, which holds both challenges
-/// before any fold happens. Equivalent to two chained
-/// [`zerocheck_fix_last_variable`] calls without materializing the
-/// intermediate half-size extension trace.
-///
-/// `alpha_1` folds the last variable, `alpha_2` the second-to-last; `claim`
-/// is the round-2 claim (the second round message evaluated at `alpha_2`).
 pub(crate) fn zerocheck_fix_last_two_variables<'b>(
     input: ZeroCheckJaggedPoly<'b, Felt>,
     alpha_1: Ext,
@@ -2335,14 +2836,10 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
             scan_values: &mut scan_values,
         },
     );
-    // Both fixed eq factors, in fold order: the last coordinate against
-    // `alpha_1`, then the second-to-last against `alpha_2`.
     let eq_1 = (Ext::one() - z_b) * (Ext::one() - alpha_1) + z_b * alpha_1;
     let eq_2 = (Ext::one() - z_a) * (Ext::one() - alpha_2) + z_a * alpha_2;
     let eq_adjustment = input.eq_adjustment * eq_1 * eq_2;
 
-    // Mutate the device-resident per-chip geq state in place, once per
-    // fixed variable (the recurrence is sequential in the challenges).
     let n_chips = input.compiled.len() as u32;
     if n_chips > 0 {
         const BS: u32 = 128;
@@ -2350,7 +2847,7 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
         let scope = new_data.dense().backend();
         for alpha in [alpha_1, alpha_2] {
             unsafe {
-                let args = args!(input.chip_geq_state_dev.as_ptr(), n_chips, alpha);
+                let args = args!(input.chip_geq_state_ptr, n_chips, alpha);
                 scope
                     .launch_kernel(
                         zerocheck_fix_geq_state_kernel(),
@@ -2365,33 +2862,51 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
     }
 
     let mut chip_layouts_dev = input.chip_layouts_dev;
-    launch_chip_layouts_kernel(&new_data, &input.chip_column_layouts_dev, &mut chip_layouts_dev);
+    launch_chip_layouts_kernel(
+        &new_data,
+        input.chip_column_layouts_ptr,
+        n_chips,
+        &mut chip_layouts_dev,
+    );
 
     ZeroCheckJaggedPoly {
         data: Cow::Owned(new_data),
         compiled: input.compiled,
+        jit_buckets: input.jit_buckets,
         machine_bytecode: input.machine_bytecode,
         eq_adjustment,
         zeta: rest,
         claim,
-        padded_row_adjustment_host: input.padded_row_adjustment_host,
-        public_values: input.public_values,
-        powers_of_alpha: input.powers_of_alpha,
-        gkr_powers: input.gkr_powers,
-        powers_of_lambda: input.powers_of_lambda,
+        _shard_init_buf: input._shard_init_buf,
+        public_values_ptr: input.public_values_ptr,
+        powers_of_alpha_ptr: input.powers_of_alpha_ptr,
+        gkr_powers_ptr: input.gkr_powers_ptr,
+        powers_of_lambda_ptr: input.powers_of_lambda_ptr,
+        chip_column_layouts_ptr: input.chip_column_layouts_ptr,
+        chip_gkr_info_ptr: input.chip_gkr_info_ptr,
+        chip_geq_state_ptr: input.chip_geq_state_ptr,
+        geq_chip_indices_ptr: input.geq_chip_indices_ptr,
+        dispatch_base_ptr: input.dispatch_base_ptr,
+        jit_dispatch_base_ptr: input.jit_dispatch_base_ptr,
         layout_tracker,
-        chip_column_layouts_dev: input.chip_column_layouts_dev,
         chip_layouts_dev,
         chip_alpha_offset: input.chip_alpha_offset,
         seq_tiers: input.seq_tiers,
-        chip_geq_state_dev: input.chip_geq_state_dev,
+        all_seq_static_ptr: input.all_seq_static_ptr,
+        shard_max_reg: input.shard_max_reg,
         chip_pad_adj_dev: input.chip_pad_adj_dev,
-        geq_chip_indices_dev: input.geq_chip_indices_dev,
         n_geq_chips: input.n_geq_chips,
-        chip_gkr_info_dev: input.chip_gkr_info_dev,
-        gkr_active_chips: input.gkr_active_chips,
-        cached_seq_dispatch: input.cached_seq_dispatch,
-        cached_gkr_dispatch: input.cached_gkr_dispatch,
+        biv_dispatch: input.biv_dispatch,
+        jit_biv_dispatches: input.jit_biv_dispatches,
+        univar_dispatches: input.univar_dispatches,
+        jit_univar_dispatches: input.jit_univar_dispatches,
+        univar_round: input.univar_round,
+        eq_buf_a: input.eq_buf_a,
+        eq_buf_b: input.eq_buf_b,
+        eq_cur_dim: input.eq_cur_dim,
+        eq_in_a: input.eq_in_a,
+        shared_output: input.shared_output,
+        totals_buf: input.totals_buf,
         scan_block_counter,
         scan_flags,
         scan_values,
@@ -2499,6 +3014,7 @@ where
     // Select this shard's chips from the machine-wide bytecode (uploaded once
     // at prover construction). Cheap pointer-view clones — no device upload.
     let t_select = std::time::Instant::now();
+    let mut selected_machine_indices: Vec<usize> = Vec::with_capacity(chips.len());
     let compiled_dev: Vec<CompiledChipDevice> = chips
         .iter()
         .enumerate()
@@ -2507,6 +3023,7 @@ where
                 .chip_index
                 .get(chip.name())
                 .expect("shard chip not present in machine bytecode");
+            selected_machine_indices.push(m);
             let mut view = machine_bytecode.chips[m].clone();
             // Re-stamp to the shard-relative index used by the per-shard
             // arrays (`chip_heights`, `chip_alpha_offset`, …).
@@ -2514,6 +3031,7 @@ where
             view
         })
         .collect();
+    let jit_plan = machine_bytecode.get_or_compile_jit_plan(&selected_machine_indices);
     let t_select = t_select.elapsed();
     if debug_timing {
         tracing::info!(
@@ -2524,27 +3042,9 @@ where
         );
     }
 
-    let mut main_poly = initialize_zerocheck_poly(
-        trace_mle,
-        chips,
-        compiled_dev,
-        machine_bytecode.clone(),
-        initial_heights.clone(),
-        public_values,
-        powers_of_challenge,
-        gkr_powers,
-        powers_of_lambda,
-        gkr_point.clone(),
-        claim,
-    );
-
-    // Whether the fused first-two-rounds path applies: it needs at least two
-    // variables and only Sequential chunks (ColumnTile has no bivariate
-    // kernel — shards containing one fall back to the round-by-round path).
-    // `SP1_GPU_ZEROCHECK_LEGACY_FIRST_ROUNDS` forces the round-by-round path
-    // for A/B comparison.
-    let has_column_tile = main_poly
-        .compiled
+    // Determine fused-first-rounds eligibility up front so `initialize_zerocheck_poly`
+    // can precompute the exact round dispatch tables and initial `partial_lagrange`.
+    let has_column_tile = compiled_dev
         .iter()
         .any(|chip| chip.chunks.iter().any(|c| matches!(c.kind, ChunkKind::ColumnTile)));
     let use_fused_first_rounds = max_log_row_count >= 2
@@ -2557,6 +3057,24 @@ where
             has_column_tile,
         );
     }
+
+    let mut main_poly = initialize_zerocheck_poly(
+        trace_mle,
+        chips,
+        compiled_dev,
+        jit_plan,
+        machine_bytecode.clone(),
+        &data_input_heights,
+        initial_heights.clone(),
+        public_values,
+        powers_of_challenge,
+        gkr_powers,
+        powers_of_lambda,
+        gkr_point.clone(),
+        claim,
+        use_fused_first_rounds,
+        max_log_row_count,
+    );
 
     let round_timing = std::env::var("SP1_GPU_ZEROCHECK_ROUND_TIMING").is_ok();
     let mut univariate_polys = vec![];

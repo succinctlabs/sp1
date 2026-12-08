@@ -53,6 +53,7 @@ pub struct FoldMetadataScratch<'a> {
 fn launch_fold_metadata(
     input_heights: *const u32,
     n_columns: usize,
+    folds: u32,
     scratch: &mut FoldMetadataScratch<'_>,
     backend: &TaskScope,
 ) -> (Buffer<u32, TaskScope>, Buffer<u32, TaskScope>) {
@@ -60,6 +61,7 @@ fn launch_fold_metadata(
         unsafe { sp1_gpu_cudart::sys::kernels::jagged_fold_metadata_section_size() } as usize;
     let block_dim = unsafe { sp1_gpu_cudart::sys::kernels::jagged_fold_metadata_block_dim() };
     let n_blocks: usize = n_columns.div_ceil(section_size).max(1);
+    let single = n_blocks == 1;
 
     let mut output_heights_dev =
         Buffer::<u32, TaskScope>::with_capacity_in(n_columns, backend.clone());
@@ -72,20 +74,19 @@ fn launch_fold_metadata(
         output_start_idx.assume_init();
     }
 
-    // Reset the cached scan bookkeeping in place — no per-fold allocation.
-    // `block_counter[0] = 0`, `flags[0]` set non-zero so the first block
-    // doesn't wait, `flags[1..n_blocks+1] = 0` and `scan_values[0..n_blocks+1]
-    // = 0` so the decoupled-lookback chain starts from a clean state.
-    let u32_bytes = std::mem::size_of::<u32>();
-    unsafe {
-        scratch.block_counter.set_len(0);
-        scratch.flags.set_len(0);
-        scratch.scan_values.set_len(0);
+    // Single-block fast path skips decoupled lookback completely — no memsets!
+    if !single {
+        let u32_bytes = std::mem::size_of::<u32>();
+        unsafe {
+            scratch.block_counter.set_len(0);
+            scratch.flags.set_len(0);
+            scratch.scan_values.set_len(0);
+        }
+        scratch.block_counter.write_bytes(0, u32_bytes).unwrap();
+        scratch.flags.write_bytes(1, u32_bytes).unwrap();
+        scratch.flags.write_bytes(0, n_blocks * u32_bytes).unwrap();
+        scratch.scan_values.write_bytes(0, (n_blocks + 1) * u32_bytes).unwrap();
     }
-    scratch.block_counter.write_bytes(0, u32_bytes).unwrap();
-    scratch.flags.write_bytes(1, u32_bytes).unwrap();
-    scratch.flags.write_bytes(0, n_blocks * u32_bytes).unwrap();
-    scratch.scan_values.write_bytes(0, (n_blocks + 1) * u32_bytes).unwrap();
 
     unsafe {
         let args = args!(
@@ -99,7 +100,9 @@ fn launch_fold_metadata(
         );
         backend
             .launch_kernel(
-                sp1_gpu_cudart::sys::kernels::jagged_fold_metadata_kernel(),
+                sp1_gpu_cudart::sys::kernels::jagged_fold_metadata_specialized_kernel(
+                    folds, single,
+                ),
                 (n_blocks as u32, 1u32, 1u32),
                 (block_dim, 1u32, 1u32),
                 &args,
@@ -167,8 +170,13 @@ where
     // ---- Device-side fold metadata ----
     let n_columns = jagged_mle.column_heights.len();
     let mut scratch = scratch;
-    let (output_heights_dev, output_start_idx) =
-        launch_fold_metadata(jagged_mle.column_heights.as_ptr(), n_columns, &mut scratch, backend);
+    let (output_heights_dev, output_start_idx) = launch_fold_metadata(
+        jagged_mle.column_heights.as_ptr(),
+        n_columns,
+        1,
+        &mut scratch,
+        backend,
+    );
 
     let new_data =
         Buffer::<Ext, TaskScope>::with_capacity_in(new_total_length as usize, backend.clone());
@@ -196,7 +204,10 @@ where
 
     const BLOCK_SIZE: usize = 256;
     const CHUNK_SIZE: usize = 1 << 16;
-    let grid_size_x = (input_length as usize).div_ceil(CHUNK_SIZE).max(256);
+    let grid_size_x = (input_length as usize)
+        .div_ceil(BLOCK_SIZE)
+        .min((input_length as usize).div_ceil(CHUNK_SIZE).max(256))
+        .max(1);
     let grid_size = (grid_size_x, 1, 1);
     let block_dim_fold = BLOCK_SIZE;
 
@@ -272,16 +283,16 @@ pub(crate) fn evaluate_jagged_fix_last_two_variables(
     let (next_main_table_index, _next_main_offset) =
         update_offset_twice(&jagged_mle.dense_data.main_table_index, next_preprocessed_offset);
 
-    // ---- Device-side fold metadata, applied twice ----
-    //
-    // The intermediate metadata is only an input to the second launch; its
-    // start indices are never consumed.
+    // ---- Device-side fold metadata, applied twice in one fused launch ----
     let n_columns = jagged_mle.column_heights.len();
     let mut scratch = scratch;
-    let (mid_heights, _mid_starts) =
-        launch_fold_metadata(jagged_mle.column_heights.as_ptr(), n_columns, &mut scratch, backend);
-    let (output_heights_dev, output_start_idx) =
-        launch_fold_metadata(mid_heights.as_ptr(), n_columns, &mut scratch, backend);
+    let (output_heights_dev, output_start_idx) = launch_fold_metadata(
+        jagged_mle.column_heights.as_ptr(),
+        n_columns,
+        2,
+        &mut scratch,
+        backend,
+    );
 
     let new_data =
         Buffer::<Ext, TaskScope>::with_capacity_in(new_total_length as usize, backend.clone());
