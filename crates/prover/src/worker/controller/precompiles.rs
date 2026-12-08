@@ -251,6 +251,7 @@ impl PrecompileHandler {
         join_set.spawn({
             let worker_client = worker_client.clone();
             let artifact_client = artifact_client.clone();
+            let task_data_map = task_data_map.clone();
             async move {
                 let mut deferred_accumulator = DeferredEvents::empty();
                 while let Some((task_id, status)) = event_stream.next().await {
@@ -269,17 +270,13 @@ impl PrecompileHandler {
                     if let Some(deferred_events_artifact) = deferred_events_artifact {
                         let deferred_events = artifact_client
                             .download::<DeferredEvents>(&deferred_events_artifact)
-                            .await;
-                        if deferred_events.is_err() {
-                            tracing::error!(
-                                "failed to download deferred events artifact: {:?}",
-                                deferred_events_artifact
-                            );
-                        }
-                        // TODO: figure out how to return this as an error while still
-                        // being able to run pure execution without proving.
-                        let deferred_events =
-                            deferred_events.unwrap_or_else(|_| DeferredEvents::empty());
+                            .await
+                            .map_err(|e| {
+                                e.context(format!(
+                                    "failed to download deferred events artifact {:?}",
+                                    deferred_events_artifact
+                                ))
+                            })?;
 
                         // Free the per-shard wrapper now that we've consumed it. The
                         // precompile chunks it pointed to are kept alive by the
@@ -308,8 +305,7 @@ impl PrecompileHandler {
                                     artifact_client.clone(),
                                     &gate,
                                 )
-                                .await
-                                .map_err(|e| TaskError::Fatal(e.into()))?;
+                                .await?;
 
                             if deferred_message.is_some() {
                                 return Err(TaskError::Fatal(anyhow::anyhow!(
@@ -346,8 +342,7 @@ impl PrecompileHandler {
                             artifact_client.clone(),
                             &gate,
                         )
-                        .await
-                        .map_err(|e| TaskError::Fatal(e.into()))?;
+                        .await?;
 
                     debug_assert!(deferred_message.is_none());
                     prove_shard_tx.send(proof_data).await.map_err(|e| {
@@ -365,6 +360,173 @@ impl PrecompileHandler {
                 TaskError::Fatal(anyhow::anyhow!("deferred listener task panicked: {}", e))
             })??;
         }
+        // A marker that never resolved left its shard's deferred events out of the precompile
+        // shards. The attempt must not complete, or the reader would trust that set.
+        let unresolved = task_data_map.lock().await.len();
+        if unresolved > 0 {
+            return Err(TaskError::Retryable(anyhow::anyhow!(
+                "deferred marker subscription closed with {unresolved} marker(s) unresolved"
+            )));
+        }
         Ok::<(), TaskError>(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sp1_core_executor::{Instruction, Opcode};
+    use sp1_prover_types::{InMemoryArtifactClient, ProofRequestStatus, TaskType};
+
+    use super::*;
+    use crate::worker::{
+        ProofId, ProveShardTaskRequest, RawTaskRequest, RequesterId, SubscriberBuilder,
+        TaskMetadata, TrivialWorkerClient,
+    };
+
+    fn context() -> TaskContext {
+        TaskContext {
+            proof_id: ProofId::new("precompile-handler"),
+            parent_id: None,
+            parent_context: None,
+            requester_id: RequesterId::new("precompile-handler"),
+        }
+    }
+
+    async fn emit_for_marker<W: WorkerClient>(
+        artifact_client: InMemoryArtifactClient,
+        worker_client: W,
+        marker: DeferredMessage,
+    ) -> Result<(), TaskError> {
+        let context = context();
+        let gate = ProveShardGate::new(
+            artifact_client.clone(),
+            worker_client.clone(),
+            context.proof_id.clone(),
+        )
+        .await
+        .unwrap();
+        let program = Program::new(vec![Instruction::new(Opcode::ADD, 0, 0, 0, true, true)], 0, 0);
+        let (deferred_marker_tx, handler) = precompile_channel(&program, &SP1CoreOpts::default());
+        deferred_marker_tx.send(marker).unwrap();
+        drop(deferred_marker_tx);
+
+        let prove_shard_tx = MessageSender::new(worker_client.clone(), TaskId::new("core-execute"));
+        handler
+            .emit_precompile_shards(
+                artifact_client.create_artifact().unwrap(),
+                artifact_client.create_artifact().unwrap(),
+                prove_shard_tx,
+                artifact_client,
+                worker_client,
+                gate,
+                context,
+            )
+            .await
+    }
+
+    async fn emit_for_one_core_shard(events_uploaded: bool) -> Result<(), TaskError> {
+        let artifact_client = InMemoryArtifactClient::new();
+        let worker_client = TrivialWorkerClient::new(1, artifact_client.clone());
+        let record = artifact_client.create_artifact().unwrap();
+        artifact_client.upload(&record, vec![0u8]).await.unwrap();
+        let deferred_output = artifact_client.create_artifact().unwrap();
+        let marker = TaskId::new("deferred-marker");
+        let request = ProveShardTaskRequest {
+            elf: artifact_client.create_artifact().unwrap(),
+            common_input: artifact_client.create_artifact().unwrap(),
+            record,
+            output: artifact_client.create_artifact().unwrap(),
+            deferred_marker_task: Artifact::from(marker.to_string()),
+            deferred_output: Some(deferred_output.clone()),
+            context: context(),
+        };
+        worker_client.submit_task(TaskType::ProveShard, request.into_raw().unwrap()).await.unwrap();
+        if !events_uploaded {
+            artifact_client
+                .delete(&deferred_output, ArtifactType::UnspecifiedArtifactType)
+                .await
+                .unwrap();
+        }
+
+        let marker = DeferredMessage { task_id: marker, record: deferred_output };
+        emit_for_marker(artifact_client, worker_client, marker).await
+    }
+
+    #[tokio::test]
+    async fn a_lost_deferred_events_artifact_fails_the_attempt() {
+        emit_for_one_core_shard(true).await.expect("the uploaded events were not read");
+        emit_for_one_core_shard(false)
+            .await
+            .expect_err("a completed marker without its events did not fail the attempt");
+    }
+
+    // Accepts every subscription and reports no status, like a subscription that lost its
+    // connection for good.
+    #[derive(Clone)]
+    struct LostSubscription(TrivialWorkerClient);
+
+    impl WorkerClient for LostSubscription {
+        async fn submit_task(
+            &self,
+            kind: TaskType,
+            task: RawTaskRequest,
+        ) -> anyhow::Result<TaskId> {
+            self.0.submit_task(kind, task).await
+        }
+
+        async fn complete_task(
+            &self,
+            proof_id: ProofId,
+            task_id: TaskId,
+            metadata: TaskMetadata,
+        ) -> anyhow::Result<()> {
+            self.0.complete_task(proof_id, task_id, metadata).await
+        }
+
+        async fn complete_proof(
+            &self,
+            proof_id: ProofId,
+            task_id: Option<TaskId>,
+            status: ProofRequestStatus,
+            extra_data: impl Into<String> + Send,
+        ) -> anyhow::Result<()> {
+            self.0.complete_proof(proof_id, task_id, status, extra_data).await
+        }
+
+        async fn subscriber(&self, _proof_id: ProofId) -> anyhow::Result<SubscriberBuilder<Self>> {
+            let (subscribe_tx, mut subscribe_rx) = mpsc::unbounded_channel();
+            let (_, status_rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move { while subscribe_rx.recv().await.is_some() {} });
+            Ok(SubscriberBuilder::new(self.clone(), subscribe_tx, status_rx))
+        }
+
+        async fn subscribe_task_messages(
+            &self,
+            task_id: &TaskId,
+        ) -> anyhow::Result<mpsc::UnboundedReceiver<Vec<u8>>> {
+            self.0.subscribe_task_messages(task_id).await
+        }
+
+        async fn send_task_message(
+            &self,
+            task_id: &TaskId,
+            payload: Vec<u8>,
+        ) -> anyhow::Result<()> {
+            self.0.send_task_message(task_id, payload).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_marker_fails_the_attempt() {
+        let artifact_client = InMemoryArtifactClient::new();
+        let worker_client = LostSubscription(TrivialWorkerClient::new(1, artifact_client.clone()));
+        let marker = DeferredMessage {
+            task_id: TaskId::new("deferred-marker"),
+            record: artifact_client.create_artifact().unwrap(),
+        };
+
+        let result = emit_for_marker(artifact_client, worker_client, marker).await;
+
+        assert!(matches!(result, Err(TaskError::Retryable(_))), "got {result:?}");
     }
 }

@@ -5,7 +5,7 @@ use std::{
 
 use futures::{prelude::*, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
-use slop_futures::pipeline::Pipeline;
+use slop_futures::pipeline::{Pipeline, TaskJoinError};
 use sp1_core_executor::{
     events::{MemoryInitializeFinalizeEvent, MemoryRecord, PageProtInitializeFinalizeEvent},
     CoreVM, ExecutionError, Program, SP1CoreOpts, SyscallCode, UnsafeMemory,
@@ -28,9 +28,10 @@ use tokio::{
 use tracing::Instrument;
 
 use crate::worker::{
-    global_memory, precompile_channel, DeferredMessage, MinimalExecutorCache,
-    PrecompileArtifactSlice, ProveShardTaskRequest, RawTaskRequest, SplicingEngine, SplicingTask,
-    TaskContext, TaskError, TaskId, WorkerClient,
+    controller::splicing::disconnected, global_memory, precompile_channel, AttemptId,
+    DeferredMessage, MinimalExecutorCache, PrecompileArtifactSlice, ProveShardTaskRequest,
+    RawTaskRequest, SplicingEngine, SplicingTask, Stamp, TaskContext, TaskError, TaskId,
+    WorkerClient,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,19 +43,53 @@ pub struct ProofData {
 
 #[derive(Debug, Clone)]
 pub struct MessageSender<W: WorkerClient, T: Serialize> {
+    attempt: Arc<Attempt<W>>,
+    _marker: PhantomData<T>,
+}
+
+#[derive(Debug)]
+struct Attempt<W> {
     worker_client: W,
     task_id: TaskId,
-    _marker: PhantomData<T>,
+    id: AttemptId,
+    first_acked: OnceLock<Vec<u8>>,
 }
 
 impl<W: WorkerClient, T: Serialize> MessageSender<W, T> {
     pub fn new(worker_client: W, task_id: TaskId) -> Self {
-        Self { worker_client, task_id, _marker: PhantomData }
+        let attempt = Attempt {
+            worker_client,
+            task_id,
+            id: AttemptId::random(),
+            first_acked: OnceLock::new(),
+        };
+        Self { attempt: Arc::new(attempt), _marker: PhantomData }
     }
 
     pub async fn send(&self, message: T) -> anyhow::Result<()> {
-        let payload = bincode::serialize(&message)?;
-        self.worker_client.send_task_message(&self.task_id, payload).await
+        let message = bincode::serialize(&message)?;
+        self.attempt.post(Stamp::Running(self.attempt.id), &message).await?;
+        // Record the message only after the send is acknowledged. A cancelled or failed send
+        // must not make `finish` replay a message that the reader never got.
+        self.attempt.first_acked.get_or_init(|| message);
+        Ok(())
+    }
+
+    // Every clone must have sent its last message first, because the reader drops a precompile
+    // shard that arrives after the marker.
+    pub async fn finish(self) -> anyhow::Result<()> {
+        let Some(message) = self.attempt.first_acked.get() else {
+            return Ok(());
+        };
+        // The completion marker replays an acknowledged message. A reader that predates stamps
+        // decodes it as a `T` that it already saw. A reader with the duplicate filter drops it.
+        self.attempt.post(Stamp::Completed(self.attempt.id), message).await
+    }
+}
+
+impl<W: WorkerClient> Attempt<W> {
+    async fn post(&self, stamp: Stamp, message: &[u8]) -> anyhow::Result<()> {
+        self.worker_client.send_task_message(&self.task_id, stamp.encode(message)?).await
     }
 }
 
@@ -363,7 +398,7 @@ where
                         })?;
                     splicing_submit_tx
                         .send((chunk_count, splicing_handle))
-                        .map_err(|e| anyhow::anyhow!("failed to send splicing handle: {}", e))?;
+                        .map_err(|e| disconnected("failed to send splicing handle", e))?;
 
                     chunk_count += 1;
                 }
@@ -391,7 +426,7 @@ where
                 // Send the hints to the global memory handler.
                 minimal_executor_tx
                     .send(minimal_executor)
-                    .map_err(|_| anyhow::anyhow!("failed to send minimal executor"))?;
+                    .map_err(|_| disconnected("failed to send minimal executor", "receiver dropped"))?;
                 Ok::<_, TaskError>(())
             }
         });
@@ -406,11 +441,12 @@ where
                     tokio::select! {
                         Some((chunk_count, splicing_handle)) = splicing_submit_rx.recv() => {
                             tracing::debug!(chunk_count = chunk_count, "Received splicing handle");
-                            let handle = splicing_handle.map_ok(move |_| chunk_count);
+                            let handle = splicing_handle
+                                .map(move |result| spliced_chunk(chunk_count, result));
                             splicing_handles.push(handle);
                         }
                         Some(result) = splicing_handles.next() => {
-                            let chunk_count = result.map_err(|e| anyhow::anyhow!("splicing task panicked: {}", e))?;
+                            let chunk_count = result?;
                             tracing::debug!(chunk_count = chunk_count, "Splicing task finished");
                         }
                         else => {
@@ -420,8 +456,10 @@ where
                     }
                 }
                 // Now that all the splicing tasks are finished, send the final vm state to the global memory handler.
-                let final_state = *final_vm_state.get().ok_or(TaskError::Fatal(anyhow::anyhow!("final vm state not set")))?;
-                final_state_tx.send(final_state).map_err(|_| anyhow::anyhow!("failed to send final vm state"))?;
+                let final_state = final_vm_state.final_state_or_stopped()?;
+                final_state_tx.send(final_state).map_err(|_| {
+                    disconnected("failed to send final vm state", "receiver dropped")
+                })?;
                 Ok::<_, TaskError>(())
             }
             .instrument(tracing::debug_span!("wait for splicers"))
@@ -562,6 +600,14 @@ impl FinalVmStateLock {
     pub fn get(&self) -> Option<&FinalVmState> {
         self.inner.get()
     }
+
+    // The state is unset when the executor stopped before its last chunk. The executor reports
+    // that cause itself, so a missing state must not fail the proof first.
+    fn final_state_or_stopped(&self) -> Result<FinalVmState, TaskError> {
+        self.get().copied().ok_or_else(|| {
+            disconnected("final vm state not set", "the executor stopped before its last chunk")
+        })
+    }
 }
 
 pub struct SpawnProveOutput {
@@ -579,9 +625,8 @@ pub(super) async fn create_core_proving_task<A: ArtifactClient, W: WorkerClient>
     worker_client: W,
     artifact_client: A,
     gate: &super::ProveShardGate<A, W>,
-) -> Result<SpawnProveOutput, ExecutionError> {
-    let record_artifact =
-        artifact_client.create_artifact().map_err(|e| ExecutionError::Other(e.to_string()))?;
+) -> Result<SpawnProveOutput, TaskError> {
+    let record_artifact = artifact_client.create_artifact()?;
 
     // Reserve before upload; held across upload + submit + task completion.
     let shard_permit = gate.acquire(&record_artifact).await;
@@ -604,25 +649,17 @@ pub(super) async fn create_core_proving_task<A: ArtifactClient, W: WorkerClient>
                         },
                     },
                 )
-                .await
-                .map_err(|e| ExecutionError::Other(e.to_string()))?;
-            let deferred_output_artifact = artifact_client
-                .create_artifact()
-                .map_err(|e| ExecutionError::Other(e.to_string()))?;
+                .await?;
+            let deferred_output_artifact = artifact_client.create_artifact()?;
             Some(DeferredMessage { task_id: marker_task_id, record: deferred_output_artifact })
         }
         TraceData::Memory(_) | TraceData::Precompile(_, _) => None,
     };
 
-    artifact_client
-        .upload(&record_artifact, trace_data)
-        .await
-        .map_err(|e| ExecutionError::Other(e.to_string()))?;
+    artifact_client.upload(&record_artifact, trace_data).await?;
 
     // Allocate an artifact for the proof
-    let proof_artifact = artifact_client
-        .create_artifact()
-        .map_err(|_| ExecutionError::Other("failed to create shard proof artifact".to_string()))?;
+    let proof_artifact = artifact_client.create_artifact()?;
 
     let request = ProveShardTaskRequest {
         elf: elf_artifact,
@@ -637,18 +674,26 @@ pub(super) async fn create_core_proving_task<A: ArtifactClient, W: WorkerClient>
         context,
     };
 
-    let task = request.into_raw().map_err(|e| ExecutionError::Other(e.to_string()))?;
+    let task = request.into_raw()?;
 
     // Send the task to the worker.
-    let task_id = worker_client
-        .submit_task(TaskType::ProveShard, task)
-        .await
-        .map_err(|e| ExecutionError::Other(e.to_string()))?;
+    let task_id = worker_client.submit_task(TaskType::ProveShard, task).await?;
 
     gate.schedule_release(task_id.clone(), shard_permit);
 
     let proof_data = ProofData { task_id, range, proof: proof_artifact };
     Ok(SpawnProveOutput { deferred_message, proof_data })
+}
+
+// A failed splicer leaves its chunk's shards unsent, so the attempt must not complete.
+fn spliced_chunk(
+    chunk_count: usize,
+    result: Result<Result<(), TaskError>, TaskJoinError>,
+) -> Result<usize, TaskError> {
+    match result {
+        Ok(result) => result.map(|()| chunk_count),
+        Err(e) => Err(TaskError::Fatal(anyhow::anyhow!("splicing task panicked: {e}"))),
+    }
 }
 
 /// Classifies a chunk-execution failure for the task retry policy.
@@ -730,6 +775,110 @@ mod trace_bytes {
                 assert_eq!(decoded, payload);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod message_sender_tests {
+    use sp1_prover_types::InMemoryArtifactClient;
+
+    use super::*;
+    use crate::worker::TrivialWorkerClient;
+
+    // A copy of the message shape that readers decoded before stamps. The copy keeps the test
+    // on the old shape if `ProofData` changes.
+    #[derive(Serialize, Deserialize)]
+    struct UnstampedProofData {
+        task_id: TaskId,
+        range: ShardRange,
+        proof: Artifact,
+    }
+
+    fn proof_data(task_id: &str) -> ProofData {
+        ProofData {
+            task_id: TaskId::new(task_id),
+            range: ShardRange::precompile(),
+            proof: Artifact::from(task_id.to_string()),
+        }
+    }
+
+    fn sent(payloads: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<(ProofData, Stamp)> {
+        std::iter::from_fn(|| payloads.try_recv().ok())
+            .map(|payload| bincode::deserialize(&payload).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stamped_payload_reads_as_the_old_shape() {
+        let worker_client = TrivialWorkerClient::new(1, InMemoryArtifactClient::new());
+        let task_id = TaskId::new("core-execute");
+        let mut payloads = worker_client.subscribe_task_messages(&task_id).await.unwrap();
+        let message = proof_data("t1");
+
+        MessageSender::new(worker_client, task_id).send(message.clone()).await.unwrap();
+        let payload = payloads.try_recv().unwrap();
+
+        let decoded: UnstampedProofData = bincode::deserialize(&payload).unwrap();
+        assert_eq!(decoded.task_id, message.task_id);
+        assert_eq!(decoded.range, message.range);
+        assert_eq!(decoded.proof, message.proof);
+        let stamp_len = bincode::serialized_size(&Stamp::Running(AttemptId::random())).unwrap();
+        assert_eq!(payload.len() as u64, bincode::serialized_size(&decoded).unwrap() + stamp_len);
+    }
+
+    #[tokio::test]
+    async fn finish_replays_an_acked_payload_as_the_marker() {
+        let worker_client = TrivialWorkerClient::new(1, InMemoryArtifactClient::new());
+        let task_id = TaskId::new("core-execute");
+        let mut payloads = worker_client.subscribe_task_messages(&task_id).await.unwrap();
+        let sender = MessageSender::new(worker_client.clone(), task_id.clone());
+
+        sender.clone().send(proof_data("t1")).await.unwrap();
+        sender.clone().send(proof_data("t2")).await.unwrap();
+        sender.finish().await.unwrap();
+
+        let [(first, first_stamp), (_, second_stamp), (marker, marker_stamp)] =
+            sent(&mut payloads).try_into().unwrap();
+        let Stamp::Running(attempt) = first_stamp else {
+            panic!("a sent message was stamped {first_stamp:?}");
+        };
+        assert_eq!(second_stamp, Stamp::Running(attempt));
+        assert_eq!(marker.task_id, first.task_id);
+        assert_eq!(marker_stamp, Stamp::Completed(attempt));
+
+        let rerun = MessageSender::new(worker_client, task_id);
+        rerun.send(proof_data("t3")).await.unwrap();
+        let [(_, rerun_stamp)] = sent(&mut payloads).try_into().unwrap();
+        assert_ne!(rerun_stamp, Stamp::Running(attempt));
+    }
+}
+
+#[cfg(test)]
+mod final_vm_state_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_final_state_is_retryable() {
+        let lock = FinalVmStateLock::new();
+        assert!(matches!(lock.final_state_or_stopped(), Err(TaskError::Retryable(_))));
+
+        lock.set(FinalVmState { timestamp: 7, ..Default::default() }).unwrap();
+        assert_eq!(lock.final_state_or_stopped().unwrap().timestamp, 7);
+    }
+}
+
+#[cfg(test)]
+mod spliced_chunk_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_splicer_fails_the_attempt_with_its_own_class() {
+        let retryable = TaskError::Retryable(anyhow::anyhow!("upload timed out"));
+        let fatal = TaskError::Fatal(anyhow::anyhow!("final vm state already set"));
+
+        assert!(matches!(spliced_chunk(3, Ok(Err(retryable))), Err(TaskError::Retryable(_))));
+        assert!(matches!(spliced_chunk(3, Ok(Err(fatal))), Err(TaskError::Fatal(_))));
+        assert!(matches!(spliced_chunk(3, Ok(Ok(()))), Ok(3)));
     }
 }
 
