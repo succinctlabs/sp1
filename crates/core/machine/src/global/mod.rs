@@ -17,9 +17,9 @@ use sp1_core_executor::{
 };
 use sp1_hypercube::{
     air::{AirInteraction, InteractionScope, MachineAir, SP1AirBuilder},
-    septic_curve::{SepticCurve, SepticCurveComplete},
-    septic_digest::SepticDigest,
-    septic_extension::SepticExtension,
+    undecic_curve::{UndecicCurve, UndecicCurveComplete},
+    undecic_digest::UndecicDigest,
+    undecic_extension::UndecicExtension,
     InteractionKind,
 };
 use std::borrow::BorrowMut;
@@ -155,7 +155,7 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
             .map(|(i, rows)| {
                 let mut point_chunks = Vec::with_capacity(chunk_size * NUM_GLOBAL_COLS + 1);
                 if i == 0 {
-                    point_chunks.push(SepticCurveComplete::Affine(SepticDigest::<F>::zero().0));
+                    point_chunks.push(UndecicCurveComplete::Affine(UndecicDigest::<F>::zero().0));
                 }
                 let mut blu = Vec::new();
                 rows.chunks_mut(NUM_GLOBAL_COLS).enumerate().for_each(|(j, row)| {
@@ -184,9 +184,9 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
                         F::from_canonical_u16((event.message[0] & 0xffff) as u16);
                     cols.message_0_8bit_limb =
                         F::from_canonical_u8(((event.message[0] >> 16) & 0xff) as u8);
-                    point_chunks.push(SepticCurveComplete::Affine(SepticCurve {
-                        x: SepticExtension(cols.interaction.x_coordinate.0),
-                        y: SepticExtension(cols.interaction.y_coordinate.0),
+                    point_chunks.push(UndecicCurveComplete::Affine(UndecicCurve {
+                        x: UndecicExtension(cols.interaction.x_coordinate.0),
+                        y: UndecicExtension(cols.interaction.y_coordinate.0),
                     }));
                 });
                 point_chunks
@@ -197,21 +197,22 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
         let cumulative_sum = points
             .into_par_iter()
             .with_min_len(1 << 15)
-            .scan(|a, b| *a + *b, SepticCurveComplete::Infinity)
-            .collect::<Vec<SepticCurveComplete<F>>>();
+            .scan(|a, b| *a + *b, UndecicCurveComplete::Infinity)
+            .collect::<Vec<UndecicCurveComplete<F>>>();
 
         let final_digest = match cumulative_sum.last() {
             Some(digest) => digest.point(),
-            None => SepticDigest::<F>::zero().0,
+            None => UndecicDigest::<F>::zero().0,
         };
 
         let mut global_sum = input.global_cumulative_sum.lock().unwrap();
-        *global_sum = SepticDigest(SepticCurve::convert(final_digest, |x| F::as_canonical_u32(&x)));
+        *global_sum =
+            UndecicDigest(UndecicCurve::convert(final_digest, |x| F::as_canonical_u32(&x)));
 
         output.global_interaction_event_count = nb_rows as u32;
 
-        let start_digest = SepticDigest::<F>::zero().0;
-        let dummy = SepticCurve::<F>::dummy();
+        let start_digest = UndecicDigest::<F>::zero().0;
+        let dummy = UndecicCurve::<F>::dummy();
         let start_digest_plus_dummy = start_digest.add_incomplete(dummy);
 
         let chunk_size = std::cmp::max(padded_nb_rows / num_cpus::get(), 0) + 1;

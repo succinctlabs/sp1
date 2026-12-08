@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use slop_algebra::{AbstractField, PrimeField32};
 use sp1_primitives::consts::split_page_idx;
 
-use crate::{septic_curve::SepticCurve, septic_digest::SepticDigest, PROOF_MAX_NUM_PVS};
+use crate::{undecic_curve::UndecicCurve, undecic_digest::UndecicDigest, PROOF_MAX_NUM_PVS};
 
 #[cfg(feature = "mprotect")]
 use crate::addr_to_limbs;
@@ -119,7 +119,7 @@ pub struct PublicValues<W1, W2, W3, T> {
     pub global_count: T,
 
     /// The global cumulative sum of the shard.
-    pub global_cumulative_sum: SepticDigest<T>,
+    pub global_cumulative_sum: UndecicDigest<T>,
 
     /// The `commit_syscall` value of the previous shard.
     pub prev_commit_syscall: T,
@@ -669,7 +669,7 @@ impl<F: AbstractField> From<PublicValues<u32, u64, u64, u32>>
             F::from_canonical_u32(global_page_prot_finalize_count);
         let global_count = F::from_canonical_u32(global_count);
         let global_cumulative_sum =
-            SepticDigest(SepticCurve::convert(global_cumulative_sum.0, F::from_canonical_u32));
+            UndecicDigest(UndecicCurve::convert(global_cumulative_sum.0, F::from_canonical_u32));
 
         let prev_commit_syscall = F::from_canonical_u32(prev_commit_syscall);
         let commit_syscall = F::from_canonical_u32(commit_syscall);

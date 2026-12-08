@@ -12,7 +12,7 @@ use std::{
     ops::{Add, AddAssign, Div, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 
-use crate::air::{SP1AirBuilder, SepticExtensionAirBuilder};
+use crate::air::{SP1AirBuilder, UndecicExtensionAirBuilder};
 
 /// A degree 11 extension with an irreducible polynomial `z^11 - 5z - 5`.
 ///
@@ -21,13 +21,13 @@ use crate::air::{SP1AirBuilder, SepticExtensionAirBuilder};
     Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash, deepsize2::DeepSizeOf,
 )]
 #[repr(C)]
-pub struct SepticExtension<F>(pub [F; 11]);
+pub struct UndecicExtension<F>(pub [F; 11]);
 
-impl<F: AbstractField> AbstractField for SepticExtension<F> {
-    type F = SepticExtension<F::F>;
+impl<F: AbstractField> AbstractField for UndecicExtension<F> {
+    type F = UndecicExtension<F::F>;
 
     fn zero() -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::zero(),
             F::zero(),
             F::zero(),
@@ -43,7 +43,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn one() -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::one(),
             F::zero(),
             F::zero(),
@@ -59,7 +59,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn two() -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::two(),
             F::zero(),
             F::zero(),
@@ -75,7 +75,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn neg_one() -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::neg_one(),
             F::zero(),
             F::zero(),
@@ -91,7 +91,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn from_f(f: Self::F) -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::from_f(f.0[0]),
             F::from_f(f.0[1]),
             F::from_f(f.0[2]),
@@ -107,7 +107,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn from_bool(b: bool) -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::from_bool(b),
             F::zero(),
             F::zero(),
@@ -123,7 +123,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn from_canonical_u8(n: u8) -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::from_canonical_u8(n),
             F::zero(),
             F::zero(),
@@ -139,7 +139,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn from_canonical_u16(n: u16) -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::from_canonical_u16(n),
             F::zero(),
             F::zero(),
@@ -155,7 +155,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn from_canonical_u32(n: u32) -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::from_canonical_u32(n),
             F::zero(),
             F::zero(),
@@ -171,7 +171,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn from_canonical_u64(n: u64) -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::from_canonical_u64(n),
             F::zero(),
             F::zero(),
@@ -187,7 +187,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn from_canonical_usize(n: usize) -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::from_canonical_usize(n),
             F::zero(),
             F::zero(),
@@ -203,7 +203,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn from_wrapped_u32(n: u32) -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::from_wrapped_u32(n),
             F::zero(),
             F::zero(),
@@ -219,7 +219,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn from_wrapped_u64(n: u64) -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::from_wrapped_u64(n),
             F::zero(),
             F::zero(),
@@ -235,7 +235,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 
     fn generator() -> Self {
-        SepticExtension([
+        UndecicExtension([
             F::zero(),
             F::one(),
             F::zero(),
@@ -251,7 +251,7 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
     }
 }
 
-impl<F: Field> Field for SepticExtension<F> {
+impl<F: Field> Field for UndecicExtension<F> {
     type Packing = Self;
 
     fn try_inverse(&self) -> Option<Self> {
@@ -266,7 +266,7 @@ impl<F: Field> Field for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> AbstractExtensionField<F> for SepticExtension<F> {
+impl<F: AbstractField> AbstractExtensionField<F> for UndecicExtension<F> {
     const D: usize = 11;
 
     fn from_base(b: F) -> Self {
@@ -274,7 +274,7 @@ impl<F: AbstractField> AbstractExtensionField<F> for SepticExtension<F> {
     }
 
     fn from_base_slice(bs: &[F]) -> Self {
-        SepticExtension([
+        UndecicExtension([
             bs[0].clone(),
             bs[1].clone(),
             bs[2].clone(),
@@ -298,13 +298,13 @@ impl<F: AbstractField> AbstractExtensionField<F> for SepticExtension<F> {
     }
 }
 
-impl<F: Field> ExtensionField<F> for SepticExtension<F> {
-    type ExtensionPacking = SepticExtension<F::Packing>;
+impl<F: Field> ExtensionField<F> for UndecicExtension<F> {
+    type ExtensionPacking = UndecicExtension<F::Packing>;
 }
 
-impl<F: Field> Packable for SepticExtension<F> {}
+impl<F: Field> Packable for UndecicExtension<F> {}
 
-impl<F: AbstractField> Add for SepticExtension<F> {
+impl<F: AbstractField> Add for UndecicExtension<F> {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
@@ -316,7 +316,7 @@ impl<F: AbstractField> Add for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> AddAssign for SepticExtension<F> {
+impl<F: AbstractField> AddAssign for UndecicExtension<F> {
     fn add_assign(&mut self, rhs: Self) {
         self.0[0] += rhs.0[0].clone();
         self.0[1] += rhs.0[1].clone();
@@ -332,7 +332,7 @@ impl<F: AbstractField> AddAssign for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> Sub for SepticExtension<F> {
+impl<F: AbstractField> Sub for UndecicExtension<F> {
     type Output = Self;
 
     fn sub(self, rhs: Self) -> Self::Output {
@@ -344,7 +344,7 @@ impl<F: AbstractField> Sub for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> SubAssign for SepticExtension<F> {
+impl<F: AbstractField> SubAssign for UndecicExtension<F> {
     fn sub_assign(&mut self, rhs: Self) {
         self.0[0] -= rhs.0[0].clone();
         self.0[1] -= rhs.0[1].clone();
@@ -360,7 +360,7 @@ impl<F: AbstractField> SubAssign for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> Neg for SepticExtension<F> {
+impl<F: AbstractField> Neg for UndecicExtension<F> {
     type Output = Self;
 
     fn neg(self) -> Self::Output {
@@ -372,7 +372,7 @@ impl<F: AbstractField> Neg for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> Mul for SepticExtension<F> {
+impl<F: AbstractField> Mul for UndecicExtension<F> {
     type Output = Self;
 
     /// The multiplication rule for `F_{p^11} = F_p[z]/(z^11 - 5z - 5)`.
@@ -392,30 +392,30 @@ impl<F: AbstractField> Mul for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> MulAssign for SepticExtension<F> {
+impl<F: AbstractField> MulAssign for UndecicExtension<F> {
     fn mul_assign(&mut self, rhs: Self) {
         let res = self.clone() * rhs;
         *self = res;
     }
 }
 
-impl<F: AbstractField> Product for SepticExtension<F> {
+impl<F: AbstractField> Product for UndecicExtension<F> {
     fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
         let one = Self::one();
         iter.fold(one, |acc, x| acc * x)
     }
 }
 
-impl<F: AbstractField> Sum for SepticExtension<F> {
+impl<F: AbstractField> Sum for UndecicExtension<F> {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
         let zero = Self::zero();
         iter.fold(zero, |acc, x| acc + x)
     }
 }
 
-impl<F: AbstractField> From<F> for SepticExtension<F> {
+impl<F: AbstractField> From<F> for UndecicExtension<F> {
     fn from(f: F) -> Self {
-        SepticExtension([
+        UndecicExtension([
             f,
             F::zero(),
             F::zero(),
@@ -431,11 +431,11 @@ impl<F: AbstractField> From<F> for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> Add<F> for SepticExtension<F> {
+impl<F: AbstractField> Add<F> for UndecicExtension<F> {
     type Output = Self;
 
     fn add(self, rhs: F) -> Self::Output {
-        SepticExtension([
+        UndecicExtension([
             self.0[0].clone() + rhs,
             self.0[1].clone(),
             self.0[2].clone(),
@@ -451,13 +451,13 @@ impl<F: AbstractField> Add<F> for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> AddAssign<F> for SepticExtension<F> {
+impl<F: AbstractField> AddAssign<F> for UndecicExtension<F> {
     fn add_assign(&mut self, rhs: F) {
         self.0[0] += rhs;
     }
 }
 
-impl<F: AbstractField> Sub<F> for SepticExtension<F> {
+impl<F: AbstractField> Sub<F> for UndecicExtension<F> {
     type Output = Self;
 
     fn sub(self, rhs: F) -> Self::Output {
@@ -465,17 +465,17 @@ impl<F: AbstractField> Sub<F> for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> SubAssign<F> for SepticExtension<F> {
+impl<F: AbstractField> SubAssign<F> for UndecicExtension<F> {
     fn sub_assign(&mut self, rhs: F) {
         self.0[0] -= rhs;
     }
 }
 
-impl<F: AbstractField> Mul<F> for SepticExtension<F> {
+impl<F: AbstractField> Mul<F> for UndecicExtension<F> {
     type Output = Self;
 
     fn mul(self, rhs: F) -> Self::Output {
-        SepticExtension([
+        UndecicExtension([
             self.0[0].clone() * rhs.clone(),
             self.0[1].clone() * rhs.clone(),
             self.0[2].clone() * rhs.clone(),
@@ -491,7 +491,7 @@ impl<F: AbstractField> Mul<F> for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> MulAssign<F> for SepticExtension<F> {
+impl<F: AbstractField> MulAssign<F> for UndecicExtension<F> {
     fn mul_assign(&mut self, rhs: F) {
         for i in 0..11 {
             self.0[i] *= rhs.clone();
@@ -499,7 +499,7 @@ impl<F: AbstractField> MulAssign<F> for SepticExtension<F> {
     }
 }
 
-impl<F: Field> Div for SepticExtension<F> {
+impl<F: Field> Div for UndecicExtension<F> {
     type Output = Self;
 
     #[allow(clippy::suspicious_arithmetic_impl)]
@@ -508,7 +508,7 @@ impl<F: Field> Div for SepticExtension<F> {
     }
 }
 
-impl<F: AbstractField> Display for SepticExtension<F> {
+impl<F: AbstractField> Display for UndecicExtension<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self.0)
     }
@@ -602,15 +602,15 @@ const Z_POW_P2: [[u32; 11]; 11] = [
     ],
 ];
 
-impl<F: Field> SepticExtension<F> {
-    /// Returns the value of z^{index * p} in the [`SepticExtension`] field.
+impl<F: Field> UndecicExtension<F> {
+    /// Returns the value of z^{index * p} in the [`UndecicExtension`] field.
     fn z_pow_p(index: u32) -> Self {
         // The constants are specifically for the KoalaBear field.
         debug_assert_eq!(F::order(), BigUint::from(2130706433u32));
         Self(Z_POW_P[index as usize].map(F::from_canonical_u32))
     }
 
-    /// Returns the value of z^{index * p^2} in the [`SepticExtension`] field.
+    /// Returns the value of z^{index * p^2} in the [`UndecicExtension`] field.
     fn z_pow_p2(index: u32) -> Self {
         // The constants are specifically for the KoalaBear field.
         debug_assert_eq!(F::order(), BigUint::from(2130706433u32));
@@ -677,7 +677,7 @@ impl<F: Field> SepticExtension<F> {
         (pow_r.0[0], pow_r.0[0].exp_u64(exp) == F::one())
     }
 
-    /// Computes the square root of the septic field extension element.
+    /// Computes the square root of the undecic field extension element.
     /// Returns None if the element is not a square, and Some(result) if it is a square.
     pub fn sqrt(&self) -> Option<Self> {
         let n = *self;
@@ -734,7 +734,7 @@ impl<F: Field> SepticExtension<F> {
     }
 }
 
-impl<F: PrimeField32> SepticExtension<F> {
+impl<F: PrimeField32> UndecicExtension<F> {
     /// Returns whether the extension field element viewed as an y-coordinate of a digest represents
     /// a receive interaction.
     pub fn is_receive(&self) -> bool {
@@ -795,18 +795,18 @@ impl<F: Field> CipollaExtension<F> {
     }
 }
 
-/// A block of columns for septic extension.
+/// A block of columns for undecic extension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(C)]
-pub struct SepticBlock<T>(pub [T; 11]);
+pub struct UndecicBlock<T>(pub [T; 11]);
 
-impl<T> SepticBlock<T> {
-    /// Maps a `SepticBlock<T>` to `SepticBlock<U>` based on a map from `T` to `U`.
-    pub fn map<F, U>(self, f: F) -> SepticBlock<U>
+impl<T> UndecicBlock<T> {
+    /// Maps an `UndecicBlock<T>` to `UndecicBlock<U>` based on a map from `T` to `U`.
+    pub fn map<F, U>(self, f: F) -> UndecicBlock<U>
     where
         F: FnMut(T) -> U,
     {
-        SepticBlock(self.0.map(f))
+        UndecicBlock(self.0.map(f))
     }
 
     /// A function similar to `core:array::from_fn`.
@@ -815,47 +815,47 @@ impl<T> SepticBlock<T> {
     }
 }
 
-impl<T: Clone> SepticBlock<T> {
-    /// Takes a `SepticBlock` into a `SepticExtension` of expressions.
-    pub fn as_extension<AB: SepticExtensionAirBuilder<Var = T>>(
+impl<T: Clone> UndecicBlock<T> {
+    /// Takes an `UndecicBlock` into an `UndecicExtension` of expressions.
+    pub fn as_extension<AB: UndecicExtensionAirBuilder<Var = T>>(
         &self,
-    ) -> SepticExtension<AB::Expr> {
+    ) -> UndecicExtension<AB::Expr> {
         let arr: [AB::Expr; 11] = self.0.clone().map(|x| AB::Expr::zero() + x);
-        SepticExtension(arr)
+        UndecicExtension(arr)
     }
 
-    /// Takes a single expression into a `SepticExtension` of expressions.
+    /// Takes a single expression into an `UndecicExtension` of expressions.
     pub fn as_extension_from_base<AB: SP1AirBuilder<Var = T>>(
         &self,
         base: AB::Expr,
-    ) -> SepticExtension<AB::Expr> {
+    ) -> UndecicExtension<AB::Expr> {
         let mut arr: [AB::Expr; 11] = self.0.clone().map(|_| AB::Expr::zero());
         arr[0] = base;
 
-        SepticExtension(arr)
+        UndecicExtension(arr)
     }
 }
 
-impl<T> From<[T; 11]> for SepticBlock<T> {
+impl<T> From<[T; 11]> for UndecicBlock<T> {
     fn from(arr: [T; 11]) -> Self {
         Self(arr)
     }
 }
 
-impl<T: AbstractField> From<T> for SepticBlock<T> {
+impl<T: AbstractField> From<T> for UndecicBlock<T> {
     fn from(value: T) -> Self {
-        Self(SepticExtension::from(value).0)
+        Self(UndecicExtension::from(value).0)
     }
 }
 
-impl<T: Copy> From<&[T]> for SepticBlock<T> {
+impl<T: Copy> From<&[T]> for UndecicBlock<T> {
     fn from(slice: &[T]) -> Self {
         let arr: [T; 11] = slice.try_into().unwrap();
         Self(arr)
     }
 }
 
-impl<T, I> Index<I> for SepticBlock<T>
+impl<T, I> Index<I> for UndecicBlock<T>
 where
     [T]: Index<I>,
 {
@@ -867,7 +867,7 @@ where
     }
 }
 
-impl<T, I> IndexMut<I> for SepticBlock<T>
+impl<T, I> IndexMut<I> for UndecicBlock<T>
 where
     [T]: IndexMut<I>,
 {
@@ -877,7 +877,7 @@ where
     }
 }
 
-impl<T> IntoIterator for SepticBlock<T> {
+impl<T> IntoIterator for UndecicBlock<T> {
     type Item = T;
     type IntoIter = std::array::IntoIter<T, 11>;
 
@@ -896,8 +896,8 @@ mod tests {
 
     #[test]
     fn test_mul() {
-        let a: SepticExtension<SP1Field> = SepticExtension::from_canonical_u32(1);
-        let b: SepticExtension<SP1Field> = SepticExtension::from_canonical_u32(2);
+        let a: UndecicExtension<SP1Field> = UndecicExtension::from_canonical_u32(1);
+        let b: UndecicExtension<SP1Field> = UndecicExtension::from_canonical_u32(2);
         let c = a * b;
         println!("{c}");
     }
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn test_inv() {
         for i in 0..256 {
-            let a: SepticExtension<SP1Field> = SepticExtension([
+            let a: UndecicExtension<SP1Field> = UndecicExtension([
                 SP1Field::from_canonical_u32(i + 3),
                 SP1Field::from_canonical_u32(2 * i + 6),
                 SP1Field::from_canonical_u32(5 * i + 17),
@@ -919,14 +919,14 @@ mod tests {
                 SP1Field::from_canonical_u32(22 * i + 25),
             ]);
             let b = a.inv();
-            assert_eq!(a * b, SepticExtension::<SP1Field>::one());
+            assert_eq!(a * b, UndecicExtension::<SP1Field>::one());
         }
     }
 
     #[test]
     fn test_legendre() {
-        let a: SepticExtension<SP1Field> = SepticExtension::generator();
-        let mut b = SepticExtension::<SP1Field>::one();
+        let a: UndecicExtension<SP1Field> = UndecicExtension::generator();
+        let mut b = UndecicExtension::<SP1Field>::one();
         for i in 1..256 {
             b *= a;
             let (_, c) = b.is_square();
@@ -937,7 +937,7 @@ mod tests {
     #[test]
     fn test_sqrt() {
         for i in 0..256 {
-            let a: SepticExtension<SP1Field> = SepticExtension([
+            let a: UndecicExtension<SP1Field> = UndecicExtension([
                 SP1Field::from_canonical_u32(i + 3),
                 SP1Field::from_canonical_u32(2 * i + 6),
                 SP1Field::from_canonical_u32(5 * i + 17),
@@ -954,9 +954,9 @@ mod tests {
             let recovered_a = b.sqrt().unwrap();
             assert_eq!(recovered_a * recovered_a, b);
         }
-        let mut b = SepticExtension::<SP1Field>::one();
+        let mut b = UndecicExtension::<SP1Field>::one();
         for i in 1..256 {
-            let a: SepticExtension<SP1Field> = SepticExtension::generator();
+            let a: UndecicExtension<SP1Field> = UndecicExtension::generator();
             b *= a;
             let c = b.sqrt();
             if i % 2 == 1 {

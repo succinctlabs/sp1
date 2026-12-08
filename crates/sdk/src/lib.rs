@@ -243,7 +243,7 @@ mod tests {
     async fn test_e2e_core() {
         use std::borrow::BorrowMut;
 
-        use sp1_hypercube::{air::PublicValues, septic_digest::SepticDigest};
+        use sp1_hypercube::{air::PublicValues, undecic_digest::UndecicDigest};
 
         use crate::SP1Proof;
 
@@ -261,16 +261,16 @@ mod tests {
         // Test a global cumulative sum that reaches an exceptional incomplete curve addition.
         let mut malformed_proof = proof.clone();
         let accumulator = pk.vk.vk.initial_global_cumulative_sum;
-        let intermediate = SepticDigest::starting_digest()
+        let intermediate = UndecicDigest::starting_digest()
             .0
             .add_incomplete(accumulator.0)
-            .sub_incomplete(SepticDigest::zero().0);
+            .sub_incomplete(UndecicDigest::zero().0);
         assert!(intermediate.check_on_point());
         match &mut malformed_proof.proof {
             SP1Proof::Core(shards) => {
                 let public_values: &mut PublicValues<[_; 4], [_; 3], [_; 4], _> =
                     shards[0].public_values.as_mut_slice().borrow_mut();
-                public_values.global_cumulative_sum = SepticDigest(intermediate);
+                public_values.global_cumulative_sum = UndecicDigest(intermediate);
             }
             _ => unreachable!(),
         }

@@ -6,7 +6,7 @@ use sp1_derive::AlignedBorrow;
 use sp1_hypercube::{
     air::{timestamp_from_limbs, ShardRange, POSEIDON_NUM_WORDS, PROOF_NONCE_NUM_WORDS},
     indices_arr,
-    septic_digest::SepticDigest,
+    undecic_digest::UndecicDigest,
     PROOF_MAX_NUM_PVS,
 };
 use static_assertions::const_assert_eq;
@@ -107,7 +107,7 @@ pub struct RecursionPublicValues<T> {
 
     /// Current cumulative sum of lookup bus. Note that for recursive proofs for core proofs, this
     /// contains the global cumulative sum.  
-    pub global_cumulative_sum: SepticDigest<T>,
+    pub global_cumulative_sum: UndecicDigest<T>,
 
     /// Whether or not the first shard is inside the compress proof.
     pub contains_first_shard: T,

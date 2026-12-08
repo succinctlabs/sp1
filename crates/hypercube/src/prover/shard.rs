@@ -29,7 +29,7 @@ use crate::{
         DefaultTraceGenerator, Program, ProverPermit, ProverSemaphore, Record, ZeroCheckPoly,
         ZerocheckCpuProverData,
     },
-    septic_digest::SepticDigest,
+    undecic_digest::UndecicDigest,
     AirOpenedValues, Chip, ChipEvaluation, ChipOpenedValues, ChipStatistics,
     ConstraintSumcheckFolder, GkrProverImpl, LogUpEvaluations, Machine, MachineVerifyingKey,
     ShardContext, ShardOpenedValues, ShardProof, UntrustedConfig,
@@ -414,7 +414,7 @@ impl<GC: IopCtx, SC: ShardContext<GC>, C: DefaultJaggedProver<GC, SC::Config>>
     pub fn setup_from_preprocessed_data_and_traces(
         &self,
         pc_start: [GC::F; 3],
-        initial_global_cumulative_sum: SepticDigest<GC::F>,
+        initial_global_cumulative_sum: UndecicDigest<GC::F>,
         preprocessed_traces: Traces<GC::F, CpuBackend>,
         untrusted_config: UntrustedConfig<GC::F>,
     ) -> (ShardProverData<GC, SC, C>, MachineVerifyingKey<GC>) {
@@ -440,7 +440,7 @@ impl<GC: IopCtx, SC: ShardContext<GC>, C: DefaultJaggedProver<GC, SC::Config>>
     pub async fn setup_with_initial_global_cumulative_sum(
         &self,
         program: Arc<Program<GC, SC>>,
-        initial_global_cumulative_sum: SepticDigest<GC::F>,
+        initial_global_cumulative_sum: UndecicDigest<GC::F>,
         setup_permits: ProverSemaphore,
     ) -> (PreprocessedData<ProvingKey<GC, SC, Self>>, MachineVerifyingKey<GC>) {
         let pc_start = program.pc_start();

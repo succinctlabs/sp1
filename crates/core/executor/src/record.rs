@@ -8,8 +8,8 @@ use sp1_hypercube::{
         AirInteraction, BaseAirBuilder, InteractionScope, MachineAir, PublicValues, SP1AirBuilder,
         PROOF_NONCE_NUM_WORDS, PV_DIGEST_NUM_WORDS, SP1_PROOF_NUM_PV_ELTS,
     },
-    septic_digest::SepticDigest,
     shape::Shape,
+    undecic_digest::UndecicDigest,
     InteractionKind, MachineRecord,
 };
 use std::{
@@ -122,7 +122,7 @@ pub struct ExecutionRecord {
     /// A trace of all trap on load and store events.
     pub trap_load_store_events: Vec<(TrapMemInstrEvent, ITypeRecord)>,
     /// The global culmulative sum.
-    pub global_cumulative_sum: Arc<Mutex<SepticDigest<u32>>>,
+    pub global_cumulative_sum: Arc<Mutex<UndecicDigest<u32>>>,
     /// The global interaction event count.
     pub global_interaction_event_count: u32,
     /// Memory records used to bump the timestamp of the register memory access.
@@ -608,7 +608,7 @@ impl ExecutionRecord {
         self.instruction_fetch_events.clear();
         self.instruction_decode_events.clear();
         let mut cumulative_sum = self.global_cumulative_sum.lock().unwrap();
-        *cumulative_sum = SepticDigest::default();
+        *cumulative_sum = UndecicDigest::default();
         self.global_interaction_event_count = 0;
         self.bump_memory_events.clear();
         self.bump_state_events.clear();
@@ -1370,7 +1370,7 @@ impl ExecutionRecord {
         >,
         builder: &mut AB,
     ) {
-        let initial_sum = SepticDigest::<AB::F>::zero().0;
+        let initial_sum = UndecicDigest::<AB::F>::zero().0;
         builder.send(
             AirInteraction::new(
                 once(AB::Expr::zero())

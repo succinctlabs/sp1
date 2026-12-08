@@ -2,7 +2,7 @@
 
 #include "fields/kb31_t.cuh"
 #include "fields/kb31_extension_t.cuh"
-#include "fields/kb31_septic_extension_t.cuh"
+#include "fields/kb31_undecic_extension_t.cuh"
 
 #include "poseidon2/poseidon2.cuh"
 #include "poseidon2/poseidon2_kb31_16.cuh"
@@ -49,22 +49,22 @@ __device__ void populate_global_interaction(
         kb31_t m_hash[POSEIDON2_WIDTH];
         poseidon2::KoalaBearHasher::permute(m_trial, m_hash);
 
-        // Convert the hash to a septic extension element.
-        kb31_septic_extension_t x_trial = kb31_septic_extension_t::zero();
+        // Convert the hash to an undecic extension element.
+        kb31_undecic_extension_t x_trial = kb31_undecic_extension_t::zero();
         for (uint32_t i = 0; i < 11; i++) {
             x_trial.value[i] = m_hash[i];
         }
 
-        kb31_septic_extension_t y_sq = x_trial.curve_formula();
+        kb31_undecic_extension_t y_sq = x_trial.curve_formula();
         kb31_t y_sq_pow_r = y_sq.pow_r();
         kb31_t is_square = y_sq_pow_r ^ HALF_MOD_LOW;
         if (is_square == kb31_t::one()) {
-            kb31_septic_extension_t y = y_sq.sqrt(y_sq_pow_r);
+            kb31_undecic_extension_t y = y_sq.sqrt(y_sq_pow_r);
             if (y.is_exception()) {
                 continue;
             }
             if (y.is_receive() != event->is_receive) {
-                y = kb31_septic_extension_t::zero() - y;
+                y = kb31_undecic_extension_t::zero() - y;
             }
             cols->offset = kb31_t::from_canonical_u32(offset);
             for (uintptr_t i = 0; i < 11; i++) {
@@ -126,9 +126,9 @@ __global__ void riscv_global_generate_trace_decompress_kernel(
 #pragma unroll(1)
     for (; i < trace_height; i += blockDim.x * gridDim.x) {
         // ok so we're on the ith row
-        bb31_septic_curve_t sum = bb31_septic_curve_t();
+        bb31_undecic_curve_t sum = bb31_undecic_curve_t();
         if (i == 0) {
-            sum = bb31_septic_curve_t::start_point();
+            sum = bb31_undecic_curve_t::start_point();
         }
         sp1_gpu_sys::GlobalCols<kb31_t> cols;
         kb31_t* cols_arr = reinterpret_cast<kb31_t*>(&cols);
@@ -155,7 +155,7 @@ __global__ void riscv_global_generate_trace_decompress_kernel(
             // Compute the running accumulator.
             cols.accumulation.cumulative_sum[0] = cols.interaction.x_coordinate;
             cols.accumulation.cumulative_sum[1] = cols.interaction.y_coordinate;
-            bb31_septic_curve_t point = bb31_septic_curve_t(
+            bb31_undecic_curve_t point = bb31_undecic_curve_t(
                 cols.interaction.x_coordinate._0,
                 cols.interaction.y_coordinate._0);
             sum += point;
@@ -180,7 +180,7 @@ __global__ void riscv_global_generate_trace_decompress_kernel(
 __global__ void riscv_global_generate_trace_finalize_kernel(
     kb31_t* trace,
     uintptr_t trace_height,
-    const bb31_septic_curve_t* cumulative_sums,
+    const bb31_undecic_curve_t* cumulative_sums,
     uintptr_t nb_events) {
     static const size_t GLOBAL_COLUMNS = sizeof(sp1_gpu_sys::GlobalCols<kb31_t>) / sizeof(kb31_t);
 
@@ -194,15 +194,15 @@ __global__ void riscv_global_generate_trace_finalize_kernel(
             temp_arr[j] = trace[i + j * trace_height];
         }
 
-        bb31_septic_curve_t sum = cumulative_sums[i];
+        bb31_undecic_curve_t sum = cumulative_sums[i];
 
         int event_idx = i;
 
-        kb31_septic_extension_t point_x = kb31_septic_extension_t(cols.interaction.x_coordinate._0);
-        kb31_septic_extension_t point_y =
-            kb31_septic_extension_t(cols.interaction.y_coordinate._0) *
+        kb31_undecic_extension_t point_x = kb31_undecic_extension_t(cols.interaction.x_coordinate._0);
+        kb31_undecic_extension_t point_y =
+            kb31_undecic_extension_t(cols.interaction.y_coordinate._0) *
             (kb31_t::zero() - kb31_t::one());
-        bb31_septic_curve_t point = bb31_septic_curve_t(point_x, point_y);
+        bb31_undecic_curve_t point = bb31_undecic_curve_t(point_x, point_y);
 
         for (int k = 0; k < 11; k++) {
             cols.accumulation.cumulative_sum[0]._0[k] = sum.x.value[k];
@@ -217,8 +217,8 @@ __global__ void riscv_global_generate_trace_finalize_kernel(
         }
 
         if (event_idx >= nb_events) {
-            bb31_septic_curve_t dummy = bb31_septic_curve_t::dummy_point();
-            bb31_septic_curve_t start = bb31_septic_curve_t::start_point();
+            bb31_undecic_curve_t dummy = bb31_undecic_curve_t::dummy_point();
+            bb31_undecic_curve_t start = bb31_undecic_curve_t::start_point();
             
             for (int k = 0; k < 11; k++) {
                 cols.accumulation.initial_digest[0]._0[k] = start.x.value[k];

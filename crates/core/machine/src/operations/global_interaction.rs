@@ -14,16 +14,16 @@ use sp1_hypercube::{
         trace::populate_perm_deg3,
         Poseidon2Operation, NUM_EXTERNAL_ROUNDS,
     },
-    septic_curve::{SepticCurve, CURVE_WITNESS_DUMMY_POINT_X, CURVE_WITNESS_DUMMY_POINT_Y},
-    septic_extension::{SepticBlock, SepticExtension},
+    undecic_curve::{UndecicCurve, CURVE_WITNESS_DUMMY_POINT_X, CURVE_WITNESS_DUMMY_POINT_Y},
+    undecic_extension::{UndecicBlock, UndecicExtension},
 };
 
 /// A set of columns needed to compute the global interaction elliptic curve digest.
 #[derive(AlignedBorrow, Clone, Copy)]
 #[repr(C)]
 pub struct GlobalInteractionOperation<T: Copy> {
-    pub x_coordinate: SepticBlock<T>,
-    pub y_coordinate: SepticBlock<T>,
+    pub x_coordinate: UndecicBlock<T>,
+    pub y_coordinate: UndecicBlock<T>,
     pub permutation: Poseidon2Operation<T>,
     pub offset: T,
     pub y6_byte_decomp: [T; 4],
@@ -34,10 +34,10 @@ impl<F: PrimeField32> GlobalInteractionOperation<F> {
         values: [u32; 8],
         is_receive: bool,
         kind: u8,
-    ) -> (SepticCurve<F>, u8, [F; 16], [F; 16]) {
+    ) -> (UndecicCurve<F>, u8, [F; 16], [F; 16]) {
         let mut new_values = values.map(|x| F::from_canonical_u32(x));
         new_values[0] = new_values[0] + F::from_canonical_u32((kind as u32) << 24);
-        let (point, offset, m_trial, m_hash) = SepticCurve::<F>::lift_x(new_values);
+        let (point, offset, m_trial, m_hash) = UndecicCurve::<F>::lift_x(new_values);
         if !is_receive {
             return (point.neg(), offset, m_trial, m_hash);
         }
@@ -61,8 +61,8 @@ impl<F: PrimeField32> GlobalInteractionOperation<F> {
                 c: offset,
             });
             self.offset = F::from_canonical_u8(offset);
-            self.x_coordinate = SepticBlock::<F>::from(point.x.0);
-            self.y_coordinate = SepticBlock::<F>::from(point.y.0);
+            self.x_coordinate = UndecicBlock::<F>::from(point.x.0);
+            self.y_coordinate = UndecicBlock::<F>::from(point.y.0);
             let range_check_value = if is_receive {
                 point.y.0[6].as_canonical_u32() - 1
             } else {
@@ -97,10 +97,10 @@ impl<F: PrimeField32> GlobalInteractionOperation<F> {
     }
 
     pub fn populate_dummy(&mut self) {
-        self.x_coordinate = SepticBlock::<F>::from_base_fn(|i| {
+        self.x_coordinate = UndecicBlock::<F>::from_base_fn(|i| {
             F::from_canonical_u32(CURVE_WITNESS_DUMMY_POINT_X[i])
         });
-        self.y_coordinate = SepticBlock::<F>::from_base_fn(|i| {
+        self.y_coordinate = UndecicBlock::<F>::from_base_fn(|i| {
             F::from_canonical_u32(CURVE_WITNESS_DUMMY_POINT_Y[i])
         });
         self.offset = F::zero();
@@ -199,13 +199,13 @@ impl<F: Field> GlobalInteractionOperation<F> {
         for i in 0..11 {
             builder.when(is_real).assert_eq(cols.x_coordinate[i].into(), m_hash[i]);
         }
-        let x = SepticExtension::<AB::Expr>::from_base_fn(|i| cols.x_coordinate[i].into());
-        let y = SepticExtension::<AB::Expr>::from_base_fn(|i| cols.y_coordinate[i].into());
+        let x = UndecicExtension::<AB::Expr>::from_base_fn(|i| cols.x_coordinate[i].into());
+        let y = UndecicExtension::<AB::Expr>::from_base_fn(|i| cols.y_coordinate[i].into());
 
         // Constrain that `(x, y)` is a valid point on the curve.
         let y2 = y.square();
-        let x3_2x_26z5 = SepticCurve::<AB::Expr>::curve_formula(x);
-        builder.assert_septic_ext_eq(y2, x3_2x_26z5);
+        let x3_2x_26z5 = UndecicCurve::<AB::Expr>::curve_formula(x);
+        builder.assert_undecic_ext_eq(y2, x3_2x_26z5);
 
         // Constrain that `0 <= y6_value < 63 * 2^24 < (p - 1) / 2`.
         let mut y6_value = AB::Expr::zero();

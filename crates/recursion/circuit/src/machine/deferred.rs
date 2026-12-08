@@ -14,8 +14,8 @@ use slop_air::Air;
 use slop_algebra::{AbstractField, PrimeField32};
 use sp1_hypercube::{
     air::{MachineAir, ShardRange, POSEIDON_NUM_WORDS, PROOF_NONCE_NUM_WORDS},
-    septic_curve::SepticCurve,
-    septic_digest::SepticDigest,
+    undecic_curve::UndecicCurve,
+    undecic_digest::UndecicDigest,
     ShardProof,
 };
 use sp1_primitives::{SP1ExtensionField, SP1Field};
@@ -260,7 +260,7 @@ where
         deferred_public_values.proof_nonce = proof_nonce;
         // Set the cumulative sum to zero.
         deferred_public_values.global_cumulative_sum =
-            SepticDigest(SepticCurve::convert(SepticDigest::<SP1Field>::zero().0, |value| {
+            UndecicDigest(UndecicCurve::convert(UndecicDigest::<SP1Field>::zero().0, |value| {
                 builder.eval(value)
             }));
         // Set the first shard flag to zero.

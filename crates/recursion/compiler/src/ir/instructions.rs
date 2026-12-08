@@ -4,7 +4,7 @@ use std::{
 };
 
 use backtrace::Backtrace;
-use sp1_hypercube::septic_curve::SepticCurve;
+use sp1_hypercube::undecic_curve::UndecicCurve;
 use sp1_primitives::{SP1ExtensionField, SP1Field};
 use sp1_recursion_executor::RecursionPublicValues;
 
@@ -243,9 +243,9 @@ pub enum DslIr<C: Config> {
     /// Adds two elliptic curve points. (sum, point_1, point_2).
     CircuitV2HintAddCurve(
         Box<(
-            SepticCurve<Felt<SP1Field>>,
-            SepticCurve<Felt<SP1Field>>,
-            SepticCurve<Felt<SP1Field>>,
+            UndecicCurve<Felt<SP1Field>>,
+            UndecicCurve<Felt<SP1Field>>,
+            UndecicCurve<Felt<SP1Field>>,
         )>,
     ),
 

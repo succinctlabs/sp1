@@ -16,7 +16,7 @@ use slop_multilinear::{Evaluations, MleEval};
 use slop_sumcheck::PartialSumcheckProof;
 
 use sp1_hypercube::{
-    air::MachineAir, septic_digest::SepticDigest, GenericVerifierPublicValuesConstraintFolder,
+    air::MachineAir, undecic_digest::UndecicDigest, GenericVerifierPublicValuesConstraintFolder,
     LogupGkrProof, Machine, ShardOpenedValues, UntrustedConfig,
 };
 use sp1_primitives::{SP1ExtensionField, SP1Field};
@@ -47,7 +47,7 @@ pub struct ShardProofVariable<C: CircuitConfig, SC: SP1FieldConfigVariable<C> + 
 pub struct MachineVerifyingKeyVariable<C: CircuitConfig, SC: SP1FieldConfigVariable<C>> {
     pub pc_start: [Felt<SP1Field>; 3],
     /// The starting global digest of the program, after incorporating the initial memory.
-    pub initial_global_cumulative_sum: SepticDigest<Felt<SP1Field>>,
+    pub initial_global_cumulative_sum: UndecicDigest<Felt<SP1Field>>,
     /// The preprocessed commitments.
     pub preprocessed_commit: SC::DigestVariable,
     /// Metadata on configuration regarding untrusted programs.

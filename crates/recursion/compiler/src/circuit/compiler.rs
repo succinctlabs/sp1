@@ -8,7 +8,7 @@ use itertools::Itertools;
 use slop_algebra::{AbstractExtensionField, AbstractField, Field, PrimeField64};
 #[cfg(feature = "debug")]
 use sp1_core_machine::utils::SpanBuilder;
-use sp1_hypercube::septic_curve::SepticCurve;
+use sp1_hypercube::undecic_curve::UndecicCurve;
 use sp1_primitives::{SP1ExtensionField, SP1Field};
 use sp1_recursion_executor::{
     BaseAluInstr, BaseAluOpcode, Block, RecursionPublicValues, PERMUTATION_WIDTH,
@@ -395,9 +395,9 @@ where
 
     fn add_curve(
         &mut self,
-        output: SepticCurve<Felt<SP1Field>>,
-        input1: SepticCurve<Felt<SP1Field>>,
-        input2: SepticCurve<Felt<SP1Field>>,
+        output: UndecicCurve<Felt<SP1Field>>,
+        input1: UndecicCurve<Felt<SP1Field>>,
+        input2: UndecicCurve<Felt<SP1Field>>,
     ) -> Instruction<SP1Field> {
         Instruction::HintAddCurve(Box::new(HintAddCurveInstr {
             output_x_addrs_mults: output

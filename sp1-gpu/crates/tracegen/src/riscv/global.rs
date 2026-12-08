@@ -11,9 +11,9 @@ use sp1_gpu_cudart::sys::runtime::Dim3;
 use sp1_gpu_cudart::transpose::DeviceTransposeKernel;
 use sp1_gpu_cudart::{args, DeviceMle, TaskScope};
 use sp1_hypercube::air::MachineAir;
-use sp1_hypercube::septic_curve::SepticCurve;
-use sp1_hypercube::septic_digest::SepticDigest;
-use sp1_hypercube::septic_extension::{SepticBlock, SepticExtension};
+use sp1_hypercube::undecic_curve::UndecicCurve;
+use sp1_hypercube::undecic_digest::UndecicDigest;
+use sp1_hypercube::undecic_extension::{UndecicBlock, UndecicExtension};
 
 use sp1_gpu_cudart::TracegenRiscvGlobalKernel;
 
@@ -25,13 +25,13 @@ const CURVE_SCAN_POINTS_PER_BLOCK: usize = 2 * CURVE_SCAN_BLOCK_SIZE;
 
 // Stream-ordered scratch holds one total per block at each recursion level.
 unsafe fn hierarchical_curve_scan(
-    output: *mut SepticCurve<F>,
-    input: *const SepticCurve<F>,
+    output: *mut UndecicCurve<F>,
+    input: *const UndecicCurve<F>,
     n: usize,
     scope: &TaskScope,
 ) {
     let blocks = n.div_ceil(CURVE_SCAN_POINTS_PER_BLOCK);
-    let mut totals = Buffer::<SepticCurve<F>, _>::with_capacity_in(blocks, scope.clone());
+    let mut totals = Buffer::<UndecicCurve<F>, _>::with_capacity_in(blocks, scope.clone());
     let args = args!(output, input, n, totals.as_mut_ptr());
     scope
         .launch_kernel(
@@ -110,17 +110,17 @@ impl CudaTracegenAir<F> for GlobalChip {
 
         // The curve is over a degree 11 extension of the base field F.
         const CURVE_FIELD_EXT_DEGREE: usize = 11;
-        assert_eq!(CURVE_FIELD_EXT_DEGREE * mem::size_of::<F>(), mem::size_of::<SepticBlock<F>>());
+        assert_eq!(CURVE_FIELD_EXT_DEGREE * mem::size_of::<F>(), mem::size_of::<UndecicBlock<F>>());
         // A point on the curve is described by two coordinates.
         const CURVE_POINT_WIDTH: usize = 2 * CURVE_FIELD_EXT_DEGREE;
-        assert_eq!(mem::size_of::<[SepticBlock<F>; 2]>(), CURVE_POINT_WIDTH * mem::size_of::<F>());
-        assert_eq!(mem::size_of::<SepticCurve<F>>(), CURVE_POINT_WIDTH * mem::size_of::<F>());
+        assert_eq!(mem::size_of::<[UndecicBlock<F>; 2]>(), CURVE_POINT_WIDTH * mem::size_of::<F>());
+        assert_eq!(mem::size_of::<UndecicCurve<F>>(), CURVE_POINT_WIDTH * mem::size_of::<F>());
         // Output of the parallel prefix sum (scan).
         let mut cumulative_sums =
-            Buffer::<SepticCurve<F>, _>::with_capacity_in(height, scope.clone());
+            Buffer::<UndecicCurve<F>, _>::with_capacity_in(height, scope.clone());
         // Destination of the transpose.
         let mut accumulation_initial_digest_row_major =
-            Buffer::<SepticCurve<F>, _>::with_capacity_in(height, scope.clone());
+            Buffer::<UndecicCurve<F>, _>::with_capacity_in(height, scope.clone());
 
         // Transpose the event.accumulation.initial_digest columns into row-major form.
         {
@@ -184,7 +184,7 @@ impl CudaTracegenAir<F> for GlobalChip {
             // args:
             // kb31_t *trace,
             // uintptr_t trace_height,
-            // const bb31_septic_curve_t *cumulative_sums,
+            // const bb31_undecic_curve_t *cumulative_sums,
             // uintptr_t nb_events
             let tracegen_riscv_global_args =
                 args!(trace.as_mut_ptr(), height, cumulative_sums.as_ptr(), events.len());
@@ -206,7 +206,7 @@ impl CudaTracegenAir<F> for GlobalChip {
         let trace = Arc::new(trace);
 
         let global_sum = if events.is_empty() {
-            SepticDigest(SepticCurve::convert(SepticDigest::<F>::zero().0, |x| {
+            UndecicDigest(UndecicCurve::convert(UndecicDigest::<F>::zero().0, |x| {
                 F::as_canonical_u32(&x)
             }))
         } else {
@@ -223,11 +223,11 @@ impl CudaTracegenAir<F> for GlobalChip {
                 })
             }))
             .await;
-            SepticDigest(SepticCurve {
-                x: SepticExtension(core::array::from_fn(|i| {
+            UndecicDigest(UndecicCurve {
+                x: UndecicExtension(core::array::from_fn(|i| {
                     copied_sum[i].as_ref().unwrap().as_canonical_u32()
                 })),
-                y: SepticExtension(core::array::from_fn(|i| {
+                y: UndecicExtension(core::array::from_fn(|i| {
                     copied_sum[CURVE_FIELD_EXT_DEGREE + i].as_ref().unwrap().as_canonical_u32()
                 })),
             })
@@ -259,11 +259,11 @@ mod tests {
     fn test_hierarchical_curve_scan_boundaries() {
         use slop_alloc::Buffer;
         use sp1_gpu_cudart::DeviceBuffer;
-        use sp1_hypercube::septic_curve::SepticCurve;
+        use sp1_hypercube::undecic_curve::UndecicCurve;
 
         sp1_gpu_cudart::run_sync_in_place(|scope| {
-            let p = SepticCurve::<F>::dummy();
-            let zero = SepticCurve::<F>::default();
+            let p = UndecicCurve::<F>::dummy();
+            let zero = UndecicCurve::<F>::default();
             // Cancellation, identity, partial blocks, and a second recursion level.
             let points_per_block = super::CURVE_SCAN_POINTS_PER_BLOCK;
             for n in [
@@ -276,7 +276,7 @@ mod tests {
                 let values: Vec<_> = (0..n).map(|i| [p, p.neg(), zero][i % 3]).collect();
                 let mut input = Buffer::with_capacity_in(n, scope.clone());
                 input.extend_from_host_slice(&values).unwrap();
-                let mut output = Buffer::<SepticCurve<F>, _>::with_capacity_in(n, scope.clone());
+                let mut output = Buffer::<UndecicCurve<F>, _>::with_capacity_in(n, scope.clone());
                 unsafe {
                     super::hierarchical_curve_scan(output.as_mut_ptr(), input.as_ptr(), n, &scope);
                     output.set_len(n);

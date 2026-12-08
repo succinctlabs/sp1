@@ -11,9 +11,9 @@ use slop_bn254::Bn254Fr;
 use slop_challenger::{GrindingChallenger, IopCtx};
 use slop_commit::Rounds;
 use sp1_hypercube::{
-    septic_curve::SepticCurve, septic_digest::SepticDigest, septic_extension::SepticExtension,
-    AirOpenedValues, ChipOpenedValues, MachineVerifyingKey, ShardOpenedValues, ShardProof,
-    UntrustedConfig,
+    undecic_curve::UndecicCurve, undecic_digest::UndecicDigest,
+    undecic_extension::UndecicExtension, AirOpenedValues, ChipOpenedValues, MachineVerifyingKey,
+    ShardOpenedValues, ShardProof, UntrustedConfig,
 };
 use sp1_primitives::{SP1ExtensionField, SP1Field};
 pub use sp1_recursion_compiler::ir::Witness as OuterWitness;
@@ -220,13 +220,13 @@ impl<C: CircuitConfig, T: Witnessable<C>> Witnessable<C> for Rounds<T> {
     }
 }
 
-impl<C: CircuitConfig> Witnessable<C> for SepticDigest<SP1Field> {
-    type WitnessVariable = SepticDigest<Felt<SP1Field>>;
+impl<C: CircuitConfig> Witnessable<C> for UndecicDigest<SP1Field> {
+    type WitnessVariable = UndecicDigest<Felt<SP1Field>>;
 
     fn read(&self, builder: &mut Builder<C>) -> Self::WitnessVariable {
         let x = self.0.x.0.read(builder);
         let y = self.0.y.0.read(builder);
-        SepticDigest(SepticCurve { x: SepticExtension(x), y: SepticExtension(y) })
+        UndecicDigest(UndecicCurve { x: UndecicExtension(x), y: UndecicExtension(y) })
     }
 
     fn write(&self, witness: &mut impl WitnessWriter<C>) {

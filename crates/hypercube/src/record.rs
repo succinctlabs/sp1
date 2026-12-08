@@ -14,7 +14,7 @@ pub trait MachineRecord: Default + Sized + Send + Sync + Clone {
     fn public_values<F: AbstractField>(&self) -> Vec<F>;
 
     // /// Extracts the global cumulative sum from the public values.
-    // fn global_cumulative_sum<F: Field>(public_values: &[F]) -> SepticDigest<F>;
+    // fn global_cumulative_sum<F: Field>(public_values: &[F]) -> UndecicDigest<F>;
 
     /// Constrains the public values of the record.
     fn eval_public_values<AB: SP1AirBuilder>(builder: &mut AB);

@@ -331,102 +331,102 @@ static constexpr kb31_t start_y[11] = {
 #endif
 } // namespace constants
 
-class kb31_septic_extension_t {
-    // The value of KoalaBear septic extension element.
+class kb31_undecic_extension_t {
+    // The value of KoalaBear undecic extension element.
   public:
     kb31_t value[11];
     static constexpr const kb31_t* frobenius_const = constants::frobenius_const;
     static constexpr const kb31_t* double_frobenius_const = constants::double_frobenius_const;
 
-    FUN kb31_septic_extension_t() {
+    FUN kb31_undecic_extension_t() {
         for (uintptr_t i = 0; i < 11; i++) {
             this->value[i] = kb31_t(0);
         }
     }
 
-    FUN kb31_septic_extension_t(kb31_t value) {
+    FUN kb31_undecic_extension_t(kb31_t value) {
         this->value[0] = value;
         for (uintptr_t i = 1; i < 11; i++) {
             this->value[i] = kb31_t(0);
         }
     }
 
-    FUN kb31_septic_extension_t(kb31_t value[11]) {
+    FUN kb31_undecic_extension_t(kb31_t value[11]) {
         for (uintptr_t i = 0; i < 11; i++) {
             this->value[i] = value[i];
         }
     }
 
-    FUN kb31_septic_extension_t(const kb31_t value[11]) {
+    FUN kb31_undecic_extension_t(const kb31_t value[11]) {
         for (uintptr_t i = 0; i < 11; i++) {
             this->value[i] = value[i];
         }
     }
 
-    static FUN kb31_septic_extension_t zero() { return kb31_septic_extension_t(); }
+    static FUN kb31_undecic_extension_t zero() { return kb31_undecic_extension_t(); }
 
-    static FUN kb31_septic_extension_t one() { return kb31_septic_extension_t(kb31_t::one()); }
+    static FUN kb31_undecic_extension_t one() { return kb31_undecic_extension_t(kb31_t::one()); }
 
-    static FUN kb31_septic_extension_t two() { return kb31_septic_extension_t(kb31_t::two()); }
+    static FUN kb31_undecic_extension_t two() { return kb31_undecic_extension_t(kb31_t::two()); }
 
-    static FUN kb31_septic_extension_t from_canonical_u32(uint32_t n) {
-        return kb31_septic_extension_t(kb31_t::from_canonical_u32(n));
+    static FUN kb31_undecic_extension_t from_canonical_u32(uint32_t n) {
+        return kb31_undecic_extension_t(kb31_t::from_canonical_u32(n));
     }
 
-    FUN kb31_septic_extension_t& operator+=(const kb31_t b) {
+    FUN kb31_undecic_extension_t& operator+=(const kb31_t b) {
         value[0] += b;
         return *this;
     }
 
-    friend FUN kb31_septic_extension_t operator+(kb31_septic_extension_t a, const kb31_t b) {
+    friend FUN kb31_undecic_extension_t operator+(kb31_undecic_extension_t a, const kb31_t b) {
         return a += b;
     }
 
-    FUN kb31_septic_extension_t& operator+=(const kb31_septic_extension_t b) {
+    FUN kb31_undecic_extension_t& operator+=(const kb31_undecic_extension_t b) {
         for (uintptr_t i = 0; i < 11; i++) {
             value[i] += b.value[i];
         }
         return *this;
     }
 
-    friend FUN kb31_septic_extension_t
-    operator+(kb31_septic_extension_t a, const kb31_septic_extension_t b) {
+    friend FUN kb31_undecic_extension_t
+    operator+(kb31_undecic_extension_t a, const kb31_undecic_extension_t b) {
         return a += b;
     }
 
-    FUN kb31_septic_extension_t& operator-=(const kb31_t b) {
+    FUN kb31_undecic_extension_t& operator-=(const kb31_t b) {
         value[0] -= b;
         return *this;
     }
 
-    friend FUN kb31_septic_extension_t operator-(kb31_septic_extension_t a, const kb31_t b) {
+    friend FUN kb31_undecic_extension_t operator-(kb31_undecic_extension_t a, const kb31_t b) {
         return a -= b;
     }
 
-    FUN kb31_septic_extension_t& operator-=(const kb31_septic_extension_t b) {
+    FUN kb31_undecic_extension_t& operator-=(const kb31_undecic_extension_t b) {
         for (uintptr_t i = 0; i < 11; i++) {
             value[i] -= b.value[i];
         }
         return *this;
     }
 
-    friend FUN kb31_septic_extension_t
-    operator-(kb31_septic_extension_t a, const kb31_septic_extension_t b) {
+    friend FUN kb31_undecic_extension_t
+    operator-(kb31_undecic_extension_t a, const kb31_undecic_extension_t b) {
         return a -= b;
     }
 
-    FUN kb31_septic_extension_t& operator*=(const kb31_t b) {
+    FUN kb31_undecic_extension_t& operator*=(const kb31_t b) {
         for (uintptr_t i = 0; i < 11; i++) {
             value[i] *= b;
         }
         return *this;
     }
 
-    friend FUN kb31_septic_extension_t operator*(kb31_septic_extension_t a, const kb31_t b) {
+    friend FUN kb31_undecic_extension_t operator*(kb31_undecic_extension_t a, const kb31_t b) {
         return a *= b;
     }
 
-    FUN kb31_septic_extension_t& operator*=(const kb31_septic_extension_t b) {
+    FUN kb31_undecic_extension_t& operator*=(const kb31_undecic_extension_t b) {
         {
             kb31_t res[21] = {};
             for (uintptr_t i = 0; i < 21; i++) {
@@ -448,12 +448,12 @@ class kb31_septic_extension_t {
         return *this;
     }
 
-    friend FUN kb31_septic_extension_t
-    operator*(kb31_septic_extension_t a, const kb31_septic_extension_t b) {
+    friend FUN kb31_undecic_extension_t
+    operator*(kb31_undecic_extension_t a, const kb31_undecic_extension_t b) {
         return a *= b;
     }
 
-    FUN bool operator==(const kb31_septic_extension_t rhs) const {
+    FUN bool operator==(const kb31_undecic_extension_t rhs) const {
         for (uintptr_t i = 0; i < 11; i++) {
             if (value[i] != rhs.value[i]) {
                 return false;
@@ -462,7 +462,7 @@ class kb31_septic_extension_t {
         return true;
     }
 
-    FUN kb31_septic_extension_t frobenius() const {
+    FUN kb31_undecic_extension_t frobenius() const {
         kb31_t res[11] = {};
         res[0] = value[0];
         for (uintptr_t i = 1; i < 11; i++) {
@@ -473,10 +473,10 @@ class kb31_septic_extension_t {
                 res[j] += value[i] * frobenius_const[11 * i + j];
             }
         }
-        return kb31_septic_extension_t(res);
+        return kb31_undecic_extension_t(res);
     }
 
-    FUN kb31_septic_extension_t double_frobenius() const {
+    FUN kb31_undecic_extension_t double_frobenius() const {
         kb31_t res[11] = {};
         res[0] = value[0];
         for (uintptr_t i = 1; i < 11; i++) {
@@ -487,47 +487,47 @@ class kb31_septic_extension_t {
                 res[j] += value[i] * double_frobenius_const[11 * i + j];
             }
         }
-        return kb31_septic_extension_t(res);
+        return kb31_undecic_extension_t(res);
     }
 
-    FUN kb31_septic_extension_t pow_r_1() const {
-        kb31_septic_extension_t base = frobenius();
+    FUN kb31_undecic_extension_t pow_r_1() const {
+        kb31_undecic_extension_t base = frobenius();
         base *= double_frobenius();
-        kb31_septic_extension_t base_p2 = base.double_frobenius();
-        kb31_septic_extension_t base_p4 = base_p2.double_frobenius();
-        kb31_septic_extension_t base_p6 = base_p4.double_frobenius();
-        kb31_septic_extension_t base_p8 = base_p6.double_frobenius();
+        kb31_undecic_extension_t base_p2 = base.double_frobenius();
+        kb31_undecic_extension_t base_p4 = base_p2.double_frobenius();
+        kb31_undecic_extension_t base_p6 = base_p4.double_frobenius();
+        kb31_undecic_extension_t base_p8 = base_p6.double_frobenius();
         return base * base_p2 * base_p4 * base_p6 * base_p8;
     }
 
     FUN kb31_t pow_r() const {
-        kb31_septic_extension_t pow_r1 = pow_r_1();
-        kb31_septic_extension_t pow_r = pow_r1 * *this;
+        kb31_undecic_extension_t pow_r1 = pow_r_1();
+        kb31_undecic_extension_t pow_r = pow_r1 * *this;
         return pow_r.value[0];
     }
 
-    FUN kb31_septic_extension_t reciprocal() const {
-        kb31_septic_extension_t pow_r1 = pow_r_1();
-        kb31_septic_extension_t pow_r = pow_r1 * *this;
+    FUN kb31_undecic_extension_t reciprocal() const {
+        kb31_undecic_extension_t pow_r1 = pow_r_1();
+        kb31_undecic_extension_t pow_r = pow_r1 * *this;
         return pow_r1 * pow_r.value[0].reciprocal();
     }
 
-    friend FUN kb31_septic_extension_t
-    operator/(kb31_septic_extension_t a, kb31_septic_extension_t b) {
+    friend FUN kb31_undecic_extension_t
+    operator/(kb31_undecic_extension_t a, kb31_undecic_extension_t b) {
         return a * b.reciprocal();
     }
 
-    FUN kb31_septic_extension_t& operator/=(const kb31_septic_extension_t a) {
+    FUN kb31_undecic_extension_t& operator/=(const kb31_undecic_extension_t a) {
         return *this *= a.reciprocal();
     }
 
-    FUN kb31_septic_extension_t sqrt(kb31_t pow_r) const {
-        if (*this == kb31_septic_extension_t::zero()) {
+    FUN kb31_undecic_extension_t sqrt(kb31_t pow_r) const {
+        if (*this == kb31_undecic_extension_t::zero()) {
             return *this;
         }
 
-        kb31_septic_extension_t n_iter = *this;
-        kb31_septic_extension_t n_power = *this;
+        kb31_undecic_extension_t n_iter = *this;
+        kb31_undecic_extension_t n_power = *this;
         for (uintptr_t i = 1; i < 30; i++) {
             n_iter *= n_iter;
             if (i >= 23) {
@@ -535,8 +535,8 @@ class kb31_septic_extension_t {
             }
         }
 
-        kb31_septic_extension_t n_frobenius = n_power.frobenius();
-        kb31_septic_extension_t denominator = n_frobenius;
+        kb31_undecic_extension_t n_frobenius = n_power.frobenius();
+        kb31_undecic_extension_t denominator = n_frobenius;
 
         n_frobenius = n_frobenius.double_frobenius();
         denominator *= n_frobenius;
@@ -566,15 +566,15 @@ class kb31_septic_extension_t {
         bb31_cipolla_t x = bb31_cipolla_t(a, kb31_t::one());
         x = x.pow((kb31_t::MOD + 1) >> 1, nonresidue);
 
-        kb31_septic_extension_t result = denominator * x.real;
+        kb31_undecic_extension_t result = denominator * x.real;
 
         // assert(result*result == *this);
 
         return result;
     }
 
-    FUN kb31_septic_extension_t curve_formula() const {
-        kb31_septic_extension_t result = *this * *this * *this;
+    FUN kb31_undecic_extension_t curve_formula() const {
+        kb31_undecic_extension_t result = *this * *this * *this;
         result += *this;
         result.value[1] += kb31_t::from_canonical_u32(19);
         return result;
@@ -596,27 +596,27 @@ class kb31_septic_extension_t {
     }
 };
 
-class bb31_septic_curve_t {
+class bb31_undecic_curve_t {
   public:
-    kb31_septic_extension_t x;
-    kb31_septic_extension_t y;
+    kb31_undecic_extension_t x;
+    kb31_undecic_extension_t y;
 
     static constexpr const kb31_t* dummy_x = constants::dummy_x;
     static constexpr const kb31_t* dummy_y = constants::dummy_y;
     static constexpr const kb31_t* start_x = constants::start_x;
     static constexpr const kb31_t* start_y = constants::start_y;
 
-    FUN bb31_septic_curve_t() {
-        this->x = kb31_septic_extension_t::zero();
-        this->y = kb31_septic_extension_t::zero();
+    FUN bb31_undecic_curve_t() {
+        this->x = kb31_undecic_extension_t::zero();
+        this->y = kb31_undecic_extension_t::zero();
     }
 
-    FUN bb31_septic_curve_t(kb31_septic_extension_t x, kb31_septic_extension_t y) {
+    FUN bb31_undecic_curve_t(kb31_undecic_extension_t x, kb31_undecic_extension_t y) {
         this->x = x;
         this->y = y;
     }
 
-    FUN bb31_septic_curve_t(kb31_t value[22]) {
+    FUN bb31_undecic_curve_t(kb31_t value[22]) {
         for (uintptr_t i = 0; i < 11; i++) {
             this->x.value[i] = value[i];
         }
@@ -625,38 +625,38 @@ class bb31_septic_curve_t {
         }
     }
 
-    FUN bb31_septic_curve_t(kb31_t value_x[11], kb31_t value_y[11]) {
+    FUN bb31_undecic_curve_t(kb31_t value_x[11], kb31_t value_y[11]) {
         for (uintptr_t i = 0; i < 11; i++) {
             this->x.value[i] = value_x[i];
             this->y.value[i] = value_y[i];
         }
     }
 
-    static FUN bb31_septic_curve_t dummy_point() {
-        kb31_septic_extension_t x;
-        kb31_septic_extension_t y;
+    static FUN bb31_undecic_curve_t dummy_point() {
+        kb31_undecic_extension_t x;
+        kb31_undecic_extension_t y;
         for (uintptr_t i = 0; i < 11; i++) {
             x.value[i] = dummy_x[i];
             y.value[i] = dummy_y[i];
         }
-        return bb31_septic_curve_t(x, y);
+        return bb31_undecic_curve_t(x, y);
     }
 
-    static FUN bb31_septic_curve_t start_point() {
-        kb31_septic_extension_t x;
-        kb31_septic_extension_t y;
+    static FUN bb31_undecic_curve_t start_point() {
+        kb31_undecic_extension_t x;
+        kb31_undecic_extension_t y;
         for (uintptr_t i = 0; i < 11; i++) {
             x.value[i] = start_x[i];
             y.value[i] = start_y[i];
         }
-        return bb31_septic_curve_t(x, y);
+        return bb31_undecic_curve_t(x, y);
     }
 
     FUN bool is_infinity() const {
-        return x == kb31_septic_extension_t::zero() && y == kb31_septic_extension_t::zero();
+        return x == kb31_undecic_extension_t::zero() && y == kb31_undecic_extension_t::zero();
     }
 
-    FUN bb31_septic_curve_t& operator+=(const bb31_septic_curve_t b) {
+    FUN bb31_undecic_curve_t& operator+=(const bb31_undecic_curve_t b) {
         if (b.is_infinity()) {
             return *this;
         }
@@ -666,57 +666,57 @@ class bb31_septic_curve_t {
             return *this;
         }
 
-        kb31_septic_extension_t x_diff = b.x - x;
-        if (x_diff == kb31_septic_extension_t::zero()) {
+        kb31_undecic_extension_t x_diff = b.x - x;
+        if (x_diff == kb31_undecic_extension_t::zero()) {
             if (y == b.y) {
-                kb31_septic_extension_t y2 = y + y;
-                kb31_septic_extension_t x2 = x * x;
-                kb31_septic_extension_t slope =
+                kb31_undecic_extension_t y2 = y + y;
+                kb31_undecic_extension_t x2 = x * x;
+                kb31_undecic_extension_t slope =
                     (x2 + x2 + x2 + kb31_t::one()) / y2;
-                kb31_septic_extension_t result_x = slope * slope - x - x;
-                kb31_septic_extension_t result_y = slope * (x - result_x) - y;
+                kb31_undecic_extension_t result_x = slope * slope - x - x;
+                kb31_undecic_extension_t result_y = slope * (x - result_x) - y;
                 x = result_x;
                 y = result_y;
                 return *this;
             } else {
-                x = kb31_septic_extension_t::zero();
-                y = kb31_septic_extension_t::zero();
+                x = kb31_undecic_extension_t::zero();
+                y = kb31_undecic_extension_t::zero();
                 return *this;
             }
         } else {
-            kb31_septic_extension_t slope = (b.y - y) / x_diff;
-            kb31_septic_extension_t new_x = slope * slope - x - b.x;
+            kb31_undecic_extension_t slope = (b.y - y) / x_diff;
+            kb31_undecic_extension_t new_x = slope * slope - x - b.x;
             y = slope * (x - new_x) - y;
             x = new_x;
             return *this;
         }
     }
 
-    friend FUN bb31_septic_curve_t operator+(bb31_septic_curve_t a, const bb31_septic_curve_t b) {
+    friend FUN bb31_undecic_curve_t operator+(bb31_undecic_curve_t a, const bb31_undecic_curve_t b) {
         return a += b;
     }
 
-    static FUN kb31_septic_extension_t sum_checker_x(
-        const bb31_septic_curve_t& p1,
-        const bb31_septic_curve_t& p2,
-        const bb31_septic_curve_t& p3) {
-        kb31_septic_extension_t x_diff = p2.x - p1.x;
-        kb31_septic_extension_t y_diff = p2.y - p1.y;
+    static FUN kb31_undecic_extension_t sum_checker_x(
+        const bb31_undecic_curve_t& p1,
+        const bb31_undecic_curve_t& p2,
+        const bb31_undecic_curve_t& p3) {
+        kb31_undecic_extension_t x_diff = p2.x - p1.x;
+        kb31_undecic_extension_t y_diff = p2.y - p1.y;
         return (p1.x + p2.x + p3.x) * x_diff * x_diff - y_diff * y_diff;
     }
 };
 
-class bb31_septic_digest_t {
+class bb31_undecic_digest_t {
   public:
-    bb31_septic_curve_t point;
+    bb31_undecic_curve_t point;
 
-    FUN bb31_septic_digest_t() { this->point = bb31_septic_curve_t(); }
+    FUN bb31_undecic_digest_t() { this->point = bb31_undecic_curve_t(); }
 
-    FUN bb31_septic_digest_t(kb31_t value[22]) { this->point = bb31_septic_curve_t(value); }
+    FUN bb31_undecic_digest_t(kb31_t value[22]) { this->point = bb31_undecic_curve_t(value); }
 
-    FUN bb31_septic_digest_t(kb31_septic_extension_t x, kb31_septic_extension_t y) {
-        this->point = bb31_septic_curve_t(x, y);
+    FUN bb31_undecic_digest_t(kb31_undecic_extension_t x, kb31_undecic_extension_t y) {
+        this->point = bb31_undecic_curve_t(x, y);
     }
 
-    FUN bb31_septic_digest_t(bb31_septic_curve_t point) { this->point = point; }
+    FUN bb31_undecic_digest_t(bb31_undecic_curve_t point) { this->point = point; }
 };

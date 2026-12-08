@@ -6,7 +6,7 @@ use crate::prelude::*;
 use itertools::Itertools;
 use slop_algebra::{AbstractExtensionField, AbstractField};
 use sp1_hypercube::{
-    septic_curve::SepticCurve, septic_digest::SepticDigest, septic_extension::SepticExtension,
+    undecic_curve::UndecicCurve, undecic_digest::UndecicDigest, undecic_extension::UndecicExtension,
 };
 use sp1_primitives::{SP1ExtensionField, SP1Field};
 use sp1_recursion_executor::{RecursionPublicValues, D, PERMUTATION_WIDTH};
@@ -26,23 +26,23 @@ pub trait CircuitV2Builder<C: Config> {
     fn ext2felt_v2(&mut self, ext: Ext<SP1Field, SP1ExtensionField>) -> [Felt<SP1Field>; D];
     fn add_curve_v2(
         &mut self,
-        point1: SepticCurve<Felt<SP1Field>>,
-        point2: SepticCurve<Felt<SP1Field>>,
-    ) -> SepticCurve<Felt<SP1Field>>;
+        point1: UndecicCurve<Felt<SP1Field>>,
+        point2: UndecicCurve<Felt<SP1Field>>,
+    ) -> UndecicCurve<Felt<SP1Field>>;
     fn assert_digest_zero_v2(
         &mut self,
         is_real: Felt<SP1Field>,
-        digest: SepticDigest<Felt<SP1Field>>,
+        digest: UndecicDigest<Felt<SP1Field>>,
     );
     fn sum_digest_v2(
         &mut self,
-        digests: Vec<SepticDigest<Felt<SP1Field>>>,
-    ) -> SepticDigest<Felt<SP1Field>>;
+        digests: Vec<UndecicDigest<Felt<SP1Field>>>,
+    ) -> UndecicDigest<Felt<SP1Field>>;
     fn select_global_cumulative_sum(
         &mut self,
         is_first_execution_shard: Felt<SP1Field>,
-        vk_digest: SepticDigest<Felt<SP1Field>>,
-    ) -> SepticDigest<Felt<SP1Field>>;
+        vk_digest: UndecicDigest<Felt<SP1Field>>,
+    ) -> UndecicDigest<Felt<SP1Field>>;
     fn commit_public_values_v2(&mut self, public_values: RecursionPublicValues<Felt<SP1Field>>);
     fn cycle_tracker_v2_enter(&mut self, name: impl Into<Cow<'static, str>>);
     fn cycle_tracker_v2_exit(&mut self);
@@ -167,32 +167,32 @@ impl<C: Config> CircuitV2Builder<C> for Builder<C> {
         felts
     }
 
-    /// Adds two septic elliptic curve points.
+    /// Adds two undecic elliptic curve points.
     fn add_curve_v2(
         &mut self,
-        point1: SepticCurve<Felt<SP1Field>>,
-        point2: SepticCurve<Felt<SP1Field>>,
-    ) -> SepticCurve<Felt<SP1Field>> {
+        point1: UndecicCurve<Felt<SP1Field>>,
+        point2: UndecicCurve<Felt<SP1Field>>,
+    ) -> UndecicCurve<Felt<SP1Field>> {
         // Hint the curve addition result.
         let point_sum_x: [Felt<SP1Field>; 11] = core::array::from_fn(|_| self.uninit());
         let point_sum_y: [Felt<SP1Field>; 11] = core::array::from_fn(|_| self.uninit());
         let point =
-            SepticCurve { x: SepticExtension(point_sum_x), y: SepticExtension(point_sum_y) };
+            UndecicCurve { x: UndecicExtension(point_sum_x), y: UndecicExtension(point_sum_y) };
         self.push_op(DslIr::CircuitV2HintAddCurve(Box::new((point, point1, point2))));
 
         // Convert each point into a point over SymbolicFelt.
-        let point1_symbolic = SepticCurve::convert(point1, |x| x.into());
-        let point2_symbolic = SepticCurve::convert(point2, |x| x.into());
-        let point_symbolic = SepticCurve::convert(point, |x| x.into());
+        let point1_symbolic = UndecicCurve::convert(point1, |x| x.into());
+        let point2_symbolic = UndecicCurve::convert(point2, |x| x.into());
+        let point_symbolic = UndecicCurve::convert(point, |x| x.into());
 
         // Evaluate `sum_checker_x` and `sum_checker_y`.
-        let sum_checker_x = SepticCurve::<SymbolicFelt<SP1Field>>::sum_checker_x(
+        let sum_checker_x = UndecicCurve::<SymbolicFelt<SP1Field>>::sum_checker_x(
             point1_symbolic,
             point2_symbolic,
             point_symbolic,
         );
 
-        let sum_checker_y = SepticCurve::<SymbolicFelt<SP1Field>>::sum_checker_y(
+        let sum_checker_y = UndecicCurve::<SymbolicFelt<SP1Field>>::sum_checker_y(
             point1_symbolic,
             point2_symbolic,
             point_symbolic,
@@ -214,9 +214,9 @@ impl<C: Config> CircuitV2Builder<C> for Builder<C> {
     fn assert_digest_zero_v2(
         &mut self,
         is_real: Felt<SP1Field>,
-        digest: SepticDigest<Felt<SP1Field>>,
+        digest: UndecicDigest<Felt<SP1Field>>,
     ) {
-        let zero = SepticDigest::<SymbolicFelt<SP1Field>>::zero();
+        let zero = UndecicDigest::<SymbolicFelt<SP1Field>>::zero();
         for (digest_limb_x, zero_limb_x) in digest.0.x.0.into_iter().zip_eq(zero.0.x.0) {
             self.assert_felt_eq(is_real * digest_limb_x, is_real * zero_limb_x);
         }
@@ -231,42 +231,42 @@ impl<C: Config> CircuitV2Builder<C> for Builder<C> {
     fn select_global_cumulative_sum(
         &mut self,
         is_first_execution_shard: Felt<SP1Field>,
-        vk_digest: SepticDigest<Felt<SP1Field>>,
-    ) -> SepticDigest<Felt<SP1Field>> {
-        let zero = SepticDigest::<SymbolicFelt<SP1Field>>::zero();
+        vk_digest: UndecicDigest<Felt<SP1Field>>,
+    ) -> UndecicDigest<Felt<SP1Field>> {
+        let zero = UndecicDigest::<SymbolicFelt<SP1Field>>::zero();
         let one: Felt<SP1Field> = self.constant(SP1Field::one());
-        let x = SepticExtension(core::array::from_fn(|i| {
+        let x = UndecicExtension(core::array::from_fn(|i| {
             self.eval(
                 is_first_execution_shard * vk_digest.0.x.0[i]
                     + (one - is_first_execution_shard) * zero.0.x.0[i],
             )
         }));
-        let y = SepticExtension(core::array::from_fn(|i| {
+        let y = UndecicExtension(core::array::from_fn(|i| {
             self.eval(
                 is_first_execution_shard * vk_digest.0.y.0[i]
                     + (one - is_first_execution_shard) * zero.0.y.0[i],
             )
         }));
-        SepticDigest(SepticCurve { x, y })
+        UndecicDigest(UndecicCurve { x, y })
     }
 
     // Sums the digests into one.
     fn sum_digest_v2(
         &mut self,
-        digests: Vec<SepticDigest<Felt<SP1Field>>>,
-    ) -> SepticDigest<Felt<SP1Field>> {
+        digests: Vec<UndecicDigest<Felt<SP1Field>>>,
+    ) -> UndecicDigest<Felt<SP1Field>> {
         let mut convert_to_felt =
-            |point: SepticCurve<SP1Field>| SepticCurve::convert(point, |value| self.eval(value));
+            |point: UndecicCurve<SP1Field>| UndecicCurve::convert(point, |value| self.eval(value));
 
-        let start = convert_to_felt(SepticDigest::starting_digest().0);
-        let zero_digest = convert_to_felt(SepticDigest::zero().0);
+        let start = convert_to_felt(UndecicDigest::starting_digest().0);
+        let zero_digest = convert_to_felt(UndecicDigest::zero().0);
 
         if digests.is_empty() {
-            return SepticDigest(zero_digest);
+            return UndecicDigest(zero_digest);
         }
 
-        let neg_start = convert_to_felt(SepticDigest::starting_digest().0.neg());
-        let neg_zero_digest = convert_to_felt(SepticDigest::zero().0.neg());
+        let neg_start = convert_to_felt(UndecicDigest::starting_digest().0.neg());
+        let neg_zero_digest = convert_to_felt(UndecicDigest::zero().0.neg());
 
         let mut ret = start;
         for (i, digest) in digests.clone().into_iter().enumerate() {
@@ -275,7 +275,7 @@ impl<C: Config> CircuitV2Builder<C> for Builder<C> {
                 ret = self.add_curve_v2(ret, neg_zero_digest)
             }
         }
-        SepticDigest(self.add_curve_v2(ret, neg_start))
+        UndecicDigest(self.add_curve_v2(ret, neg_start))
     }
 
     // Commits public values.

@@ -1,6 +1,6 @@
 //! Elliptic Curve `y^2 = x^3 + x + 19z` over the `F_{p^11} = F_p[z]/(z^11 - 5z - 5)` extension
 //! field.
-use crate::{inner_perm, septic_extension::SepticExtension};
+use crate::{inner_perm, undecic_extension::UndecicExtension};
 use deepsize2::DeepSizeOf;
 use serde::{Deserialize, Serialize};
 use slop_algebra::{AbstractExtensionField, AbstractField, Field, PrimeField32};
@@ -8,15 +8,15 @@ use slop_symmetric::Permutation;
 use sp1_primitives::SP1Field;
 use std::ops::Add;
 
-/// A septic elliptic curve point on y^2 = x^3 + x + 19z over field
+/// An undecic elliptic curve point on y^2 = x^3 + x + 19z over field
 /// `F_{p^11} = F_p[z]/(z^11 - 5z - 5)`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash, DeepSizeOf)]
 #[repr(C)]
-pub struct SepticCurve<F> {
+pub struct UndecicCurve<F> {
     /// The x-coordinate of an elliptic curve point.
-    pub x: SepticExtension<F>,
+    pub x: UndecicExtension<F>,
     /// The y-coordinate of an elliptic curve point.
-    pub y: SepticExtension<F>,
+    pub y: UndecicExtension<F>,
 }
 
 /// The x-coordinate for a curve point used as a witness for padding interactions, derived from `e`.
@@ -31,35 +31,35 @@ pub const CURVE_WITNESS_DUMMY_POINT_Y: [u32; 11] = [
     974128092, 50439427, 1771066359,
 ];
 
-impl<F: Field> SepticCurve<F> {
+impl<F: Field> UndecicCurve<F> {
     /// Returns the dummy point.
     #[must_use]
     pub fn dummy() -> Self {
         Self {
-            x: SepticExtension::from_base_fn(|i| {
+            x: UndecicExtension::from_base_fn(|i| {
                 F::from_canonical_u32(CURVE_WITNESS_DUMMY_POINT_X[i])
             }),
-            y: SepticExtension::from_base_fn(|i| {
+            y: UndecicExtension::from_base_fn(|i| {
                 F::from_canonical_u32(CURVE_WITNESS_DUMMY_POINT_Y[i])
             }),
         }
     }
 
-    /// Check if a `SepticCurve` struct is on the elliptic curve.
+    /// Check if an `UndecicCurve` struct is on the elliptic curve.
     pub fn check_on_point(&self) -> bool {
         self.y.square() == Self::curve_formula(self.x)
     }
 
-    /// Negates a `SepticCurve` point.
+    /// Negates an `UndecicCurve` point.
     #[must_use]
     pub fn neg(&self) -> Self {
-        SepticCurve { x: self.x, y: -self.y }
+        UndecicCurve { x: self.x, y: -self.y }
     }
 
     #[must_use]
     /// Adds two elliptic curve points, assuming that the addition doesn't lead to the exception
     /// cases of weierstrass addition.
-    pub fn add_incomplete(&self, other: SepticCurve<F>) -> Self {
+    pub fn add_incomplete(&self, other: UndecicCurve<F>) -> Self {
         let slope = (other.y - self.y) / (other.x - self.x);
         let result_x = slope.square() - self.x - other.x;
         let result_y = slope * (self.x - result_x) - self.y;
@@ -68,7 +68,7 @@ impl<F: Field> SepticCurve<F> {
 
     /// Add assigns an elliptic curve point, assuming that the addition doesn't lead to the
     /// exception cases of weierstrass addition.
-    pub fn add_assign(&mut self, other: SepticCurve<F>) {
+    pub fn add_assign(&mut self, other: UndecicCurve<F>) {
         let result = self.add_incomplete(other);
         self.x = result.x;
         self.y = result.y;
@@ -86,29 +86,29 @@ impl<F: Field> SepticCurve<F> {
     /// Subtracts two elliptic curve points, assuming that the subtraction doesn't lead to the
     /// exception cases of weierstrass addition.
     #[must_use]
-    pub fn sub_incomplete(&self, other: SepticCurve<F>) -> Self {
+    pub fn sub_incomplete(&self, other: UndecicCurve<F>) -> Self {
         self.add_incomplete(other.neg())
     }
 
     /// Subtract assigns an elliptic curve point, assuming that the subtraction doesn't lead to the
     /// exception cases of weierstrass addition.
-    pub fn sub_assign(&mut self, other: SepticCurve<F>) {
+    pub fn sub_assign(&mut self, other: UndecicCurve<F>) {
         let result = self.add_incomplete(other.neg());
         self.x = result.x;
         self.y = result.y;
     }
 }
 
-impl<F: AbstractField> SepticCurve<F> {
+impl<F: AbstractField> UndecicCurve<F> {
     /// Evaluates the curve formula x^3 + x + 19z
-    pub fn curve_formula(x: SepticExtension<F>) -> SepticExtension<F> {
+    pub fn curve_formula(x: UndecicExtension<F>) -> UndecicExtension<F> {
         let mut result = x.cube() + x;
         result.0[1] += F::from_canonical_u32(19);
         result
     }
 }
 
-impl<F: PrimeField32> SepticCurve<F> {
+impl<F: PrimeField32> UndecicCurve<F> {
     /// Lift an x coordinate into an elliptic curve.
     /// As an x-coordinate may not be a valid one, we allow an additional value in `[0, 256)` to the
     /// hash input. Also, we always return the curve point with y-coordinate within `[1,
@@ -142,7 +142,7 @@ impl<F: PrimeField32> SepticCurve<F> {
                 .permute(m_trial.map(|x| SP1Field::from_canonical_u32(x.as_canonical_u32())))
                 .map(|x| F::from_canonical_u32(x.as_canonical_u32()));
             let result = m_hash[..11].try_into().unwrap();
-            let x_trial = SepticExtension(result);
+            let x_trial = UndecicExtension(result);
 
             let y_sq = Self::curve_formula(x_trial);
             if let Some(y) = y_sq.sqrt() {
@@ -159,14 +159,14 @@ impl<F: PrimeField32> SepticCurve<F> {
     }
 }
 
-impl<F: AbstractField> SepticCurve<F> {
+impl<F: AbstractField> UndecicCurve<F> {
     /// Given three points p1, p2, p3, the function is zero if and only if p3.x == (p1 + p2).x
     /// assuming that no weierstrass edge cases occur.
     pub fn sum_checker_x(
-        p1: SepticCurve<F>,
-        p2: SepticCurve<F>,
-        p3: SepticCurve<F>,
-    ) -> SepticExtension<F> {
+        p1: UndecicCurve<F>,
+        p2: UndecicCurve<F>,
+        p3: UndecicCurve<F>,
+    ) -> UndecicExtension<F> {
         (p1.x.clone() + p2.x.clone() + p3.x) * (p2.x.clone() - p1.x.clone()).square()
             - (p2.y - p1.y).square()
     }
@@ -174,37 +174,37 @@ impl<F: AbstractField> SepticCurve<F> {
     /// Given three points p1, p2, p3, the function is zero if and only if p3.y == (p1 + p2).y
     /// assuming that no weierstrass edge cases occur.
     pub fn sum_checker_y(
-        p1: SepticCurve<F>,
-        p2: SepticCurve<F>,
-        p3: SepticCurve<F>,
-    ) -> SepticExtension<F> {
+        p1: UndecicCurve<F>,
+        p2: UndecicCurve<F>,
+        p3: UndecicCurve<F>,
+    ) -> UndecicExtension<F> {
         (p1.y.clone() + p3.y.clone()) * (p2.x.clone() - p1.x.clone())
             - (p2.y - p1.y.clone()) * (p1.x - p3.x)
     }
 }
 
-impl<T> SepticCurve<T> {
-    /// Convert a `SepticCurve<S>` into `SepticCurve<T>`, with a map that implements `FnMut(S) ->
+impl<T> UndecicCurve<T> {
+    /// Convert an `UndecicCurve<S>` into `UndecicCurve<T>`, with a map that implements `FnMut(S) ->
     /// T`.
-    pub fn convert<S: Copy, G: FnMut(S) -> T>(point: SepticCurve<S>, mut f: G) -> Self {
-        SepticCurve {
-            x: SepticExtension(point.x.0.map(&mut f)),
-            y: SepticExtension(point.y.0.map(&mut f)),
+    pub fn convert<S: Copy, G: FnMut(S) -> T>(point: UndecicCurve<S>, mut f: G) -> Self {
+        UndecicCurve {
+            x: UndecicExtension(point.x.0.map(&mut f)),
+            y: UndecicExtension(point.y.0.map(&mut f)),
         }
     }
 }
 
-/// A septic elliptic curve point on y^2 = x^3 + x + 19z over field
+/// An undecic elliptic curve point on y^2 = x^3 + x + 19z over field
 /// `F_{p^11} = F_p[z]/(z^11 - 5z - 5)`, including the point at infinity.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub enum SepticCurveComplete<T> {
+pub enum UndecicCurveComplete<T> {
     /// The point at infinity.
     Infinity,
-    /// The affine point which can be represented with a `SepticCurve<T>` structure.
-    Affine(SepticCurve<T>),
+    /// The affine point which can be represented with an `UndecicCurve<T>` structure.
+    Affine(UndecicCurve<T>),
 }
 
-impl<F: Field> Add for SepticCurveComplete<F> {
+impl<F: Field> Add for UndecicCurveComplete<F> {
     type Output = Self;
     fn add(self, rhs: Self) -> Self::Output {
         if self.is_infinity() {
@@ -225,7 +225,7 @@ impl<F: Field> Add for SepticCurveComplete<F> {
     }
 }
 
-impl<F: Field> SepticCurveComplete<F> {
+impl<F: Field> UndecicCurveComplete<F> {
     /// Returns whether or not the point is a point at infinity.
     pub fn is_infinity(&self) -> bool {
         match self {
@@ -234,8 +234,8 @@ impl<F: Field> SepticCurveComplete<F> {
         }
     }
 
-    /// Asserts that the point is not a point at infinity, and returns the `SepticCurve` value.
-    pub fn point(&self) -> SepticCurve<F> {
+    /// Asserts that the point is not a point at infinity, and returns the `UndecicCurve` value.
+    pub fn point(&self) -> UndecicCurve<F> {
         match self {
             Self::Infinity => panic!("point() called for point at infinity"),
             Self::Affine(point) => *point,
@@ -264,7 +264,7 @@ mod tests {
             SP1Field::from_canonical_u32(0x2017),
             SP1Field::from_canonical_u32(0),
         ];
-        let (curve_point, _, _, _) = SepticCurve::<SP1Field>::lift_x(x);
+        let (curve_point, _, _, _) = UndecicCurve::<SP1Field>::lift_x(x);
         assert!(curve_point.check_on_point());
         assert!(curve_point.y.is_receive());
     }
@@ -281,7 +281,7 @@ mod tests {
             SP1Field::from_canonical_u32(0x2017),
             SP1Field::from_canonical_u32(0x2018),
         ];
-        let (curve_point, _, _, _) = SepticCurve::<SP1Field>::lift_x(x);
+        let (curve_point, _, _, _) = UndecicCurve::<SP1Field>::lift_x(x);
         let double_point = curve_point.double();
         assert!(double_point.check_on_point());
     }
@@ -291,8 +291,8 @@ mod tests {
         let order = "4109223735958498767327749237445279581763589078874651570404758141213533283837441480626998806132134289947"
             .parse::<num_bigint::BigUint>()
             .unwrap();
-        let point = SepticCurveComplete::Affine(SepticCurve::<SP1Field>::dummy());
-        let mut multiple = SepticCurveComplete::Infinity;
+        let point = UndecicCurveComplete::Affine(UndecicCurve::<SP1Field>::dummy());
+        let mut multiple = UndecicCurveComplete::Infinity;
         for i in (0..order.bits()).rev() {
             multiple = multiple + multiple;
             if order.bit(i) {
@@ -321,7 +321,7 @@ mod tests {
                 SP1Field::from_canonical_u32(64 * i + 667),
                 SP1Field::from_canonical_u32(128 * i + 123),
             ];
-            let (curve_point, _, _, _) = SepticCurve::<SP1Field>::lift_x(x);
+            let (curve_point, _, _, _) = UndecicCurve::<SP1Field>::lift_x(x);
             vec.push(curve_point);
         }
         println!("Time elapsed: {:?}", start.elapsed());
@@ -333,12 +333,12 @@ mod tests {
         let start = Instant::now();
         for i in 0..(D as usize) {
             assert_eq!(
-                SepticCurve::<SP1Field>::sum_checker_x(vec[i], vec[(i + 1) % D as usize], sum[i]),
-                SepticExtension::<SP1Field>::zero()
+                UndecicCurve::<SP1Field>::sum_checker_x(vec[i], vec[(i + 1) % D as usize], sum[i]),
+                UndecicExtension::<SP1Field>::zero()
             );
             assert_eq!(
-                SepticCurve::<SP1Field>::sum_checker_y(vec[i], vec[(i + 1) % D as usize], sum[i]),
-                SepticExtension::<SP1Field>::zero()
+                UndecicCurve::<SP1Field>::sum_checker_y(vec[i], vec[(i + 1) % D as usize], sum[i]),
+                UndecicExtension::<SP1Field>::zero()
             );
         }
         println!("Time elapsed: {:?}", start.elapsed());
@@ -362,12 +362,12 @@ mod tests {
                 SP1Field::from_canonical_u32(64 * i + 667),
                 SP1Field::from_canonical_u32(128 * i + 123),
             ];
-            let (curve_point, _, _, _) = SepticCurve::<SP1Field>::lift_x(x);
-            vec.push(SepticCurveComplete::Affine(curve_point));
+            let (curve_point, _, _, _) = UndecicCurve::<SP1Field>::lift_x(x);
+            vec.push(UndecicCurveComplete::Affine(curve_point));
         }
         println!("Time elapsed: {:?}", start.elapsed());
 
-        let mut cum_sum = SepticCurveComplete::Infinity;
+        let mut cum_sum = UndecicCurveComplete::Infinity;
         let start = Instant::now();
         for point in &vec {
             cum_sum = cum_sum + *point;
@@ -377,8 +377,8 @@ mod tests {
         let par_sum = vec
             .into_par_iter()
             .with_min_len(1 << 16)
-            .scan(|a, b| *a + *b, SepticCurveComplete::Infinity)
-            .collect::<Vec<SepticCurveComplete<SP1Field>>>();
+            .scan(|a, b| *a + *b, UndecicCurveComplete::Infinity)
+            .collect::<Vec<UndecicCurveComplete<SP1Field>>>();
         println!("Time elapsed: {:?}", start.elapsed());
         assert_eq!(cum_sum, *par_sum.last().unwrap());
     }

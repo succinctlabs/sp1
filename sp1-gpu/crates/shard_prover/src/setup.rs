@@ -14,7 +14,7 @@ use sp1_gpu_utils::{Ext, Felt, JaggedTraceMle};
 use sp1_hypercube::{
     air::{MachineAir, MachineProgram},
     prover::{PreprocessedData, ProverSemaphore, ProvingKey},
-    septic_digest::SepticDigest,
+    undecic_digest::UndecicDigest,
     MachineVerifyingKey, UntrustedConfig,
 };
 
@@ -33,7 +33,7 @@ where
     pub async fn setup_with_initial_global_cumulative_sum(
         self: Arc<Self>,
         program: Arc<<PC::Air as MachineAir<GC::F>>::Program>,
-        initial_global_cumulative_sum: SepticDigest<GC::F>,
+        initial_global_cumulative_sum: UndecicDigest<GC::F>,
         setup_permits: ProverSemaphore,
     ) -> (
         PreprocessedData<
@@ -83,7 +83,7 @@ where
     pub fn setup_from_preprocessed_data_and_traces(
         &self,
         pc_start: [GC::F; 3],
-        initial_global_cumulative_sum: SepticDigest<GC::F>,
+        initial_global_cumulative_sum: UndecicDigest<GC::F>,
         preprocessed_traces: JaggedTraceMle<Felt, TaskScope>,
         untrusted_config: UntrustedConfig<GC::F>,
     ) -> (CudaShardProverData<GC, PC::Air>, MachineVerifyingKey<GC>) {

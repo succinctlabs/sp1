@@ -35,8 +35,8 @@ use slop_symmetric::{CryptographicPermutation, Permutation};
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::{
     operations::poseidon2::air::{external_linear_layer_mut, internal_linear_layer_mut},
-    septic_curve::SepticCurve,
-    septic_extension::SepticExtension,
+    undecic_curve::UndecicCurve,
+    undecic_extension::UndecicExtension,
     MachineRecord,
 };
 use std::{
@@ -640,20 +640,20 @@ where
                     input2_x_addrs,
                     input2_y_addrs,
                 } = instr.as_ref();
-                let input1_x = SepticExtension::<F>::from_base_fn(|i| {
+                let input1_x = UndecicExtension::<F>::from_base_fn(|i| {
                     memory.mr_unchecked(input1_x_addrs[i]).val[0]
                 });
-                let input1_y = SepticExtension::<F>::from_base_fn(|i| {
+                let input1_y = UndecicExtension::<F>::from_base_fn(|i| {
                     memory.mr_unchecked(input1_y_addrs[i]).val[0]
                 });
-                let input2_x = SepticExtension::<F>::from_base_fn(|i| {
+                let input2_x = UndecicExtension::<F>::from_base_fn(|i| {
                     memory.mr_unchecked(input2_x_addrs[i]).val[0]
                 });
-                let input2_y = SepticExtension::<F>::from_base_fn(|i| {
+                let input2_y = UndecicExtension::<F>::from_base_fn(|i| {
                     memory.mr_unchecked(input2_y_addrs[i]).val[0]
                 });
-                let point1 = SepticCurve { x: input1_x, y: input1_y };
-                let point2 = SepticCurve { x: input2_x, y: input2_y };
+                let point1 = UndecicCurve { x: input1_x, y: input1_y };
+                let point2 = UndecicCurve { x: input2_x, y: input2_y };
                 let output = point1.add_incomplete(point2);
 
                 for (i, (val, &(addr, _mult))) in output

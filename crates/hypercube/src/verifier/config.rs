@@ -3,7 +3,7 @@ use slop_algebra::AbstractField;
 use slop_challenger::VariableLengthChallenger;
 use slop_challenger::{CanObserve, IopCtx};
 
-use crate::septic_digest::SepticDigest;
+use crate::undecic_digest::UndecicDigest;
 
 #[allow(clippy::disallowed_types)]
 use slop_basefold::Poseidon2KoalaBear16BasefoldConfig;
@@ -74,7 +74,7 @@ pub struct MachineVerifyingKey<C: IopCtx> {
     /// The start pc of the program.
     pub pc_start: [C::F; 3],
     /// The starting global digest of the program, after incorporating the initial memory.
-    pub initial_global_cumulative_sum: SepticDigest<C::F>,
+    pub initial_global_cumulative_sum: UndecicDigest<C::F>,
     /// The preprocessed commitments.
     pub preprocessed_commit: C::Digest,
     /// Metadata on configuration regarding untrusted programs.

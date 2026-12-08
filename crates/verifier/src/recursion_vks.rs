@@ -56,7 +56,7 @@ impl VerifierRecursionVks {
 #[cfg(test)]
 mod tests {
     use slop_algebra::AbstractField;
-    use sp1_hypercube::{septic_digest::SepticDigest, UntrustedConfig};
+    use sp1_hypercube::{undecic_digest::UndecicDigest, UntrustedConfig};
     use sp1_primitives::SP1Field;
 
     use super::*;
@@ -64,7 +64,7 @@ mod tests {
     fn dummy_vk() -> MachineVerifyingKey<SP1GlobalContext> {
         MachineVerifyingKey {
             pc_start: [SP1Field::zero(); 3],
-            initial_global_cumulative_sum: SepticDigest::zero(),
+            initial_global_cumulative_sum: UndecicDigest::zero(),
             preprocessed_commit: [SP1Field::zero(); 8],
             untrusted_config: UntrustedConfig::zero(),
         }

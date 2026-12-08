@@ -1,6 +1,6 @@
 use std::mem::MaybeUninit;
 
-use crate::{septic_digest::SepticDigest, MachineRecord, UntrustedConfig};
+use crate::{undecic_digest::UndecicDigest, MachineRecord, UntrustedConfig};
 use slop_air::BaseAir;
 use slop_algebra::Field;
 use slop_matrix::dense::RowMajorMatrix;
@@ -118,7 +118,7 @@ pub trait MachineProgram<F>: Send + Sync {
     /// Gets the starting program counter.
     fn pc_start(&self) -> [F; 3];
     /// Gets the initial global cumulative sum.
-    fn initial_global_cumulative_sum(&self) -> SepticDigest<F>;
+    fn initial_global_cumulative_sum(&self) -> UndecicDigest<F>;
     /// Gets the metadata on configuration regarding untrusted programs.
     fn untrusted_config(&self) -> UntrustedConfig<F>;
 }
