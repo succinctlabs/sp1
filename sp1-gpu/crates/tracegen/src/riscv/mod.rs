@@ -12,6 +12,10 @@ impl CudaTracegenAir<F> for RiscvAir<F> {
         record.byte_lookups_deferred
     }
 
+    fn recycle_record(record: Self::Record) {
+        record.recycle();
+    }
+
     fn prepare_record(machine: &Machine<F, Self>, record: &mut Self::Record) {
         // Keep the CPU dependency implementation available for A/B measurements.
         // This switch is read only by the GPU backend. User-mode programs and
