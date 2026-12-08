@@ -50,28 +50,66 @@ class Hasher {
             state[i] = in[i];
         }
 
-        Params::externalLinearLayer(state);
-
-        int rounds_f_half = Params::ROUNDS_F >> 1;
-        for (int i = 0; i < rounds_f_half; i++) {
-            addExtRc(state, roundConstants.externalRoundConstants + i * Params::WIDTH);
-            sbox(state);
+        if constexpr (Params::WIDTH == 16 && Params::ROUNDS_F == 8 && Params::D == 3) {
+            // Fused externalLinearLayer + addExtRc, unreduced x^3 sbox, and lazy internal rounds
+            // for KoalaBear16. Keep round loops rolled so permutation stays within L0/L1 I-cache.
+            auto sbox_fast = [](F_t s[Params::WIDTH]) {
+#pragma unroll
+                for (int k = 0; k < Params::WIDTH; k++) {
+                    s[k] = Params::sbox3(s[k]);
+                }
+            };
+            Params::externalLinearLayerAddRc(state, roundConstants.externalRoundConstants);
+            sbox_fast(state);
+#pragma unroll 1
+            for (int i = 1; i < 4; i++) {
+                Params::externalLinearLayerAddRc(
+                    state, roundConstants.externalRoundConstants + i * Params::WIDTH);
+                sbox_fast(state);
+            }
             Params::externalLinearLayer(state);
-        }
 
-        for (int i = 0; i < Params::ROUNDS_P; i++) {
-            state[0] += roundConstants.internalRoundConstants[i];
-            state[0] ^= Params::D;
-            Params::internalLinearLayer(
-                state,
-                roundConstants.matInternalDiagM1,
-                roundConstants.montyInverse);
-        }
+#pragma unroll 1
+            for (int i = 0; i < Params::ROUNDS_P; i++) {
+                state[0] += roundConstants.internalRoundConstants[i];
+                state[0] = Params::sbox3(state[0]);
+                Params::internalLinearLayerLazy(state);
+            }
+            Params::finalizeLazyState(state);
 
-        for (int i = rounds_f_half; i < Params::ROUNDS_F; i++) {
-            addExtRc(state, roundConstants.externalRoundConstants + i * Params::WIDTH);
-            sbox(state);
+            addExtRc(state, roundConstants.externalRoundConstants + 4 * Params::WIDTH);
+            sbox_fast(state);
+#pragma unroll 1
+            for (int i = 5; i < 8; i++) {
+                Params::externalLinearLayerAddRc(
+                    state, roundConstants.externalRoundConstants + i * Params::WIDTH);
+                sbox_fast(state);
+            }
             Params::externalLinearLayer(state);
+        } else {
+            Params::externalLinearLayer(state);
+
+            int rounds_f_half = Params::ROUNDS_F >> 1;
+            for (int i = 0; i < rounds_f_half; i++) {
+                addExtRc(state, roundConstants.externalRoundConstants + i * Params::WIDTH);
+                sbox(state);
+                Params::externalLinearLayer(state);
+            }
+
+            for (int i = 0; i < Params::ROUNDS_P; i++) {
+                state[0] += roundConstants.internalRoundConstants[i];
+                state[0] ^= Params::D;
+                Params::internalLinearLayer(
+                    state,
+                    roundConstants.matInternalDiagM1,
+                    roundConstants.montyInverse);
+            }
+
+            for (int i = rounds_f_half; i < Params::ROUNDS_F; i++) {
+                addExtRc(state, roundConstants.externalRoundConstants + i * Params::WIDTH);
+                sbox(state);
+                Params::externalLinearLayer(state);
+            }
         }
 
         for (int i = 0; i < Params::WIDTH; i++) {

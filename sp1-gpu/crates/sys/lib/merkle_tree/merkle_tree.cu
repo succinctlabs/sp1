@@ -49,8 +49,9 @@ __global__ void leafHashPacked(
         for (; j + RATE <= widths; j += RATE) {
 #pragma unroll
             for (int k = 0; k < RATE; k++) {
-                state[k] = column[(j + k) * matrixHeight];
+                state[k] = column[k * matrixHeight];
             }
+            column += RATE * matrixHeight;
             hasher.permute(state, state);
         }
         const size_t rem = widths - j;
@@ -58,7 +59,7 @@ __global__ void leafHashPacked(
 #pragma unroll
             for (int k = 0; k < RATE; k++) {
                 if ((size_t)k < rem) {
-                    state[k] = column[(j + k) * matrixHeight];
+                    state[k] = column[k * matrixHeight];
                 }
             }
             hasher.permute(state, state);
@@ -69,8 +70,197 @@ __global__ void leafHashPacked(
     }
 }
 
+// Fused leaf hashing + bottom-5 Merkle compression for KoalaBear16.
+// Processes 4 chunks of 256 leaves (= 1024 leaves -> 32 stored level-5 digests) per block so every
+// single one of the 5 compression levels runs on full warps (128, 64, 32, 64, 32 threads) with
+// zero intra-warp divergence, zero full-tree global allocation, and zero bottom-5 DRAM traffic.
+// Must be launched with blockDim.x == 256 and gridDim.x == (1 << stored_height) / 32
+// (requires stored_height >= 5, i.e., tree_height >= 10).
+template <typename Hasher_t, typename HashParams>
+__global__ void leafHashAndCompressBottom5(
+    Hasher_t hasher,
+    const typename HashParams::F_t* __restrict__ input,
+    typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
+    size_t widths,
+    size_t tree_height) {
+    using F_t = typename HashParams::F_t;
+    using FDW_t = poseidon2::FDW_t<HashParams>;
+    constexpr int WIDTH = HashParams::WIDTH;
+    constexpr int RATE = HashParams::RATE;
+    constexpr size_t BOTTOM = 5;
+
+    // 16 KiB SMEM per block (256 threads): ping-pong buffers + 128 accumulated level-2 nodes.
+    __shared__ FDW_t s_buf[256];
+    __shared__ FDW_t s_tmp[128];
+    __shared__ FDW_t s_l2[128];
+
+    const size_t matrixHeight = (size_t)1 << tree_height;
+    const size_t storedHeight = tree_height - BOTTOM;
+    const size_t storedLeafBase = ((size_t)1 << storedHeight) - 1;
+
+    const int tid = threadIdx.x;
+    const size_t baseLeaf = static_cast<size_t>(blockIdx.x) * 1024;
+    const size_t fullEnd = (widths / RATE) * RATE;
+    const size_t rem = widths - fullEnd;
+
+#pragma unroll 1
+    for (int chunk = 0; chunk < 4; chunk++) {
+        const size_t leafIdx = baseLeaf + static_cast<size_t>(chunk) * 256 + tid;
+
+        __align__(16) F_t state[WIDTH];
+#pragma unroll
+        for (int i = 0; i < WIDTH; i++) {
+            state[i].set_to_zero();
+        }
+
+        const F_t* column = input + leafIdx;
+#pragma unroll 1
+        for (size_t j = 0; j < fullEnd; j += RATE) {
+#pragma unroll
+            for (int k = 0; k < RATE; k++) {
+                state[k] = column[k * matrixHeight];
+            }
+            column += RATE * matrixHeight;
+            hasher.permute(state, state);
+        }
+        if (rem != 0) {
+#pragma unroll
+            for (int k = 0; k < RATE; k++) {
+                if ((size_t)k < rem) {
+                    state[k] = column[k * matrixHeight];
+                }
+            }
+            hasher.permute(state, state);
+        }
+
+        s_buf[tid] = *reinterpret_cast<FDW_t*>(state);
+        __syncthreads();
+
+        // Levels 0, 1, 2: 256 -> 128 (4 full warps) -> 64 (2 full warps) -> 32 (1 full warp).
+        FDW_t* l2_dst = s_l2 + chunk * 32;
+#pragma unroll 1
+        for (int lvl = 0; lvl < 3; lvl++) {
+            const int half = 128 >> lvl;
+            FDW_t* src = (lvl == 1) ? s_tmp : s_buf;
+            FDW_t* dst = (lvl == 0) ? s_tmp : ((lvl == 1) ? s_buf : l2_dst);
+            if (tid < half) {
+                hasher.compress(src[2 * tid].v, src[2 * tid + 1].v, dst[tid].v);
+            }
+            __syncthreads();
+        }
+    }
+
+    // Level 3: 128 -> 64 (2 full warps) and Level 4: 64 -> 32 (1 full warp) directly to digests.
+    FDW_t* out_dst = reinterpret_cast<FDW_t*>(digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 32]);
+#pragma unroll 1
+    for (int lvl = 0; lvl < 2; lvl++) {
+        const int half = 64 >> lvl;
+        FDW_t* src = (lvl == 0) ? s_l2 : s_tmp;
+        FDW_t* dst = (lvl == 0) ? s_tmp : out_dst;
+        if (tid < half) {
+            hasher.compress(src[2 * tid].v, src[2 * tid + 1].v, dst[tid].v);
+        }
+        if (lvl == 0) {
+            __syncthreads();
+        }
+    }
+}
+
+// Single-block fused leaf hash + full tree compression for small trees (tree_height <= 9).
+// Launched with gridDim.x == 1, blockDim.x == (1 << tree_height).
+template <typename Hasher_t, typename HashParams>
+__global__ void leafHashAndCompressFull(
+    Hasher_t hasher,
+    const typename HashParams::F_t* __restrict__ input,
+    typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
+    size_t widths,
+    size_t tree_height) {
+    using F_t = typename HashParams::F_t;
+    using FDW_t = poseidon2::FDW_t<HashParams>;
+    constexpr int WIDTH = HashParams::WIDTH;
+    constexpr int RATE = HashParams::RATE;
+
+    const size_t matrixHeight = (size_t)1 << tree_height;
+    const size_t idx = threadIdx.x;
+    if (idx < matrixHeight) {
+        __align__(16) F_t state[WIDTH];
+#pragma unroll
+        for (int i = 0; i < WIDTH; i++) {
+            state[i].set_to_zero();
+        }
+        const F_t* column = input + idx;
+        size_t j = 0;
+        for (; j + RATE <= widths; j += RATE) {
+#pragma unroll
+            for (int k = 0; k < RATE; k++) {
+                state[k] = column[k * matrixHeight];
+            }
+            column += RATE * matrixHeight;
+            hasher.permute(state, state);
+        }
+        const size_t rem = widths - j;
+        if (rem != 0) {
+#pragma unroll
+            for (int k = 0; k < RATE; k++) {
+                if ((size_t)k < rem) {
+                    state[k] = column[k * matrixHeight];
+                }
+            }
+            hasher.permute(state, state);
+        }
+        *reinterpret_cast<FDW_t*>(digests[idx + (matrixHeight - 1)]) =
+            *reinterpret_cast<FDW_t*>(state);
+    }
+    __syncthreads();
+
+    for (int k = static_cast<int>(tree_height) - 1; k >= 0; k--) {
+        const size_t layerLen = (size_t)1 << k;
+        if (idx < layerLen) {
+            const size_t nodeIdx = idx + (layerLen - 1);
+            hasher.compress(digests[(nodeIdx << 1) + 1], digests[(nodeIdx << 1) + 2], digests[nodeIdx]);
+        }
+        __syncthreads();
+    }
+}
+
+// Single-block fused compression of levels start_layer down to 0 (start_layer <= 9).
+// Launched with gridDim.x == 1, blockDim.x == (1 << start_layer).
+template <typename Hasher_t, typename HashParams>
+__global__ void compressTopLevels(
+    Hasher_t hasher,
+    typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
+    size_t start_layer) {
+    const size_t tid = threadIdx.x;
+    for (int k = static_cast<int>(start_layer); k >= 0; k--) {
+        const size_t layerLen = (size_t)1 << k;
+        if (tid < layerLen) {
+            const size_t nodeIdx = tid + (layerLen - 1);
+            hasher.compress(digests[(nodeIdx << 1) + 1], digests[(nodeIdx << 1) + 2], digests[nodeIdx]);
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" void* leaf_hash_merkle_tree_koala_bear_16_kernel() {
     return (void*)leafHashPacked<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
+}
+
+extern "C" void* leaf_hash_compress_bottom5_koala_bear_16_kernel() {
+    return (void*)
+        leafHashAndCompressBottom5<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
+}
+
+extern "C" void* leaf_hash_compress_full_koala_bear_16_kernel() {
+    return (void*)
+        leafHashAndCompressFull<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
+}
+
+extern "C" void* compress_top_levels_koala_bear_16_kernel() {
+    return (void*)compressTopLevels<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
+}
+
+extern "C" void* compress_top_levels_bn254_kernel() {
+    return (void*)compressTopLevels<poseidon2::Bn254Hasher, poseidon2_bn254_3::Bn254>;
 }
 
 extern "C" void* leaf_hash_merkle_tree_bn254_kernel() {
