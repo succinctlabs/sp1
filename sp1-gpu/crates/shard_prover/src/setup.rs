@@ -70,6 +70,8 @@ where
         .await
         .unwrap();
 
+        // Proofs with the key read it on other streams.
+        self.backend.synchronize().await.unwrap();
         let pk = Mutex::new(pk);
 
         let pk = ProvingKey { vk: vk.clone(), preprocessed_data: pk };
