@@ -115,6 +115,8 @@ pub struct ProverSemaphore {
     exclusive: bool,
     /// Held by the one large workspace that proves.
     turn: Arc<Semaphore>,
+    /// Held by the one large workspace that uploads before its turn.
+    upload: Arc<Semaphore>,
     /// Given back when this handle is granted a permit.
     slot: Option<Arc<OwnedSemaphorePermit>>,
 }
@@ -135,6 +137,7 @@ impl ProverSemaphore {
             ordinary_weight,
             exclusive: false,
             turn: Arc::new(Semaphore::new(1)),
+            upload: Arc::new(Semaphore::new(1)),
             slot: None,
         }
     }
@@ -178,21 +181,42 @@ impl ProverSemaphore {
         self,
         estimate: impl FnOnce() -> usize,
     ) -> Result<ProverPermit, ProverAcquireError> {
+        Ok(self.acquire_for_upload(estimate, 0, || ()).await?.0)
+    }
+
+    /// As `acquire_for_trace`. A large workspace runs `upload`, of `ahead` bytes, before its turn.
+    pub async fn acquire_for_upload<T>(
+        self,
+        estimate: impl FnOnce() -> usize,
+        ahead: usize,
+        upload: impl FnOnce() -> T,
+    ) -> Result<(ProverPermit, T), ProverAcquireError> {
         if !self.allows_concurrent_traces() {
             let weight = self.ordinary_weight;
-            return self.acquire_many(weight).await;
+            let permit = self.acquire_many(weight).await?;
+            return Ok((permit, upload()));
         }
         let proof = Counted::new(&self.device);
         let (bytes, budget) = (estimate(), proof.budget);
         let weight = bytes.div_ceil(budget).clamp(1, self.ordinary_weight as usize) as u32;
         tracing::debug!(bytes, budget, permits = weight, "admitting independent trace");
         if weight <= self.ordinary_weight / 3 {
-            return self.acquire_counted(weight, proof, None).await;
+            let permit = self.acquire_counted(weight, proof, None).await?;
+            return Ok((permit, upload()));
         }
+        // The large workspaces that wait hold the permits of one upload between them, and leave
+        // room for any other request that waits with them.
+        let early = (ahead.div_ceil(budget) as u32).min(self.ordinary_weight / 3);
+        let uploading = self.upload.clone().acquire_owned().await?;
+        let uploaded_to = self.device.sem.clone().acquire_many_owned(early).await?;
+        let uploaded = upload();
         // A large workspace waits for its turn. Queued for its permits instead, it would hold
         // back every smaller request behind it.
         let turn = self.turn.clone().acquire_owned().await?;
-        self.acquire_counted(weight, proof, Some(turn)).await
+        let mut permit = self.acquire_counted(weight - early, proof, Some(turn)).await?;
+        permit.permit.merge(uploaded_to);
+        drop(uploading);
+        Ok((permit, uploaded))
     }
 
     /// Acquire a permit.
@@ -205,6 +229,11 @@ impl ProverSemaphore {
     /// Acquire multiple permits.
     #[inline]
     pub async fn acquire_many(self, n: u32) -> Result<ProverPermit, ProverAcquireError> {
+        // An upload holds permits while it waits for more, which this request may need too.
+        let _uploading = match self.device.bytes_per_permit {
+            Some(_) => Some(self.upload.clone().acquire_owned().await?),
+            None => None,
+        };
         let proof = Counted::new(&self.device);
         self.acquire_counted(n, proof, None).await
     }
@@ -367,5 +396,60 @@ mod tests {
         assert_eq!(free(&permits), 11);
         drop((second, small));
         assert_eq!(free(&permits), 24);
+    }
+
+    #[tokio::test]
+    async fn a_large_trace_uploads_before_its_turn() {
+        let permits = ProverSemaphore::with_trace_budget(24, hundred_bytes_a_permit);
+        let first = permits.clone().acquire_for_trace(|| 1000).await.unwrap();
+        let handle = permits.clone();
+        let second =
+            tokio::spawn(handle.clone().acquire_for_upload(|| 1000, 150, move || free(&handle)));
+        let third = tokio::spawn(permits.clone().acquire_for_upload(|| 1000, 150, || ()));
+        let_ready_tasks_run().await;
+        assert!(!second.is_finished());
+        assert_eq!(free(&permits), 12);
+
+        drop(first);
+        let (second, free_at_upload) = second.await.unwrap().unwrap();
+        assert_eq!(free_at_upload, 12);
+        let_ready_tasks_run().await;
+        assert!(!third.is_finished());
+        assert_eq!(free(&permits), 12);
+        drop(second);
+        let _third = third.await.unwrap().unwrap();
+        assert_eq!(free(&permits), 14);
+    }
+
+    #[tokio::test]
+    async fn a_trace_that_takes_the_whole_device_waits_for_an_upload_to_get_its_turn() {
+        let permits = ProverSemaphore::with_trace_budget(24, hundred_bytes_a_permit);
+        let first = permits.clone().acquire_for_trace(|| 1000).await.unwrap();
+        let second = tokio::spawn(permits.clone().acquire_for_upload(|| 1000, 150, || ()));
+        let_ready_tasks_run().await;
+        let all = tokio::spawn(permits.clone().exclusive().acquire_for_trace(|| unreachable!()));
+        let_ready_tasks_run().await;
+
+        drop(first);
+        let (second, ()) = second.await.unwrap().unwrap();
+        drop(second);
+        let all = all.await.unwrap().unwrap();
+        assert_eq!(free(&permits), 0);
+        drop(all);
+        assert_eq!(free(&permits), 24);
+    }
+
+    #[tokio::test]
+    async fn a_small_trace_uploads_once_it_has_its_permits() {
+        let permits = ProverSemaphore::with_trace_budget(24, hundred_bytes_a_permit);
+        let all = permits.clone().acquire_for_trace(|| 1 << 40).await.unwrap();
+        let handle = permits.clone();
+        let small =
+            tokio::spawn(handle.clone().acquire_for_upload(|| 300, 150, move || free(&handle)));
+        let_ready_tasks_run().await;
+        assert!(!small.is_finished());
+        drop(all);
+        let (_small, free_at_upload) = small.await.unwrap().unwrap();
+        assert_eq!(free_at_upload, 21);
     }
 }

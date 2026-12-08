@@ -31,19 +31,30 @@ where
         assert_eq!(dim_x, dst_view.sizes()[num_dims - 1]);
         assert_eq!(dim_y, dst_view.sizes()[num_dims - 2]);
 
-        let block_dim: Dim3 = (32u32, 32u32, 1u32).into();
-        let grid_dim: Dim3 = (
-            dim_x.div_ceil(block_dim.x as usize),
-            dim_y.div_ceil(block_dim.y as usize),
-            dim_z.div_ceil(block_dim.z as usize),
-        )
-            .into();
-        let args = args!(src.as_ptr(), dst_view.as_mut_ptr(), dim_x, dim_y, dim_z);
         unsafe {
-            src.backend()
-                .launch_kernel(TaskScope::transpose_kernel(), grid_dim, block_dim, &args, 0)
-                .unwrap();
+            launch_transpose(
+                src.as_ptr(),
+                dst_view.as_mut_ptr(),
+                [dim_x, dim_y, dim_z],
+                src.backend(),
+            );
         }
+    }
+
+    /// Transposes the `rows` by `cols` matrix at `src` into a new tensor.
+    ///
+    /// # Safety
+    /// `src` must hold `rows * cols` elements on the device until `scope` has run the kernel.
+    pub unsafe fn transposed_from_raw(
+        src: *const T,
+        rows: usize,
+        cols: usize,
+        scope: &TaskScope,
+    ) -> Self {
+        let mut dst = DeviceTensor::with_sizes_in([cols, rows], scope.clone());
+        dst.assume_init();
+        launch_transpose(src, dst.raw.as_view_mut().as_mut_ptr(), [rows, cols, 1], scope);
+        dst
     }
 
     /// Transposes the tensor and returns a new tensor.
@@ -59,6 +70,22 @@ where
         self.transpose_into(&mut dst);
         dst
     }
+}
+
+unsafe fn launch_transpose<T>(src: *const T, dst: *mut T, dims: [usize; 3], scope: &TaskScope)
+where
+    TaskScope: DeviceTransposeKernel<T>,
+{
+    let [dim_x, dim_y, dim_z] = dims;
+    let block_dim: Dim3 = (32u32, 32u32, 1u32).into();
+    let grid_dim: Dim3 = (
+        dim_x.div_ceil(block_dim.x as usize),
+        dim_y.div_ceil(block_dim.y as usize),
+        dim_z.div_ceil(block_dim.z as usize),
+    )
+        .into();
+    let args = args!(src, dst, dim_x, dim_y, dim_z);
+    scope.launch_kernel(TaskScope::transpose_kernel(), grid_dim, block_dim, &args, 0).unwrap();
 }
 
 unsafe impl DeviceTransposeKernel<u32> for TaskScope {

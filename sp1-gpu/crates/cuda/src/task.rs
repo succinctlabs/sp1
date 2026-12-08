@@ -429,6 +429,19 @@ impl TaskScope {
         dst.copy_from_slice(src, self)
     }
 
+    /// Queues a copy from the host without waiting for it.
+    ///
+    /// # Safety
+    /// `src` must stay valid for reads of `size` bytes until this task has run the copy.
+    pub unsafe fn queue_copy_from_host(
+        &self,
+        src: *const u8,
+        dst: *mut u8,
+        size: usize,
+    ) -> Result<(), CopyError> {
+        self.stream.copy_nonoverlapping(src, dst, size, CopyDirection::HostToDevice)
+    }
+
     /// Waits for all work enqueued so far in this task to finish.
     ///
     /// This function can be useful in case there is work to be enqueued but for some reason this

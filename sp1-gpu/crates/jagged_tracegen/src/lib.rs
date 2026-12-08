@@ -53,6 +53,49 @@ pub struct HostPhaseTracegen<A> {
     pub host_traces: futures::channel::mpsc::UnboundedReceiver<(String, usize, usize, usize)>,
 }
 
+/// The main traces of the host phase, row by row in one stretch of the pinned buffer.
+struct HostTraces {
+    /// The name, address, height and width of each trace.
+    traces: Vec<(String, usize, usize, usize)>,
+    /// The address of the stretch.
+    start: usize,
+    /// The cells of the stretch.
+    len: usize,
+}
+
+impl HostTraces {
+    async fn collect(
+        traces: futures::channel::mpsc::UnboundedReceiver<(String, usize, usize, usize)>,
+        start: usize,
+    ) -> Self {
+        let traces = traces.collect::<Vec<_>>().await;
+        let len = traces.iter().map(|(_, _, height, width)| height * width).sum();
+        Self { traces, start, len }
+    }
+
+    fn bytes(&self) -> usize {
+        self.len * size_of::<Felt>()
+    }
+
+    /// Queues one copy of the stretch to the device. The pinned buffer must outlive the copy.
+    fn upload(&self, backend: &TaskScope) -> Buffer<Felt, TaskScope> {
+        let mut rows = Buffer::with_capacity_in(self.len, backend.clone());
+        if self.len > 0 {
+            unsafe {
+                backend
+                    .queue_copy_from_host(
+                        self.start as *const u8,
+                        rows.as_mut_ptr() as *mut u8,
+                        self.bytes(),
+                    )
+                    .unwrap();
+                rows.set_len(self.len);
+            }
+        }
+        rows
+    }
+}
+
 /// Information about the traces generated in the host phase.
 pub struct HostPhaseShapeInfo<A> {
     /// The traces generated in the host phase.
@@ -898,31 +941,25 @@ where
 #[instrument(skip_all, level = "debug")]
 async fn device_main_tracegen<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
-    host_phase_tracegen: HostPhaseTracegen<A>,
+    device_airs: Vec<Arc<A>>,
+    host_traces: HostTraces,
+    rows: Buffer<Felt, TaskScope>,
     record: Arc<<A as MachineAir<Felt>>::Record>,
     initial_traces: BTreeMap<String, Trace>,
     backend: &TaskScope,
 ) -> (BTreeMap<String, Trace>, Vec<Felt>) {
-    let HostPhaseTracegen { device_airs, host_traces } = host_phase_tracegen;
-
     let outer_span = tracing::Span::current();
-    // Stream that, when polled, copies the host traces to the device.
-    let copied_host_traces = pin!(host_traces.then(|(name, start_pointer, height, width)| {
-        let inner_name = name.clone();
-        let trace_len = height * width;
-        let mut storage: Buffer<Felt, TaskScope> =
-            Buffer::with_capacity_in(trace_len, backend.clone());
-        let slice =
-            unsafe { std::slice::from_raw_parts_mut(start_pointer as *mut Felt, trace_len) };
-        storage.extend_from_host_slice(slice).unwrap();
-        let dims: Dimensions = [height, width].try_into().unwrap();
-        let tensor = Tensor { storage, dimensions: dims };
-        let guts = DeviceTensor::from_raw(tensor).transpose().into_inner();
-        async move { (inner_name, Mle::new(guts)) }
-    }
-    .instrument(
-        tracing::trace_span!(parent: &outer_span, "copy host trace to device", chip = %name)
-    )));
+    // The host traces, transposed from the rows that the upload puts on the device.
+    let start = host_traces.start;
+    let copied_host_traces = futures::stream::iter(host_traces.traces.into_iter().map(
+        |(name, address, height, width)| {
+            let offset = (address - start) / size_of::<Felt>();
+            let guts = unsafe {
+                DeviceTensor::transposed_from_raw(rows.as_ptr().add(offset), height, width, backend)
+            };
+            (name, Mle::new(guts.into_inner()))
+        },
+    ));
 
     // Stream that, when polled, copies events to the device and generates traces.
     let device_traces = device_airs
@@ -957,6 +994,9 @@ async fn device_main_tracegen<A: CudaTracegenAir<Felt>>(
         })
         .instrument(tracing::debug_span!("wait for device traces"))
         .await;
+    // The pinned buffer goes back to its pool once the upload has run.
+    drop(rows);
+    backend.synchronize().await.unwrap();
 
     if let Some(counts) = counts {
         // All producer counts are queued on the same stream as the uploads.
@@ -998,6 +1038,8 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
         host_main_tracegen(machine, buffer.as_ptr() as usize, 0, record.clone()).await;
 
     let HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set } = host_phase_shape_info;
+    let HostPhaseTracegen { device_airs, host_traces } = host_phase_tracegen;
+    let host_traces = HostTraces::collect(host_traces, buffer.as_ptr() as usize).await;
     let permit =
         prover_permit.acquire().instrument(tracing::debug_span!("acquire permit")).await.unwrap();
     let mut jagged_traces = jagged_traces.lock().await;
@@ -1005,8 +1047,17 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     // Now that the permit is acquired, we can begin the following two tasks:
     // - Copying host traces to the device.
     // - Generating traces on the device.
-    let (traces, public_values) =
-        device_main_tracegen(machine, host_phase_tracegen, record, initial_traces, backend).await;
+    let rows = host_traces.upload(backend);
+    let (traces, public_values) = device_main_tracegen(
+        machine,
+        device_airs,
+        host_traces,
+        rows,
+        record,
+        initial_traces,
+        backend,
+    )
+    .await;
 
     log_chip_stats(machine, &chip_set, &traces);
 
@@ -1114,38 +1165,42 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
 
     let (main_host_phase_tracegen, HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set }) =
         host_main_tracegen(machine, buffer.as_ptr() as usize, start_idx, record.clone()).await;
+    let HostPhaseTracegen { device_airs, host_traces } = main_host_phase_tracegen;
+    let main_start = buffer.as_ptr() as usize + start_idx * size_of::<Felt>();
+    let host_traces = HostTraces::collect(host_traces, main_start).await;
 
     // Wait for a prover to be available.
-    let permit = prover_permits
-        .acquire_for_trace(|| {
-            let stacking = 1 << log_stacking_height;
-            let generates_preprocessed = preprocessed.is_right();
-            let preprocessed = match &preprocessed {
-                Either::Left(prefix) => prefix.dense().preprocessed_offset,
-                Either::Right((program, _)) => machine
-                    .chips()
-                    .iter()
-                    .map(|chip| {
-                        chip.preprocessed_num_rows(program).unwrap_or(0) * chip.preprocessed_width()
-                    })
-                    .sum::<usize>()
-                    .next_multiple_of(stacking),
-            };
-            let rows = |chip: &Chip<Felt, A>| chip.num_rows(record.as_ref()).unwrap_or(0);
-            workspace(TraceShape {
-                preprocessed,
-                generates_preprocessed,
-                main: chip_set
-                    .iter()
-                    .map(|chip| rows(chip) * chip.width())
-                    .sum::<usize>()
-                    .next_multiple_of(stacking),
-                interaction_rows: chip_set
-                    .iter()
-                    .map(|chip| rows(chip) * (chip.sends().len() + chip.receives().len()))
-                    .sum(),
-            })
+    let estimate = || {
+        let stacking = 1 << log_stacking_height;
+        let generates_preprocessed = preprocessed.is_right();
+        let preprocessed = match &preprocessed {
+            Either::Left(prefix) => prefix.dense().preprocessed_offset,
+            Either::Right((program, _)) => machine
+                .chips()
+                .iter()
+                .map(|chip| {
+                    chip.preprocessed_num_rows(program).unwrap_or(0) * chip.preprocessed_width()
+                })
+                .sum::<usize>()
+                .next_multiple_of(stacking),
+        };
+        let rows = |chip: &Chip<Felt, A>| chip.num_rows(record.as_ref()).unwrap_or(0);
+        workspace(TraceShape {
+            preprocessed,
+            generates_preprocessed,
+            main: chip_set
+                .iter()
+                .map(|chip| rows(chip) * chip.width())
+                .sum::<usize>()
+                .next_multiple_of(stacking),
+            interaction_rows: chip_set
+                .iter()
+                .map(|chip| rows(chip) * (chip.sends().len() + chip.receives().len()))
+                .sum(),
         })
+    };
+    let (permit, rows) = prover_permits
+        .acquire_for_upload(estimate, host_traces.bytes(), || host_traces.upload(backend))
         .instrument(tracing::debug_span!("acquire"))
         .await
         .unwrap();
@@ -1163,7 +1218,15 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
                 ),
             }
         },
-        device_main_tracegen(machine, main_host_phase_tracegen, record, initial_traces, backend)
+        device_main_tracegen(
+            machine,
+            device_airs,
+            host_traces,
+            rows,
+            record,
+            initial_traces,
+            backend
+        )
     );
 
     log_chip_stats(machine, &chip_set, &main_traces);
