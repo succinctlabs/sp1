@@ -483,23 +483,44 @@ async fn device_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
     named_traces
 }
 
+/// The cells that `traces` take in the dense data, with its padding.
+fn padded_trace_size(traces: &BTreeMap<String, Trace>, log_stacking_height: u32) -> usize {
+    traces
+        .values()
+        .map(|trace| match trace {
+            Trace::Real(mle) => mle.guts().as_buffer().len(),
+            Trace::Padding(_) => 0,
+        })
+        .sum::<usize>()
+        .next_multiple_of(1 << log_stacking_height)
+}
+
+/// Grow the storage of a key to `required` cells, keeping the `prefix` that it holds.
+fn reserve_trace<T: Copy>(buffer: &mut Buffer<T, TaskScope>, prefix: usize, required: usize) {
+    if required > buffer.capacity() {
+        let mut grown = Buffer::with_capacity_in(required, buffer.backend().clone());
+        grown.extend_from_device_slice(&buffer[..prefix]).unwrap();
+        *buffer = grown;
+    }
+}
+
 async fn allocate_and_initialize_traces(
     preprocessed_traces: BTreeMap<String, Trace<TaskScope>>,
-    max_trace_size: usize,
+    capacity: usize,
     log_stacking_height: u32,
     max_log_row_count: u32,
     backend: &TaskScope,
 ) -> JaggedTraceMle<Felt, TaskScope> {
-    let total_bytes = max_trace_size * std::mem::size_of::<Felt>()
-        + (max_trace_size >> 1) * std::mem::size_of::<u32>()
+    let total_bytes = capacity * std::mem::size_of::<Felt>()
+        + (capacity >> 1) * std::mem::size_of::<u32>()
         + MAX_COLS_PER_TRACE * std::mem::size_of::<u32>();
 
     let total_gb = total_bytes as f64 / (1 << 30) as f64;
     tracing::debug!("Allocating {:?} GB of traces", total_gb);
     let mut dense_data: Buffer<Felt, TaskScope> =
-        Buffer::with_capacity_in(max_trace_size, backend.clone());
+        Buffer::with_capacity_in(capacity, backend.clone());
     let mut col_index: Buffer<u32, TaskScope> =
-        Buffer::with_capacity_in(max_trace_size >> 1, backend.clone());
+        Buffer::with_capacity_in(capacity >> 1, backend.clone());
 
     let mut start_indices: Buffer<u32, TaskScope> =
         Buffer::with_capacity_in(MAX_COLS_PER_TRACE, backend.clone());
@@ -605,6 +626,10 @@ async fn copy_main_jagged_traces(
         ..
     } = trace_dense_data;
 
+    let required = *preprocessed_offset + padded_trace_size(&traces, log_stacking_height);
+    reserve_trace(dense_data, *preprocessed_offset, required);
+    reserve_trace(col_index, *preprocessed_offset >> 1, required >> 1);
+
     unsafe {
         dense_data.set_len(dense_data.capacity());
         col_index.set_len(col_index.capacity());
@@ -679,9 +704,11 @@ pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
     let preprocessed_traces =
         device_preprocessed_tracegen(program, host_phase_tracegen, backend).await;
 
+    let capacity = padded_trace_size(&preprocessed_traces, log_stacking_height);
+    assert!(capacity <= max_trace_size, "trace exceeds the configured maximum");
     let jagged_traces = allocate_and_initialize_traces(
         preprocessed_traces,
-        max_trace_size,
+        capacity,
         log_stacking_height,
         max_log_row_count,
         backend,
@@ -1004,9 +1031,12 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
 
     log_chip_stats(machine, &chip_set, &main_traces);
 
+    let capacity = padded_trace_size(&preprocessed_traces, log_stacking_height)
+        + padded_trace_size(&main_traces, log_stacking_height);
+    assert!(capacity <= max_trace_size, "trace exceeds the configured maximum");
     let mut jagged_mle = allocate_and_initialize_traces(
         preprocessed_traces,
-        max_trace_size,
+        capacity,
         log_stacking_height,
         max_log_row_count,
         backend,
