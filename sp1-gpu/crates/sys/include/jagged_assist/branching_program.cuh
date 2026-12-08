@@ -3,6 +3,8 @@
 extern "C" void* branching_program_kernel();
 extern "C" void* transition_kernel();
 extern "C" void* interpolateAndObserve_kernel();
+extern "C" void* fused_jagged_eval_sumcheck_kernel_duplex();
+extern "C" void* fused_jagged_eval_sumcheck_kernel_multi_field_32();
 
 // A range of values where the start is inclusive and the end is exclusive.
 struct Range {

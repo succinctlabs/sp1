@@ -12,4 +12,6 @@ extern "C" {
     pub fn compute_paths_merkle_tree_bn254_kernel() -> KernelPtr;
     pub fn recompute_bottom_paths_merkle_tree_bn254_kernel() -> KernelPtr;
     pub fn compute_openings_merkle_tree_bn254_kernel() -> KernelPtr;
+
+    pub fn compute_openings_direct_merkle_tree_kernel() -> KernelPtr;
 }
