@@ -181,7 +181,7 @@ pub async fn cuda_worker_builder_with_machine(
                 core.num_core_workers = 8;
             }
             if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
-                core.num_record_slots = 3;
+                core.num_record_slots = 4;
             }
         })
         .with_core_air_prover(core_prover, prover_permits.clone())
