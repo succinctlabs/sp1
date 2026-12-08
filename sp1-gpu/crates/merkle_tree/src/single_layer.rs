@@ -13,10 +13,13 @@ use sp1_gpu_cudart::{
     sys::{
         merkle_tree::{
             compress_merkle_tree_bn254_kernel, compress_merkle_tree_koala_bear_16_kernel,
+            compress_top_levels_bn254_kernel, compress_top_levels_koala_bear_16_kernel,
             compute_openings_direct_merkle_tree_kernel, compute_openings_merkle_tree_bn254_kernel,
             compute_openings_merkle_tree_koala_bear_16_kernel,
             compute_paths_merkle_tree_bn254_kernel, compute_paths_merkle_tree_koala_bear_16_kernel,
-            leaf_hash_merkle_tree_bn254_kernel, leaf_hash_merkle_tree_koala_bear_16_kernel,
+            leaf_hash_compress_bottom5_koala_bear_16_kernel,
+            leaf_hash_compress_full_koala_bear_16_kernel, leaf_hash_merkle_tree_bn254_kernel,
+            leaf_hash_merkle_tree_koala_bear_16_kernel,
             recompute_bottom_paths_merkle_tree_bn254_kernel,
             recompute_bottom_paths_merkle_tree_koala_bear_16_kernel,
         },
@@ -36,7 +39,17 @@ use crate::{MerkleTree, MerkleTreeHasher, MERKLE_TRUNCATED_LEVELS, MIN_TRUNCATED
 pub unsafe trait MerkleTreeSingleLayerKernels<GC: IopCtx>: 'static + Send + Sync {
     fn leaf_hash_kernel() -> KernelPtr;
 
+    fn leaf_hash_compress_bottom5_kernel() -> Option<KernelPtr> {
+        None
+    }
+
+    fn leaf_hash_compress_full_kernel() -> Option<KernelPtr> {
+        None
+    }
+
     fn compress_layer_kernel() -> KernelPtr;
+
+    fn compress_top_levels_kernel() -> KernelPtr;
 
     fn compute_paths_kernel() -> KernelPtr;
 
@@ -143,41 +156,143 @@ where
         assert_eq!(1 << height, tensor.sizes()[1], "Height must be a power of two");
         assert_eq!(tensor.sizes().len(), 2, "Tensor must be 2D");
 
-        let mut tree = MerkleTree::<GC::Digest, _>::uninit(height, scope.clone());
-        unsafe {
-            tree.assume_init();
-            // Compute the leaf hashes.
-            let block_dim = 256;
-            let grid_dim = (1usize << height).div_ceil(block_dim);
-            let args = args!(
-                hasher_device.as_raw(),
-                tensor.as_ptr(),
-                tree.digests.as_mut_ptr(),
-                width,
-                height
-            );
-            scope.launch_kernel(K::leaf_hash_kernel(), grid_dim, block_dim, &args, 0)?;
-        }
-
-        // Iterate over the layers and compute the compressions.
-        for k in (0..height).rev() {
-            let block_dim: Dim3 = (512u32, 1, 1).into();
-            let grid_dim: Dim3 = ((1u32 << k).div_ceil(block_dim.x), 1, 1).into();
-            let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), k);
-            unsafe {
-                scope.launch_kernel(K::compress_layer_kernel(), grid_dim, block_dim, &args, 0)?;
-            }
-        }
-
-        // Keep only the top levels; the bottom ones are rehashed from `tensor` per query.
-        // The full tree lives only for the duration of this commit.
-        if height >= MIN_TRUNCATED_HEIGHT {
+        let tree = if height >= MIN_TRUNCATED_HEIGHT
+            && MERKLE_TRUNCATED_LEVELS == 5
+            && K::leaf_hash_compress_bottom5_kernel().is_some()
+        {
+            // Fused path: hash leaves and reduce bottom 5 levels in warp-local SMEM directly into
+            // the truncated tree buffer (zero full-tree allocation, zero truncation D2D copy).
             let stored_height = height - MERKLE_TRUNCATED_LEVELS;
-            let stored_len = (1usize << (stored_height + 1)) - 1;
-            let mut digests = Buffer::with_capacity_in(stored_len, scope.clone());
-            digests.extend_from_device_slice(&tree.digests[..stored_len])?;
-            tree = MerkleTree { digests, height, stored_height };
-        }
+            let mut tree =
+                MerkleTree::<GC::Digest, _>::uninit_truncated(height, stored_height, scope.clone());
+            unsafe {
+                tree.assume_init();
+                let block_dim = 256usize; // 4 chunks x 256 leaves -> 32 stored digests per block
+                let grid_dim = (1usize << stored_height) / 32;
+                let args = args!(
+                    hasher_device.as_raw(),
+                    tensor.as_ptr(),
+                    tree.digests.as_mut_ptr(),
+                    width,
+                    height
+                );
+                scope.launch_kernel(
+                    K::leaf_hash_compress_bottom5_kernel().unwrap(),
+                    grid_dim,
+                    block_dim,
+                    &args,
+                    0,
+                )?;
+            }
+
+            // Compress remaining stored levels: large layers individually, top <= 10 layers fused.
+            let fused_top = stored_height.min(10);
+            for k in (fused_top..stored_height).rev() {
+                let block_dim: Dim3 = (512u32, 1, 1).into();
+                let grid_dim: Dim3 = ((1u32 << k).div_ceil(block_dim.x), 1, 1).into();
+                let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), k);
+                unsafe {
+                    scope.launch_kernel(
+                        K::compress_layer_kernel(),
+                        grid_dim,
+                        block_dim,
+                        &args,
+                        0,
+                    )?;
+                }
+            }
+            if fused_top > 0 {
+                let start_layer = fused_top - 1;
+                let block_dim: Dim3 = (1u32 << start_layer, 1, 1).into();
+                let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), start_layer);
+                unsafe {
+                    scope.launch_kernel(
+                        K::compress_top_levels_kernel(),
+                        (1u32, 1, 1),
+                        block_dim,
+                        &args,
+                        0,
+                    )?;
+                }
+            }
+            tree
+        } else if height <= 9 && K::leaf_hash_compress_full_kernel().is_some() {
+            // Single-block fused leaf hash + full compression for small trees (e.g. small FRI layers).
+            let mut tree = MerkleTree::<GC::Digest, _>::uninit(height, scope.clone());
+            unsafe {
+                tree.assume_init();
+                let block_dim = 1usize << height;
+                let args = args!(
+                    hasher_device.as_raw(),
+                    tensor.as_ptr(),
+                    tree.digests.as_mut_ptr(),
+                    width,
+                    height
+                );
+                scope.launch_kernel(
+                    K::leaf_hash_compress_full_kernel().unwrap(),
+                    1usize,
+                    block_dim,
+                    &args,
+                    0,
+                )?;
+            }
+            tree
+        } else {
+            let mut tree = MerkleTree::<GC::Digest, _>::uninit(height, scope.clone());
+            unsafe {
+                tree.assume_init();
+                let block_dim = 256;
+                let grid_dim = (1usize << height).div_ceil(block_dim);
+                let args = args!(
+                    hasher_device.as_raw(),
+                    tensor.as_ptr(),
+                    tree.digests.as_mut_ptr(),
+                    width,
+                    height
+                );
+                scope.launch_kernel(K::leaf_hash_kernel(), grid_dim, block_dim, &args, 0)?;
+            }
+
+            let fused_top = height.min(10);
+            for k in (fused_top..height).rev() {
+                let block_dim: Dim3 = (512u32, 1, 1).into();
+                let grid_dim: Dim3 = ((1u32 << k).div_ceil(block_dim.x), 1, 1).into();
+                let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), k);
+                unsafe {
+                    scope.launch_kernel(
+                        K::compress_layer_kernel(),
+                        grid_dim,
+                        block_dim,
+                        &args,
+                        0,
+                    )?;
+                }
+            }
+            if fused_top > 0 {
+                let start_layer = fused_top - 1;
+                let block_dim: Dim3 = (1u32 << start_layer, 1, 1).into();
+                let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), start_layer);
+                unsafe {
+                    scope.launch_kernel(
+                        K::compress_top_levels_kernel(),
+                        (1u32, 1, 1),
+                        block_dim,
+                        &args,
+                        0,
+                    )?;
+                }
+            }
+
+            if height >= MIN_TRUNCATED_HEIGHT {
+                let stored_height = height - MERKLE_TRUNCATED_LEVELS;
+                let stored_len = (1usize << (stored_height + 1)) - 1;
+                let mut digests = Buffer::with_capacity_in(stored_len, scope.clone());
+                digests.extend_from_device_slice(&tree.digests[..stored_len])?;
+                tree = MerkleTree { digests, height, stored_height };
+            }
+            tree
+        };
 
         let (hasher, compressor) = GC::default_hasher_and_compressor();
 
@@ -417,8 +532,23 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
     }
 
     #[inline]
+    fn leaf_hash_compress_bottom5_kernel() -> Option<KernelPtr> {
+        Some(unsafe { leaf_hash_compress_bottom5_koala_bear_16_kernel() })
+    }
+
+    #[inline]
+    fn leaf_hash_compress_full_kernel() -> Option<KernelPtr> {
+        Some(unsafe { leaf_hash_compress_full_koala_bear_16_kernel() })
+    }
+
+    #[inline]
     fn compress_layer_kernel() -> KernelPtr {
         unsafe { compress_merkle_tree_koala_bear_16_kernel() }
+    }
+
+    #[inline]
+    fn compress_top_levels_kernel() -> KernelPtr {
+        unsafe { compress_top_levels_koala_bear_16_kernel() }
     }
 
     #[inline]
@@ -448,6 +578,11 @@ unsafe impl MerkleTreeSingleLayerKernels<BNGC<SP1Field, SP1ExtensionField>>
     #[inline]
     fn compress_layer_kernel() -> KernelPtr {
         unsafe { compress_merkle_tree_bn254_kernel() }
+    }
+
+    #[inline]
+    fn compress_top_levels_kernel() -> KernelPtr {
+        unsafe { compress_top_levels_bn254_kernel() }
     }
 
     #[inline]
