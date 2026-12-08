@@ -20,15 +20,18 @@ const NUM_BINS: usize = 8 * (1 << 16);
 const REPLICAS: u32 = 8;
 
 struct LookupExpressions {
-    words: Buffer<u32, TaskScope>,
-    offsets: Buffer<u32, TaskScope>,
+    /// Where the chip's words and offsets start in those of the shard.
+    words: usize,
+    offsets: usize,
     interactions: u32,
     width: usize,
 }
 
 pub(crate) struct LookupCounts {
-    // Keep metadata alive until all launches on the TaskScope have consumed it.
     expressions: BTreeMap<String, LookupExpressions>,
+    // Keep metadata alive until all launches on the TaskScope have consumed it.
+    words: Buffer<u32, TaskScope>,
+    offsets: Buffer<u32, TaskScope>,
     counters: Tensor<u32, TaskScope>,
     replicas: u32,
     scope: TaskScope,
@@ -41,6 +44,7 @@ impl LookupCounts {
     ) -> Self {
         let replicas = REPLICAS;
         let mut expressions = BTreeMap::new();
+        let (mut all_words, mut all_offsets) = (Vec::new(), Vec::new());
         for chip in machine.chips() {
             if !chip.included(record) || matches!(chip.name(), "Byte" | "Range") {
                 continue;
@@ -60,15 +64,19 @@ impl LookupCounts {
             expressions.insert(
                 chip.name().to_string(),
                 LookupExpressions {
-                    words: DeviceBuffer::from_host_slice(&words, scope).unwrap().into_inner(),
-                    offsets: DeviceBuffer::from_host_slice(&offsets, scope).unwrap().into_inner(),
+                    words: all_words.len(),
+                    offsets: all_offsets.len(),
                     interactions: count,
                     width: chip.width(),
                 },
             );
+            all_words.extend(words);
+            all_offsets.extend(offsets);
         }
         Self {
             expressions,
+            words: DeviceBuffer::from_host_slice(&all_words, scope).unwrap().into_inner(),
+            offsets: DeviceBuffer::from_host_slice(&all_offsets, scope).unwrap().into_inner(),
             counters: Tensor::zeros_in([replicas as usize * NUM_BINS], scope.clone()),
             replicas,
             scope: scope.clone(),
@@ -88,8 +96,8 @@ impl LookupCounts {
         let args = args!(
             trace.guts().as_ptr(),
             rows,
-            expressions.words.as_ptr(),
-            expressions.offsets.as_ptr(),
+            unsafe { self.words.as_ptr().add(expressions.words) },
+            unsafe { self.offsets.as_ptr().add(expressions.offsets) },
             self.counters.as_mut_ptr(),
             self.replicas
         );
