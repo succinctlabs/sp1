@@ -98,6 +98,117 @@ theorem eq_bits_of_boolean {bs : List Fr} (h : ∀ b ∈ bs, b = 0 ∨ b = 1) :
     · simp only [recomposeNat, List.length_cons, pow_succ]
       omega
 
+/-- The number that the bound digits of `l` encode, most significant first. -/
+private def boundValue : List (Fr × Bool) → ℕ
+  | [] => 0
+  | (_, c) :: rest => (if c then 2 ^ rest.length else 0) + boundValue rest
+
+private def bitsValue : List (Fr × Bool) → ℕ
+  | [] => 0
+  | (a, _) :: rest => a.val * 2 ^ rest.length + bitsValue rest
+
+private theorem lessOrEqLoop_sat {l : List (Fr × Bool)} {p : Fr} {Q : Unit → Prop}
+    (hp : p = 0 ∨ p = 1) (h : (lessOrEqLoop l p).Sat Q) :
+    bitsValue l < 2 ^ l.length ∧ (p = 1 → bitsValue l ≤ boundValue l) ∧ Q () := by
+  induction l generalizing p with
+  | nil => exact ⟨by simp [bitsValue], fun _ => by simp [bitsValue, boundValue], h⟩
+  | cons x rest ih =>
+    obtain ⟨a, c⟩ := x
+    cases c
+    · simp only [lessOrEqLoop, sat_bind, sat_assert] at h
+      obtain ⟨hc, h⟩ := h
+      obtain ⟨hlt, hle, hQ⟩ := ih hp h
+      have ha : a = 0 ∨ (a = 1 ∧ p = 0) := by
+        rcases mul_eq_zero.mp hc with h1 | h1
+        · rcases hp with rfl | rfl
+          · exact .inr ⟨by linear_combination -h1, rfl⟩
+          · exact .inl (by linear_combination -h1)
+        · exact .inl h1
+      rcases ha with rfl | ⟨rfl, rfl⟩
+      · refine ⟨?_, fun h1 => ?_, hQ⟩
+        · simp only [bitsValue, ZMod.val_zero, zero_mul, zero_add, List.length_cons, pow_succ]
+          omega
+        · simpa [bitsValue, boundValue] using hle h1
+      · refine ⟨?_, fun h1 => absurd h1 zero_ne_one, hQ⟩
+        simp only [bitsValue, ZMod.val_one, one_mul, List.length_cons, pow_succ]
+        omega
+    · simp only [lessOrEqLoop, sat_bind, assertIsBoolean_sat] at h
+      obtain ⟨ha, h⟩ := h
+      have hpa : p * a = 0 ∨ p * a = 1 := by
+        rcases hp with rfl | rfl <;> rcases ha with rfl | rfl <;> simp
+      obtain ⟨hlt, hle, hQ⟩ := ih hpa h
+      rcases ha with rfl | rfl
+      · refine ⟨?_, fun _ => ?_, hQ⟩
+        · simp only [bitsValue, ZMod.val_zero, zero_mul, zero_add, List.length_cons, pow_succ]
+          omega
+        · simp only [bitsValue, boundValue, ZMod.val_zero, zero_mul, zero_add, ite_true]
+          omega
+      · refine ⟨?_, fun h1 => ?_, hQ⟩
+        · simp only [bitsValue, ZMod.val_one, one_mul, List.length_cons, pow_succ]
+          omega
+        · have := hle (by rw [h1, one_mul])
+          simp only [bitsValue, boundValue, ZMod.val_one, one_mul, ite_true]
+          omega
+
+private theorem bitsValue_reverse_zip {bs : List Fr} {cs : List Bool}
+    (h : bs.length = cs.length) : bitsValue (bs.zip cs).reverse = recomposeNat bs := by
+  induction bs generalizing cs with
+  | nil => simp [bitsValue, recomposeNat]
+  | cons b bs ih =>
+    cases cs with
+    | nil => simp at h
+    | cons c cs =>
+      have hlen : bs.length = cs.length := by simpa using h
+      have happ : ∀ (l : List (Fr × Bool)) (x : Fr × Bool),
+          bitsValue (l ++ [x]) = 2 * bitsValue l + x.1.val := by
+        intro l x
+        induction l with
+        | nil => simp [bitsValue]
+        | cons y l ihl =>
+          obtain ⟨a, c⟩ := y
+          simp only [List.cons_append, bitsValue, ihl, List.length_append, List.length_cons,
+            List.length_nil, pow_succ]
+          ring
+      rw [List.zip_cons_cons, List.reverse_cons, happ, ih hlen, recomposeNat]
+      ring
+
+private theorem boundValue_reverse_zip {bs : List Fr} (x : ℕ) :
+    boundValue (bs.zip (natBits x bs.length)).reverse = x % 2 ^ bs.length := by
+  induction bs generalizing x with
+  | nil => simp [boundValue, natBits, Nat.mod_one]
+  | cons b bs ih =>
+    have happ : ∀ (l : List (Fr × Bool)) (y : Fr × Bool),
+        boundValue (l ++ [y]) = 2 * boundValue l + if y.2 then 1 else 0 := by
+      intro l y
+      induction l with
+      | nil => simp [boundValue]
+      | cons z l ihl =>
+        obtain ⟨a, c⟩ := z
+        simp only [List.cons_append, boundValue, ihl, List.length_append, List.length_cons,
+          List.length_nil, pow_succ]
+        split_ifs <;> ring
+    rw [List.length_cons, natBits, List.zip_cons_cons, List.reverse_cons, happ, ih, pow_succ]
+    have h2 : x % 2 = 0 ∨ x % 2 = 1 := by omega
+    have hdm := Nat.div_add_mod x 2
+    have hmm := Nat.mod_mul_right_div_self x 2 (2 ^ bs.length)
+    have hm := Nat.div_add_mod (x % (2 * 2 ^ bs.length)) 2
+    have hmod : x % (2 * 2 ^ bs.length) % 2 = x % 2 := Nat.mod_mul_right_mod x 2 _
+    rw [Nat.mul_comm (2 ^ bs.length) 2]
+    rcases h2 with h2 | h2 <;> simp [h2] <;> omega
+
+private theorem natBits_length (x n : ℕ) : (natBits x n).length = n := by
+  induction n generalizing x with
+  | zero => rfl
+  | succ n ih => simp [natBits, ih]
+
+theorem mustBeLessOrEqCst_sat {bs : List Fr} {bound : ℕ} {Q : Unit → Prop}
+    (hbound : bound < 2 ^ bs.length) (h : (mustBeLessOrEqCst bs bound).Sat Q) :
+    recomposeNat bs ≤ bound ∧ Q () := by
+  obtain ⟨-, hle, hQ⟩ := lessOrEqLoop_sat (.inr rfl) h
+  rw [bitsValue_reverse_zip (natBits_length _ _).symm, boundValue_reverse_zip,
+    Nat.mod_eq_of_lt hbound] at hle
+  exact ⟨hle rfl, hQ⟩
+
 private theorem digits_eq {bs : List Fr} {v : Fr} (hbool : ∀ b ∈ bs, b = 0 ∨ b = 1)
     (hrec : recompose bs = v) (hlt : recomposeNat bs < Bls12381.r) :
     bs = bits v.val bs.length ∧ v.val < 2 ^ bs.length := by
@@ -120,9 +231,10 @@ theorem toBinary_sat {v : Fr} {n : ℕ} {Q : List Fr → Prop} (h : (toBinary v 
     · simpa [bits] using hQ
     · have : (1 : Fr).val = 1 := ZMod.val_one _
       simpa [bits, this] using hQ
-  · simp only [sat_bind, hintBits_sat, assertBits_sat, assertIsEqual_sat, sat_assert,
-      sat_pure] at h
-    obtain ⟨bs, hlen, hbool, hrec, hle, hQ⟩ := h
+  · simp only [sat_bind, hintBits_sat, assertBits_sat, assertIsEqual_sat, sat_pure] at h
+    obtain ⟨bs, hlen, hbool, hrec, h⟩ := h
+    have h255 : bs.length = 255 := by omega
+    obtain ⟨hle, hQ⟩ := mustBeLessOrEqCst_sat (by rw [h255]; have := Bls12381.r_lt; omega) h
     obtain ⟨hbits, hlt⟩ := digits_eq hbool hrec (by omega)
     rw [hlen, show min n 255 = 255 by omega] at hbits hlt
     have hpow : (2 : ℕ) ^ 255 ≤ 2 ^ n := Nat.pow_le_pow_right (by norm_num) h2

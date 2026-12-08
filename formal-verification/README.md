@@ -26,7 +26,7 @@ program whose constants are canonical. Its parts:
 |---|---|
 | [Field/Prime.lean](SP1Wrap/Field/Prime.lean) | The KoalaBear modulus and the BLS12-381 scalar modulus are prime. |
 | [Field/KoalaBearExt.lean](SP1Wrap/Field/KoalaBearExt.lean) | The degree 4 extension of KoalaBear is a field. |
-| [Circuit/GnarkSound.lean](SP1Wrap/Circuit/GnarkSound.lean) | `ToBinary` returns the binary digits of the canonical value. |
+| [Circuit/GnarkSound.lean](SP1Wrap/Circuit/GnarkSound.lean) | `ToBinary` returns the binary digits of the canonical value, also for 255 and more digits. |
 | [Circuit/KoalaBearChipSound.lean](SP1Wrap/Circuit/KoalaBearChipSound.lean) | Each operation of the KoalaBear chip computes the KoalaBear operation. No value reaches the BLS12-381 modulus, because every stored bound is below `2^119`. |
 | [Circuit/Poseidon2KoalaBearSound.lean](SP1Wrap/Circuit/Poseidon2KoalaBearSound.lean) | The KoalaBear Poseidon2 chip computes the permutation. |
 | [Circuit/Poseidon2BlsSpec.lean](SP1Wrap/Circuit/Poseidon2BlsSpec.lean) | The BLS12-381 Poseidon2 chip uses the standard matrices, its S-box `x^5` is a bijection, and it reproduces the `zkhash` test vector. |
@@ -47,9 +47,9 @@ These files model Rust functions by hand and prove properties of the models.
 ## What is trusted
 
 - **gnark.** [Circuit/Gnark.lean](SP1Wrap/Circuit/Gnark.lean) states what each gnark call
-  constrains, read from gnark v0.16.5. The range checker and `MustBeLessOrEqCst` are taken by
-  their contract. The gnark compiler, the Groth16 and PLONK provers and verifiers, the exported
-  Solidity contracts and `crates/verifier` are not covered.
+  constrains, read from gnark v0.16.5. The range checker of the PLONK variant, a lookup
+  argument, is taken by its contract. The gnark compiler, the Groth16 and PLONK provers and
+  verifiers, the exported Solidity contracts and `crates/verifier` are not covered.
 - **The transcription.** The files in `Circuit/` without `Sound` or `Spec` in the name, and
   [Dsl/Decode.lean](SP1Wrap/Dsl/Decode.lean), are the Go code rewritten in Lean by hand. Change
   them when the Go code changes. `check-circuit` (below) tests them against real circuits.

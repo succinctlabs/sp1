@@ -56,7 +56,26 @@ def assertBits : List Fr → Circ Fr Unit
     assertIsBoolean b
     assertBits bs
 
-/-- `api.ToBinary(v, n)`; the field has 255 bits and `MustBeLessOrEqCst` is taken by contract. -/
+/-- The loop of `MustBeLessOrEqCst`, most significant bit first, with gnark's product `p`. -/
+def lessOrEqLoop : List (Fr × Bool) → Fr → Circ Fr Unit
+  | [], _ => pure ()
+  | (a, true) :: rest, p => do
+    assertIsBoolean a
+    lessOrEqLoop rest (p * a)
+  | (a, false) :: rest, p => do
+    Circ.assert ((1 - p - a) * a = 0)
+    lessOrEqLoop rest p
+
+/-- The `n` low binary digits of `x`, least significant first. -/
+def natBits (x : ℕ) : ℕ → List Bool
+  | 0 => []
+  | n + 1 => (x % 2 == 1) :: natBits (x / 2) n
+
+/-- `MustBeLessOrEqCst(bits, bound)`. -/
+def mustBeLessOrEqCst (bits : List Fr) (bound : ℕ) : Circ Fr Unit :=
+  lessOrEqLoop (bits.zip (natBits bound bits.length)).reverse 1
+
+/-- `api.ToBinary(v, n)`. The field has 255 bits; more digits are constant zeros. -/
 def toBinary (v : Fr) (n : ℕ) : Circ Fr (List Fr) :=
   if n = 1 then do
     assertIsBoolean v
@@ -66,7 +85,7 @@ def toBinary (v : Fr) (n : ℕ) : Circ Fr (List Fr) :=
     assertBits bits
     assertIsEqual (recompose bits) v
     if 255 ≤ n then
-      Circ.assert (recomposeNat bits ≤ Bls12381.r - 1)
+      mustBeLessOrEqCst bits (Bls12381.r - 1)
     pure (bits ++ List.replicate (n - 255) 0)
 
 /-- `Check(v, n)` of the checker from `rangecheck.New(api)`, taken by contract. -/
