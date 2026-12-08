@@ -31,7 +31,7 @@
   "Bn254Fp2MulAssignUser": 1143,
   "ShiftRightUser": 70,
   "JalUser": 32,
-  "Global": 241,
+  "Global": 265,
   "Secp256k1AddAssign": 1599,
   "Secp256k1AddAssignUser": 1647,
   "StoreDouble": 39,

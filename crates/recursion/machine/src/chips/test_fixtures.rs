@@ -273,8 +273,8 @@ impl PartialTestProgram {
                 })
             }
             InsnTestable::HintAddCurve => {
-                // The hash-to-curve curve is over a degree 7 extension of the base field.
-                let len = 7;
+                // The hash-to-curve curve is over a degree 11 extension of the base field.
+                let len = 11;
                 let [input1_x_addrs, input1_y_addrs, input2_x_addrs, input2_y_addrs] =
                     core::array::from_fn(|_| {
                         core::iter::repeat_with(|| self.addr_random()).take(len).collect()

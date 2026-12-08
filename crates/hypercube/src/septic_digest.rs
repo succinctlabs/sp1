@@ -7,23 +7,31 @@ use std::{iter::Sum, ops::Add};
 
 /// The x-coordinate for a curve point used as a starting cumulative sum for global permutation
 /// trace generation, derived from `sqrt(2)`.
-pub const CURVE_CUMULATIVE_SUM_START_X: [u32; 7] =
-    [0x1414213, 0x5623730, 0x9504880, 0x1688724, 0x2096980, 0x7856967, 0x1875376];
+pub const CURVE_CUMULATIVE_SUM_START_X: [u32; 11] = [
+    0x1414213, 0x5623730, 0x9504880, 0x1688724, 0x2096980, 0x7856967, 0x1875376, 0x9480731,
+    0x7667973, 0x7990732, 0x4784621,
+];
 
 /// The y-coordinate for a curve point used as a starting cumulative sum for global permutation
 /// trace generation, derived from `sqrt(2)`.
-pub const CURVE_CUMULATIVE_SUM_START_Y: [u32; 7] =
-    [2020310104, 1513506566, 1843922297, 2003644209, 805967281, 1882435203, 1623804682];
+pub const CURVE_CUMULATIVE_SUM_START_Y: [u32; 11] = [
+    491114466, 530998485, 730807471, 1090550908, 883153419, 697213721, 1412361308, 14526345,
+    2047891173, 1845228327, 1530060591,
+];
 
 /// The x-coordinate for a curve point used as a starting random point for digest accumulation,
 /// derived from `sqrt(3)`.
-pub const DIGEST_SUM_START_X: [u32; 7] =
-    [0x1732050, 0x8075688, 0x7729352, 0x7446341, 0x5058723, 0x6694280, 0x5253810];
+pub const DIGEST_SUM_START_X: [u32; 11] = [
+    0x1732050, 0x8075688, 0x7729352, 0x7446341, 0x5058723, 0x6694280, 0x5253810, 0x3806280,
+    0x5580697, 0x9451933, 0x0169088,
+];
 
 /// The y-coordinate for a curve point used as a starting random point for digest accumulation,
 /// derived from `sqrt(3)`.
-pub const DIGEST_SUM_START_Y: [u32; 7] =
-    [1095433104, 7540207, 1124564165, 2035506693, 11121645, 102781365, 398772161];
+pub const DIGEST_SUM_START_Y: [u32; 11] = [
+    1507262526, 1518059844, 620848391, 1931531643, 327499105, 2113668591, 838565136, 1027620038,
+    873405879, 1998089290, 1892929509,
+];
 
 /// A global cumulative sum digest, a point on the elliptic curve that `SepticCurve<F>` represents.
 /// As these digests start with the `CURVE_CUMULATIVE_SUM_START` point, they require special summing

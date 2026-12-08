@@ -196,7 +196,7 @@ impl<F: Field> GlobalInteractionOperation<F> {
 
         // Constrain that when `is_real` is true, the x-coordinate is the hash of the message.
         let m_hash = cols.permutation.permutation.perm_output();
-        for i in 0..7 {
+        for i in 0..11 {
             builder.when(is_real).assert_eq(cols.x_coordinate[i].into(), m_hash[i]);
         }
         let x = SepticExtension::<AB::Expr>::from_base_fn(|i| cols.x_coordinate[i].into());

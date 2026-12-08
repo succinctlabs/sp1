@@ -120,7 +120,7 @@ impl InteractionKind {
 
             InteractionKind::ShaCompress => 25,
             InteractionKind::Keccak => 106,
-            InteractionKind::GlobalAccumulation => 15,
+            InteractionKind::GlobalAccumulation => 23,
 
             InteractionKind::InstructionFetch => 22,
             InteractionKind::InstructionDecode => 19,

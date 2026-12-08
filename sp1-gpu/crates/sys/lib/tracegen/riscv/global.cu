@@ -51,7 +51,7 @@ __device__ void populate_global_interaction(
 
         // Convert the hash to a septic extension element.
         kb31_septic_extension_t x_trial = kb31_septic_extension_t::zero();
-        for (uint32_t i = 0; i < 7; i++) {
+        for (uint32_t i = 0; i < 11; i++) {
             x_trial.value[i] = m_hash[i];
         }
 
@@ -67,7 +67,7 @@ __device__ void populate_global_interaction(
                 y = kb31_septic_extension_t::zero() - y;
             }
             cols->offset = kb31_t::from_canonical_u32(offset);
-            for (uintptr_t i = 0; i < 7; i++) {
+            for (uintptr_t i = 0; i < 11; i++) {
                 cols->x_coordinate._0[i] = x_trial.value[i];
                 cols->y_coordinate._0[i] = y.value[i];
             }
@@ -164,7 +164,7 @@ __global__ void riscv_global_generate_trace_decompress_kernel(
         }
 
         // Populate the initial digest.
-        for (int k = 0; k < 7; k++) {
+        for (int k = 0; k < 11; k++) {
             cols.accumulation.initial_digest[0]._0[k] = sum.x.value[k];
             cols.accumulation.initial_digest[1]._0[k] = sum.y.value[k];
         }
@@ -204,14 +204,14 @@ __global__ void riscv_global_generate_trace_finalize_kernel(
             (kb31_t::zero() - kb31_t::one());
         bb31_septic_curve_t point = bb31_septic_curve_t(point_x, point_y);
 
-        for (int k = 0; k < 7; k++) {
+        for (int k = 0; k < 11; k++) {
             cols.accumulation.cumulative_sum[0]._0[k] = sum.x.value[k];
             cols.accumulation.cumulative_sum[1]._0[k] = sum.y.value[k];
         }
 
         sum += point;
 
-        for (int k = 0; k < 7; k++) {
+        for (int k = 0; k < 11; k++) {
             cols.accumulation.initial_digest[0]._0[k] = sum.x.value[k];
             cols.accumulation.initial_digest[1]._0[k] = sum.y.value[k];
         }
@@ -220,7 +220,7 @@ __global__ void riscv_global_generate_trace_finalize_kernel(
             bb31_septic_curve_t dummy = bb31_septic_curve_t::dummy_point();
             bb31_septic_curve_t start = bb31_septic_curve_t::start_point();
             
-            for (int k = 0; k < 7; k++) {
+            for (int k = 0; k < 11; k++) {
                 cols.accumulation.initial_digest[0]._0[k] = start.x.value[k];
                 cols.accumulation.initial_digest[1]._0[k] = start.y.value[k];
                 cols.interaction.x_coordinate._0[k] = dummy.x.value[k];
@@ -229,7 +229,7 @@ __global__ void riscv_global_generate_trace_finalize_kernel(
 
             start += dummy;
 
-            for (int k = 0; k < 7; k++) {
+            for (int k = 0; k < 11; k++) {
                 cols.accumulation.cumulative_sum[0]._0[k] = start.x.value[k];
                 cols.accumulation.cumulative_sum[1]._0[k] = start.y.value[k];
             }

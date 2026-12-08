@@ -1,4 +1,4 @@
-//! A septic extension with an irreducible polynomial `z^7 - 3z - 5`.
+//! A degree 11 extension with an irreducible polynomial `z^11 - 5z - 5`.
 use num_bigint::BigUint;
 use num_traits::One;
 use serde::{Deserialize, Serialize};
@@ -14,20 +14,24 @@ use std::{
 
 use crate::air::{SP1AirBuilder, SepticExtensionAirBuilder};
 
-/// A septic extension with an irreducible polynomial `z^7 - 3z - 5`.
+/// A degree 11 extension with an irreducible polynomial `z^11 - 5z - 5`.
 ///
-/// The field can be constructed as `F_{p^7} = F_p[z]/(z^7 - 3z - 5)`.
+/// The field can be constructed as `F_{p^11} = F_p[z]/(z^11 - 5z - 5)`.
 #[derive(
     Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash, deepsize2::DeepSizeOf,
 )]
 #[repr(C)]
-pub struct SepticExtension<F>(pub [F; 7]);
+pub struct SepticExtension<F>(pub [F; 11]);
 
 impl<F: AbstractField> AbstractField for SepticExtension<F> {
     type F = SepticExtension<F::F>;
 
     fn zero() -> Self {
         SepticExtension([
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
             F::zero(),
             F::zero(),
             F::zero(),
@@ -47,12 +51,20 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
             F::zero(),
             F::zero(),
             F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
         ])
     }
 
     fn two() -> Self {
         SepticExtension([
             F::two(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
             F::zero(),
             F::zero(),
             F::zero(),
@@ -71,6 +83,10 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
             F::zero(),
             F::zero(),
             F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
         ])
     }
 
@@ -83,12 +99,20 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
             F::from_f(f.0[4]),
             F::from_f(f.0[5]),
             F::from_f(f.0[6]),
+            F::from_f(f.0[7]),
+            F::from_f(f.0[8]),
+            F::from_f(f.0[9]),
+            F::from_f(f.0[10]),
         ])
     }
 
     fn from_bool(b: bool) -> Self {
         SepticExtension([
             F::from_bool(b),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
             F::zero(),
             F::zero(),
             F::zero(),
@@ -107,12 +131,20 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
             F::zero(),
             F::zero(),
             F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
         ])
     }
 
     fn from_canonical_u16(n: u16) -> Self {
         SepticExtension([
             F::from_canonical_u16(n),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
             F::zero(),
             F::zero(),
             F::zero(),
@@ -131,12 +163,20 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
             F::zero(),
             F::zero(),
             F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
         ])
     }
 
     fn from_canonical_u64(n: u64) -> Self {
         SepticExtension([
             F::from_canonical_u64(n),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
             F::zero(),
             F::zero(),
             F::zero(),
@@ -155,12 +195,20 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
             F::zero(),
             F::zero(),
             F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
         ])
     }
 
     fn from_wrapped_u32(n: u32) -> Self {
         SepticExtension([
             F::from_wrapped_u32(n),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
             F::zero(),
             F::zero(),
             F::zero(),
@@ -179,6 +227,10 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
             F::zero(),
             F::zero(),
             F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
         ])
     }
 
@@ -186,6 +238,10 @@ impl<F: AbstractField> AbstractField for SepticExtension<F> {
         SepticExtension([
             F::zero(),
             F::one(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
             F::zero(),
             F::zero(),
             F::zero(),
@@ -206,15 +262,15 @@ impl<F: Field> Field for SepticExtension<F> {
     }
 
     fn order() -> BigUint {
-        F::order().pow(7)
+        F::order().pow(11)
     }
 }
 
 impl<F: AbstractField> AbstractExtensionField<F> for SepticExtension<F> {
-    const D: usize = 7;
+    const D: usize = 11;
 
     fn from_base(b: F) -> Self {
-        SepticExtension([b, F::zero(), F::zero(), F::zero(), F::zero(), F::zero(), F::zero()])
+        Self::from(b)
     }
 
     fn from_base_slice(bs: &[F]) -> Self {
@@ -226,6 +282,10 @@ impl<F: AbstractField> AbstractExtensionField<F> for SepticExtension<F> {
             bs[4].clone(),
             bs[5].clone(),
             bs[6].clone(),
+            bs[7].clone(),
+            bs[8].clone(),
+            bs[9].clone(),
+            bs[10].clone(),
         ])
     }
 
@@ -265,6 +325,10 @@ impl<F: AbstractField> AddAssign for SepticExtension<F> {
         self.0[4] += rhs.0[4].clone();
         self.0[5] += rhs.0[5].clone();
         self.0[6] += rhs.0[6].clone();
+        self.0[7] += rhs.0[7].clone();
+        self.0[8] += rhs.0[8].clone();
+        self.0[9] += rhs.0[9].clone();
+        self.0[10] += rhs.0[10].clone();
     }
 }
 
@@ -289,6 +353,10 @@ impl<F: AbstractField> SubAssign for SepticExtension<F> {
         self.0[4] -= rhs.0[4].clone();
         self.0[5] -= rhs.0[5].clone();
         self.0[6] -= rhs.0[6].clone();
+        self.0[7] -= rhs.0[7].clone();
+        self.0[8] -= rhs.0[8].clone();
+        self.0[9] -= rhs.0[9].clone();
+        self.0[10] -= rhs.0[10].clone();
     }
 }
 
@@ -307,18 +375,18 @@ impl<F: AbstractField> Neg for SepticExtension<F> {
 impl<F: AbstractField> Mul for SepticExtension<F> {
     type Output = Self;
 
-    /// The multiplication rule for `F_{p^7} = F_p[z]/(z^7 - 3z - 5)`.
+    /// The multiplication rule for `F_{p^11} = F_p[z]/(z^11 - 5z - 5)`.
     fn mul(self, rhs: Self) -> Self::Output {
-        let mut res: [F; 13] = core::array::from_fn(|_| F::zero());
-        for i in 0..7 {
-            for j in 0..7 {
+        let mut res: [F; 21] = core::array::from_fn(|_| F::zero());
+        for i in 0..11 {
+            for j in 0..11 {
                 res[i + j] = res[i + j].clone() + self.0[i].clone() * rhs.0[j].clone();
             }
         }
-        let mut ret: [F; 7] = core::array::from_fn(|i| res[i].clone());
-        for i in 7..13 {
-            ret[i - 7] = ret[i - 7].clone() + res[i].clone() * F::from_canonical_u32(5);
-            ret[i - 6] = ret[i - 6].clone() + res[i].clone() * F::from_canonical_u32(3);
+        let mut ret: [F; 11] = core::array::from_fn(|i| res[i].clone());
+        for i in 11..21 {
+            ret[i - 11] = ret[i - 11].clone() + res[i].clone() * F::from_canonical_u32(5);
+            ret[i - 10] = ret[i - 10].clone() + res[i].clone() * F::from_canonical_u32(5);
         }
         Self(ret)
     }
@@ -347,7 +415,19 @@ impl<F: AbstractField> Sum for SepticExtension<F> {
 
 impl<F: AbstractField> From<F> for SepticExtension<F> {
     fn from(f: F) -> Self {
-        SepticExtension([f, F::zero(), F::zero(), F::zero(), F::zero(), F::zero(), F::zero()])
+        SepticExtension([
+            f,
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::zero(),
+        ])
     }
 }
 
@@ -363,6 +443,10 @@ impl<F: AbstractField> Add<F> for SepticExtension<F> {
             self.0[4].clone(),
             self.0[5].clone(),
             self.0[6].clone(),
+            self.0[7].clone(),
+            self.0[8].clone(),
+            self.0[9].clone(),
+            self.0[10].clone(),
         ])
     }
 }
@@ -399,13 +483,17 @@ impl<F: AbstractField> Mul<F> for SepticExtension<F> {
             self.0[4].clone() * rhs.clone(),
             self.0[5].clone() * rhs.clone(),
             self.0[6].clone() * rhs.clone(),
+            self.0[7].clone() * rhs.clone(),
+            self.0[8].clone() * rhs.clone(),
+            self.0[9].clone() * rhs.clone(),
+            self.0[10].clone() * rhs.clone(),
         ])
     }
 }
 
 impl<F: AbstractField> MulAssign<F> for SepticExtension<F> {
     fn mul_assign(&mut self, rhs: F) {
-        for i in 0..7 {
+        for i in 0..11 {
             self.0[i] *= rhs.clone();
         }
     }
@@ -426,157 +514,107 @@ impl<F: AbstractField> Display for SepticExtension<F> {
     }
 }
 
+const Z_POW_P: [[u32; 11]; 11] = [
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [
+        2025417383, 893097478, 1055628524, 371097743, 783080652, 551873919, 975447372, 1911661058,
+        1120315597, 725228131, 23163591,
+    ],
+    [
+        1581543646, 158092737, 1489596180, 1551471068, 926804122, 63707281, 23346543, 1116413767,
+        591320917, 2072388627, 1015712515,
+    ],
+    [
+        1194804571, 1884532305, 1292303215, 1269684825, 485809967, 833633853, 1448191035,
+        846994740, 264429532, 1662837346, 35441895,
+    ],
+    [
+        994447934, 165371227, 580730238, 17145763, 240115926, 349032602, 385905187, 853195904,
+        1460929421, 1361533526, 974417057,
+    ],
+    [
+        2056095028, 123127816, 425767134, 1252524114, 1835872568, 220048765, 344782800, 1024718680,
+        15294755, 1415857220, 655626439,
+    ],
+    [
+        1850160005, 1744716748, 545496542, 1311482111, 12507445, 1362334873, 33338483, 1388623653,
+        738392811, 1542688575, 1084459302,
+    ],
+    [
+        1029086899, 1337633126, 1073803597, 1187824848, 705027526, 1457533425, 1039188683,
+        548260143, 964943025, 33651000, 1179867128,
+    ],
+    [
+        2120592496, 87575077, 380995787, 128216660, 1730135007, 1805601091, 1018987890, 2055795483,
+        1026497087, 1542823442, 897121768,
+    ],
+    [
+        1797271125, 912911343, 262587762, 1446298999, 181334878, 2087063105, 689086289, 1912172147,
+        1547638578, 645142558, 669953569,
+    ],
+    [
+        848785415, 694072094, 1139523815, 1933098011, 1598720436, 515058844, 496240222, 818022721,
+        655305502, 1334631360, 26337853,
+    ],
+];
+
+const Z_POW_P2: [[u32; 11]; 11] = [
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [
+        1685847051, 904261052, 1066803015, 1261406095, 1249273408, 1447572554, 1611478278,
+        1401311083, 1385924318, 1799228379, 353553836,
+    ],
+    [
+        329189335, 2051178854, 1390642111, 494827536, 1204941833, 1786481666, 391804141,
+        1067725549, 662907792, 1502462486, 1845214136,
+    ],
+    [
+        2122821423, 1177996308, 620064637, 625695425, 1245042992, 1731524106, 402468304, 216598991,
+        395779808, 341569302, 1280158562,
+    ],
+    [
+        1105364316, 204461167, 2074643605, 675373114, 927721260, 1631485925, 1769465918,
+        1176959481, 993716862, 1476268228, 694330681,
+    ],
+    [
+        1496260499, 151699437, 243757824, 1153263552, 2053857903, 1068907386, 432890653, 869988362,
+        577483972, 241947554, 1077088936,
+    ],
+    [
+        1278564639, 761580034, 369821183, 424492669, 734110974, 588519974, 1550896965, 122095219,
+        1794200405, 344761547, 272699452,
+    ],
+    [
+        1921261071, 1685734502, 1314948045, 1480167281, 627207716, 1920096430, 1643341432,
+        321966147, 1002663787, 957594283, 2006327898,
+    ],
+    [
+        478574217, 454330862, 1912239514, 1959193564, 1568968198, 85116580, 1778668643, 198536120,
+        776401386, 743948149, 1556664690,
+    ],
+    [
+        1249955830, 176929967, 786154713, 1228465848, 460163803, 1558478083, 1246749527, 82514981,
+        839795418, 407666120, 151151004,
+    ],
+    [
+        1767467966, 186950929, 1778575461, 957554328, 1199254557, 1502510162, 36309042, 725288782,
+        589424479, 659954915, 548667879,
+    ],
+];
+
 impl<F: Field> SepticExtension<F> {
     /// Returns the value of z^{index * p} in the [`SepticExtension`] field.
     fn z_pow_p(index: u32) -> Self {
-        // The constants written below are specifically for the KoalaBear field.
+        // The constants are specifically for the KoalaBear field.
         debug_assert_eq!(F::order(), BigUint::from(2130706433u32));
-        if index == 0 {
-            return Self::one();
-        }
-        if index == 1 {
-            return SepticExtension([
-                F::from_canonical_u32(1272123317),
-                F::from_canonical_u32(1950759909),
-                F::from_canonical_u32(1879852731),
-                F::from_canonical_u32(746569225),
-                F::from_canonical_u32(180350946),
-                F::from_canonical_u32(1600835585),
-                F::from_canonical_u32(333893434),
-            ]);
-        }
-        if index == 2 {
-            return SepticExtension([
-                F::from_canonical_u32(129050189),
-                F::from_canonical_u32(1749509219),
-                F::from_canonical_u32(983995729),
-                F::from_canonical_u32(711096547),
-                F::from_canonical_u32(1505254548),
-                F::from_canonical_u32(639452798),
-                F::from_canonical_u32(68186395),
-            ]);
-        }
-        if index == 3 {
-            return SepticExtension([
-                F::from_canonical_u32(1911662442),
-                F::from_canonical_u32(1095215454),
-                F::from_canonical_u32(1794102427),
-                F::from_canonical_u32(1173566779),
-                F::from_canonical_u32(140526665),
-                F::from_canonical_u32(110899104),
-                F::from_canonical_u32(1387282150),
-            ]);
-        }
-        if index == 4 {
-            return SepticExtension([
-                F::from_canonical_u32(1366416596),
-                F::from_canonical_u32(1212861),
-                F::from_canonical_u32(2104391040),
-                F::from_canonical_u32(1447859676),
-                F::from_canonical_u32(308944373),
-                F::from_canonical_u32(106444152),
-                F::from_canonical_u32(1362577042),
-            ]);
-        }
-        if index == 5 {
-            return SepticExtension([
-                F::from_canonical_u32(1411781189),
-                F::from_canonical_u32(1580508159),
-                F::from_canonical_u32(1332301780),
-                F::from_canonical_u32(1528790701),
-                F::from_canonical_u32(380217034),
-                F::from_canonical_u32(1752756730),
-                F::from_canonical_u32(989817517),
-            ]);
-        }
-        if index == 6 {
-            return SepticExtension([
-                F::from_canonical_u32(37669840),
-                F::from_canonical_u32(439102875),
-                F::from_canonical_u32(410223214),
-                F::from_canonical_u32(964813232),
-                F::from_canonical_u32(1250258104),
-                F::from_canonical_u32(877333757),
-                F::from_canonical_u32(222095778),
-            ]);
-        }
-        unreachable!();
+        Self(Z_POW_P[index as usize].map(F::from_canonical_u32))
     }
 
     /// Returns the value of z^{index * p^2} in the [`SepticExtension`] field.
     fn z_pow_p2(index: u32) -> Self {
-        // The constants written below are specifically for the KoalaBear field.
+        // The constants are specifically for the KoalaBear field.
         debug_assert_eq!(F::order(), BigUint::from(2130706433u32));
-        if index == 0 {
-            return Self::one();
-        }
-        if index == 1 {
-            return SepticExtension([
-                F::from_canonical_u32(1330073564),
-                F::from_canonical_u32(1724372201),
-                F::from_canonical_u32(942213154),
-                F::from_canonical_u32(258987814),
-                F::from_canonical_u32(1836986639),
-                F::from_canonical_u32(566030553),
-                F::from_canonical_u32(2086945921),
-            ]);
-        }
-        if index == 2 {
-            return SepticExtension([
-                F::from_canonical_u32(473977877),
-                F::from_canonical_u32(99096011),
-                F::from_canonical_u32(1919717963),
-                F::from_canonical_u32(733784355),
-                F::from_canonical_u32(1167998744),
-                F::from_canonical_u32(19619652),
-                F::from_canonical_u32(1354518805),
-            ]);
-        }
-        if index == 3 {
-            return SepticExtension([
-                F::from_canonical_u32(1040563478),
-                F::from_canonical_u32(1866766699),
-                F::from_canonical_u32(1875293643),
-                F::from_canonical_u32(846885082),
-                F::from_canonical_u32(1921678452),
-                F::from_canonical_u32(2127718474),
-                F::from_canonical_u32(1489297699),
-            ]);
-        }
-        if index == 4 {
-            return SepticExtension([
-                F::from_canonical_u32(1350284585),
-                F::from_canonical_u32(1583164394),
-                F::from_canonical_u32(512913106),
-                F::from_canonical_u32(1818487640),
-                F::from_canonical_u32(2116891899),
-                F::from_canonical_u32(318922921),
-                F::from_canonical_u32(1013732863),
-            ]);
-        }
-        if index == 5 {
-            return SepticExtension([
-                F::from_canonical_u32(887772098),
-                F::from_canonical_u32(1971095075),
-                F::from_canonical_u32(843183752),
-                F::from_canonical_u32(711838602),
-                F::from_canonical_u32(1717807390),
-                F::from_canonical_u32(521017530),
-                F::from_canonical_u32(1548716569),
-            ]);
-        }
-        if index == 6 {
-            return SepticExtension([
-                F::from_canonical_u32(372606377),
-                F::from_canonical_u32(357514301),
-                F::from_canonical_u32(335089633),
-                F::from_canonical_u32(330400379),
-                F::from_canonical_u32(1545190367),
-                F::from_canonical_u32(1813349020),
-                F::from_canonical_u32(1393941056),
-            ]);
-        }
-        unreachable!();
+        Self(Z_POW_P2[index as usize].map(F::from_canonical_u32))
     }
 
     #[must_use]
@@ -589,6 +627,10 @@ impl<F: Field> SepticExtension<F> {
         result += Self::z_pow_p(4) * self.0[4];
         result += Self::z_pow_p(5) * self.0[5];
         result += Self::z_pow_p(6) * self.0[6];
+        result += Self::z_pow_p(7) * self.0[7];
+        result += Self::z_pow_p(8) * self.0[8];
+        result += Self::z_pow_p(9) * self.0[9];
+        result += Self::z_pow_p(10) * self.0[10];
         result
     }
 
@@ -602,6 +644,10 @@ impl<F: Field> SepticExtension<F> {
         result += Self::z_pow_p2(4) * self.0[4];
         result += Self::z_pow_p2(5) * self.0[5];
         result += Self::z_pow_p2(6) * self.0[6];
+        result += Self::z_pow_p2(7) * self.0[7];
+        result += Self::z_pow_p2(8) * self.0[8];
+        result += Self::z_pow_p2(9) * self.0[9];
+        result += Self::z_pow_p2(10) * self.0[10];
         result
     }
 
@@ -610,7 +656,9 @@ impl<F: Field> SepticExtension<F> {
         let base = self.frobenius() * self.double_frobenius();
         let base_p2 = base.double_frobenius();
         let base_p4 = base_p2.double_frobenius();
-        base * base_p2 * base_p4
+        let base_p6 = base_p4.double_frobenius();
+        let base_p8 = base_p6.double_frobenius();
+        base * base_p2 * base_p4 * base_p6 * base_p8
     }
 
     #[must_use]
@@ -656,6 +704,10 @@ impl<F: Field> SepticExtension<F> {
         let mut n_frobenius = n_power.frobenius();
         let mut denominator = n_frobenius;
 
+        n_frobenius = n_frobenius.double_frobenius();
+        denominator *= n_frobenius;
+        n_frobenius = n_frobenius.double_frobenius();
+        denominator *= n_frobenius;
         n_frobenius = n_frobenius.double_frobenius();
         denominator *= n_frobenius;
         n_frobenius = n_frobenius.double_frobenius();
@@ -746,7 +798,7 @@ impl<F: Field> CipollaExtension<F> {
 /// A block of columns for septic extension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(C)]
-pub struct SepticBlock<T>(pub [T; 7]);
+pub struct SepticBlock<T>(pub [T; 11]);
 
 impl<T> SepticBlock<T> {
     /// Maps a `SepticBlock<T>` to `SepticBlock<U>` based on a map from `T` to `U`.
@@ -768,7 +820,7 @@ impl<T: Clone> SepticBlock<T> {
     pub fn as_extension<AB: SepticExtensionAirBuilder<Var = T>>(
         &self,
     ) -> SepticExtension<AB::Expr> {
-        let arr: [AB::Expr; 7] = self.0.clone().map(|x| AB::Expr::zero() + x);
+        let arr: [AB::Expr; 11] = self.0.clone().map(|x| AB::Expr::zero() + x);
         SepticExtension(arr)
     }
 
@@ -777,28 +829,28 @@ impl<T: Clone> SepticBlock<T> {
         &self,
         base: AB::Expr,
     ) -> SepticExtension<AB::Expr> {
-        let mut arr: [AB::Expr; 7] = self.0.clone().map(|_| AB::Expr::zero());
+        let mut arr: [AB::Expr; 11] = self.0.clone().map(|_| AB::Expr::zero());
         arr[0] = base;
 
         SepticExtension(arr)
     }
 }
 
-impl<T> From<[T; 7]> for SepticBlock<T> {
-    fn from(arr: [T; 7]) -> Self {
+impl<T> From<[T; 11]> for SepticBlock<T> {
+    fn from(arr: [T; 11]) -> Self {
         Self(arr)
     }
 }
 
 impl<T: AbstractField> From<T> for SepticBlock<T> {
     fn from(value: T) -> Self {
-        Self([value, T::zero(), T::zero(), T::zero(), T::zero(), T::zero(), T::zero()])
+        Self(SepticExtension::from(value).0)
     }
 }
 
 impl<T: Copy> From<&[T]> for SepticBlock<T> {
     fn from(slice: &[T]) -> Self {
-        let arr: [T; 7] = slice.try_into().unwrap();
+        let arr: [T; 11] = slice.try_into().unwrap();
         Self(arr)
     }
 }
@@ -827,7 +879,7 @@ where
 
 impl<T> IntoIterator for SepticBlock<T> {
     type Item = T;
-    type IntoIter = std::array::IntoIter<T, 7>;
+    type IntoIter = std::array::IntoIter<T, 11>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
@@ -861,6 +913,10 @@ mod tests {
                 SP1Field::from_canonical_u32(8 * i + 37),
                 SP1Field::from_canonical_u32(11 * i + 35),
                 SP1Field::from_canonical_u32(14 * i + 33),
+                SP1Field::from_canonical_u32(15 * i + 31),
+                SP1Field::from_canonical_u32(18 * i + 29),
+                SP1Field::from_canonical_u32(21 * i + 27),
+                SP1Field::from_canonical_u32(22 * i + 25),
             ]);
             let b = a.inv();
             assert_eq!(a * b, SepticExtension::<SP1Field>::one());
@@ -889,6 +945,10 @@ mod tests {
                 SP1Field::from_canonical_u32(8 * i + 37),
                 SP1Field::from_canonical_u32(11 * i + 35),
                 SP1Field::from_canonical_u32(14 * i + 33),
+                SP1Field::from_canonical_u32(15 * i + 31),
+                SP1Field::from_canonical_u32(18 * i + 29),
+                SP1Field::from_canonical_u32(21 * i + 27),
+                SP1Field::from_canonical_u32(22 * i + 25),
             ]);
             let b = a * a;
             let recovered_a = b.sqrt().unwrap();

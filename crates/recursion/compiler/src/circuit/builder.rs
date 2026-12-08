@@ -174,8 +174,8 @@ impl<C: Config> CircuitV2Builder<C> for Builder<C> {
         point2: SepticCurve<Felt<SP1Field>>,
     ) -> SepticCurve<Felt<SP1Field>> {
         // Hint the curve addition result.
-        let point_sum_x: [Felt<SP1Field>; 7] = core::array::from_fn(|_| self.uninit());
-        let point_sum_y: [Felt<SP1Field>; 7] = core::array::from_fn(|_| self.uninit());
+        let point_sum_x: [Felt<SP1Field>; 11] = core::array::from_fn(|_| self.uninit());
+        let point_sum_y: [Felt<SP1Field>; 11] = core::array::from_fn(|_| self.uninit());
         let point =
             SepticCurve { x: SepticExtension(point_sum_x), y: SepticExtension(point_sum_y) };
         self.push_op(DslIr::CircuitV2HintAddCurve(Box::new((point, point1, point2))));

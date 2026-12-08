@@ -108,8 +108,8 @@ impl CudaTracegenAir<F> for GlobalChip {
 
         // "Round 2": do some munging and then call the scan kernel.
 
-        // The curve is over a degree 7 extension of the base field F.
-        const CURVE_FIELD_EXT_DEGREE: usize = 7;
+        // The curve is over a degree 11 extension of the base field F.
+        const CURVE_FIELD_EXT_DEGREE: usize = 11;
         assert_eq!(CURVE_FIELD_EXT_DEGREE * mem::size_of::<F>(), mem::size_of::<SepticBlock<F>>());
         // A point on the curve is described by two coordinates.
         const CURVE_POINT_WIDTH: usize = 2 * CURVE_FIELD_EXT_DEGREE;

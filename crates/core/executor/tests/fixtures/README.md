@@ -1,15 +1,15 @@
 # Legacy replay fixtures
 
-These small synthetic records were serialized with `bincode::serialize` by
-`origin/main` at `b9957ef932d1808675513edff4761482c2007a97`, before
-`ExecutionRecord::byte_lookups_deferred` existed. They contain a nonempty program,
+These small synthetic records use the `bincode` layout from before
+`ExecutionRecord::byte_lookups_deferred` existed. That layout is a current record
+without its final byte. They contain a nonempty program,
 a byte-lookup entry, and nonzero record metadata. They are serialization fixtures,
 not valid proving witnesses or benchmark artifacts.
 
 There are separate default and `mprotect` fixtures because that feature changes
 the serialized public-values layout independently of lookup deferral.
 
-To regenerate, use a worktree at that commit and save the following source as
+To regenerate, save the following source as
 `crates/core/executor/examples/legacy_replay_fixture.rs`:
 
 ```rust
@@ -31,11 +31,12 @@ fn main() {
         ByteLookupEvent { opcode: ByteOpcode::Range, a: 123, b: 16, c: 0 },
         3,
     );
-    std::fs::write(std::env::args().nth(1).unwrap(), bincode::serialize(&record).unwrap()).unwrap();
+    let bytes = bincode::serialize(&record).unwrap();
+    std::fs::write(std::env::args().nth(1).unwrap(), &bytes[..bytes.len() - 1]).unwrap();
 }
 ```
 
-Run from that worktree (the output paths may point into the checkout being tested):
+Run:
 
 ```sh
 cargo run --release -p sp1-core-executor --example legacy_replay_fixture -- record-before-lookup-deferral.bin

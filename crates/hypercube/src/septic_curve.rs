@@ -1,4 +1,4 @@
-//! Elliptic Curve `y^2 = x^3 + 45x + 41z^3` over the `F_{p^7} = F_p[z]/(z^7 - 3z - 5)` extension
+//! Elliptic Curve `y^2 = x^3 + x + 19z` over the `F_{p^11} = F_p[z]/(z^11 - 5z - 5)` extension
 //! field.
 use crate::{inner_perm, septic_extension::SepticExtension};
 use deepsize2::DeepSizeOf;
@@ -8,8 +8,8 @@ use slop_symmetric::Permutation;
 use sp1_primitives::SP1Field;
 use std::ops::Add;
 
-/// A septic elliptic curve point on y^2 = x^3 + 45x + 41z^3 over field
-/// `F_{p^7} = F_p[z]/(z^7 - 3z - 5)`.
+/// A septic elliptic curve point on y^2 = x^3 + x + 19z over field
+/// `F_{p^11} = F_p[z]/(z^11 - 5z - 5)`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash, DeepSizeOf)]
 #[repr(C)]
 pub struct SepticCurve<F> {
@@ -20,12 +20,16 @@ pub struct SepticCurve<F> {
 }
 
 /// The x-coordinate for a curve point used as a witness for padding interactions, derived from `e`.
-pub const CURVE_WITNESS_DUMMY_POINT_X: [u32; 7] =
-    [0x2718281 + (1 << 24), 0x8284590, 0x4523536, 0x0287471, 0x3526624, 0x9775724, 0x7093699];
+pub const CURVE_WITNESS_DUMMY_POINT_X: [u32; 11] = [
+    0x2718281, 0x8284590, 0x4523536, 0x0287471, 0x3526624, 0x9775724, 0x7093699, 0x9595749,
+    0x6696762, 0x7724076, 0x6303535,
+];
 
 /// The y-coordinate for a curve point used as a witness for padding interactions, derived from `e`.
-pub const CURVE_WITNESS_DUMMY_POINT_Y: [u32; 7] =
-    [1250555984, 1592495468, 656721246, 420301347, 2125819749, 819876460, 17687681];
+pub const CURVE_WITNESS_DUMMY_POINT_Y: [u32; 11] = [
+    508122638, 443397504, 360417450, 748654000, 1189835647, 1060578106, 168373229, 1302701213,
+    974128092, 50439427, 1771066359,
+];
 
 impl<F: Field> SepticCurve<F> {
     /// Returns the dummy point.
@@ -73,8 +77,7 @@ impl<F: Field> SepticCurve<F> {
     #[must_use]
     /// Double the elliptic curve point.
     pub fn double(&self) -> Self {
-        let slope = (self.x * self.x * F::from_canonical_u8(3u8) + F::from_canonical_u16(45))
-            / (self.y * F::two());
+        let slope = (self.x * self.x * F::from_canonical_u8(3u8) + F::one()) / (self.y * F::two());
         let result_x = slope.square() - self.x * F::two();
         let result_y = slope * (self.x - result_x) - self.y;
         Self { x: result_x, y: result_y }
@@ -97,19 +100,11 @@ impl<F: Field> SepticCurve<F> {
 }
 
 impl<F: AbstractField> SepticCurve<F> {
-    /// Evaluates the curve formula x^3 + 45x + 41z^3
+    /// Evaluates the curve formula x^3 + x + 19z
     pub fn curve_formula(x: SepticExtension<F>) -> SepticExtension<F> {
-        x.cube()
-            + x * F::from_canonical_u16(45)
-            + SepticExtension::from_base_slice(&[
-                F::zero(),
-                F::zero(),
-                F::zero(),
-                F::from_canonical_u32(41),
-                F::zero(),
-                F::zero(),
-                F::zero(),
-            ])
+        let mut result = x.cube() + x;
+        result.0[1] += F::from_canonical_u32(19);
+        result
     }
 }
 
@@ -146,7 +141,7 @@ impl<F: PrimeField32> SepticCurve<F> {
             let m_hash = perm
                 .permute(m_trial.map(|x| SP1Field::from_canonical_u32(x.as_canonical_u32())))
                 .map(|x| F::from_canonical_u32(x.as_canonical_u32()));
-            let result = m_hash[..7].try_into().unwrap();
+            let result = m_hash[..11].try_into().unwrap();
             let x_trial = SepticExtension(result);
 
             let y_sq = Self::curve_formula(x_trial);
@@ -199,8 +194,8 @@ impl<T> SepticCurve<T> {
     }
 }
 
-/// A septic elliptic curve point on y^2 = x^3 + 45x + 41z^3 over field
-/// `F_{p^7} = F_p[z]/(z^7 - 3z - 5)`, including the point at infinity.
+/// A septic elliptic curve point on y^2 = x^3 + x + 19z over field
+/// `F_{p^11} = F_p[z]/(z^11 - 5z - 5)`, including the point at infinity.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum SepticCurveComplete<T> {
     /// The point at infinity.
@@ -289,6 +284,22 @@ mod tests {
         let (curve_point, _, _, _) = SepticCurve::<SP1Field>::lift_x(x);
         let double_point = curve_point.double();
         assert!(double_point.check_on_point());
+    }
+
+    #[test]
+    fn test_curve_order() {
+        let order = "4109223735958498767327749237445279581763589078874651570404758141213533283837441480626998806132134289947"
+            .parse::<num_bigint::BigUint>()
+            .unwrap();
+        let point = SepticCurveComplete::Affine(SepticCurve::<SP1Field>::dummy());
+        let mut multiple = SepticCurveComplete::Infinity;
+        for i in (0..order.bits()).rev() {
+            multiple = multiple + multiple;
+            if order.bit(i) {
+                multiple = multiple + point;
+            }
+        }
+        assert!(multiple.is_infinity());
     }
 
     #[test]

@@ -66,9 +66,9 @@ where
         SC::DigestVariable: IntoIterator<Item = Felt<SP1Field>>,
     {
         #[cfg(not(feature = "mprotect"))]
-        let num_inputs = DIGEST_SIZE + 3 + 14 + 1;
+        let num_inputs = DIGEST_SIZE + 3 + 22 + 1;
         #[cfg(feature = "mprotect")]
-        let num_inputs = DIGEST_SIZE + 3 + 14 + 1 + 1 + 9 + 6;
+        let num_inputs = DIGEST_SIZE + 3 + 22 + 1 + 1 + 9 + 6;
         let mut inputs = Vec::with_capacity(num_inputs);
         inputs.extend(self.preprocessed_commit);
         inputs.extend(self.pc_start);

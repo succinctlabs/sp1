@@ -44,9 +44,9 @@ pub const GLOBAL_INITIAL_DIGEST_POS: usize = GLOBAL_COL_MAP.accumulation.initial
 
 const GLOBAL_OFFSET_POS: usize = GLOBAL_COL_MAP.interaction.offset;
 
-pub const GLOBAL_INITIAL_DIGEST_POS_COPY: usize = 213;
+pub const GLOBAL_INITIAL_DIGEST_POS_COPY: usize = 221;
 
-pub const GLOBAL_OFFSET_POS_COPY: usize = 204;
+pub const GLOBAL_OFFSET_POS_COPY: usize = 212;
 
 #[repr(C)]
 pub struct Ghost {
