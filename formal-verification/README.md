@@ -44,6 +44,8 @@ These files model Rust functions by hand and prove properties of the models.
 | [Outer/PublicInputs.lean](SP1Wrap/Outer/PublicInputs.lean) | `felts_to_bls12_381_var`, `felt_bytes_to_bls12_381_var` and the native versions | The circuit and native packings agree. The digest and nonce packings are injective. The 32-byte packing is injective on bytes, up to the 3 cleared bits. |
 | [Protocol/Jagged.lean](SP1Wrap/Protocol/Jagged.lean) | `BranchingProgram::eval` | The branching program of the jagged PCS is multilinear, and on bits it equals the indicator `index = prefix + row ∧ index < next prefix`. So it is the multilinear extension of that indicator. |
 | [Protocol/Sumcheck.lean](SP1Wrap/Protocol/Sumcheck.lean) | `partially_verify_sumcheck_proof` | Soundness with error `n * d / |F|`, completeness, and the zerocheck reduction, for the interactive protocol. |
+| [Protocol/LogUp.lean](SP1Wrap/Protocol/LogUp.lean) | the sum of fractions in `verify_logup_gkr` | If some multiplicity is not zero, the sum vanishes at fewer points than it has terms, apart from its poles. |
+| [Protocol/Gkr.lean](SP1Wrap/Protocol/Gkr.lean) | one round of the loop in `verify_logup_gkr` | Soundness with error `(3 m + 2) / |F|` and completeness, for the interactive protocol. |
 
 ## What is trusted
 
@@ -60,9 +62,9 @@ These files model Rust functions by hand and prove properties of the models.
 ## What is not proven
 
 - That the constraint program is a correct verifier. Only the parts listed above are modelled.
-  The shard verifier itself (zerocheck over the AIR constraints, LogUp-GKR, the jagged PCS,
-  Basefold) is not.
-- Soundness of the proof system beyond sumcheck: Fiat-Shamir, proximity gaps, collision
+  The shard verifier as a whole is not: the AIR constraints in zerocheck, the composition of the
+  LogUp-GKR rounds with the trace openings, the jagged sumcheck and Basefold.
+- Soundness of the proof system beyond these parts: Fiat-Shamir, proximity gaps, collision
   resistance of Poseidon2.
 - Completeness of the circuit. One gap is known: `EqEval` checks its bit operand on the
   unreduced wire, so it rejects a computed operand such as `p + 1`. The wrap verifier only passes
