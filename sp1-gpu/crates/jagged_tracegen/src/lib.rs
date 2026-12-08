@@ -77,21 +77,25 @@ impl HostTraces {
         self.len * size_of::<Felt>()
     }
 
-    /// Queues one copy of the stretch to the device. The pinned buffer must outlive the copy.
+    /// Copies the stretch to the device in chunks, so that no copy of another proof waits long.
     fn upload(&self, backend: &TaskScope) -> Buffer<Felt, TaskScope> {
+        const CHUNK_BYTES: usize = 4 << 20;
         let mut rows = Buffer::with_capacity_in(self.len, backend.clone());
-        if self.len > 0 {
+        for offset in (0..self.bytes()).step_by(CHUNK_BYTES) {
+            let size = CHUNK_BYTES.min(self.bytes() - offset);
             unsafe {
                 backend
                     .queue_copy_from_host(
-                        self.start as *const u8,
-                        rows.as_mut_ptr() as *mut u8,
-                        self.bytes(),
+                        (self.start + offset) as *const u8,
+                        (rows.as_mut_ptr() as *mut u8).add(offset),
+                        size,
                     )
                     .unwrap();
-                rows.set_len(self.len);
             }
+            // Copies run in the order of their queue: the next chunk waits to let others in.
+            backend.synchronize_blocking().unwrap();
         }
+        unsafe { rows.set_len(self.len) };
         rows
     }
 }
