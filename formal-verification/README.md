@@ -42,6 +42,7 @@ These files model Rust functions by hand and prove properties of the models.
 | [Outer/Merkle.lean](SP1Wrap/Outer/Merkle.lean) | `verify`, `verify_tensor_openings` | Two accepted openings of different values at one index give an explicit collision of `compress` or `hash`. |
 | [Outer/Challenger.lean](SP1Wrap/Outer/Challenger.lean) | `MultiField32ChallengerVariable`, `MultiField32Challenger` | The circuit and the native challenger give the same outputs for every sequence of operations. |
 | [Outer/PublicInputs.lean](SP1Wrap/Outer/PublicInputs.lean) | `felts_to_bls12_381_var`, `felt_bytes_to_bls12_381_var` and the native versions | The circuit and native packings agree. The digest and nonce packings are injective. The 32-byte packing is injective on bytes, up to the 3 cleared bits. |
+| [Protocol/Jagged.lean](SP1Wrap/Protocol/Jagged.lean) | `BranchingProgram::eval` | The branching program of the jagged PCS is multilinear, and on bits it equals the indicator `index = prefix + row ∧ index < next prefix`. So it is the multilinear extension of that indicator. |
 | [Protocol/Sumcheck.lean](SP1Wrap/Protocol/Sumcheck.lean) | `partially_verify_sumcheck_proof` | Soundness with error `n * d / |F|`, completeness, and the zerocheck reduction, for the interactive protocol. |
 
 ## What is trusted
@@ -69,7 +70,7 @@ These files model Rust functions by hand and prove properties of the models.
 
 ## Findings
 
-Both are also on `main`, so the BLS12-381 port did not introduce them.
+All are also on `main`, so the BLS12-381 port did not introduce them.
 
 1. **The transcript sees 124 bits of a commitment.** `observe_commitment` splits a commitment
    into four 64-bit digits and keeps each modulo the KoalaBear prime
@@ -81,6 +82,10 @@ Both are also on `main`, so the BLS12-381 port did not introduce them.
    (`feltBytesToBls12381Var_collision`). The wrap circuit relies on the inner proofs for that.
    The core machine range checks these bytes in the COMMIT syscall, which this project does not
    cover.
+3. **The jagged branching program does not check the length of the prefix sums.**
+   `BranchingProgram::eval` (`slop/crates/jagged/src/poly.rs`) reads one bit more than the longer
+   of `z_row` and `z_index` and ignores higher bits of the prefix sums. Every caller passes prefix
+   sums of that length, so this is not a bug today. `eval_bits` states the condition.
 
 ## Build
 
