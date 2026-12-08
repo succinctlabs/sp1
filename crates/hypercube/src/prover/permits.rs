@@ -1,8 +1,5 @@
 use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -17,31 +14,55 @@ struct Device {
     sem: Arc<Semaphore>,
     /// The permits of the semaphore.
     permits: usize,
-    /// The bytes that one permit stands for, or zero until the next request samples them.
-    budget: AtomicUsize,
-    /// The permits that are held.
-    outstanding: AtomicUsize,
-    /// Whether proofs hold the device side by side.
-    shared: bool,
+    /// Samples the bytes that one permit stands for, if proofs hold the device side by side.
+    bytes_per_permit: Option<fn() -> usize>,
+    wave: Mutex<Wave>,
 }
 
-impl Device {
-    /// Count permits that were given back, and have an idle device sample its budget again.
-    fn give_back(&self, permits: usize) {
-        if self.outstanding.fetch_sub(permits, Ordering::AcqRel) == permits {
-            self.budget.store(0, Ordering::Relaxed);
+/// The proofs that count their permits in the same bytes.
+#[derive(Debug, Default)]
+struct Wave {
+    /// The proofs that wait for permits or hold them.
+    proofs: usize,
+    /// The bytes that one permit stands for.
+    budget: usize,
+}
+
+/// A proof that waits for permits or holds them.
+#[derive(Debug)]
+struct Counted {
+    device: Arc<Device>,
+    /// The bytes that one permit stands for until the proof is done.
+    budget: usize,
+}
+
+impl Counted {
+    fn new(device: &Arc<Device>) -> Self {
+        let mut wave = device.wave.lock().unwrap();
+        // A busy device would count what its proofs hold twice, and a proof that waits has
+        // counted its permits already: the bytes of a permit change only on an idle device.
+        if wave.proofs == 0 {
+            wave.budget = device.bytes_per_permit.map_or(1, |sample| sample().max(1));
         }
+        wave.proofs += 1;
+        Self { device: device.clone(), budget: wave.budget }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.device.wave.lock().unwrap().proofs -= 1;
     }
 }
 
 /// A permit for the prover.
 #[derive(Debug)]
 pub struct ProverPermit {
-    /// The underlying permit, until it is given back.
-    permit: Option<OwnedSemaphorePermit>,
+    /// The underlying permit.
+    permit: OwnedSemaphorePermit,
     /// The turn of a large workspace on the device, which it gives up with its permit.
-    turn: Option<OwnedSemaphorePermit>,
-    device: Arc<Device>,
+    _turn: Option<OwnedSemaphorePermit>,
+    proof: Counted,
     /// The span for the permit lifetime.
     span: Span,
     /// The time the permit was acquired.
@@ -58,26 +79,22 @@ impl ProverPermit {
     /// Whether other proofs may hold the device at the same time.
     #[must_use]
     pub fn shares_device(&self) -> bool {
-        self.device.shared
+        self.proof.device.bytes_per_permit.is_some()
     }
 
     /// Take `bytes` more of a shared device, or all that is left of it, if that is free now.
     pub fn try_grow(&mut self, bytes: usize) -> bool {
-        let held = self.permit.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
-        let budget = self.device.budget.load(Ordering::Relaxed).max(1);
+        let device = &self.proof.device;
         // A proof that gets all that is left has the device to itself, whatever it takes.
-        let permits = bytes.div_ceil(budget).min(self.device.permits - held);
+        let permits =
+            bytes.div_ceil(self.proof.budget).min(device.permits - self.permit.num_permits());
         if permits == 0 {
             return true;
         }
-        let Ok(more) = self.device.sem.clone().try_acquire_many_owned(permits as u32) else {
+        let Ok(more) = device.sem.clone().try_acquire_many_owned(permits as u32) else {
             return false;
         };
-        self.device.outstanding.fetch_add(permits, Ordering::AcqRel);
-        match self.permit.as_mut() {
-            Some(held) => held.merge(more),
-            None => self.permit = Some(more),
-        }
+        self.permit.merge(more);
         true
     }
 }
@@ -86,13 +103,6 @@ impl Drop for ProverPermit {
     fn drop(&mut self) {
         let duration = self.time.elapsed();
         tracing::debug!(parent: &self.span, "permit acquired for {:?} ", duration);
-        let Some(permit) = self.permit.take() else {
-            return;
-        };
-        let permits = permit.num_permits();
-        drop(permit);
-        self.turn.take();
-        self.device.give_back(permits);
     }
 }
 
@@ -101,7 +111,8 @@ impl Drop for ProverPermit {
 pub struct ProverSemaphore {
     device: Arc<Device>,
     ordinary_weight: u32,
-    bytes_per_permit: Option<fn() -> usize>,
+    /// Whether a trace takes the whole device, whatever its workspace.
+    exclusive: bool,
     /// Held by the one large workspace that proves.
     turn: Arc<Semaphore>,
     /// Given back when this handle is granted a permit.
@@ -118,12 +129,11 @@ impl ProverSemaphore {
             device: Arc::new(Device {
                 sem: Arc::new(Semaphore::new(permits)),
                 permits,
-                budget: AtomicUsize::new(0),
-                outstanding: AtomicUsize::new(0),
-                shared: bytes_per_permit.is_some(),
+                bytes_per_permit,
+                wave: Mutex::default(),
             }),
             ordinary_weight,
-            bytes_per_permit,
+            exclusive: false,
             turn: Arc::new(Semaphore::new(1)),
             slot: None,
         }
@@ -146,7 +156,7 @@ impl ProverSemaphore {
     /// A handle that takes the whole device, whatever the workspace of its trace.
     #[must_use]
     pub fn exclusive(mut self) -> Self {
-        self.bytes_per_permit = None;
+        self.exclusive = true;
         self
     }
 
@@ -160,24 +170,7 @@ impl ProverSemaphore {
     /// Whether independent trace workspaces may run on different streams.
     #[must_use]
     pub fn allows_concurrent_traces(&self) -> bool {
-        self.bytes_per_permit.is_some()
-    }
-
-    /// The permits that a workspace of `bytes` takes, or the whole device with a regular semaphore.
-    fn weight(&self, bytes: usize) -> u32 {
-        let Some(bytes_per_permit) = self.bytes_per_permit else {
-            return self.ordinary_weight;
-        };
-        // Outstanding permits already account for active workspaces. Sampling
-        // free device bytes again mid-wave would charge for those allocations twice.
-        let mut budget = self.device.budget.load(Ordering::Relaxed);
-        if budget == 0 {
-            budget = bytes_per_permit().max(1);
-            self.device.budget.store(budget, Ordering::Relaxed);
-        }
-        let permits = bytes.div_ceil(budget).clamp(1, self.ordinary_weight as usize) as u32;
-        tracing::debug!(bytes, budget, permits, "admitting independent trace");
-        permits
+        !self.exclusive && self.device.bytes_per_permit.is_some()
     }
 
     /// Acquire the permits for a shard with its own trace workspace of `estimate()` bytes.
@@ -185,20 +178,21 @@ impl ProverSemaphore {
         self,
         estimate: impl FnOnce() -> usize,
     ) -> Result<ProverPermit, ProverAcquireError> {
-        if self.bytes_per_permit.is_none() {
+        if !self.allows_concurrent_traces() {
             let weight = self.ordinary_weight;
             return self.acquire_many(weight).await;
         }
-        let weight = self.weight(estimate());
+        let proof = Counted::new(&self.device);
+        let (bytes, budget) = (estimate(), proof.budget);
+        let weight = bytes.div_ceil(budget).clamp(1, self.ordinary_weight as usize) as u32;
+        tracing::debug!(bytes, budget, permits = weight, "admitting independent trace");
         if weight <= self.ordinary_weight / 3 {
-            return self.acquire_many(weight).await;
+            return self.acquire_counted(weight, proof, None).await;
         }
         // A large workspace waits for its turn. Queued for its permits instead, it would hold
         // back every smaller request behind it.
         let turn = self.turn.clone().acquire_owned().await?;
-        let mut permit = self.acquire_many(weight).await?;
-        permit.turn = Some(turn);
-        Ok(permit)
+        self.acquire_counted(weight, proof, Some(turn)).await
     }
 
     /// Acquire a permit.
@@ -211,12 +205,21 @@ impl ProverSemaphore {
     /// Acquire multiple permits.
     #[inline]
     pub async fn acquire_many(self, n: u32) -> Result<ProverPermit, ProverAcquireError> {
+        let proof = Counted::new(&self.device);
+        self.acquire_counted(n, proof, None).await
+    }
+
+    async fn acquire_counted(
+        self,
+        n: u32,
+        proof: Counted,
+        turn: Option<OwnedSemaphorePermit>,
+    ) -> Result<ProverPermit, ProverAcquireError> {
         let span = tracing::Span::current();
         let permit = self.device.sem.clone().acquire_many_owned(n).await?;
-        self.device.outstanding.fetch_add(permit.num_permits(), Ordering::AcqRel);
         drop(self.slot);
         let time = tokio::time::Instant::now();
-        Ok(ProverPermit { permit: Some(permit), turn: None, device: self.device, span, time })
+        Ok(ProverPermit { permit, _turn: turn, proof, span, time })
     }
 }
 
@@ -227,6 +230,8 @@ pub struct ProverAcquireError(#[from] AcquireError);
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[tokio::test]
@@ -304,6 +309,38 @@ mod tests {
         assert!(large.try_grow(1 << 40));
         drop(large);
         assert_eq!(free(&permits), 24);
+    }
+
+    #[tokio::test]
+    async fn a_trace_that_waited_grows_by_the_bytes_of_its_permits() {
+        let permits = ProverSemaphore::with_trace_budget(24, hundred_bytes_a_permit);
+        let first = permits.clone().acquire_for_trace(|| 1000).await.unwrap();
+        let second = tokio::spawn(permits.clone().acquire_for_trace(|| 1000));
+        let_ready_tasks_run().await;
+        drop(first);
+        let mut second = second.await.unwrap().unwrap();
+        assert!(second.try_grow(400));
+        assert_eq!(free(&permits), 10);
+    }
+
+    fn fewer_bytes_at_each_sample() -> usize {
+        static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+        100 >> SAMPLES.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn a_permit_stands_for_the_same_bytes_until_the_device_is_idle() {
+        let permits = ProverSemaphore::with_trace_budget(24, fewer_bytes_at_each_sample);
+        let first = permits.clone().acquire_for_trace(|| 1000).await.unwrap();
+        let second = tokio::spawn(permits.clone().acquire_for_trace(|| 1000));
+        let_ready_tasks_run().await;
+        drop(first);
+        let second = second.await.unwrap().unwrap();
+        let small = permits.clone().acquire_for_trace(|| 300).await.unwrap();
+        assert_eq!(free(&permits), 11);
+        drop((second, small));
+        let _next = permits.clone().acquire_for_trace(|| 300).await.unwrap();
+        assert_eq!(free(&permits), 18);
     }
 
     #[tokio::test]
