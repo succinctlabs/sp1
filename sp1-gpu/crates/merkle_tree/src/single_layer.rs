@@ -55,6 +55,10 @@ pub unsafe trait MerkleTreeSingleLayerKernels<GC: IopCtx>: 'static + Send + Sync
 
     fn recompute_bottom_paths_kernel() -> KernelPtr;
 
+    fn recompute_bottom_paths_block_dim(bottom: usize) -> usize {
+        (1usize << bottom).min(256)
+    }
+
     fn compute_openings_kernel() -> KernelPtr;
 }
 
@@ -351,7 +355,7 @@ where
                 scope.launch_kernel(
                     K::recompute_bottom_paths_kernel(),
                     indices.len(),
-                    subtree.min(256),
+                    K::recompute_bottom_paths_block_dim(bottom),
                     &args,
                     shared_mem,
                 )?;
@@ -559,6 +563,15 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
     #[inline]
     fn recompute_bottom_paths_kernel() -> KernelPtr {
         unsafe { recompute_bottom_paths_merkle_tree_koala_bear_16_kernel() }
+    }
+
+    #[inline]
+    fn recompute_bottom_paths_block_dim(bottom: usize) -> usize {
+        if bottom == 5 {
+            512
+        } else {
+            (1usize << bottom).min(256)
+        }
     }
 
     #[inline]

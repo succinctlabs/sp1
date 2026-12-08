@@ -7550,6 +7550,7 @@ dependencies = [
  "slop-sumcheck",
  "slop-tensor",
  "sp1-core-machine",
+ "sp1-gpu-challenger",
  "sp1-gpu-cudart",
  "sp1-gpu-jagged-tracegen",
  "sp1-gpu-prover",

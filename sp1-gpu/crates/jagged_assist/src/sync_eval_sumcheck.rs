@@ -529,10 +529,8 @@ mod tests {
     #[test]
     fn test_fused_jagged_eval_matches_reference_duplex() {
         // Case 1: typical shape with empty tables, P == num_layers
-        let mut heights = vec![0; 64];
-        for i in 0..64 {
-            heights[i] = if i % 5 == 0 { 0 } else { 16 * ((i % 7) + 1) };
-        }
+        let heights: Vec<_> =
+            (0..64).map(|i| if i % 5 == 0 { 0 } else { 16 * ((i % 7) + 1) }).collect();
         compare_fused_vs_ref::<_, DuplexChallenger<F, TaskScope>>(
             KoalaBearDegree4Duplex::default_challenger(),
             KoalaBearDegree4Duplex::default_challenger(),
@@ -562,10 +560,8 @@ mod tests {
 
     #[test]
     fn test_fused_jagged_eval_matches_reference_multi_field32() {
-        let mut heights = vec![0; 128];
-        for i in 0..128 {
-            heights[i] = if i % 3 == 0 { 0 } else { 32 * ((i % 5) + 1) };
-        }
+        let heights: Vec<_> =
+            (0..128).map(|i| if i % 3 == 0 { 0 } else { 32 * ((i % 5) + 1) }).collect();
         compare_fused_vs_ref::<_, MultiField32Challenger<F, Bn254Fr, TaskScope>>(
             BNGC::<F, EF>::default_challenger(),
             BNGC::<F, EF>::default_challenger(),

@@ -142,11 +142,59 @@ __device__ __forceinline__ fr_t root4096_mod(uint32_t idx12) {
     return v;
 }
 
+// 5 warp-register DIF stages (half = 16, 8, 4, 2, 1) on one 32-element chunk.
+__device__ __forceinline__ fr_t warp_dif_5_stages(fr_t v, uint32_t lane) {
+#pragma unroll
+    for (uint32_t s = 0; s < 5u; s++) {
+        const uint32_t half = 16u >> s;
+        const uint32_t tw_shift = 7u + s;
+        fr_t partner;
+        partner.val = __shfl_xor_sync(0xffffffffu, v.val, half);
+        const bool is_hi = (lane & half) != 0u;
+        if (!is_hi) {
+            v = v + partner;
+        } else if (half == 1u) {
+            v = partner - v;
+        } else {
+            const uint32_t j = lane & (half - 1u);
+            v = (partner - v) * root4096_pos(j << tw_shift);
+        }
+    }
+    return v;
+}
+
+// 5 warp-register DIF stages (half = 16, 8, 4, 2, 1) on TWO 32-element chunks in parallel,
+// sharing twiddle loads and exposing 2x instruction-level parallelism.
+__device__ __forceinline__ void warp_dif_5_stages_pair(fr_t& v0, fr_t& v1, uint32_t lane) {
+#pragma unroll
+    for (uint32_t s = 0; s < 5u; s++) {
+        const uint32_t half = 16u >> s;
+        const uint32_t tw_shift = 7u + s;
+        fr_t p0, p1;
+        p0.val = __shfl_xor_sync(0xffffffffu, v0.val, half);
+        p1.val = __shfl_xor_sync(0xffffffffu, v1.val, half);
+        const bool is_hi = (lane & half) != 0u;
+        if (!is_hi) {
+            v0 = v0 + p0;
+            v1 = v1 + p1;
+        } else if (half == 1u) {
+            v0 = p0 - v0;
+            v1 = p1 - v1;
+        } else {
+            const uint32_t j = lane & (half - 1u);
+            const fr_t w = root4096_pos(j << tw_shift);
+            v0 = (p0 - v0) * w;
+            v1 = (p1 - v1) * w;
+        }
+    }
+}
+
 // Pass 1 of 2-pass batched zero-padded coset DIF NTT (natural input -> bit-reversed output).
-// Reads only the N non-zero inputs once, applies optional coset shift, exploits zero-padding
-// to split the R1-stage column NTT into B = 2^lg_blowup independent P_nz-point DIF NTTs,
-// multiplies by between-pass twiddles omega_M^{q * bitrev(u, R1)}, and writes coalesced
-// TILE_Q = 8-element (32-byte L2 sector) segments to d_out.
+// Reads only the N non-zero inputs once (coalesced), transposes via s_work so each of the 8 warps
+// owns one column q_w = blockIdx.x * 8 + w_q, runs Radix-4 SMEM + warp-shuffle register DIF stages
+// with zero cross-warp barriers inside the NTT, multiplies by factored precomputed between-pass
+// twiddles omega_M^{q * bitrev(u, R1)} = w_lane * w_chunk * w_s, and writes coalesced TILE_Q = 8
+// segments to d_out.
 // Must be launched with blockDim.x == 256, gridDim.x == (1 << R2) / 8, gridDim.y == poly_count,
 // shared_mem == P_nz * 9 * sizeof(fr_t).
 template <uint32_t COUNT>
@@ -165,9 +213,15 @@ __global__ void zeroPaddedCosetNttPass1(
     extern __shared__ fr_t s_work[]; // [P_nz * STRIDE_Q]
 
     const uint32_t poly = blockIdx.y;
-    const uint32_t q_loc = threadIdx.x & (TILE_Q - 1u);
-    const uint32_t p_tid = threadIdx.x >> 3; // 0..31
-    const uint32_t q = blockIdx.x * TILE_Q + q_loc;
+    // Coalesced global-memory coordinates (stride 1 along q within each 8-thread group).
+    const uint32_t g_q_loc = threadIdx.x & (TILE_Q - 1u);
+    const uint32_t g_p_tid = threadIdx.x >> 3; // 0..31
+    const uint32_t q_g = blockIdx.x * TILE_Q + g_q_loc;
+
+    // Warp-per-column coordinates for barrier-free intra-warp NTT.
+    const uint32_t w_q = threadIdx.x >> 5;   // 0..7
+    const uint32_t lane = threadIdx.x & 31u; // 0..31
+    const uint32_t q_w = blockIdx.x * TILE_Q + w_q;
 
     const uint32_t Q = 1u << R2;
     const uint32_t B = 1u << lg_blowup;
@@ -179,93 +233,224 @@ __global__ void zeroPaddedCosetNttPass1(
     const fr_t* in_poly = d_in + static_cast<size_t>(poly) * N;
     fr_t* out_poly = d_out + static_cast<size_t>(poly) * M;
 
-    // Cache the non-zero column entries in registers (compile-time COUNT avoids local stack spills).
-    fr_t in_vals[COUNT];
-
-    fr_t user_shift;
+    // Coalesced global load + optional coset shift -> transpose into s_work.
     fr_t shift_q;
     fr_t shift_step_p;
     if (perform_shift) {
         // encoder.rs passes shift_arg = user_shift / group_gen; multiply back by group_gen (0x5fffffau).
         fr_t ggen;
         ggen.val = 0x5fffffau;
-        user_shift = shift_arg * ggen;
-        shift_q = user_shift ^ (p_tid * Q + q);
+        const fr_t user_shift = shift_arg * ggen;
+        shift_q = user_shift ^ (g_p_tid * Q + q_g);
         shift_step_p = user_shift ^ (32u * Q);
     }
 
 #pragma unroll
     for (uint32_t idx = 0; idx < COUNT; idx++) {
-        const uint32_t p = p_tid + (idx << 5);
+        const uint32_t p = g_p_tid + (idx << 5);
         if (p < P_nz) {
-            fr_t val = in_poly[static_cast<size_t>(p) * Q + q];
+            fr_t val = in_poly[static_cast<size_t>(p) * Q + q_g];
             if (perform_shift) {
                 val *= shift_q;
                 shift_q *= shift_step_p;
             }
-            in_vals[idx] = val;
+            s_work[p * STRIDE_Q + g_q_loc] = val;
+        }
+    }
+    __syncthreads();
+
+    // Cache warp-local inputs in registers (for s = 1..B-1 and for R1_nz <= 5 register NTT).
+    fr_t in_vals[COUNT];
+    if (B > 1u || R1_nz <= 5u) {
+#pragma unroll
+        for (uint32_t idx = 0; idx < COUNT; idx++) {
+            const uint32_t p = (idx << 5) + lane;
+            if (p < P_nz) {
+                in_vals[idx] = s_work[p * STRIDE_Q + w_q];
+            }
         }
     }
 
     const uint32_t r1_to_12 = 12u - R1;
     const uint32_t ext_to_24 = 24u - lg_ext;
 
+    // Precompute factored between-pass twiddles once per column q_w:
+    // For u_idx = (s << R1_nz) + (chunk << 5) + lane (R1_nz >= 5):
+    //   u_rev = (rev5(lane) << (R1 - 5)) + (rev_{R1_nz-5}(chunk) << lg_blowup) + s_rev
+    //   omega_M^{q_w * u_rev} = w_lane * w_chunk * w_s
+    fr_t w_lane;
+    fr_t my_w_chunk = root4096_pos(0u); // 1 in Montgomery form
+    if (R1_nz >= 5u) {
+        const uint32_t hi_bits = R1_nz - 5u;
+        const uint32_t rev_lane = __brev(lane) >> 27u;
+        const uint32_t e_lane =
+            static_cast<uint32_t>((static_cast<uint64_t>(q_w) * (rev_lane << (R1 - 5u))) << ext_to_24) &
+            0xFFFFFFu;
+        w_lane = lookup_fwd_e24(e_lane);
+        if (hi_bits > 0u && lane < COUNT) {
+            const uint32_t rev_c = __brev(lane) >> (32u - hi_bits);
+            const uint32_t e_c =
+                static_cast<uint32_t>((static_cast<uint64_t>(q_w) * (rev_c << lg_blowup)) << ext_to_24) &
+                0xFFFFFFu;
+            my_w_chunk = lookup_fwd_e24(e_c);
+        }
+    } else {
+        if (lane < P_nz) {
+            const uint32_t rev_lane = (R1_nz == 0u) ? 0u : (__brev(lane) >> (32u - R1_nz));
+            const uint32_t e_lane =
+                static_cast<uint32_t>((static_cast<uint64_t>(q_w) * (rev_lane << lg_blowup)) << ext_to_24) &
+                0xFFFFFFu;
+            w_lane = lookup_fwd_e24(e_lane);
+        } else {
+            w_lane = my_w_chunk;
+        }
+    }
+
+    const fr_t J = root4096_pos(1024u);
+
     for (uint32_t s = 0; s < B; s++) {
         const uint32_t s_rev = (lg_blowup == 0u) ? 0u : (__brev(s) >> (32u - lg_blowup));
-        // Apply the lg_blowup zero-padded DIF stages: scale in_vals[p] by omega_P^{p * s_rev}.
-#pragma unroll
-        for (uint32_t idx = 0; idx < COUNT; idx++) {
-            const uint32_t p = p_tid + (idx << 5);
-            if (p < P_nz) {
-                fr_t v = in_vals[idx];
-                if (s_rev != 0u) {
-                    v *= root4096_mod((p * s_rev) << r1_to_12);
+        fr_t w_lane_s = w_lane;
+        if (s_rev != 0u) {
+            const uint32_t e_s =
+                static_cast<uint32_t>((static_cast<uint64_t>(q_w) * s_rev) << ext_to_24) &
+                0xFFFFFFu;
+            w_lane_s = w_lane * lookup_fwd_e24(e_s);
+        }
+
+        if (R1_nz <= 5u) {
+            fr_t v = in_vals[0];
+            if (s_rev != 0u && lane < P_nz) {
+                v *= root4096_mod((lane * s_rev) << r1_to_12);
+            }
+            if (R1_nz == 5u) {
+                v = warp_dif_5_stages(v, lane);
+            } else {
+                for (uint32_t st = 0; st < R1_nz; st++) {
+                    const uint32_t half = 1u << (R1_nz - 1u - st);
+                    const uint32_t tw_shift = 12u - R1_nz + st;
+                    fr_t partner;
+                    partner.val = __shfl_xor_sync(0xffffffffu, v.val, half);
+                    if (lane < P_nz) {
+                        const bool is_hi = (lane & half) != 0u;
+                        if (!is_hi) {
+                            v = v + partner;
+                        } else if (half == 1u) {
+                            v = partner - v;
+                        } else {
+                            const uint32_t j = lane & (half - 1u);
+                            v = (partner - v) * root4096_pos(j << tw_shift);
+                        }
+                    }
                 }
-                s_work[p * STRIDE_Q + q_loc] = v;
+            }
+            if (lane < P_nz) {
+                s_work[lane * STRIDE_Q + w_q] = v * w_lane_s;
+            }
+        } else {
+            // For s == 0, s_work already holds the unscaled inputs from the initial transpose.
+            if (s > 0u) {
+#pragma unroll
+                for (uint32_t idx = 0; idx < COUNT; idx++) {
+                    const uint32_t p = (idx << 5) + lane;
+                    s_work[p * STRIDE_Q + w_q] =
+                        in_vals[idx] * root4096_mod((p * s_rev) << r1_to_12);
+                }
+                __syncwarp();
+            }
+
+            // Warp-local Radix-4 SMEM DIF stages (zero __syncthreads()!).
+            const uint32_t smem_stages = R1_nz - 5u;
+            const uint32_t quarter_total = P_nz >> 2;
+            for (uint32_t stage = 0; stage + 1u < smem_stages; stage += 2u) {
+                const uint32_t shift_blk = R1_nz - 2u - stage;
+                const uint32_t quarter = 1u << shift_blk;
+                const uint32_t tw_shift = 12u - R1_nz + stage;
+                for (uint32_t b = lane; b < quarter_total; b += 32u) {
+                    const uint32_t blk = b >> shift_blk;
+                    const uint32_t j = b & (quarter - 1u);
+                    const uint32_t i0 = (blk << (R1_nz - stage)) + j;
+                    const uint32_t i1 = i0 + quarter;
+                    const uint32_t i2 = i1 + quarter;
+                    const uint32_t i3 = i2 + quarter;
+                    const fr_t x0 = s_work[i0 * STRIDE_Q + w_q];
+                    const fr_t x1 = s_work[i1 * STRIDE_Q + w_q];
+                    const fr_t x2 = s_work[i2 * STRIDE_Q + w_q];
+                    const fr_t x3 = s_work[i3 * STRIDE_Q + w_q];
+                    const fr_t t0 = x0 + x2;
+                    const fr_t t1 = x1 + x3;
+                    const fr_t d0 = x0 - x2;
+                    const fr_t d1 = (x1 - x3) * J;
+                    const fr_t w1 = root4096_pos(j << tw_shift);
+                    const fr_t w2 = root4096_pos(j << (tw_shift + 1u));
+                    s_work[i0 * STRIDE_Q + w_q] = t0 + t1;
+                    s_work[i1 * STRIDE_Q + w_q] = (t0 - t1) * w2;
+                    s_work[i2 * STRIDE_Q + w_q] = (d0 + d1) * w1;
+                    s_work[i3 * STRIDE_Q + w_q] = ((d0 - d1) * w1) * w2;
+                }
+                __syncwarp();
+            }
+
+            // Final 5 (or 6, fusing half = 32 when smem_stages is odd) DIF stages in warp registers
+            // + fused between-pass twiddle multiply.
+            const uint32_t num_chunks64 = P_nz >> 6; // >= 1 since R1_nz >= 6
+            if ((smem_stages & 1u) != 0u) {
+                const fr_t w32 = root4096_pos(lane << 6);
+                for (uint32_t c64 = 0; c64 < num_chunks64; c64++) {
+                    const uint32_t c0 = c64 << 1;
+                    const uint32_t c1 = c0 | 1u;
+                    const uint32_t p0 = (c0 << 5) + lane;
+                    const uint32_t p1 = (c1 << 5) + lane;
+                    const fr_t v0 = s_work[p0 * STRIDE_Q + w_q];
+                    const fr_t v1 = s_work[p1 * STRIDE_Q + w_q];
+                    fr_t u = v0 + v1;
+                    fr_t w = (v0 - v1) * w32;
+                    warp_dif_5_stages_pair(u, w, lane);
+                    fr_t wc0, wc1;
+                    wc0.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c0));
+                    wc1.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c1));
+                    s_work[p0 * STRIDE_Q + w_q] = (u * w_lane_s) * wc0;
+                    s_work[p1 * STRIDE_Q + w_q] = (w * w_lane_s) * wc1;
+                }
+            } else {
+                for (uint32_t c64 = 0; c64 < num_chunks64; c64++) {
+                    const uint32_t c0 = c64 << 1;
+                    const uint32_t c1 = c0 | 1u;
+                    const uint32_t p0 = (c0 << 5) + lane;
+                    const uint32_t p1 = (c1 << 5) + lane;
+                    fr_t v0 = s_work[p0 * STRIDE_Q + w_q];
+                    fr_t v1 = s_work[p1 * STRIDE_Q + w_q];
+                    warp_dif_5_stages_pair(v0, v1, lane);
+                    fr_t wc0, wc1;
+                    wc0.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c0));
+                    wc1.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c1));
+                    s_work[p0 * STRIDE_Q + w_q] = (v0 * w_lane_s) * wc0;
+                    s_work[p1 * STRIDE_Q + w_q] = (v1 * w_lane_s) * wc1;
+                }
             }
         }
+
         __syncthreads();
 
-        // In-place P_nz-point DIF NTT along p for this q_loc.
-        for (uint32_t stage = 0; stage < R1_nz; stage++) {
-            const uint32_t half = 1u << (R1_nz - 1u - stage);
-            const uint32_t tw_shift = 12u - R1_nz + stage;
-            const uint32_t half_total = P_nz >> 1;
-            for (uint32_t b = p_tid; b < half_total; b += 32u) {
-                const uint32_t blk = b >> (R1_nz - 1u - stage);
-                const uint32_t j = b & (half - 1u);
-                const uint32_t i0 = (blk << (R1_nz - stage)) + j;
-                const uint32_t i1 = i0 + half;
-                const fr_t u = s_work[i0 * STRIDE_Q + q_loc];
-                const fr_t v = s_work[i1 * STRIDE_Q + q_loc];
-                const fr_t w = root4096_pos(j << tw_shift);
-                s_work[i0 * STRIDE_Q + q_loc] = u + v;
-                s_work[i1 * STRIDE_Q + q_loc] = (u - v) * w;
-            }
-            __syncthreads();
-        }
-
-        // Multiply by between-pass twiddle omega_M^{q * bitrev(u, R1)} and write coalesced to d_out.
+        // Coalesced global store from s_work back to d_out.
 #pragma unroll
         for (uint32_t idx = 0; idx < COUNT; idx++) {
-            const uint32_t p = p_tid + (idx << 5);
+            const uint32_t p = g_p_tid + (idx << 5);
             if (p < P_nz) {
                 const uint32_t u_idx = (s << R1_nz) + p;
-                const uint32_t u_rev = __brev(u_idx) >> (32u - R1);
-                const uint32_t e24 =
-                    static_cast<uint32_t>((static_cast<uint64_t>(q) * u_rev) << ext_to_24) &
-                    0xFFFFFFu;
-                const fr_t tw = lookup_fwd_e24(e24);
-                out_poly[static_cast<size_t>(u_idx) * Q + q] = s_work[p * STRIDE_Q + q_loc] * tw;
+                out_poly[static_cast<size_t>(u_idx) * Q + q_g] = s_work[p * STRIDE_Q + g_q_loc];
             }
         }
-        __syncthreads();
+        if (s + 1u < B) {
+            __syncthreads();
+        }
     }
 }
 
 // Pass 2 of 2-pass batched zero-padded coset DIF NTT.
-// Each block processes one contiguous Q = 2^R2 row in-place in shared memory, executing the
-// final 5 butterfly stages (half = 16, 8, 4, 2, 1) directly in warp registers via __shfl_xor_sync.
+// Each block processes one contiguous Q = 2^R2 row in-place in shared memory, executing paired
+// Radix-4 DIF SMEM stages and fusing the final 5 (or 6 when R2 is even) stages directly in warp
+// registers via __shfl_xor_sync.
 // Must be launched with gridDim.x == 1 << R1, gridDim.y == poly_count, shared_mem == Q * sizeof(fr_t).
 __global__ void zeroPaddedCosetNttPass2(
     fr_t* __restrict__ d_out,
@@ -288,52 +473,66 @@ __global__ void zeroPaddedCosetNttPass2(
     }
     __syncthreads();
 
-    // Shared-memory DIF stages: stage = 0 .. R2 - 6 (half = Q/2 down to 32).
+    // Shared-memory Radix-4 DIF stages: pairs of stages from 0 .. smem_stages - 1.
     const uint32_t smem_stages = R2 - 5u;
-    const uint32_t half_total = Q >> 1;
-    for (uint32_t stage = 0; stage < smem_stages; stage++) {
-        const uint32_t half = 1u << (R2 - 1u - stage);
+    const uint32_t quarter_total = Q >> 2;
+    const fr_t J = root4096_pos(1024u);
+    for (uint32_t stage = 0; stage + 1u < smem_stages; stage += 2u) {
+        const uint32_t shift_blk = R2 - 2u - stage;
+        const uint32_t quarter = 1u << shift_blk;
         const uint32_t tw_shift = 12u - R2 + stage;
-        for (uint32_t b = threadIdx.x; b < half_total; b += blockDim.x) {
-            const uint32_t blk = b >> (R2 - 1u - stage);
-            const uint32_t j = b & (half - 1u);
+        for (uint32_t b = threadIdx.x; b < quarter_total; b += blockDim.x) {
+            const uint32_t blk = b >> shift_blk;
+            const uint32_t j = b & (quarter - 1u);
             const uint32_t i0 = (blk << (R2 - stage)) + j;
-            const uint32_t i1 = i0 + half;
-            const fr_t u = s_buf[i0];
-            const fr_t v = s_buf[i1];
-            const fr_t w = root4096_pos(j << tw_shift);
-            s_buf[i0] = u + v;
-            s_buf[i1] = (u - v) * w;
+            const uint32_t i1 = i0 + quarter;
+            const uint32_t i2 = i1 + quarter;
+            const uint32_t i3 = i2 + quarter;
+            const fr_t x0 = s_buf[i0];
+            const fr_t x1 = s_buf[i1];
+            const fr_t x2 = s_buf[i2];
+            const fr_t x3 = s_buf[i3];
+            const fr_t t0 = x0 + x2;
+            const fr_t t1 = x1 + x3;
+            const fr_t d0 = x0 - x2;
+            const fr_t d1 = (x1 - x3) * J;
+            const fr_t w1 = root4096_pos(j << tw_shift);
+            const fr_t w2 = root4096_pos(j << (tw_shift + 1u));
+            s_buf[i0] = t0 + t1;
+            s_buf[i1] = (t0 - t1) * w2;
+            s_buf[i2] = (d0 + d1) * w1;
+            s_buf[i3] = ((d0 - d1) * w1) * w2;
         }
         __syncthreads();
     }
 
-    // Final 5 DIF stages (half = 16, 8, 4, 2, 1) in warp registers + direct coalesced global store.
+    // Final 5 (or 6, fusing half = 32 when smem_stages is odd) DIF stages in warp registers
+    // + direct coalesced global store.
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t num_warps = blockDim.x >> 5;
-    const uint32_t num_chunks = Q >> 5;
-    for (uint32_t chunk = warp; chunk < num_chunks; chunk += num_warps) {
-        fr_t v = s_buf[(chunk << 5) + lane];
-#pragma unroll
-        for (uint32_t s = 0; s < 5u; s++) {
-            const uint32_t half = 16u >> s;
-            const uint32_t tw_shift = 7u + s;
-            fr_t partner;
-            partner.val = __shfl_xor_sync(0xffffffffu, v.val, half);
-            const bool is_hi = (lane & half) != 0u;
-            if (!is_hi) {
-                v = v + partner;
-            } else {
-                if (half == 1u) {
-                    v = partner - v;
-                } else {
-                    const uint32_t j = lane & (half - 1u);
-                    v = (partner - v) * root4096_pos(j << tw_shift);
-                }
-            }
+    const uint32_t num_chunks64 = Q >> 6;
+    if ((smem_stages & 1u) != 0u) {
+        const fr_t w32 = root4096_pos(lane << 6);
+        for (uint32_t c64 = warp; c64 < num_chunks64; c64 += num_warps) {
+            const uint32_t base = c64 << 6;
+            const fr_t v0 = s_buf[base + lane];
+            const fr_t v1 = s_buf[base + 32u + lane];
+            fr_t u = v0 + v1;
+            fr_t w = (v0 - v1) * w32;
+            warp_dif_5_stages_pair(u, w, lane);
+            row[base + lane] = u;
+            row[base + 32u + lane] = w;
         }
-        row[(chunk << 5) + lane] = v;
+    } else {
+        for (uint32_t c64 = warp; c64 < num_chunks64; c64 += num_warps) {
+            const uint32_t base = c64 << 6;
+            fr_t v0 = s_buf[base + lane];
+            fr_t v1 = s_buf[base + 32u + lane];
+            warp_dif_5_stages_pair(v0, v1, lane);
+            row[base + lane] = v0;
+            row[base + 32u + lane] = v1;
+        }
     }
 }
 
@@ -526,7 +725,8 @@ extern "C" rustCudaError_t batch_coset_dft(
                     }
                     CUDA_OK(cudaGetLastError());
 
-                    const uint32_t block2_x = (Q >= 1024u) ? 512u : 256u;
+                    const uint32_t block2_x =
+                        (Q >= 2048u) ? 512u : ((Q >= 1024u) ? 256u : 128u);
                     dim3 grid2(P, poly_count, 1u);
                     dim3 block2(block2_x, 1u, 1u);
                     kb31_fast_ntt::zeroPaddedCosetNttPass2<<<grid2, block2, smem2, stream>>>(

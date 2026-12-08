@@ -1,31 +1,41 @@
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+    any::{Any, TypeId},
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use slop_algebra::{AbstractExtensionField, AbstractField, ExtensionField, Field, TwoAdicField};
 use slop_alloc::{Buffer, HasBackend};
 use slop_basefold::{BasefoldProof, FriConfig, BATCH_GRINDING_BITS};
 use slop_basefold_prover::BasefoldProverError;
 use slop_challenger::{CanObserve, CanSampleBits, FieldChallenger, IopCtx};
-use slop_commit::{Message, Rounds};
+use slop_commit::Rounds;
 use slop_merkle_tree::{MerkleTreeOpeningAndProof, MerkleTreeTcsProof};
 use slop_multilinear::{partial_lagrange_blocking, Mle, MultilinearPcsChallenger, Point};
+use slop_symmetric::CryptographicHasher;
 use slop_tensor::Tensor;
-use sp1_primitives::{SP1ExtensionField, SP1Field};
+use sp1_primitives::{SP1ExtensionField, SP1Field, SP1GlobalContext};
 
+use sp1_gpu_challenger::KoalaBearDuplexChallenger;
 use sp1_gpu_cudart::{
     args,
     sys::{
         basefold::{
-            batch_and_flatten_koala_bear_base_ext_kernel, batch_koala_bear_base_ext_kernel,
-            batch_koala_bear_base_ext_kernel_flattened, dot_even_ext_koala_bear_kernel,
-            flatten_to_base_koala_bear_base_ext_kernel, fold_leaves_final_koala_bear_kernel,
-            fold_leaves_to_leaves_koala_bear_kernel, fold_mle_eq_and_dot_even_koala_bear_kernel,
+            basefold_fused_fri_tail_duplex_kernel, batch_and_flatten_koala_bear_base_ext_kernel,
+            batch_koala_bear_base_ext_kernel, batch_koala_bear_base_ext_kernel_flattened,
+            dot_even_ext_koala_bear_kernel, flatten_to_base_koala_bear_base_ext_kernel,
+            fold_leaves_final_koala_bear_kernel, fold_leaves_to_leaves_koala_bear_kernel,
+            fold_mle_eq_and_dot_even_koala_bear_kernel,
             transpose_even_odd_koala_bear_base_ext_kernel,
         },
         runtime::KernelPtr,
     },
     DeviceBuffer, DevicePoint, DeviceTensor, TaskScope,
 };
-use sp1_gpu_merkle_tree::{CudaTcsProver, SingleLayerMerkleTreeProverError};
+use sp1_gpu_merkle_tree::{
+    CudaTcsProver, MerkleTree, Poseidon2SP1Field16CudaProver, SingleLayerMerkleTreeProverError,
+    MIN_TRUNCATED_HEIGHT,
+};
 use sp1_gpu_utils::{Ext, Felt, JaggedTraceMle, TraceDenseData};
 
 use crate::{
@@ -193,6 +203,72 @@ fn enqueue_fold_mle_eq_and_dot_even(
     (mle_out, eq_out, block_sums)
 }
 
+const FRI_TAIL_MAX_ROUNDS: usize = 12;
+const FRI_TAIL_MAX_LEAVES_H: usize = 2048;
+const FRI_TAIL_MAX_EQ_LEN: usize = 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PackedDuplexState {
+    sponge_state: [Felt; 16],
+    input_buffer: [Felt; 8],
+    output_buffer: [Felt; 8],
+    in_len: u32,
+    out_len: u32,
+}
+
+impl PackedDuplexState {
+    fn from_challenger(ch: &KoalaBearDuplexChallenger) -> Self {
+        let mut input_buffer = [Felt::zero(); 8];
+        let in_len = ch.input_buffer.len();
+        debug_assert!(in_len <= 8);
+        input_buffer[..in_len].copy_from_slice(&ch.input_buffer);
+        let mut output_buffer = [Felt::zero(); 8];
+        let out_len = ch.output_buffer.len();
+        debug_assert!(out_len <= 8);
+        output_buffer[..out_len].copy_from_slice(&ch.output_buffer);
+        Self {
+            sponge_state: ch.sponge_state,
+            input_buffer,
+            output_buffer,
+            in_len: in_len as u32,
+            out_len: out_len as u32,
+        }
+    }
+
+    fn write_back(&self, ch: &mut KoalaBearDuplexChallenger) {
+        ch.sponge_state = self.sponge_state;
+        ch.input_buffer.clear();
+        ch.input_buffer.extend_from_slice(&self.input_buffer[..self.in_len as usize]);
+        ch.output_buffer.clear();
+        ch.output_buffer.extend_from_slice(&self.output_buffer[..self.out_len as usize]);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FriTailRoundBufs {
+    leaves_ptrs: [*mut Felt; FRI_TAIL_MAX_ROUNDS],
+    digests_ptrs: [*mut Felt; FRI_TAIL_MAX_ROUNDS],
+    inv_last_coords: [Ext; FRI_TAIL_MAX_ROUNDS],
+    meta_hashes: [[Felt; 8]; FRI_TAIL_MAX_ROUNDS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FriTailOutput {
+    uni_zero: [Ext; FRI_TAIL_MAX_ROUNDS],
+    uni_one: [Ext; FRI_TAIL_MAX_ROUNDS],
+    fri_commitments: [[Felt; 8]; FRI_TAIL_MAX_ROUNDS],
+    raw_roots: [[Felt; 8]; FRI_TAIL_MAX_ROUNDS],
+    final_poly: Ext,
+    challenger: PackedDuplexState,
+}
+
+const _: () = assert!(std::mem::size_of::<PackedDuplexState>() == 136);
+const _: () = assert!(std::mem::size_of::<FriTailRoundBufs>() == 768);
+const _: () = assert!(std::mem::size_of::<FriTailOutput>() == 1304);
+
 pub struct FriCudaProver<GC, P, F> {
     pub tcs_prover: P,
     pub config: FriConfig<F>,
@@ -243,7 +319,6 @@ where
         encode_batch(encoder, self.config.log_blowup as u32, virtual_tensor, &mut dst).unwrap();
 
         // Commit to the tensors.
-
         let (commitment, tcs_data) = self.tcs_prover.commit_tensors(&dst)?;
 
         let codeword_mle = if drop_traces { None } else { Some(Arc::new(dst)) };
@@ -257,16 +332,15 @@ where
         &self,
         batching_coefficients: &Tensor<GC::EF>,
         mles: &TraceDenseData<GC::F, TaskScope>,
-        codewords: Message<Tensor<Felt, TaskScope>>,
         evaluation_claims: Vec<GC::EF>,
     ) -> (Mle<GC::EF, TaskScope>, Tensor<GC::F, TaskScope>, GC::EF) {
         let log_stacking_height = self.log_height;
         // Compute all the batch challenge powers.
-        let total_num_polynomials = codewords.iter().map(|c| c.sizes()[0]).sum::<usize>();
+        let total_num_polynomials = mles.dense.len() >> log_stacking_height;
 
         // Compute the random linear combination of the MLEs of the columns of the matrices
         let num_variables = log_stacking_height;
-        let codeword_size = (codewords.first().unwrap()).sizes()[1];
+        let codeword_size = 1 << (log_stacking_height as usize + self.config.log_blowup());
         let scope: TaskScope = mles.backend().clone();
         // All three buffers below are fully overwritten by the kernels, so skip the zero-init.
         let mut batch_mle = Mle::new(Tensor::<GC::EF, TaskScope>::with_sizes_in(
@@ -351,40 +425,9 @@ where
         GC::Challenger: DeviceGrindingChallenger<Witness = GC::F>,
     {
         let scope = mles.dense().dense.backend().clone();
-        let mut codewords: Vec<Arc<Tensor<Felt, TaskScope>>> = Vec::new();
-        for data in prover_data.iter() {
-            if let Some(ref codeword) = data.codeword_mle {
-                codewords.push(codeword.clone());
-            } else {
-                // Codeword was dropped - this is always a main trace.
-                let mut dst = Tensor::<Felt, TaskScope>::with_sizes_in(
-                    [
-                        mles.dense().main_size() >> self.log_height,
-                        1 << (self.log_height as usize + self.config.log_blowup()),
-                    ],
-                    scope.clone(),
-                );
-                unsafe {
-                    dst.assume_init();
-                }
 
-                let encoder = CudaDftKoalaBear::default();
-                encode_batch(
-                    encoder,
-                    self.config.log_blowup as u32,
-                    mles.main_virtual_tensor(self.log_height),
-                    &mut dst,
-                )
-                .unwrap();
-
-                codewords.push(Arc::new(dst));
-            }
-        }
-
-        let total_num_polynomials = codewords.iter().map(|c| c.sizes()[0]).sum::<usize>();
+        let total_num_polynomials = mles.dense().dense.len() >> self.log_height;
         let num_batching_variables = total_num_polynomials.next_power_of_two().ilog2();
-
-        let encoded_messages: Message<_> = codewords.iter().cloned().collect();
 
         // Grind for batch randomness.
         let batch_grinding_witness =
@@ -395,7 +438,7 @@ where
 
         // Batch the mles and codewords.
         let (mle_batch, codeword_batch, batched_eval_claim) =
-            self.batch(&batching_coefficients, mles.dense(), encoded_messages, evaluation_claims);
+            self.batch(&batching_coefficients, mles.dense(), evaluation_claims);
 
         // Initialize the vecs that go into a BaseFoldProof.
         let log_len = mle_batch.num_variables();
@@ -445,21 +488,153 @@ where
             let _ = prefix_point.remove_last_coordinate();
             let device_prefix_point = DevicePoint::from_host(&prefix_point, &scope).unwrap();
             let mut current_eq = device_prefix_point.partial_lagrange().into_guts().into_inner();
-            let mut pending_zero_sums = enqueue_dot_even_ext(&current_mle, &current_eq);
+            let can_fuse_tail_type = TypeId::of::<GC>() == TypeId::of::<SP1GlobalContext>()
+                && TypeId::of::<P>() == TypeId::of::<Poseidon2SP1Field16CudaProver>()
+                && TypeId::of::<GC::Digest>() == TypeId::of::<[Felt; 8]>();
+            let mut pending_zero_sums = if can_fuse_tail_type
+                && num_rounds <= FRI_TAIL_MAX_ROUNDS
+                && output_codeword_size <= FRI_TAIL_MAX_LEAVES_H
+                && current_eq.total_len() <= FRI_TAIL_MAX_EQ_LEN
+                && (output_codeword_size.ilog2() as usize) < MIN_TRUNCATED_HEIGHT
+                && current_leaves.sizes()[0] == 8
+            {
+                None
+            } else {
+                Some(enqueue_dot_even_ext(&current_mle, &current_eq))
+            };
 
             let mut final_poly_opt = None;
             for round_idx in 0..num_rounds {
+                let rem_rounds = num_rounds - round_idx;
+                let in_half_h = current_leaves.sizes()[1];
+                let eq_len = current_eq.total_len();
+                let init_log_h = in_half_h.ilog2() as usize;
+                if can_fuse_tail_type
+                    && rem_rounds <= FRI_TAIL_MAX_ROUNDS
+                    && in_half_h <= FRI_TAIL_MAX_LEAVES_H
+                    && eq_len <= FRI_TAIL_MAX_EQ_LEN
+                    && init_log_h < MIN_TRUNCATED_HEIGHT
+                    && current_leaves.sizes()[0] == 8
+                {
+                    let mut tmp_point = eval_point.clone();
+                    let inv_coords_opt: Option<Vec<Ext>> = (0..rem_rounds)
+                        .map(|_| tmp_point.remove_last_coordinate().try_inverse())
+                        .collect();
+                    if let (Some(inv_coords), Some(duplex_ch)) = (
+                        inv_coords_opt,
+                        (challenger as &mut dyn Any).downcast_mut::<KoalaBearDuplexChallenger>(),
+                    ) {
+                        if duplex_ch.input_buffer.len() < 8 && duplex_ch.output_buffer.len() <= 8 {
+                            drop(pending_zero_sums.take());
+                            let mut tail_leaves: Vec<Tensor<Felt, TaskScope>> =
+                                Vec::with_capacity(rem_rounds);
+                            tail_leaves.push(current_leaves);
+                            for r in 1..rem_rounds {
+                                let mut t = Tensor::<Felt, TaskScope>::with_sizes_in(
+                                    [8, in_half_h >> r],
+                                    scope.clone(),
+                                );
+                                unsafe {
+                                    t.assume_init();
+                                }
+                                tail_leaves.push(t);
+                            }
+                            let mut tail_trees: Vec<MerkleTree<GC::Digest, TaskScope>> =
+                                Vec::with_capacity(rem_rounds);
+                            for r in 0..rem_rounds {
+                                let mut tree = MerkleTree::<GC::Digest, TaskScope>::uninit(
+                                    init_log_h - r,
+                                    scope.clone(),
+                                );
+                                unsafe {
+                                    tree.assume_init();
+                                }
+                                tail_trees.push(tree);
+                            }
+
+                            let (hasher, _) = SP1GlobalContext::default_hasher_and_compressor();
+                            let mut bufs = FriTailRoundBufs {
+                                leaves_ptrs: [std::ptr::null_mut(); FRI_TAIL_MAX_ROUNDS],
+                                digests_ptrs: [std::ptr::null_mut(); FRI_TAIL_MAX_ROUNDS],
+                                inv_last_coords: [Ext::zero(); FRI_TAIL_MAX_ROUNDS],
+                                meta_hashes: [[Felt::zero(); 8]; FRI_TAIL_MAX_ROUNDS],
+                            };
+                            for r in 0..rem_rounds {
+                                bufs.leaves_ptrs[r] = tail_leaves[r].as_mut_ptr();
+                                bufs.digests_ptrs[r] =
+                                    tail_trees[r].digests.as_mut_ptr() as *mut Felt;
+                                bufs.inv_last_coords[r] = inv_coords[r];
+                                bufs.meta_hashes[r] = hasher.hash_iter([
+                                    Felt::from_canonical_usize(init_log_h - r),
+                                    Felt::from_canonical_usize(8),
+                                ]);
+                            }
+
+                            let init_ch = PackedDuplexState::from_challenger(duplex_ch);
+                            let mut out_dev = Buffer::<FriTailOutput, TaskScope>::with_capacity_in(
+                                1,
+                                scope.clone(),
+                            );
+                            unsafe {
+                                out_dev.assume_init();
+                                let init_eq_len_u32 = eq_len as u32;
+                                let init_log_h_u32 = init_log_h as u32;
+                                let num_rounds_u32 = rem_rounds as u32;
+                                let args = args!(
+                                    bufs,
+                                    current_mle.as_ptr(),
+                                    current_eq.as_ptr(),
+                                    init_eq_len_u32,
+                                    init_log_h_u32,
+                                    num_rounds_u32,
+                                    current_batched_eval_claim,
+                                    init_ch,
+                                    out_dev.as_mut_ptr()
+                                );
+                                scope
+                                    .launch_kernel(
+                                        basefold_fused_fri_tail_duplex_kernel(),
+                                        1usize,
+                                        256usize,
+                                        &args,
+                                        0,
+                                    )
+                                    .unwrap();
+                            }
+                            let out = unsafe { out_dev.copy_into_host_vec() }[0];
+                            out.challenger.write_back(duplex_ch);
+                            for (r, (leaves_r, tree_r)) in
+                                tail_leaves.into_iter().zip(tail_trees).enumerate()
+                            {
+                                univariate_messages.push([out.uni_zero[r], out.uni_one[r]]);
+                                let comp_root: GC::Digest =
+                                    unsafe { std::mem::transmute_copy(&out.fri_commitments[r]) };
+                                let raw_root: GC::Digest =
+                                    unsafe { std::mem::transmute_copy(&out.raw_roots[r]) };
+                                fri_commitments.push(comp_root);
+                                commit_phase_data.push((tree_r, raw_root, init_log_h - r, 8));
+                                commit_phase_values.push(leaves_r);
+                            }
+                            final_poly_opt = Some(out.final_poly);
+                            break;
+                        }
+                    }
+                }
+
                 let last_coord = eval_point.remove_last_coordinate();
+                let cur_zero_sums = pending_zero_sums
+                    .take()
+                    .unwrap_or_else(|| enqueue_dot_even_ext(&current_mle, &current_eq));
 
                 // Commit current_leaves first so its root readback serves as the single GPU sync
-                // for both the Merkle commitment and pending_zero_sums.
+                // for both the Merkle commitment and cur_zero_sums.
                 let (commitment, round_prover_data) = self
                     .tcs_prover
                     .commit_tensors(&current_leaves)
                     .map_err(BasefoldProverError::CommitPhaseError)?;
 
                 let zero_val: GC::EF =
-                    unsafe { pending_zero_sums.copy_into_host_vec() }.into_iter().sum();
+                    unsafe { cur_zero_sums.copy_into_host_vec() }.into_iter().sum();
                 let one_val = (current_batched_eval_claim - zero_val) / last_coord + zero_val;
                 let uni_poly = [zero_val, one_val];
                 univariate_messages.push(uni_poly);
@@ -480,7 +655,7 @@ where
                     commit_phase_values.push(current_leaves);
                     current_mle = next_mle;
                     current_eq = next_eq;
-                    pending_zero_sums = next_zero_sums;
+                    pending_zero_sums = Some(next_zero_sums);
                     current_leaves = next_leaves;
                 } else {
                     let fp = fold_leaves_final(&current_leaves, beta);
@@ -501,6 +676,32 @@ where
         let query_indices: Vec<usize> = (0..fri_config.num_queries)
             .map(|_| challenger.sample_bits(log_len as usize + fri_config.log_blowup()))
             .collect();
+
+        // A commitment that did not keep its codeword encodes it again for the queries.
+        let messages = [
+            mles.preprocessed_virtual_tensor(self.log_height),
+            mles.main_virtual_tensor(self.log_height),
+        ];
+        assert_eq!(prover_data.len(), messages.len());
+        let codewords = prover_data
+            .iter()
+            .zip(messages)
+            .map(|(data, message)| {
+                data.codeword_mle.clone().unwrap_or_else(|| {
+                    let sizes = [
+                        message.sizes()[0],
+                        1 << (self.log_height as usize + self.config.log_blowup()),
+                    ];
+                    let mut codeword =
+                        Tensor::<Felt, TaskScope>::with_sizes_in(sizes, scope.clone());
+                    unsafe { codeword.assume_init() };
+                    let encoder = CudaDftKoalaBear::default();
+                    encode_batch(encoder, self.config.log_blowup as u32, message, &mut codeword)
+                        .unwrap();
+                    Arc::new(codeword)
+                })
+            })
+            .collect::<Vec<_>>();
 
         // Batch all component + FRI query openings and Merkle paths asynchronously with ONE
         // H2D upload of query_indices and ONE D2H sync at the end.

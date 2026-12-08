@@ -2,6 +2,7 @@
 
 #include "fields/kb31_t.cuh"
 #include "fields/kb31_extension_t.cuh"
+#include "poseidon2/duplex_challenger_warp16.cuh"
 
 namespace {
 constexpr uint32_t KB31_MOD_C = 0x7f000001u;
@@ -373,4 +374,288 @@ __global__ void foldMleEqAndDotEvenKernel(
 
 extern "C" void* fold_mle_eq_and_dot_even_koala_bear_kernel() {
     return (void*)foldMleEqAndDotEvenKernel;
+}
+
+namespace {
+constexpr uint32_t FRI_TAIL_MAX_ROUNDS = 12u;
+
+struct FriTailRoundBufs {
+    kb31_t* leaves_ptrs[FRI_TAIL_MAX_ROUNDS];
+    kb31_t* digests_ptrs[FRI_TAIL_MAX_ROUNDS];
+    kb31_extension_t inv_last_coords[FRI_TAIL_MAX_ROUNDS];
+    kb31_t meta_hashes[FRI_TAIL_MAX_ROUNDS][8];
+};
+
+struct FriTailOutput {
+    kb31_extension_t uni_zero[FRI_TAIL_MAX_ROUNDS];
+    kb31_extension_t uni_one[FRI_TAIL_MAX_ROUNDS];
+    kb31_t fri_commitments[FRI_TAIL_MAX_ROUNDS][8];
+    kb31_t raw_roots[FRI_TAIL_MAX_ROUNDS][8];
+    kb31_extension_t final_poly;
+    sp1_duplex::PackedDuplexState challenger;
+};
+
+static_assert(sizeof(FriTailRoundBufs) == 768, "FriTailRoundBufs size mismatch");
+static_assert(sizeof(sp1_duplex::PackedDuplexState) == 136, "PackedDuplexState size mismatch");
+static_assert(sizeof(FriTailOutput) == 1304, "FriTailOutput size mismatch");
+} // namespace
+
+// Single-block fused BaseFold FRI tail prover for remaining rounds once
+// in_half_h <= 2048 (log_h <= 11 < MIN_TRUNCATED_HEIGHT) and eq_len <= 1024 (rem_rounds <= 11).
+// Runs all remaining rounds (leaf hashing, full Merkle compression, meta-hash root compression,
+// univariate message computation, duplex challenger observe+sample, MLE/eq folding, leaf folding,
+// and final_poly) in ONE kernel launch with zero intermediate host syncs.
+// Must be launched with gridDim.x == 1, blockDim.x == 256.
+__global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
+    FriTailRoundBufs bufs,
+    const kb31_extension_t* __restrict__ init_mle,
+    const kb31_extension_t* __restrict__ init_eq,
+    uint32_t init_eq_len,
+    uint32_t init_log_h,
+    uint32_t num_rounds,
+    kb31_extension_t init_claim,
+    sp1_duplex::PackedDuplexState init_ch,
+    FriTailOutput* __restrict__ out) {
+    using EF = kb31_extension_t;
+
+    // 36 KiB ping-pong SMEM for folded mle/eq across tail rounds (init_eq_len <= 1024 =>
+    // after round 0, out_eq_len <= 512 and out_mle_len <= 1024).
+    __shared__ __align__(16) EF s_mle_a[1024];
+    __shared__ __align__(16) EF s_mle_b[512];
+    __shared__ __align__(16) EF s_eq_a[512];
+    __shared__ __align__(16) EF s_eq_b[256];
+    __shared__ __align__(16) EF s_red[8];
+    __shared__ sp1_duplex::PackedDuplexState s_ch;
+    __shared__ kb31_t s_obs[16];
+    __shared__ EF s_zero_val;
+    __shared__ EF s_claim;
+    __shared__ EF s_beta;
+
+    const uint32_t tid = threadIdx.x;
+    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
+
+    auto reduce_block_ext = [&](EF acc, EF& out_val) {
+        acc = warpReduceSumExtBf(acc);
+        const uint32_t lane = tid & 31u;
+        const uint32_t warp = tid >> 5;
+        if (lane == 0u) {
+            s_red[warp] = acc;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            EF total = s_red[0];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                total += s_red[w];
+            }
+            out_val = total;
+        }
+    };
+
+    kb31_t sponge_lane = kb31_t::zero();
+    if (tid < 16u) {
+        sponge_lane = init_ch.sponge_state[tid];
+    }
+    if (tid < 8u) {
+        s_ch.input_buffer[tid] = init_ch.input_buffer[tid];
+        s_ch.output_buffer[tid] = init_ch.output_buffer[tid];
+    }
+    if (tid == 0u) {
+        s_ch.in_len = init_ch.in_len;
+        s_ch.out_len = init_ch.out_len;
+        s_claim = init_claim;
+    }
+
+    // Round 0 zero_val = sum_{j < init_eq_len} init_mle[2*j] * init_eq[j].
+    {
+        EF init_acc = EF::zero();
+        for (uint32_t j = tid; j < init_eq_len; j += 256u) {
+            init_acc += EF::load(init_mle, static_cast<int>(j << 1)) *
+                        EF::load(init_eq, static_cast<int>(j));
+        }
+        reduce_block_ext(init_acc, s_zero_val);
+    }
+
+    uint32_t cur_eq_len = init_eq_len;
+    uint32_t cur_log_h = init_log_h;
+
+    for (uint32_t r = 0u; r < num_rounds; ++r) {
+        const uint32_t h_r = 1u << cur_log_h;
+        const kb31_t* leaves_r = bufs.leaves_ptrs[r];
+        kb31_t* digests_r = bufs.digests_ptrs[r];
+
+        // 1. Leaf hashing: width == 8 == RATE => 1 permutation per leaf.
+        for (uint32_t idx = tid; idx < h_r; idx += 256u) {
+            __align__(16) kb31_t state[16];
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                state[k] = leaves_r[static_cast<size_t>(k) * h_r + idx];
+            }
+#pragma unroll
+            for (int k = 8; k < 16; k++) {
+                state[k].set_to_zero();
+            }
+            sp1_duplex::poseidon2_permute_kb31_16_const(state);
+            kb31_t* dst = digests_r + static_cast<size_t>(idx + (h_r - 1u)) * 8u;
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                dst[k] = state[k];
+            }
+        }
+        __syncthreads();
+
+        // 2. Compress levels cur_log_h - 1 down to 1.
+        for (int lvl = static_cast<int>(cur_log_h) - 1; lvl >= 1; --lvl) {
+            const uint32_t layer_len = 1u << lvl;
+            for (uint32_t i = tid; i < layer_len; i += 256u) {
+                const uint32_t node_idx = i + (layer_len - 1u);
+                const uint32_t left_idx = (node_idx << 1) + 1u;
+                const uint32_t right_idx = left_idx + 1u;
+                sp1_duplex::poseidon2_compress_kb31_16_const(
+                    digests_r + static_cast<size_t>(left_idx) * 8u,
+                    digests_r + static_cast<size_t>(right_idx) * 8u,
+                    digests_r + static_cast<size_t>(node_idx) * 8u);
+            }
+            __syncthreads();
+        }
+
+        // 3. Level-0 root + meta-hash root compression + univariate msg + duplex observe & sample.
+        if (tid < 16u) {
+            kb31_t raw_lane;
+            if (cur_log_h >= 1u) {
+                raw_lane = (tid < 8u) ? digests_r[8u + tid] : digests_r[16u + (tid - 8u)];
+                raw_lane = sp1_duplex::poseidon2_permute_warp16(raw_lane, tid);
+                if (tid < 8u) {
+                    digests_r[tid] = raw_lane;
+                }
+            } else {
+                raw_lane = (tid < 8u) ? digests_r[tid] : kb31_t::zero();
+            }
+            if (tid < 8u) {
+                out->raw_roots[r][tid] = raw_lane;
+            }
+
+            kb31_t comp_lane = (tid < 8u) ? raw_lane : bufs.meta_hashes[r][tid - 8u];
+            comp_lane = sp1_duplex::poseidon2_permute_warp16(comp_lane, tid);
+            if (tid < 8u) {
+                s_obs[8u + tid] = comp_lane;
+                out->fri_commitments[r][tid] = comp_lane;
+            }
+
+            EF z_reg, o_reg;
+            if (tid == 0u) {
+                z_reg = s_zero_val;
+                o_reg = (s_claim - z_reg) * bufs.inv_last_coords[r] + z_reg;
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    s_obs[k] = z_reg.value[k];
+                    s_obs[4 + k] = o_reg.value[k];
+                }
+                out->uni_zero[r] = z_reg;
+                out->uni_one[r] = o_reg;
+            }
+            __syncwarp(0xffffu);
+
+            sp1_duplex::duplex_observe_16_and_sample_ext_warp16(
+                sponge_lane, s_ch, s_obs, s_beta, tid);
+            if (tid == 0u) {
+                s_claim = z_reg + s_beta * o_reg;
+            }
+        }
+        __syncthreads();
+
+        // 4. Fold mle/eq (computing next zero_val) + fold leaves, or emit final_poly.
+        const EF beta = s_beta;
+        const EF half_beta = beta * half;
+        if (r + 1u < num_rounds) {
+            const EF* mle_src =
+                (r == 0u) ? init_mle : (((r & 1u) == 1u) ? s_mle_a : s_mle_b);
+            const EF* eq_src =
+                (r == 0u) ? init_eq : (((r & 1u) == 1u) ? s_eq_a : s_eq_b);
+            EF* mle_dst = ((r & 1u) == 0u) ? s_mle_a : s_mle_b;
+            EF* eq_dst = ((r & 1u) == 0u) ? s_eq_a : s_eq_b;
+            const uint32_t out_eq_len = cur_eq_len >> 1;
+
+            EF acc = EF::zero();
+            for (uint32_t k = tid; k < out_eq_len; k += 256u) {
+                const uint32_t base4 = k << 2;
+                const EF m0 = mle_src[base4 + 0u];
+                const EF m1 = mle_src[base4 + 1u];
+                const EF m2 = mle_src[base4 + 2u];
+                const EF m3 = mle_src[base4 + 3u];
+                const EF fe = m0 + beta * m1;
+                const EF fo = m2 + beta * m3;
+                mle_dst[(k << 1) + 0u] = fe;
+                mle_dst[(k << 1) + 1u] = fo;
+                const EF ef = eq_src[k << 1] + eq_src[(k << 1) + 1u];
+                eq_dst[k] = ef;
+                acc += fe * ef;
+            }
+            reduce_block_ext(acc, s_zero_val);
+
+            kb31_t* leaves_out = bufs.leaves_ptrs[r + 1u];
+            const uint32_t out_h = h_r >> 1;
+            for (uint32_t j = tid; j < out_h; j += 256u) {
+                const uint32_t e24_even = __brev(j << 1) >> 9;
+                kb31_t t0, t1, t2_ev, t2_od;
+                t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
+                t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+                const uint32_t b2 = e24_even >> 16;
+                t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
+                t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+                const kb31_t p01 = t0 * t1;
+                const kb31_t inv_x0 = p01 * t2_ev;
+                const kb31_t inv_x1 = p01 * t2_od;
+
+                EF even0, odd0, even1, odd1;
+#pragma unroll
+                for (uint32_t k = 0; k < EF::D; ++k) {
+                    uint2 ev =
+                        reinterpret_cast<const uint2*>(leaves_r + static_cast<size_t>(k) * h_r)[j];
+                    uint2 od = reinterpret_cast<const uint2*>(
+                        leaves_r + static_cast<size_t>(k + EF::D) * h_r)[j];
+                    even0.value[k].val = ev.x;
+                    even1.value[k].val = ev.y;
+                    odd0.value[k].val = od.x;
+                    odd1.value[k].val = od.y;
+                }
+
+                const EF folded0 = (even0 + odd0) * half + ((even0 - odd0) * inv_x0) * half_beta;
+                const EF folded1 = (even1 + odd1) * half + ((even1 - odd1) * inv_x1) * half_beta;
+
+#pragma unroll
+                for (uint32_t k = 0; k < EF::D; ++k) {
+                    leaves_out[static_cast<size_t>(k) * out_h + j] = folded0.value[k];
+                    leaves_out[static_cast<size_t>(k + EF::D) * out_h + j] = folded1.value[k];
+                }
+            }
+
+            cur_eq_len = out_eq_len;
+            cur_log_h -= 1u;
+            __syncthreads();
+        } else {
+            if (tid == 0u) {
+                EF even, odd;
+#pragma unroll
+                for (uint32_t k = 0; k < EF::D; ++k) {
+                    even.value[k] = leaves_r[static_cast<size_t>(k) * h_r];
+                    odd.value[k] = leaves_r[static_cast<size_t>(k + EF::D) * h_r];
+                }
+                out->final_poly = (even + odd) * half + (even - odd) * half_beta;
+                out->challenger.in_len = s_ch.in_len;
+                out->challenger.out_len = s_ch.out_len;
+            }
+            if (tid < 16u) {
+                out->challenger.sponge_state[tid] = sponge_lane;
+            }
+            if (tid < 8u) {
+                out->challenger.input_buffer[tid] = s_ch.input_buffer[tid];
+                out->challenger.output_buffer[tid] = s_ch.output_buffer[tid];
+            }
+        }
+    }
+}
+
+extern "C" void* basefold_fused_fri_tail_duplex_kernel() {
+    return (void*)basefoldFusedFriTailDuplex;
 }

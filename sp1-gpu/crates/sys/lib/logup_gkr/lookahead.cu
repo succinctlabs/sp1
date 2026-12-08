@@ -150,10 +150,10 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayer(
 // for the round-3 sumcheck accumulation. If `outputJaggedMle.colIndex == nullptr`, skips
 // writing `colIndex` (used when precomputed layer metadata is reused).
 template <typename DenseData>
-__global__ void logupGkrTwoRoundFixAndSumLayer(
+static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
     ext_t* __restrict__ univariate_result,
-    const JaggedMle<DenseData> inputJaggedMle,
-    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const JaggedMle<DenseData>& inputJaggedMle,
+    JaggedMle<JaggedGkrLayer>& outputJaggedMle,
     ext_t alpha1,
     ext_t alpha2,
     const ext_t* __restrict__ eqRow,
@@ -279,6 +279,50 @@ __global__ void logupGkrTwoRoundFixAndSumLayer(
     }
 }
 
+template <typename DenseData>
+__global__ void logupGkrTwoRoundFixAndSumLayer(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<DenseData> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    ext_t alpha1,
+    ext_t alpha2,
+    const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+    twoRoundFixAndSumLayerBody(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha1,
+        alpha2,
+        eqRow,
+        eqInteraction,
+        lambda);
+}
+
+template <typename DenseData>
+__global__ void logupGkrTwoRoundFixAndSumLayerDevAlpha(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<DenseData> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const ext_t* __restrict__ alpha1_ptr,
+    const ext_t* __restrict__ alpha2_ptr,
+    const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+    const ext_t alpha1 = ext_t::load(alpha1_ptr, 0);
+    const ext_t alpha2 = ext_t::load(alpha2_ptr, 0);
+    twoRoundFixAndSumLayerBody(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha1,
+        alpha2,
+        eqRow,
+        eqInteraction,
+        lambda);
+}
+
 extern "C" void* logup_gkr_two_round_sum_circuit_layer() {
     return (void*)logupGkrTwoRoundSumLayer<JaggedGkrLayer>;
 }
@@ -293,4 +337,12 @@ extern "C" void* logup_gkr_two_round_fix_and_sum_circuit_layer() {
 
 extern "C" void* logup_gkr_two_round_fix_and_sum_first_layer() {
     return (void*)logupGkrTwoRoundFixAndSumLayer<JaggedFirstGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_fix_and_sum_circuit_layer_dev_alpha() {
+    return (void*)logupGkrTwoRoundFixAndSumLayerDevAlpha<JaggedGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha() {
+    return (void*)logupGkrTwoRoundFixAndSumLayerDevAlpha<JaggedFirstGkrLayer>;
 }
