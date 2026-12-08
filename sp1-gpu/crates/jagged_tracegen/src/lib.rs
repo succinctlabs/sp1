@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::ready;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::join;
 use tokio::sync::Mutex;
 use tracing::{instrument, Instrument};
@@ -44,6 +44,12 @@ pub mod test_utils;
 // TODO: is this a reasonable upper bound on number of columns per trace? ~16k
 pub const MAX_COLS_PER_TRACE: usize = 1 << 14;
 pub const CORE_MAX_TRACE_SIZE: u32 = (ELEMENT_THRESHOLD + (ELEMENT_THRESHOLD >> 1)) as u32;
+
+/// The pool of the host tracegen: half of the threads, as the others drive the device.
+static HOST_TRACEGEN: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+    let threads = rayon::current_num_threads().div_ceil(2);
+    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
+});
 
 /// The output of the host phase of the tracegen.
 pub struct HostPhaseTracegen<A> {
@@ -454,7 +460,7 @@ async fn host_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
         // Spawn a rayon task to generate the traces on the CPU.
         // `traces` is a futures Stream that will immediately begin buffering traces.
         let (host_traces_tx, host_traces) = futures::channel::mpsc::unbounded();
-        rayon::spawn(move || {
+        HOST_TRACEGEN.spawn(move || {
             jobs.into_par_iter().for_each_with(
                 host_traces_tx,
                 |tx, (air, offset, height, width)| {
@@ -909,7 +915,7 @@ where
             // Spawn a rayon task to generate the traces on the CPU.
             // `host_traces` is a futures Stream that will immediately begin buffering traces.
             let (host_traces_tx, host_traces) = futures::channel::mpsc::unbounded();
-            rayon::spawn(move || {
+            HOST_TRACEGEN.spawn(move || {
                 jobs.into_par_iter().for_each_with(host_traces_tx, |tx, (air, offset)| {
                     tracing::trace_span!(parent: &outer_span, "chip host main tracegen", chip = %air.name()).in_scope(
                         || {
