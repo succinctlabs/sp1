@@ -26,9 +26,14 @@
 
 // Tiered entry points — same `MAX_REGS` ladder as the sequential kernel
 // so the launcher can match each tier's worst-case register footprint.
+extern "C" void* zerocheck_pad_adj_8_kernel();
+extern "C" void* zerocheck_pad_adj_16_kernel();
 extern "C" void* zerocheck_pad_adj_32_kernel();
 extern "C" void* zerocheck_pad_adj_64_kernel();
 extern "C" void* zerocheck_pad_adj_128_kernel();
 extern "C" void* zerocheck_pad_adj_256_kernel();
 extern "C" void* zerocheck_pad_adj_512_kernel();
 extern "C" void* zerocheck_pad_adj_1024_kernel();
+
+// Reduces per-chunk pad_adj outputs into per-chip `chip_pad_adj[chip_idx]` on device.
+extern "C" void* zerocheck_reduce_pad_adj_kernel();
