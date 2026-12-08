@@ -13,7 +13,7 @@ use sp1_gpu_cudart::{
     sys::{
         merkle_tree::{
             compress_merkle_tree_bn254_kernel, compress_merkle_tree_koala_bear_16_kernel,
-            compute_openings_merkle_tree_bn254_kernel,
+            compute_openings_direct_merkle_tree_kernel, compute_openings_merkle_tree_bn254_kernel,
             compute_openings_merkle_tree_koala_bear_16_kernel,
             compute_paths_merkle_tree_bn254_kernel, compute_paths_merkle_tree_koala_bear_16_kernel,
             leaf_hash_merkle_tree_bn254_kernel, leaf_hash_merkle_tree_koala_bear_16_kernel,
@@ -92,6 +92,29 @@ pub trait CudaTcsProver<GC: IopCtx>: Send + Sync + 'static {
         tensors: &Tensor<GC::F, TaskScope>,
         indices: &[usize],
     ) -> Tensor<GC::F>;
+
+    /// Enqueue gathering openings for `tensor` at `(indices[i] >> index_shift)` into
+    /// `out[out_offset .. out_offset + indices.len() * tensor.sizes()[0]]` without syncing.
+    fn enqueue_openings_into(
+        &self,
+        tensor: &Tensor<GC::F, TaskScope>,
+        indices: &Buffer<usize, TaskScope>,
+        index_shift: usize,
+        out: &mut Buffer<GC::F, TaskScope>,
+        out_offset: usize,
+    );
+
+    /// Enqueue computing Merkle paths for `data` / `leaf_tensor` at `(indices[i] >> index_shift)`
+    /// into `out[out_offset .. out_offset + indices.len() * data.0.height]` without syncing.
+    fn enqueue_paths_into(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        leaf_tensor: &Tensor<GC::F, TaskScope>,
+        indices: &Buffer<usize, TaskScope>,
+        index_shift: usize,
+        out: &mut Buffer<GC::Digest, TaskScope>,
+        out_offset: usize,
+    ) -> Result<(), ProverError>;
 }
 
 impl<GC: IopCtx, W, K, H, const WIDTH: usize> CudaTcsProver<GC>
@@ -173,6 +196,112 @@ where
         Ok((compressed_root, (tree, root, height, total_width)))
     }
 
+    fn enqueue_paths_into(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        leaf_tensor: &Tensor<GC::F, TaskScope>,
+        indices: &Buffer<usize, TaskScope>,
+        index_shift: usize,
+        out: &mut Buffer<GC::Digest, TaskScope>,
+        out_offset: usize,
+    ) -> Result<(), ProverError> {
+        let tree = &data.0;
+        let height = tree.height;
+        let bottom = tree.truncated_levels();
+        assert_eq!(leaf_tensor.sizes()[1], 1 << height, "leaf tensor does not match the tree");
+        assert_eq!(leaf_tensor.sizes()[0], data.3, "leaf tensor does not match the tree");
+        let count = indices.len() * height;
+        assert!(out_offset + count <= out.capacity(), "paths output buffer too small");
+        if count == 0 {
+            return Ok(());
+        }
+        let scope = tree.backend();
+        unsafe {
+            let out_ptr = out.as_mut_ptr().add(out_offset);
+            if bottom > 0 {
+                let subtree = 1usize << bottom;
+                let shared_mem = (2 * subtree - 2) * std::mem::size_of::<GC::Digest>();
+                let width = leaf_tensor.sizes()[0];
+                let args = args!(
+                    self.hasher_device.as_raw(),
+                    leaf_tensor.as_ptr(),
+                    out_ptr,
+                    indices.as_ptr(),
+                    index_shift,
+                    indices.len(),
+                    width,
+                    height,
+                    bottom
+                );
+                scope.launch_kernel(
+                    K::recompute_bottom_paths_kernel(),
+                    indices.len(),
+                    subtree.min(256),
+                    &args,
+                    shared_mem,
+                )?;
+            }
+
+            if tree.stored_height > 0 {
+                let block_dim = 256;
+                let grid_dim = indices.len().div_ceil(block_dim);
+                let args = args!(
+                    out_ptr,
+                    height,
+                    bottom,
+                    indices.as_ptr(),
+                    index_shift + bottom,
+                    indices.len(),
+                    tree.digests.as_ptr(),
+                    tree.stored_height
+                );
+                scope.launch_kernel(K::compute_paths_kernel(), grid_dim, block_dim, &args, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_openings_into(
+        &self,
+        tensor: &Tensor<GC::F, TaskScope>,
+        indices: &Buffer<usize, TaskScope>,
+        index_shift: usize,
+        out: &mut Buffer<GC::F, TaskScope>,
+        out_offset: usize,
+    ) {
+        let width = tensor.sizes()[0];
+        let tensor_height = tensor.sizes()[1];
+        let total = indices.len() * width;
+        assert!(out_offset + total <= out.capacity(), "openings output buffer too small");
+        if total == 0 {
+            return;
+        }
+        let scope = tensor.backend();
+        unsafe {
+            let out_ptr = out.as_mut_ptr().add(out_offset);
+            let block_dim = 256usize;
+            let grid_dim = total.div_ceil(block_dim);
+            let args = args!(
+                tensor.as_ptr(),
+                out_ptr,
+                indices.as_ptr(),
+                index_shift,
+                indices.len(),
+                width,
+                tensor_height
+            );
+            scope
+                .launch_kernel(
+                    compute_openings_direct_merkle_tree_kernel(),
+                    grid_dim,
+                    block_dim,
+                    &args,
+                    0,
+                )
+                .unwrap();
+        }
+    }
+
     fn prove_openings_at_indices(
         &self,
         data: &MerkleTreeProverData<GC::Digest>,
@@ -181,60 +310,16 @@ where
     ) -> Result<MerkleTreeTcsProof<GC::Digest>, ProverError> {
         let tree = &data.0;
         let height = tree.height;
-        let bottom = tree.truncated_levels();
-        assert_eq!(leaf_tensor.sizes()[1], 1 << height, "leaf tensor does not match the tree");
-        assert_eq!(leaf_tensor.sizes()[0], data.3, "leaf tensor does not match the tree");
-        let paths = {
-            let scope = tree.backend();
-            let mut paths =
-                Tensor::<GC::Digest, _>::with_sizes_in([indices.len(), height], scope.clone());
-            let mut indices_buffer =
-                Buffer::<usize, _>::with_capacity_in(indices.len(), scope.clone());
-            indices_buffer.extend_from_host_slice(indices)?;
-            let indices = indices_buffer;
-            unsafe {
-                paths.assume_init();
+        let scope = tree.backend();
+        let mut indices_buffer = Buffer::<usize, _>::with_capacity_in(indices.len(), scope.clone());
+        indices_buffer.extend_from_host_slice(indices)?;
 
-                if bottom > 0 {
-                    // Rehash each query's bottom subtree from the leaf data.
-                    let subtree = 1usize << bottom;
-                    let shared_mem = (2 * subtree - 2) * std::mem::size_of::<GC::Digest>();
-                    let width = leaf_tensor.sizes()[0];
-                    let args = args!(
-                        self.hasher_device.as_raw(),
-                        leaf_tensor.as_ptr(),
-                        paths.as_mut_ptr(),
-                        indices.as_ptr(),
-                        indices.len(),
-                        width,
-                        height,
-                        bottom
-                    );
-                    scope.launch_kernel(
-                        K::recompute_bottom_paths_kernel(),
-                        indices.len(),
-                        subtree.min(256),
-                        &args,
-                        shared_mem,
-                    )?;
-                }
-
-                let block_dim = 256;
-                let grid_dim = indices.len().div_ceil(block_dim);
-                let args = args!(
-                    paths.as_mut_ptr(),
-                    height,
-                    bottom,
-                    indices.as_ptr(),
-                    bottom,
-                    indices.len(),
-                    tree.digests.as_ptr(),
-                    tree.stored_height
-                );
-                scope.launch_kernel(K::compute_paths_kernel(), grid_dim, block_dim, &args, 0)?;
-            }
-            paths
-        };
+        let mut paths =
+            Tensor::<GC::Digest, _>::with_sizes_in([indices.len(), height], scope.clone());
+        unsafe {
+            paths.assume_init();
+        }
+        self.enqueue_paths_into(data, leaf_tensor, &indices_buffer, 0, &mut paths.storage, 0)?;
         let paths = DeviceTensor::from_raw(paths).to_host().unwrap();
 
         Ok(MerkleTreeTcsProof {
@@ -250,63 +335,17 @@ where
         tensors: &Tensor<GC::F, TaskScope>,
         indices: &[usize],
     ) -> Tensor<GC::F> {
-        let openings = {
-            let num_opening_values = tensors.sizes()[0];
-            let (tensor_ptrs_host, widths_host): (Vec<_>, Vec<usize>) =
-                (vec![tensors.as_ptr()], vec![num_opening_values]);
-            let scope = tensors.backend();
-            let num_inputs = 1usize;
-            let mut tensor_ptrs = Buffer::with_capacity_in(tensor_ptrs_host.len(), scope.clone());
-            tensor_ptrs.extend_from_host_slice(&tensor_ptrs_host).unwrap();
-            let mut widths = Buffer::with_capacity_in(widths_host.len(), scope.clone());
-            widths.extend_from_host_slice(&widths_host).unwrap();
-            let tensor_height = tensors.sizes()[1];
+        let num_opening_values = tensors.sizes()[0];
+        let scope = tensors.backend();
+        let mut indices_buffer = Buffer::<usize, _>::with_capacity_in(indices.len(), scope.clone());
+        indices_buffer.extend_from_host_slice(indices).unwrap();
 
-            // Allocate tensors for the openings.
-            let mut openings = Tensor::<GC::F, _>::with_sizes_in(
-                [indices.len(), num_opening_values],
-                scope.clone(),
-            );
-            let mut indices_buffer =
-                Buffer::<usize, _>::with_capacity_in(indices.len(), scope.clone());
-            indices_buffer.extend_from_host_slice(indices).unwrap();
-            let indices = indices_buffer;
-
-            let offsets = widths_host
-                .iter()
-                .scan(0, |offset, &width| {
-                    let old_offset = *offset;
-                    *offset += width;
-                    Some(old_offset)
-                })
-                .collect::<Vec<_>>();
-
-            let mut offsets_buffer =
-                Buffer::<usize, _>::with_capacity_in(offsets.len(), scope.clone());
-            offsets_buffer.extend_from_host_slice(&offsets).unwrap();
-            let offsets = offsets_buffer;
-            unsafe {
-                openings.assume_init();
-
-                let block_dim = 256;
-                let grid_dim = indices.len().div_ceil(block_dim);
-                let args = args!(
-                    tensor_ptrs.as_ptr(),
-                    openings.as_mut_ptr(),
-                    indices.as_ptr(),
-                    indices.len(),
-                    num_inputs,
-                    widths.as_ptr(),
-                    offsets.as_ptr(),
-                    tensor_height,
-                    num_opening_values
-                );
-                scope
-                    .launch_kernel(K::compute_openings_kernel(), grid_dim, block_dim, &args, 0)
-                    .unwrap();
-            }
-            openings
-        };
+        let mut openings =
+            Tensor::<GC::F, _>::with_sizes_in([indices.len(), num_opening_values], scope.clone());
+        unsafe {
+            openings.assume_init();
+        }
+        self.enqueue_openings_into(tensors, &indices_buffer, 0, &mut openings.storage, 0);
         DeviceTensor::from_raw(openings).to_host().unwrap()
     }
 }

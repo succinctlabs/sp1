@@ -144,7 +144,8 @@ __global__ void recomputeBottomPaths(
     Hasher_t hasher,
     kb31_t* input,
     typename HashParams::F_t (*paths)[HashParams::DIGEST_WIDTH],
-    size_t* indices,
+    const size_t* __restrict__ indices,
+    size_t index_shift,
     size_t numIndices,
     size_t widths,
     size_t tree_height,
@@ -160,7 +161,7 @@ __global__ void recomputeBottomPaths(
     size_t subtreeLeaves = (size_t)1 << bottom_levels;
 
     for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {
-        size_t leafIdx = indices[q];
+        size_t leafIdx = indices[q] >> index_shift;
         size_t base = (leafIdx >> bottom_levels) << bottom_levels;
         size_t local = leafIdx - base;
 
@@ -201,6 +202,91 @@ __global__ void recomputeBottomPaths(
     }
 }
 
+// Fast RATE-packed bottom path recomputation for KoalaBear16.
+template <typename Hasher_t, typename HashParams>
+__global__ void recomputeBottomPathsPacked(
+    Hasher_t hasher,
+    const typename HashParams::F_t* __restrict__ input,
+    typename HashParams::F_t (*paths)[HashParams::DIGEST_WIDTH],
+    const size_t* __restrict__ indices,
+    size_t index_shift,
+    size_t numIndices,
+    size_t widths,
+    size_t tree_height,
+    size_t bottom_levels) {
+    using F_t = typename HashParams::F_t;
+    using FDW_t = poseidon2::FDW_t<HashParams>;
+    constexpr int WIDTH = HashParams::WIDTH;
+    constexpr int RATE = HashParams::RATE;
+    static_assert(
+        sizeof(FDW_t) == HashParams::DIGEST_WIDTH * sizeof(F_t),
+        "digest slots must be tightly packed");
+    extern __shared__ unsigned char smemRaw[];
+    FDW_t* nodes = reinterpret_cast<FDW_t*>(smemRaw);
+
+    const size_t matrixHeight = (size_t)1 << tree_height;
+    const size_t subtreeLeaves = (size_t)1 << bottom_levels;
+
+    for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {
+        const size_t leafIdx = indices[q] >> index_shift;
+        const size_t base = (leafIdx >> bottom_levels) << bottom_levels;
+        const size_t local = leafIdx - base;
+
+        for (size_t t = threadIdx.x; t < subtreeLeaves; t += blockDim.x) {
+            __align__(16) F_t state[WIDTH];
+#pragma unroll
+            for (int i = 0; i < WIDTH; i++) {
+                state[i].set_to_zero();
+            }
+            const F_t* col = input + (base + t);
+            size_t j = 0;
+            for (; j + RATE <= widths; j += RATE) {
+#pragma unroll
+                for (int k = 0; k < RATE; k++) {
+                    state[k] = col[k * matrixHeight];
+                }
+                col += RATE * matrixHeight;
+                hasher.permute(state, state);
+            }
+            const size_t rem = widths - j;
+            if (rem != 0) {
+#pragma unroll
+                for (int k = 0; k < RATE; k++) {
+                    if ((size_t)k < rem) {
+                        state[k] = col[k * matrixHeight];
+                    }
+                }
+                hasher.permute(state, state);
+            }
+            nodes[t] = *reinterpret_cast<FDW_t*>(state);
+        }
+        __syncthreads();
+
+        size_t levelBase = 0;
+        size_t levelLen = subtreeLeaves;
+        for (size_t k = 0; k < bottom_levels; k++) {
+            if (threadIdx.x == 0) {
+                FDW_t* sibling = &nodes[levelBase + ((local >> k) ^ 1)];
+                *reinterpret_cast<FDW_t*>(paths[q * tree_height + k]) = *sibling;
+            }
+            if (k + 1 == bottom_levels) {
+                break;
+            }
+            size_t nextBase = levelBase + levelLen;
+            for (size_t t = threadIdx.x; t < (levelLen >> 1); t += blockDim.x) {
+                hasher.compress(
+                    nodes[levelBase + 2 * t].v,
+                    nodes[levelBase + 2 * t + 1].v,
+                    nodes[nextBase + t].v);
+            }
+            __syncthreads();
+            levelBase = nextBase;
+            levelLen >>= 1;
+        }
+        __syncthreads();
+    }
+}
+
 
 extern "C" void* compute_paths_merkle_tree_koala_bear_16_kernel() {
     return (void*)computePaths<
@@ -215,10 +301,9 @@ extern "C" void* compute_paths_merkle_tree_bn254_kernel() {
 }
 
 extern "C" void* recompute_bottom_paths_merkle_tree_koala_bear_16_kernel() {
-    return (void*)recomputeBottomPaths<
+    return (void*)recomputeBottomPathsPacked<
         poseidon2::KoalaBearHasher,
-        poseidon2_kb31_16::KoalaBear,
-        poseidon2::KoalaBearHasherState>;
+        poseidon2_kb31_16::KoalaBear>;
 }
 
 extern "C" void* recompute_bottom_paths_merkle_tree_bn254_kernel() {
@@ -226,6 +311,30 @@ extern "C" void* recompute_bottom_paths_merkle_tree_bn254_kernel() {
         poseidon2::Bn254Hasher,
         poseidon2_bn254_3::Bn254,
         poseidon2::Bn254HasherState>;
+}
+
+// Direct single-tensor opening gather with index_shift, avoiding host pointer-table uploads
+// and parallelizing across both queries and columns.
+__global__ void computeOpeningsDirect(
+    const kb31_t* __restrict__ input,
+    kb31_t* __restrict__ output,
+    const size_t* __restrict__ indices,
+    size_t index_shift,
+    size_t numIndices,
+    size_t width,
+    size_t matrixHeight) {
+    const size_t total = numIndices * width;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)blockDim.x * gridDim.x) {
+        const size_t i = idx / width;
+        const size_t j = idx - i * width;
+        const size_t rowIdx = indices[i] >> index_shift;
+        output[idx] = input[j * matrixHeight + rowIdx];
+    }
+}
+
+extern "C" void* compute_openings_direct_merkle_tree_kernel() {
+    return (void*)computeOpeningsDirect;
 }
 
 
