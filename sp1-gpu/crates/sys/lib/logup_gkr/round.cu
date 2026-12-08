@@ -227,10 +227,10 @@ __global__ void fixLastVariableInteractionsLayer(
 
 // Invoke this one during normal circuit layers — computes folded values in registers
 // and accumulates the next round's sumcheck evaluations directly without reloading from DRAM.
-__global__ void fixAndSumCircuitLayer(
+static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
     ext_t* __restrict__ univariate_result,
-    const JaggedMle<JaggedGkrLayer> inputJaggedMle,
-    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const JaggedMle<JaggedGkrLayer>& inputJaggedMle,
+    JaggedMle<JaggedGkrLayer>& outputJaggedMle,
     ext_t alpha,
     const ext_t* __restrict__ eqRow,
     const ext_t* __restrict__ eqInteraction,
@@ -300,6 +300,43 @@ __global__ void fixAndSumCircuitLayer(
     }
 
     storeBlockReduce3(univariate_result, evalZero, evalHalf, eqSum);
+}
+
+__global__ void fixAndSumCircuitLayer(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<JaggedGkrLayer> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    ext_t alpha,
+    const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+    fixAndSumCircuitLayerBody(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha,
+        eqRow,
+        eqInteraction,
+        lambda);
+}
+
+__global__ void fixAndSumCircuitLayerDevAlpha(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<JaggedGkrLayer> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const ext_t* __restrict__ alpha_ptr,
+    const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+    const ext_t alpha = ext_t::load(alpha_ptr, 0);
+    fixAndSumCircuitLayerBody(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha,
+        eqRow,
+        eqInteraction,
+        lambda);
 }
 
 // Invoke this one for the last circuit layer, when you transition to interactions.
@@ -464,6 +501,10 @@ extern "C" void* logup_gkr_fix_last_variable_interactions_layer() {
 }
 
 extern "C" void* logup_gkr_fix_and_sum_circuit_layer() { return (void*)fixAndSumCircuitLayer; }
+
+extern "C" void* logup_gkr_fix_and_sum_circuit_layer_dev_alpha() {
+    return (void*)fixAndSumCircuitLayerDevAlpha;
+}
 
 extern "C" void* logup_gkr_fix_and_sum_last_circuit_layer() {
     return (void*)fixAndSumLastCircuitLayer;

@@ -587,30 +587,25 @@ const PTX_EXT_MUL: &str = r#"
     mad.wide.u32 %a2, %l6, 3, %a2;
     mad.wide.u32 %a2, %h6, 0x05fffffa, %a2;
 
-    mov.b64 {%l0, %h0}, %a0; mov.b64 %w, {%l0, %zero}; mad.wide.u32 %a0, %h0, 0x01fffffe, %w;
-    mov.b64 {%l1, %h1}, %a1; mov.b64 %w, {%l1, %zero}; mad.wide.u32 %a1, %h1, 0x01fffffe, %w;
-    mov.b64 {%l2, %h2}, %a2; mov.b64 %w, {%l2, %zero}; mad.wide.u32 %a2, %h2, 0x01fffffe, %w;
-    mov.b64 {%l3, %h3}, %a3; mov.b64 %w, {%l3, %zero}; mad.wide.u32 %a3, %h3, 0x01fffffe, %w;
-
     mov.b64 {%l0, %h0}, %a0;
     mov.b64 {%l1, %h1}, %a1;
     mov.b64 {%l2, %h2}, %a2;
     mov.b64 {%l3, %h3}, %a3;
+
+    setp.ge.u32 %p, %h0, 0x7f000001; @%p sub.u32 %h0, %h0, 0x7f000001;
+    setp.ge.u32 %p, %h1, 0x7f000001; @%p sub.u32 %h1, %h1, 0x7f000001;
+    setp.ge.u32 %p, %h2, 0x7f000001; @%p sub.u32 %h2, %h2, 0x7f000001;
+    setp.ge.u32 %p, %h3, 0x7f000001; @%p sub.u32 %h3, %h3, 0x7f000001;
 
     mul.lo.u32 %q0, %l0, 0x7effffff;
     mul.lo.u32 %q1, %l1, 0x7effffff;
     mul.lo.u32 %q2, %l2, 0x7effffff;
     mul.lo.u32 %q3, %l3, 0x7effffff;
 
-    mad.wide.u32 %a0, %q0, 0x7f000001, %a0;
-    mad.wide.u32 %a1, %q1, 0x7f000001, %a1;
-    mad.wide.u32 %a2, %q2, 0x7f000001, %a2;
-    mad.wide.u32 %a3, %q3, 0x7f000001, %a3;
-
-    mov.b64 {%l0, %o0}, %a0;
-    mov.b64 {%l1, %o1}, %a1;
-    mov.b64 {%l2, %o2}, %a2;
-    mov.b64 {%l3, %o3}, %a3;
+    mad.lo.cc.u32 %l0, %q0, 0x7f000001, %l0; madc.hi.u32 %o0, %q0, 0x7f000001, %h0;
+    mad.lo.cc.u32 %l1, %q1, 0x7f000001, %l1; madc.hi.u32 %o1, %q1, 0x7f000001, %h1;
+    mad.lo.cc.u32 %l2, %q2, 0x7f000001, %l2; madc.hi.u32 %o2, %q2, 0x7f000001, %h2;
+    mad.lo.cc.u32 %l3, %q3, 0x7f000001, %l3; madc.hi.u32 %o3, %q3, 0x7f000001, %h3;
 
     setp.ge.u32 %p, %o0, 0x7f000001; @%p sub.u32 %o0, %o0, 0x7f000001;
     setp.ge.u32 %p, %o1, 0x7f000001; @%p sub.u32 %o1, %o1, 0x7f000001;
@@ -653,30 +648,25 @@ const PTX_EXT_SQ: &str = r#"
     mad.wide.u32 %a2, %l6, 3, %a2;
     mad.wide.u32 %a2, %h6, 0x05fffffa, %a2;
 
-    mov.b64 {%l0, %h0}, %a0; mov.b64 %w, {%l0, %zero}; mad.wide.u32 %a0, %h0, 0x01fffffe, %w;
-    mov.b64 {%l1, %h1}, %a1; mov.b64 %w, {%l1, %zero}; mad.wide.u32 %a1, %h1, 0x01fffffe, %w;
-    mov.b64 {%l2, %h2}, %a2; mov.b64 %w, {%l2, %zero}; mad.wide.u32 %a2, %h2, 0x01fffffe, %w;
-    mov.b64 {%l3, %h3}, %a3; mov.b64 %w, {%l3, %zero}; mad.wide.u32 %a3, %h3, 0x01fffffe, %w;
-
     mov.b64 {%l0, %h0}, %a0;
     mov.b64 {%l1, %h1}, %a1;
     mov.b64 {%l2, %h2}, %a2;
     mov.b64 {%l3, %h3}, %a3;
+
+    setp.ge.u32 %p, %h0, 0x7f000001; @%p sub.u32 %h0, %h0, 0x7f000001;
+    setp.ge.u32 %p, %h1, 0x7f000001; @%p sub.u32 %h1, %h1, 0x7f000001;
+    setp.ge.u32 %p, %h2, 0x7f000001; @%p sub.u32 %h2, %h2, 0x7f000001;
+    setp.ge.u32 %p, %h3, 0x7f000001; @%p sub.u32 %h3, %h3, 0x7f000001;
 
     mul.lo.u32 %q0, %l0, 0x7effffff;
     mul.lo.u32 %q1, %l1, 0x7effffff;
     mul.lo.u32 %q2, %l2, 0x7effffff;
     mul.lo.u32 %q3, %l3, 0x7effffff;
 
-    mad.wide.u32 %a0, %q0, 0x7f000001, %a0;
-    mad.wide.u32 %a1, %q1, 0x7f000001, %a1;
-    mad.wide.u32 %a2, %q2, 0x7f000001, %a2;
-    mad.wide.u32 %a3, %q3, 0x7f000001, %a3;
-
-    mov.b64 {%l0, %o0}, %a0;
-    mov.b64 {%l1, %o1}, %a1;
-    mov.b64 {%l2, %o2}, %a2;
-    mov.b64 {%l3, %o3}, %a3;
+    mad.lo.cc.u32 %l0, %q0, 0x7f000001, %l0; madc.hi.u32 %o0, %q0, 0x7f000001, %h0;
+    mad.lo.cc.u32 %l1, %q1, 0x7f000001, %l1; madc.hi.u32 %o1, %q1, 0x7f000001, %h1;
+    mad.lo.cc.u32 %l2, %q2, 0x7f000001, %l2; madc.hi.u32 %o2, %q2, 0x7f000001, %h2;
+    mad.lo.cc.u32 %l3, %q3, 0x7f000001, %l3; madc.hi.u32 %o3, %q3, 0x7f000001, %h3;
 
     setp.ge.u32 %p, %o0, 0x7f000001; @%p sub.u32 %o0, %o0, 0x7f000001;
     setp.ge.u32 %p, %o1, 0x7f000001; @%p sub.u32 %o1, %o1, 0x7f000001;

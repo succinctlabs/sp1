@@ -1,4 +1,5 @@
 #include "jagged_sumcheck/jagged_sumcheck.cuh"
+#include "poseidon2/duplex_challenger_warp16.cuh"
 #include "sum_and_reduce/reduce.cuh"
 #include "tracegen/jagged_tracegen/jagged.cuh"
 
@@ -121,7 +122,8 @@ __global__ void jaggedTwoRoundSumAfterTwo(
     ext_t* evaluations,
     const JaggedMle<JaggedSumcheckData> inputJaggedMle,
     ext_t alpha1,
-    ext_t alpha2) {
+    ext_t alpha2,
+    const ext_t* __restrict__ eqZRow2) {
 
     const ext_t oneMinusA1 = ext_t::one() - alpha1;
     const ext_t oneMinusA2 = ext_t::one() - alpha2;
@@ -165,16 +167,24 @@ __global__ void jaggedTwoRoundSumAfterTwo(
             const size_t startIdx = inputJaggedMle.startIndices[colIdx];
             const size_t rowBase = ((i << 3) - startIdx) << 1;
             const ext_t eqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, colIdx);
+            if (eqZRow2 != nullptr && (rowBase & 3u) == 0u) {
+                const size_t r2Base = rowBase >> 2;
 #pragma unroll
-            for (int k = 0; k < 4; k++) {
-                const size_t rb = rowBase + (k << 2);
-                const ext_t r0 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 0);
-                const ext_t r1 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 1);
-                const ext_t r2 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 2);
-                const ext_t r3 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 3);
-                const ext_t r01 = r0 + alpha1 * (r1 - r0);
-                const ext_t r23 = r2 + alpha1 * (r3 - r2);
-                q[k] = eqZCol * (r01 + alpha2 * (r23 - r01));
+                for (int k = 0; k < 4; k++) {
+                    q[k] = eqZCol * ext_t::load(eqZRow2, r2Base + k);
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const size_t rb = rowBase + (k << 2);
+                    const ext_t r0 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 0);
+                    const ext_t r1 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 1);
+                    const ext_t r2 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 2);
+                    const ext_t r3 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 3);
+                    const ext_t r01 = r0 + alpha1 * (r1 - r0);
+                    const ext_t r23 = r2 + alpha1 * (r3 - r2);
+                    q[k] = eqZCol * (r01 + alpha2 * (r23 - r01));
+                }
             }
         } else {
             const uint32_t colArr[8] = {
@@ -244,7 +254,8 @@ __global__ void jaggedFourRoundFixAndSum(
     ext_t alpha1,
     ext_t alpha2,
     ext_t alpha3,
-    ext_t alpha4) {
+    ext_t alpha4,
+    const ext_t* __restrict__ eqZRow4) {
 
     __shared__ ext_t s_W[16];
     if (threadIdx.x < 16) {
@@ -299,12 +310,16 @@ __global__ void jaggedFourRoundFixAndSum(
                 const size_t startIdx = inputJaggedMle.startIndices[colIdx];
                 const size_t rowBase = (pairBase - startIdx) << 1;
                 const ext_t eqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, colIdx);
-                ext_t r_sum = ext_t::zero();
+                if (eqZRow4 != nullptr && (rowBase & 15u) == 0u) {
+                    q_val = eqZCol * ext_t::load(eqZRow4, rowBase >> 4);
+                } else {
+                    ext_t r_sum = ext_t::zero();
 #pragma unroll
-                for (int m = 0; m < 16; m++) {
-                    r_sum += s_W[m] * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + m);
+                    for (int m = 0; m < 16; m++) {
+                        r_sum += s_W[m] * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + m);
+                    }
+                    q_val = eqZCol * r_sum;
                 }
-                q_val = eqZCol * r_sum;
             } else {
                 const uint32_t colArr[8] = {
                     c_lo.x, c_lo.y, c_lo.z, c_lo.w, c_hi.x, c_hi.y, c_hi.z, c_hi.w};
@@ -512,6 +527,197 @@ __global__ void paddedHadamardFixAndSum(
 }
 
 
+// Pre-fold `eqZRow` by two consecutive sumcheck challenges `(alpha1, alpha2)`:
+//   out[k] = (1-a2)(1-a1) in[4k] + (1-a2)a1 in[4k+1] + a2(1-a1) in[4k+2] + a2 a1 in[4k+3].
+__global__ void jaggedFoldEqZRow2(
+    const ext_t* __restrict__ eqZRowIn,
+    ext_t* __restrict__ eqZRowOut,
+    ext_t alpha1,
+    ext_t alpha2,
+    size_t outLen) {
+    for (size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; k < outLen;
+         k += static_cast<size_t>(blockDim.x) * gridDim.x) {
+        const size_t base = k << 2;
+        const ext_t r0 = ext_t::load(eqZRowIn, base + 0);
+        const ext_t r1 = ext_t::load(eqZRowIn, base + 1);
+        const ext_t r2 = ext_t::load(eqZRowIn, base + 2);
+        const ext_t r3 = ext_t::load(eqZRowIn, base + 3);
+        const ext_t r01 = r0 + alpha1 * (r1 - r0);
+        const ext_t r23 = r2 + alpha1 * (r3 - r2);
+        ext_t::store(eqZRowOut, k, r01 + alpha2 * (r23 - r01));
+    }
+}
+
+namespace {
+constexpr uint32_t JAGGED_FUSED_MAX_ROUNDS = 24u;
+constexpr uint32_t JAGGED_FUSED_HALF_STRIDE = 8192u; // supports init_len <= 16384
+
+struct JaggedFusedTailOutput {
+    ext_t polys[JAGGED_FUSED_MAX_ROUNDS * 3];
+    ext_t alphas[JAGGED_FUSED_MAX_ROUNDS];
+    ext_t p_eval;
+    ext_t q_eval;
+    ext_t final_claim;
+    uint32_t snapshot_len;
+    uint32_t _pad;
+    sp1_duplex::PackedDuplexState challenger;
+};
+} // namespace
+
+// Single-block fused jagged Hadamard sumcheck tail with on-device KoalaBear DuplexChallenger.
+// Runs all remaining sumcheck rounds once `cur_len <= 16384`, snapshots `stacked_evals` at
+// `snapshot_round` (if >= 0), and completes the final `fix_last_variable` in ONE launch.
+// Must be launched with gridDim.x == 1, blockDim.x == 256.
+__global__ void jaggedSumcheckFusedTailDuplex(
+    const ext_t* __restrict__ init_p,
+    const ext_t* __restrict__ init_q,
+    uint32_t init_len,
+    uint32_t num_rounds,
+    int32_t snapshot_round,
+    ext_t* __restrict__ stacked_evals_out,
+    ext_t init_alpha,
+    ext_t init_claim,
+    sp1_duplex::PackedDuplexState init_ch,
+    ext_t* __restrict__ scratch,
+    JaggedFusedTailOutput* __restrict__ out) {
+
+    __shared__ sp1_duplex::PackedDuplexState s_ch;
+    __shared__ ext_t s_alpha;
+    __shared__ ext_t s_claim;
+    __shared__ ext_t s_red0[8];
+    __shared__ ext_t s_red1[8];
+    __shared__ kb31_t s_poly_felts[12];
+    __shared__ ext_t s_c0, s_c1, s_c2;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    if (tid == 0u) {
+        s_ch = init_ch;
+        s_alpha = init_alpha;
+        s_claim = init_claim;
+        out->snapshot_len = 0u;
+    }
+    __syncthreads();
+
+    kb31_t sponge_lane = kb31_t::zero();
+    if (tid < 16u) {
+        sponge_lane = s_ch.sponge_state[tid];
+    }
+
+    const ext_t* cur_p = init_p;
+    const ext_t* cur_q = init_q;
+    uint32_t cur_len = init_len;
+    uint32_t toggle = 0u;
+
+    for (uint32_t r = 0u; r < num_rounds; r++) {
+        const ext_t alpha = s_alpha;
+        const uint32_t out_len = (cur_len + 1u) >> 1;
+        const uint32_t half_out = (out_len + 1u) >> 1;
+        ext_t* nxt_p = scratch + static_cast<size_t>(toggle) * (2u * JAGGED_FUSED_HALF_STRIDE);
+        ext_t* nxt_q = nxt_p + JAGGED_FUSED_HALF_STRIDE;
+        const bool do_snapshot = (static_cast<int32_t>(r) == snapshot_round);
+
+        ext_t evalZero = ext_t::zero();
+        ext_t evalHalf = ext_t::zero();
+        for (uint32_t i = tid; i < half_out; i += 256u) {
+            const uint32_t idx0 = i << 1;
+            const uint32_t idx1 = idx0 + 1u;
+
+            const Pair pair1 = fixLastVariableInner(cur_p, cur_q, alpha, cur_len, idx0);
+            ext_t::store(nxt_p, idx0, pair1.p);
+            ext_t::store(nxt_q, idx0, pair1.q);
+            if (do_snapshot) {
+                ext_t::store(stacked_evals_out, idx0, pair1.p);
+            }
+
+            Pair pair2;
+            if (idx1 < out_len) {
+                pair2 = fixLastVariableInner(cur_p, cur_q, alpha, cur_len, idx1);
+                ext_t::store(nxt_p, idx1, pair2.p);
+                ext_t::store(nxt_q, idx1, pair2.q);
+                if (do_snapshot) {
+                    ext_t::store(stacked_evals_out, idx1, pair2.p);
+                }
+            } else {
+                pair2 = Pair{ext_t::zero(), ext_t::zero()};
+            }
+
+            evalZero += pair1.p * pair1.q;
+            evalHalf += (pair1.p + pair2.p) * (pair1.q + pair2.q);
+        }
+
+        const ext_t wz = warpReduceSumJs(evalZero);
+        const ext_t wh = warpReduceSumJs(evalHalf);
+        if (lane == 0u) {
+            s_red0[warp] = wz;
+            s_red1[warp] = wh;
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            ext_t tz = s_red0[0];
+            ext_t th = s_red1[0];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                tz += s_red0[w];
+                th += s_red1[w];
+            }
+            const ext_t claim = s_claim;
+            const ext_t eval_one = claim - tz;
+            const ext_t c0 = tz;
+            const ext_t c2 = (claim + claim) - th;
+            const ext_t c1 = eval_one - tz - c2;
+            s_c0 = c0;
+            s_c1 = c1;
+            s_c2 = c2;
+            out->polys[r * 3u + 0u] = c0;
+            out->polys[r * 3u + 1u] = c1;
+            out->polys[r * 3u + 2u] = c2;
+            if (do_snapshot) {
+                out->snapshot_len = out_len;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                s_poly_felts[0 + k] = c0.value[k];
+                s_poly_felts[4 + k] = c1.value[k];
+                s_poly_felts[8 + k] = c2.value[k];
+            }
+        }
+        __syncthreads();
+
+        if (tid < 16u) {
+            sp1_duplex::duplex_observe_12_and_sample_ext_warp16(
+                sponge_lane, s_ch, s_poly_felts, s_alpha, tid);
+            if (tid == 0u) {
+                const ext_t a = s_alpha;
+                out->alphas[r] = a;
+                s_claim = s_c0 + a * (s_c1 + a * s_c2);
+            }
+        }
+        __syncthreads();
+
+        cur_p = nxt_p;
+        cur_q = nxt_q;
+        cur_len = out_len;
+        toggle ^= 1u;
+    }
+
+    // Final fix_last_variable on the remaining length-2 (or length-1) pair.
+    if (tid < 16u) {
+        s_ch.sponge_state[tid] = sponge_lane;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        const Pair final_pair = fixLastVariableInner(cur_p, cur_q, s_alpha, cur_len, 0u);
+        out->p_eval = final_pair.p;
+        out->q_eval = final_pair.q;
+        out->final_claim = s_claim;
+        out->challenger = s_ch;
+    }
+}
+
 extern "C" void* jagged_two_round_sum_as_poly() { return (void*)jaggedTwoRoundSumAsPoly; }
 
 extern "C" void* jagged_two_round_fix_and_sum() { return (void*)jaggedTwoRoundFixAndSum; }
@@ -519,5 +725,11 @@ extern "C" void* jagged_two_round_fix_and_sum() { return (void*)jaggedTwoRoundFi
 extern "C" void* jagged_two_round_sum_after_two() { return (void*)jaggedTwoRoundSumAfterTwo; }
 
 extern "C" void* jagged_four_round_fix_and_sum() { return (void*)jaggedFourRoundFixAndSum; }
+
+extern "C" void* jagged_fold_eq_z_row_2() { return (void*)jaggedFoldEqZRow2; }
+
+extern "C" void* jagged_sumcheck_fused_tail_duplex() {
+    return (void*)jaggedSumcheckFusedTailDuplex;
+}
 
 extern "C" void* padded_hadamard_fix_and_sum() { return (void*)paddedHadamardFixAndSum; }
