@@ -13,14 +13,14 @@ Every theorem here is checked by the Lean kernel and uses only the axioms `prope
 The Go circuit (`crates/recursion/gnark-ffi/go/sp1`) interprets `constraints.json`, the program
 that the Rust `ConstraintCompiler` emits for the wrap verifier.
 
-`SP1Wrap.define_sound` in [Dsl/Refinement.lean](SP1Wrap/Dsl/Refinement.lean) says: for every
-program, if the constraints of `Circuit.Define` are satisfiable for some public inputs and
-witness, then the program accepts those public inputs on the KoalaBear witness that the circuit
-witness encodes. The program's meaning is the reference semantics in
+`SP1Wrap.define_sound` in [Dsl/Refinement.lean](SP1Wrap/Dsl/Refinement.lean) says: if the
+constraints of `Circuit.Define` are satisfiable for some program, public inputs and witness, then
+the program accepts those public inputs on the KoalaBear witness that the circuit witness
+encodes. The program's meaning is the reference semantics in
 [Dsl/Semantics.lean](SP1Wrap/Dsl/Semantics.lean), where every operation is a field operation.
 
-The theorem holds for the Groth16 and the PLONK variant of the circuit, and for every constraint
-program whose constants are canonical. Its parts:
+The theorem covers the Groth16 and the PLONK variant of the circuit, and every constraint program
+that has canonical constants and writes each variable before it reads it. Its parts:
 
 | File | Result |
 |---|---|
@@ -56,6 +56,10 @@ These files model Rust functions by hand and prove properties of the models.
 - **The transcription.** The files in `Circuit/` without `Sound` or `Spec` in the name, and
   [Dsl/Decode.lean](SP1Wrap/Dsl/Decode.lean), are the Go code rewritten in Lean by hand. Change
   them when the Go code changes. `check-circuit` (below) tests them against real circuits.
+  The model fails when a program reads a variable that no earlier operation wrote, and it reads
+  only decimal numbers without leading zeros. gnark can build a circuit for some programs outside
+  these limits, and the theorem says nothing about those. The Rust compiler does not emit them,
+  and `check-circuit` rejects them.
 - **The models in `Outer/` and `Protocol/`** are Rust functions rewritten by hand. Nothing links
   them to the constraint program.
 

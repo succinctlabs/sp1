@@ -7,6 +7,13 @@ Which JSON argument is which operand, following the `switch` in `Circuit.Define`
 
 namespace SP1Wrap
 
+/-- A decimal numeral without leading zeros, the form that Go and Lean read alike. -/
+def parseNat (s : String) : Option Nat :=
+  match s.toList with
+  | [] => none
+  | '0' :: _ :: _ => none
+  | cs => if cs.all Char.isDigit then s.toNat? else none
+
 def Op.decode (opcode : String) (args : Array (Array String)) : Except String Op := do
   let name (i : Nat) : Except String String :=
     match args[i]? >>= (·[0]?) with
@@ -17,16 +24,18 @@ def Op.decode (opcode : String) (args : Array (Array String)) : Except String Op
     | some a => pure a.toList
     | none => throw s!"{opcode}: argument {i} is missing"
   let nat (s : String) : Except String Nat :=
-    match s.toNat? with
+    match parseNat s with
     | some n => pure n
-    | none => throw s!"{opcode}: {s} is not a natural number"
+    | none => throw s!"{opcode}: {s} is not a canonical natural number"
   match opcode with
   | "ImmV" => return .immV (← name 0) (← nat (← name 1))
   | "ImmF" => return .immF (← name 0) (← nat (← name 1))
   | "ImmE" =>
-    match args[1]? with
-    | some #[c0, c1, c2, c3] => return .immE (← name 0) (← nat c0) (← nat c1) (← nat c2) (← nat c3)
-    | _ => throw "ImmE: 4 coefficients expected"
+    let coeff (i : Nat) : Except String Nat :=
+      match args[1]? >>= (·[i]?) with
+      | some s => nat s
+      | none => throw "ImmE: 4 coefficients expected"
+    return .immE (← name 0) (← coeff 0) (← coeff 1) (← coeff 2) (← coeff 3)
   | "AddV" => return .arithV .add (← name 0) (← name 1) (← name 2)
   | "SubV" => return .arithV .sub (← name 0) (← name 1) (← name 2)
   | "MulV" => return .arithV .mul (← name 0) (← name 1) (← name 2)

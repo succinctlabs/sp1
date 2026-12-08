@@ -71,13 +71,14 @@ def natBits (x : ℕ) : ℕ → List Bool
   | 0 => []
   | n + 1 => (x % 2 == 1) :: natBits (x / 2) n
 
-/-- `MustBeLessOrEqCst(bits, bound)`. -/
+/-- `MustBeLessOrEqCst(bits, bound)`, which pads the bits with zeros to the 255 of the field. -/
 def mustBeLessOrEqCst (bits : List Fr) (bound : ℕ) : Circ Fr Unit :=
-  lessOrEqLoop (bits.zip (natBits bound bits.length)).reverse 1
+  lessOrEqLoop ((bits ++ List.replicate (255 - bits.length) 0).zip (natBits bound 255)).reverse 1
 
 /-- `api.ToBinary(v, n)`. The field has 255 bits; more digits are constant zeros. -/
 def toBinary (v : Fr) (n : ℕ) : Circ Fr (List Fr) :=
-  if n = 1 then do
+  if n = 0 then Circ.fail "ToBinary: nbDigits <= 0"
+  else if n = 1 then do
     assertIsBoolean v
     pure [v]
   else do

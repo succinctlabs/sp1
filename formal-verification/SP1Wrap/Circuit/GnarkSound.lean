@@ -202,11 +202,14 @@ private theorem natBits_length (x n : ℕ) : (natBits x n).length = n := by
   | succ n ih => simp [natBits, ih]
 
 theorem mustBeLessOrEqCst_sat {bs : List Fr} {bound : ℕ} {Q : Unit → Prop}
-    (hbound : bound < 2 ^ bs.length) (h : (mustBeLessOrEqCst bs bound).Sat Q) :
-    recomposeNat bs ≤ bound ∧ Q () := by
+    (hlen : bs.length = 255) (hbound : bound < 2 ^ 255)
+    (h : (mustBeLessOrEqCst bs bound).Sat Q) : recomposeNat bs ≤ bound ∧ Q () := by
+  unfold mustBeLessOrEqCst at h
+  rw [hlen, Nat.sub_self, List.replicate_zero, List.append_nil] at h
   obtain ⟨-, hle, hQ⟩ := lessOrEqLoop_sat (.inr rfl) h
-  rw [bitsValue_reverse_zip (natBits_length _ _).symm, boundValue_reverse_zip,
-    Nat.mod_eq_of_lt hbound] at hle
+  have hbv := boundValue_reverse_zip (bs := bs) bound
+  rw [hlen] at hbv
+  rw [bitsValue_reverse_zip (by rw [hlen, natBits_length]), hbv, Nat.mod_eq_of_lt hbound] at hle
   exact ⟨hle rfl, hQ⟩
 
 private theorem digits_eq {bs : List Fr} {v : Fr} (hbool : ∀ b ∈ bs, b = 0 ∨ b = 1)
@@ -223,7 +226,8 @@ theorem toBinary_sat {v : Fr} {n : ℕ} {Q : List Fr → Prop} (h : (toBinary v 
   have hr := Bls12381.r_gt
   have hpos := Bls12381.r_prime.pos
   unfold toBinary at h
-  split_ifs at h with h1 h2
+  split_ifs at h with h0 h1 h2
+  · exact absurd h (by simp)
   · subst h1
     simp only [sat_bind, assertIsBoolean_sat, sat_pure] at h
     obtain ⟨hb, hQ⟩ := h
@@ -234,7 +238,7 @@ theorem toBinary_sat {v : Fr} {n : ℕ} {Q : List Fr → Prop} (h : (toBinary v 
   · simp only [sat_bind, hintBits_sat, assertBits_sat, assertIsEqual_sat, sat_pure] at h
     obtain ⟨bs, hlen, hbool, hrec, h⟩ := h
     have h255 : bs.length = 255 := by omega
-    obtain ⟨hle, hQ⟩ := mustBeLessOrEqCst_sat (by rw [h255]; have := Bls12381.r_lt; omega) h
+    obtain ⟨hle, hQ⟩ := mustBeLessOrEqCst_sat h255 (by have := Bls12381.r_lt; omega) h
     obtain ⟨hbits, hlt⟩ := digits_eq hbool hrec (by omega)
     rw [hlen, show min n 255 = 255 by omega] at hbits hlt
     have hpow : (2 : ℕ) ^ 255 ≤ 2 ^ n := Nat.pow_le_pow_right (by norm_num) h2

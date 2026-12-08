@@ -27,9 +27,9 @@ def strings (json : Json) : IO (Array String) :=
   | .error e => fail e
 
 def nat (s : String) : IO Nat :=
-  match s.toNat? with
+  match parseNat s with
   | some n => pure n
-  | none => fail s!"{s} is not a natural number"
+  | none => fail s!"{s} is not a canonical natural number"
 
 def readOps (path : String) : IO (List Op) := do
   let .ok constraints := (← readJson path).getArr? | fail s!"{path}: array expected"
@@ -50,9 +50,12 @@ def readAssignment (path : String) : IO Assignment := do
     (← strings (← field json key)).mapM fun s => do pure ((← nat s) : Fr)
   let .ok exts := (← field json "exts").getArr? | fail "exts: array expected"
   let exts ← exts.mapM fun e => do
-    match ← (← strings e).mapM nat with
-    | #[c0, c1, c2, c3] => pure ((c0 : Fr), (c1 : Fr), (c2 : Fr), (c3 : Fr))
-    | _ => fail "exts: 4 coefficients expected"
+    let c : Array Nat ← (← strings e).mapM nat
+    let coeff (i : Nat) : IO Fr :=
+      match c[i]? with
+      | some x => pure (x : Fr)
+      | none => fail "exts: 4 coefficients expected"
+    pure (← coeff 0, ← coeff 1, ← coeff 2, ← coeff 3)
   pure {
     vkeyHash := ← scalar "vkey_hash"
     committedValuesDigest := ← scalar "committed_values_digest"
