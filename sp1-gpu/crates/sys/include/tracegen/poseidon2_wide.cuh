@@ -687,43 +687,89 @@ namespace poseidon2_wide
         }
     }
 
-    __device__ __forceinline__ void event_to_row(const kb31_t input[WIDTH], kb31_t *input_row,
-                                 size_t start, size_t stride
-                                 )
-    {
-        kb31_t external_rounds_state[WIDTH * NUM_EXTERNAL_ROUNDS];
-        kb31_t internal_rounds_state[WIDTH];
-        kb31_t internal_rounds_s0[NUM_INTERNAL_ROUNDS - 1];
-        kb31_t output_state[WIDTH];
-        // kb31_t external_sbox[WIDTH * NUM_EXTERNAL_ROUNDS];
-        // kb31_t internal_sbox[NUM_INTERNAL_ROUNDS];
-
-        populate_perm(input, external_rounds_state, internal_rounds_state,
-                      internal_rounds_s0, 
-                      output_state);
-
+    __device__ __forceinline__ void event_to_row(
+        const kb31_t input[WIDTH],
+        kb31_t* input_row,
+        size_t start,
+        size_t stride) {
+        kb31_t state[WIDTH];
         size_t cursor = 0;
-        for (size_t i = 0; i < (WIDTH * NUM_EXTERNAL_ROUNDS); i++)
-        {
-            input_row[start + (cursor + i) * stride] = external_rounds_state[i];
-        }
 
-        cursor += WIDTH * NUM_EXTERNAL_ROUNDS;
-        for (size_t i = 0; i < WIDTH; i++)
-        {
-            input_row[start + (cursor + i) * stride] = internal_rounds_state[i];
+        // Round 0 external input state (pre-linear-layer) stored in columns 0..16.
+#pragma unroll
+        for (size_t i = 0; i < WIDTH; i++) {
+            state[i] = input[i];
+            input_row[start + (cursor + i) * stride] = state[i];
         }
-
         cursor += WIDTH;
-        for (size_t i = 0; i < (NUM_INTERNAL_ROUNDS - 1); i++)
-        {
-            input_row[start + (cursor + i) * stride] = internal_rounds_s0[i];
+
+        // Initial external linear layer before round 0.
+        poseidon2_kb31_16::KoalaBear::externalLinearLayer(state);
+
+        // First half of external rounds (r = 0..NUM_EXTERNAL_ROUNDS/2 - 1).
+#pragma unroll
+        for (size_t r = 0; r < NUM_EXTERNAL_ROUNDS / 2; r++) {
+#pragma unroll
+            for (size_t i = 0; i < WIDTH; i++) {
+                kb31_t add_rc = state[i] + kb31_t(kb31_t::to_monty(RC_16_30_U32[r][i]));
+                state[i] = add_rc * add_rc * add_rc;
+            }
+            poseidon2_kb31_16::KoalaBear::externalLinearLayer(state);
+            if (r < NUM_EXTERNAL_ROUNDS / 2 - 1) {
+#pragma unroll
+                for (size_t i = 0; i < WIDTH; i++) {
+                    input_row[start + (cursor + i) * stride] = state[i];
+                }
+                cursor += WIDTH;
+            }
         }
 
-        cursor += NUM_INTERNAL_ROUNDS - 1;
-        for (size_t i = 0; i < WIDTH; i++)
-        {
-            input_row[start + (cursor + i) * stride] = output_state[i];
+        // Write internal_rounds_state (after external_rounds_state[WIDTH * NUM_EXTERNAL_ROUNDS]).
+        const size_t internal_state_cursor = WIDTH * NUM_EXTERNAL_ROUNDS;
+#pragma unroll
+        for (size_t i = 0; i < WIDTH; i++) {
+            input_row[start + (internal_state_cursor + i) * stride] = state[i];
+        }
+
+        // Internal rounds: write internal_rounds_s0 directly as each round completes.
+        const size_t internal_s0_cursor = internal_state_cursor + WIDTH;
+#pragma unroll 1
+        for (size_t r = 0; r < NUM_INTERNAL_ROUNDS; r++) {
+            const size_t round = r + NUM_EXTERNAL_ROUNDS / 2;
+            kb31_t add_rc = state[0] + kb31_t(kb31_t::to_monty(RC_16_30_U32[round][0]));
+            state[0] = add_rc * add_rc * add_rc;
+            poseidon2_kb31_16::KoalaBear::internalLinearLayer(
+                state,
+                MAT_INTERNAL_DIAG_M1,
+                MONTY_INVERSE);
+            if (r < NUM_INTERNAL_ROUNDS - 1) {
+                input_row[start + (internal_s0_cursor + r) * stride] = state[0];
+            }
+        }
+
+        // Second half of external rounds (r = NUM_EXTERNAL_ROUNDS/2..NUM_EXTERNAL_ROUNDS - 1).
+        // `cursor` is currently at (NUM_EXTERNAL_ROUNDS / 2) * WIDTH.
+#pragma unroll
+        for (size_t r = NUM_EXTERNAL_ROUNDS / 2; r < NUM_EXTERNAL_ROUNDS; r++) {
+#pragma unroll
+            for (size_t i = 0; i < WIDTH; i++) {
+                input_row[start + (cursor + i) * stride] = state[i];
+            }
+            cursor += WIDTH;
+            const size_t round = r + NUM_INTERNAL_ROUNDS;
+#pragma unroll
+            for (size_t i = 0; i < WIDTH; i++) {
+                kb31_t add_rc = state[i] + kb31_t(kb31_t::to_monty(RC_16_30_U32[round][i]));
+                state[i] = add_rc * add_rc * add_rc;
+            }
+            poseidon2_kb31_16::KoalaBear::externalLinearLayer(state);
+        }
+
+        // Write output_state.
+        const size_t output_cursor = internal_s0_cursor + (NUM_INTERNAL_ROUNDS - 1);
+#pragma unroll
+        for (size_t i = 0; i < WIDTH; i++) {
+            input_row[start + (output_cursor + i) * stride] = state[i];
         }
     }
 
