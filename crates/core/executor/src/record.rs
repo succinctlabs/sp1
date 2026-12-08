@@ -14,6 +14,7 @@ use sp1_hypercube::{
 };
 use std::{
     borrow::Borrow,
+    ffi::{c_int, c_void},
     io::{Cursor, Read},
     iter::once,
     mem::take,
@@ -157,6 +158,26 @@ pub struct ExecutionRecord {
     pub byte_lookups_deferred: bool,
 }
 
+/// The emptied event buffers of the last record that is done, for the next one.
+static SPARE_BUFFERS: Mutex<Option<ExecutionRecord>> = Mutex::new(None);
+
+extern "C" {
+    fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
+}
+
+/// Gives the pages that a buffer holds past its events back to the system.
+fn release_unused<T>(events: &mut Vec<T>) {
+    const HUGE_PAGE: usize = 2 << 20;
+    const MADV_DONTNEED: c_int = 4;
+    let unused = events.spare_capacity_mut().as_mut_ptr_range();
+    let start = (unused.start as usize).next_multiple_of(HUGE_PAGE);
+    let end = unused.end as usize / HUGE_PAGE * HUGE_PAGE;
+    if start < end {
+        // SAFETY: the range is whole pages of the buffer that hold no events.
+        unsafe { madvise(start as *mut _, end - start, MADV_DONTNEED) };
+    }
+}
+
 impl ExecutionRecord {
     /// Deserialize a standalone bincode replay record, including the layout before lookup deferral.
     ///
@@ -216,7 +237,8 @@ impl ExecutionRecord {
         let trap_context = program.trap_context;
         #[cfg(feature = "mprotect")]
         let untrusted_memory = program.untrusted_memory;
-        let mut result = Self { program, ..Default::default() };
+        let mut result = SPARE_BUFFERS.lock().unwrap().take().unwrap_or_default();
+        result.program = program;
 
         result.alu_x0_events.reserve(reservation_size);
         result.add_events.reserve(reservation_size);
@@ -260,6 +282,32 @@ impl ExecutionRecord {
         }
         result.global_dependencies_opt = global_dependencies_opt;
         result
+    }
+
+    /// Gives the event buffers of a record that is done to the records to come.
+    pub fn recycle(mut self) {
+        // A record that reserved nothing has no buffers to give.
+        if self.alu_x0_events.capacity() == 0 {
+            return;
+        }
+        let mut spare = Self::default();
+        macro_rules! keep {
+            ($($events:ident)*) => {$(
+                release_unused(&mut self.$events);
+                self.$events.clear();
+                spare.$events = take(&mut self.$events);
+            )*};
+        }
+        keep!(
+            alu_x0_events add_events addi_events addw_events mul_events sub_events subw_events
+            bitwise_events shift_left_events shift_right_events divrem_events lt_events
+            branch_events jal_events jalr_events utype_events memory_load_x0_events
+            memory_load_byte_events memory_load_half_events memory_load_word_events
+            memory_load_double_events memory_store_byte_events memory_store_half_events
+            memory_store_word_events memory_store_double_events global_memory_initialize_events
+            global_memory_finalize_events global_interaction_events
+        );
+        *SPARE_BUFFERS.lock().unwrap() = Some(spare);
     }
 
     /// Take out events from the [`ExecutionRecord`] that should be deferred to a separate shard.
@@ -1668,5 +1716,24 @@ impl ExecutionRecord {
             .as_canonical_u32();
         }
         state.is_first_execution_shard = (state.initial_timestamp == 1) as u32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_takes_the_emptied_buffers_of_the_record_before_it() {
+        let nonce = [0; PROOF_NONCE_NUM_WORDS];
+        let mut first = ExecutionRecord::new_preallocated(Arc::default(), nonce, false, 1 << 16);
+        let event = MemoryInitializeFinalizeEvent { addr: 1, value: 2, timestamp: 3 };
+        first.global_memory_initialize_events.push(event);
+        let buffer = first.global_memory_initialize_events.as_ptr();
+        first.recycle();
+
+        let second = ExecutionRecord::new_preallocated(Arc::default(), nonce, false, 1 << 16);
+        assert_eq!(second.global_memory_initialize_events.as_ptr(), buffer);
+        assert!(second.global_memory_initialize_events.is_empty());
     }
 }
