@@ -334,7 +334,8 @@ where
         if count == 0 {
             return Ok(());
         }
-        let scope = tree.backend();
+        // The stream that reads `out` back runs the kernels: a tree of a key has another stream.
+        let scope = out.backend().clone();
         unsafe {
             let out_ptr = out.as_mut_ptr().add(out_offset);
             if bottom > 0 {
@@ -395,7 +396,7 @@ where
         if total == 0 {
             return;
         }
-        let scope = tensor.backend();
+        let scope = out.backend().clone();
         unsafe {
             let out_ptr = out.as_mut_ptr().add(out_offset);
             let block_dim = 256usize;
