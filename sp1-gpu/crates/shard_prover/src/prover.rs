@@ -214,6 +214,10 @@ where
 {
     type PreprocessedData = Mutex<CudaShardProverData<GC, PC::Air>>;
 
+    fn prepare_record(&self, record: &mut <PC::Air as MachineAir<GC::F>>::Record) {
+        <PC::Air as CudaTracegenAir<GC::F>>::prepare_record(self.machine(), record);
+    }
+
     fn machine(&self) -> &Machine<GC::F, PC::Air> {
         &self.inner.machine
     }

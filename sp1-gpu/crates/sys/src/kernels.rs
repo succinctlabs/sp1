@@ -13,6 +13,8 @@ extern "C" {
     pub fn generate_start_indices() -> KernelPtr;
     pub fn fill_buffer() -> KernelPtr;
     pub fn count_and_add_kernel() -> KernelPtr;
+    pub fn trace_lookup_count() -> KernelPtr;
+    pub fn trace_lookup_finalize() -> KernelPtr;
     pub fn sum_to_trace_kernel() -> KernelPtr;
 
     // Reduce kernels
