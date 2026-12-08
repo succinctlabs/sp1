@@ -783,13 +783,26 @@ pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
     log_stacking_height: u32,
     max_log_row_count: u32,
     prover_permit: ProverSemaphore,
+    workspace: impl FnOnce(usize) -> usize,
     backend: &TaskScope,
 ) -> (JaggedTraceMle<Felt, TaskScope>, ProverPermit) {
     // Generate traces on host.
     let (host_phase_tracegen, _) =
         host_preprocessed_tracegen(machine, buffer_ptr, Arc::clone(&program)).await;
 
-    let permit = prover_permit.acquire().await.unwrap();
+    let permit = prover_permit
+        .acquire_for_trace(|| {
+            let cells = machine
+                .chips()
+                .iter()
+                .map(|chip| {
+                    chip.preprocessed_num_rows(&program).unwrap_or(0) * chip.preprocessed_width()
+                })
+                .sum::<usize>();
+            workspace(cells.next_multiple_of(1 << log_stacking_height))
+        })
+        .await
+        .unwrap();
     // - Copying host traces to the device.
     // - Generating traces on the device.
     let preprocessed_traces =
@@ -818,6 +831,7 @@ pub async fn setup_tracegen_permit<A: CudaTracegenAir<Felt>>(
     log_stacking_height: u32,
     max_log_row_count: u32,
     prover_permit: ProverSemaphore,
+    workspace: impl FnOnce(usize) -> usize,
     backend: &TaskScope,
 ) -> (JaggedTraceMle<Felt, TaskScope>, ProverPermit) {
     let (jagged_traces, permit) = setup_tracegen(
@@ -828,6 +842,7 @@ pub async fn setup_tracegen_permit<A: CudaTracegenAir<Felt>>(
         log_stacking_height,
         max_log_row_count,
         prover_permit,
+        workspace,
         backend,
     )
     .await;
@@ -838,8 +853,6 @@ pub async fn setup_tracegen_permit<A: CudaTracegenAir<Felt>>(
 pub struct TraceShape {
     /// The cells of the preprocessed traces, with their padding.
     pub preprocessed: usize,
-    /// Whether the shard generates its preprocessed traces, or copies those of a setup.
-    pub generates_preprocessed: bool,
     /// The cells of the main traces, with their padding.
     pub main: usize,
     /// The rows of the main traces, counted once for each interaction of their chip.
@@ -1172,7 +1185,6 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     // Wait for a prover to be available.
     let estimate = || {
         let stacking = 1 << log_stacking_height;
-        let generates_preprocessed = preprocessed.is_right();
         let preprocessed = match &preprocessed {
             Either::Left(prefix) => prefix.dense().preprocessed_offset,
             Either::Right((program, _)) => machine
@@ -1187,7 +1199,6 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
         let rows = |chip: &Chip<Felt, A>| chip.num_rows(record.as_ref()).unwrap_or(0);
         workspace(TraceShape {
             preprocessed,
-            generates_preprocessed,
             main: chip_set
                 .iter()
                 .map(|chip| rows(chip) * chip.width())

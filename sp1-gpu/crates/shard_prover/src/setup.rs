@@ -54,6 +54,11 @@ where
             self.basefold_prover.log_height,
             self.max_log_row_count,
             setup_permits,
+            // A setup takes its traces with their column index, and their codeword to commit.
+            |cells| {
+                let codeword = size_of::<Felt>() << self.basefold_prover.config.log_blowup();
+                cells * (6 + codeword) + crate::prover::SCRATCH_BYTES
+            },
             &self.backend,
         )
         .await;

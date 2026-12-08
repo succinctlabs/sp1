@@ -115,6 +115,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
                 all_interactions,
                 machine_bytecode,
                 last_setup: Default::default(),
+                setups: Default::default(),
                 recompute_first_layer,
                 drop_ldes,
                 _marker: PhantomData,
@@ -164,6 +165,9 @@ type ProgramSetup<GC> = (
     Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
 );
 
+type SharedSetups<GC, P> =
+    std::sync::Mutex<Vec<(Arc<P>, Arc<tokio::sync::OnceCell<ProgramSetup<GC>>>)>>;
+
 /// The thread uses the task's scope, so a prover that is dropped before its first shard joins it.
 struct UploadThread(Option<std::thread::JoinHandle<Arc<MachineBytecode>>>);
 
@@ -192,6 +196,8 @@ pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents
     pub machine_bytecode: LazyLock<Arc<MachineBytecode>, BytecodeUpload>,
     /// The preprocessed traces and their commitment from the last setup inside a proof.
     pub last_setup: std::sync::Mutex<Option<ProgramSetup<GC>>>,
+    /// The last programs that came without a key, each with the setup that its shards share.
+    pub setups: SharedSetups<GC, <PC::Air as MachineAir<GC::F>>::Program>,
     pub recompute_first_layer: bool,
     pub drop_ldes: bool,
     pub _marker: PhantomData<GC>,
@@ -277,6 +283,29 @@ where
         ShardProof<GC, <PC::C as MultilinearPcsVerifier<GC>>::Proof>,
         ProverPermit,
     ) {
+        if vk.is_none() && prover_permits.allows_concurrent_traces() {
+            // The shards of a program without a key share the setup that the first of them
+            // makes. The setups of the last programs stay on the device.
+            const SETUPS: usize = 2;
+            let setup = {
+                let mut setups = self.inner.setups.lock().unwrap();
+                let at = setups.iter().position(|(kept, _)| Arc::ptr_eq(kept, &program));
+                let setup = at
+                    .map_or_else(|| (program.clone(), Default::default()), |at| setups.remove(at));
+                setups.insert(0, setup.clone());
+                setups.truncate(SETUPS);
+                setup.1
+            };
+            let setup = setup
+                .get_or_init(|| async {
+                    let (key, vk) = self.setup_from_vk(program, None, prover_permits.clone()).await;
+                    let key = key.pk.preprocessed_data.lock().await;
+                    (vk, key.preprocessed_traces.clone(), key.preprocessed_data.clone())
+                })
+                .await
+                .clone();
+            return self.prove_record(ShardSetup::Shared(setup), record, prover_permits).await;
+        }
         // The shards of a program share its setup: the key commits to the preprocessed traces.
         let setup = self
             .inner
@@ -399,12 +428,14 @@ where
 // The shrinking materialized layers add about 33 bytes per row. Round up for
 // padding and leave room for kernel scratch before deciding to re-encode the trace.
 const LOGUP_BYTES_PER_ROW: usize = 56;
-const SCRATCH_BYTES: usize = 256 << 20;
+pub(crate) const SCRATCH_BYTES: usize = 256 << 20;
 
 /// The most device memory that the phases of a shard's proof take beside its traces, in bytes.
 struct ShardWorkspace {
     /// The codeword of the main traces.
     codeword: usize,
+    /// The codeword of the preprocessed traces, which the proof encodes again for its queries.
+    setup_codeword: usize,
     /// LogUp GKR with its first layer.
     logup: usize,
     /// The first layer of LogUp GKR.
@@ -419,9 +450,10 @@ impl ShardWorkspace {
     /// From this many interaction rows on, a shard decides at LogUp what it keeps.
     const LARGE: usize = 1 << 25;
 
-    fn new(codeword: usize, cells: usize, interaction_rows: usize) -> Self {
+    fn new(codeword: usize, setup_codeword: usize, cells: usize, interaction_rows: usize) -> Self {
         Self {
             codeword,
+            setup_codeword,
             logup: interaction_rows * LOGUP_BYTES_PER_ROW + SCRATCH_BYTES,
             first_layer: interaction_rows * 21,
             // Measured on core and recursion shards: 12 bytes a trace cell at the most.
@@ -438,7 +470,7 @@ impl ShardWorkspace {
             self.codeword + logup.max(self.openings)
         } else {
             // The commit and the openings hold the codeword and its Merkle tree for a while.
-            (self.codeword + 3 * SCRATCH_BYTES).max(logup).max(self.zerocheck)
+            (self.codeword + self.setup_codeword + 3 * SCRATCH_BYTES).max(logup).max(self.zerocheck)
         }
     }
 }
@@ -502,12 +534,15 @@ where
                     let codeword =
                         size_of::<Felt>() << self.inner.basefold_prover.config.log_blowup();
                     let cells = shape.preprocessed + shape.main;
-                    let setup = if shape.generates_preprocessed { shape.preprocessed } else { 0 };
-                    let parts =
-                        ShardWorkspace::new(codeword * shape.main, cells, shape.interaction_rows);
+                    let parts = ShardWorkspace::new(
+                        codeword * shape.main,
+                        codeword * shape.preprocessed,
+                        cells,
+                        shape.interaction_rows,
+                    );
                     // A large shard decides at LogUp what it keeps, and takes permits then.
                     let small = shape.interaction_rows < ShardWorkspace::LARGE;
-                    6 * cells + codeword * setup + parts.peak(small, small)
+                    6 * cells + parts.peak(small, small)
                 },
                 true,
             )
@@ -911,6 +946,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                         .map_or(0, |codeword| codeword.total_len() * size_of::<Felt>());
                     let parts = ShardWorkspace::new(
                         codeword_bytes,
+                        traces.dense().preprocessed_offset
+                            * (size_of::<Felt>() << self.basefold_prover.config.log_blowup()),
                         traces.dense().dense.len(),
                         interaction_rows,
                     );
@@ -1137,6 +1174,7 @@ mod tests {
                     all_interactions,
                     machine_bytecode,
                     last_setup: Default::default(),
+                    setups: Default::default(),
                     max_log_row_count: CORE_MAX_LOG_ROW_COUNT,
                     basefold_prover,
                     max_trace_size: CORE_MAX_TRACE_SIZE as usize,
