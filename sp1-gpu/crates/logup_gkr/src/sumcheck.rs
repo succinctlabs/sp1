@@ -459,9 +459,8 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
     }
 
     let mut meta_c = FusedDepthMetaC::default();
-    #[allow(clippy::needless_range_loop)]
-    for depth in 1..=cur_d {
-        let m = cached_meta[depth].as_ref().expect("cached GKR depth metadata missing");
+    for (depth, m) in cached_meta.iter().enumerate().take(cur_d + 1).skip(1) {
+        let m = m.as_ref().expect("cached GKR depth metadata missing");
         meta_c.col_idx[depth] = m.col_index.as_ptr();
         meta_c.start_idx[depth] = m.start_indices.as_ptr();
         meta_c.heights[depth] = m.height as u32;
@@ -553,8 +552,7 @@ pub(crate) fn launch_fused_tail_duplex(
     }
 
     let mut meta_c = FusedDepthMetaC::default();
-    #[allow(clippy::needless_range_loop)]
-    for d in 1..=(init_num_row_vars as usize) {
+    for (d, m) in cached_meta.iter().enumerate().take(init_num_row_vars as usize + 1).skip(1) {
         if d == init_num_row_vars as usize {
             if let Some((col_ptr, start_ptr, h)) = cur_depth_override {
                 meta_c.col_idx[d] = col_ptr;
@@ -563,7 +561,7 @@ pub(crate) fn launch_fused_tail_duplex(
                 continue;
             }
         }
-        let m = cached_meta[d].as_ref().expect("cached GKR depth metadata missing");
+        let m = m.as_ref().expect("cached GKR depth metadata missing");
         meta_c.col_idx[d] = m.col_index.as_ptr();
         meta_c.start_idx[d] = m.start_indices.as_ptr();
         meta_c.heights[d] = m.height as u32;
@@ -835,17 +833,6 @@ impl<'a> ActiveRoundPoly<'a> {
             }
             ActiveLayer::Circuit(_) => unreachable!(),
         }
-    }
-}
-
-#[allow(dead_code)]
-pub fn get_component_poly_evals(poly: &LogupRoundPolynomial) -> Vec<Ext> {
-    match &poly.layer {
-        PolynomialLayer::InteractionsLayer(guts) => {
-            debug_assert_eq!(guts.sizes(), [4, 1]);
-            DeviceBuffer::from_raw(guts.as_buffer().clone()).to_host().unwrap().to_vec()
-        }
-        PolynomialLayer::CircuitLayer(_) => unreachable!(),
     }
 }
 
