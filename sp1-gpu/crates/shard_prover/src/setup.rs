@@ -104,7 +104,7 @@ where
             untrusted_config,
         };
 
-        let pk = CudaShardProverData::new(preprocessed_traces, preprocessed_data);
+        let pk = CudaShardProverData::new(preprocessed_traces, Arc::new(preprocessed_data));
 
         (pk, vk)
     }
