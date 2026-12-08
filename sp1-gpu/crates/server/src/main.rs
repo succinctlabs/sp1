@@ -8,7 +8,7 @@ static GLOBAL: Jemalloc = Jemalloc;
 // jemalloc reads this C string before main. The next stage takes the pages that a stage frees.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[export_name = "_rjem_malloc_conf"]
-static JEMALLOC_CONF: &u8 = &c"narenas:2,oversize_threshold:0,background_thread:true,dirty_decay_ms:3000,muzzy_decay_ms:0,thp:always"
+static JEMALLOC_CONF: &u8 = &c"narenas:2,oversize_threshold:0,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,thp:always"
     .to_bytes_with_nul()[0];
 
 use clap::Parser;
