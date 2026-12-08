@@ -10,3 +10,7 @@ rev = "v4.36.0"
 
 [[lean_lib]]
 name = "SP1Wrap"
+
+[[lean_exe]]
+name = "check-circuit"
+root = "CheckCircuit"
