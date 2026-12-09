@@ -3,7 +3,7 @@ use std::{fmt::Debug, marker::PhantomData, sync::Arc};
 use serde::{Deserialize, Serialize};
 use slop_algebra::Field;
 use slop_baby_bear::{baby_bear_poseidon2::BabyBearDegree4Duplex, BabyBear};
-use slop_bls12_381::{Bls12381Fr, BLSGC, OUTER_DIGEST_SIZE};
+use slop_bls12_381::{Bls12381Fr, Bls12381GC, OUTER_DIGEST_SIZE};
 use slop_challenger::IopCtx;
 use slop_koala_bear::{KoalaBear, KoalaBearDegree4Duplex};
 
@@ -15,7 +15,8 @@ pub struct FieldMerkleTreeProver<P, PW, GC: IopCtx, const DIGEST_ELEMS: usize> {
     _phantom: PhantomData<(P, PW)>,
 }
 
-pub type BlsProver<F, EF> = FieldMerkleTreeProver<F, Bls12381Fr, BLSGC<F, EF>, OUTER_DIGEST_SIZE>;
+pub type Bls12381Prover<F, EF> =
+    FieldMerkleTreeProver<F, Bls12381Fr, Bls12381GC<F, EF>, OUTER_DIGEST_SIZE>;
 
 impl<P, PW, GC: IopCtx, const DIGEST_ELEMS: usize> std::fmt::Debug
     for FieldMerkleTreeProver<P, PW, GC, DIGEST_ELEMS>

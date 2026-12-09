@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use slop_algebra::{AbstractField, Field};
 use slop_alloc::CpuBackend;
 use slop_alloc::{mem::CopyError, Buffer, HasBackend};
-use slop_bls12_381::{bls12_381_poseidon2_rc3, Bls12381Fr, BLSGC};
+use slop_bls12_381::{bls12_381_poseidon2_rc3, Bls12381Fr, Bls12381GC};
 use slop_challenger::IopCtx;
 use slop_merkle_tree::MerkleTreeTcsProof;
 use slop_symmetric::{CryptographicHasher, PseudoCompressionFunction};
@@ -327,7 +327,7 @@ pub type Poseidon2SP1Field16CudaProver = MerkleTreeSingleLayerProver<
 >;
 
 pub type Poseidon2Bls12381CudaProver = MerkleTreeSingleLayerProver<
-    BLSGC<SP1Field, SP1ExtensionField>,
+    Bls12381GC<SP1Field, SP1ExtensionField>,
     Bls12381Fr,
     Poseidon2Bls12381Kernels,
     Poseidon2Bls12381Hasher,
@@ -400,7 +400,7 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
     }
 }
 
-unsafe impl MerkleTreeSingleLayerKernels<BLSGC<SP1Field, SP1ExtensionField>>
+unsafe impl MerkleTreeSingleLayerKernels<Bls12381GC<SP1Field, SP1ExtensionField>>
     for Poseidon2Bls12381Kernels
 {
     #[inline]
@@ -452,10 +452,10 @@ mod tests {
 
     #[test]
     fn outer_poseidon2_matches_cpu_across_packed_limb_boundaries() {
-        use slop_merkle_tree::BlsProver;
+        use slop_merkle_tree::Bls12381Prover;
 
         sp1_gpu_cudart::run_sync_in_place(|scope| {
-            let cpu = BlsProver::<SP1Field, SP1ExtensionField>::default();
+            let cpu = Bls12381Prover::<SP1Field, SP1ExtensionField>::default();
             let gpu = Poseidon2Bls12381CudaProver::new(&scope);
             for width in 1..=17 {
                 // Four strided rows exercise zero, maximal, single-bit and mixed digits.

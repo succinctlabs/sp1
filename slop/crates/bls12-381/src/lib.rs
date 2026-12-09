@@ -119,7 +119,7 @@ impl<F: PrimeField31, EF: ExtensionField<F>> IopCtx for Poseidon2Bls12381GlobalC
     }
 }
 
-pub type BLSGC<F, EF> = Poseidon2Bls12381GlobalConfig<F, EF>;
+pub type Bls12381GC<F, EF> = Poseidon2Bls12381GlobalConfig<F, EF>;
 
 #[cfg(test)]
 mod tests {
