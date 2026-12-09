@@ -88,6 +88,21 @@ impl SP1PublicValues {
         // Return the masked hash as a BigUint.
         BigUint::from_bytes_be(hash.as_slice())
     }
+
+    /// The old name of [`Self::hash_bls12_381`], which returns the same digest.
+    #[deprecated(note = "use `hash_bls12_381`")]
+    pub fn hash_bn254(&self) -> BigUint {
+        self.hash_bls12_381()
+    }
+
+    /// The old name of [`Self::hash_bls12_381_with_fn`], which returns the same digest.
+    #[deprecated(note = "use `hash_bls12_381_with_fn`")]
+    pub fn hash_bn254_with_fn<F>(&self, hasher: F) -> BigUint
+    where
+        F: Fn(&[u8]) -> Vec<u8>,
+    {
+        self.hash_bls12_381_with_fn(hasher)
+    }
 }
 
 impl AsRef<[u8]> for SP1PublicValues {
