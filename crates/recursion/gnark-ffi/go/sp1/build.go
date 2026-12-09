@@ -119,7 +119,7 @@ func BuildPlonk(dataDir string) {
 	}
 	defer srsLagrangeFile.Close()
 
-	if !strings.Contains(dataDir, "dev") {
+	if !strings.HasSuffix(dataDir, "dev") {
 		// No public BLS12-381 ceremony is wired in, so the SRS must be supplied.
 		srsFile, err := os.Open(srsFileName)
 		if err != nil {
