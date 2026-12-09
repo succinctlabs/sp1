@@ -1,7 +1,3 @@
-all:
-	make build-circuits
-	make release-circuits
-
 build-circuits:
 	rm -rf build && \
 	mkdir -p build && \
