@@ -28,7 +28,11 @@ use sp1_recursion_gnark_ffi::{
 };
 pub use sp1_verifier::VerifierRecursionVks;
 use sp1_verifier::{Groth16Verifier, PlonkVerifier, GROTH16_VK_BYTES, PLONK_VK_BYTES};
-use std::{borrow::Borrow, str::FromStr};
+use std::{
+    borrow::Borrow,
+    str::FromStr,
+    sync::{Arc, LazyLock},
+};
 use thiserror::Error;
 
 use crate::SP1CoreProofData;
@@ -72,7 +76,7 @@ pub struct SP1Verifier {
     pub wrap: MachineVerifier<SP1OuterGlobalContext, WrapSC>,
     pub recursion_vks: VerifierRecursionVks,
     pub shrink_vk: Option<MachineVerifyingKey<SP1GlobalContext>>,
-    pub wrap_vk: MachineVerifyingKey<SP1OuterGlobalContext>,
+    pub wrap_vk: Arc<LazyLock<MachineVerifyingKey<SP1OuterGlobalContext>>>,
 }
 
 impl SP1Verifier {
@@ -91,7 +95,12 @@ impl SP1Verifier {
         let wrap = CpuSP1ProverComponents::wrap_verifier();
 
         // Get the wrap vk from the associated constant.
-        let wrap_vk = bincode::deserialize(WRAP_VK_BYTES).unwrap();
+        // Core and compressed verification do not need the wrap key.
+        let wrap_vk: Arc<LazyLock<MachineVerifyingKey<SP1OuterGlobalContext>>> =
+            Arc::new(LazyLock::new(|| {
+                bincode::deserialize(WRAP_VK_BYTES)
+                    .expect("regenerate wrap verification key for this circuit")
+            }));
 
         Self { core, compress, shrink, wrap, recursion_vks, shrink_vk: None, wrap_vk }
     }
@@ -669,7 +678,7 @@ impl SP1Verifier {
         proof: &SP1WrapProof<SP1OuterGlobalContext, SP1PcsProofOuter>,
         vk: &SP1VerifyingKey,
     ) -> Result<(), MachineVerifierConfigError<SP1OuterGlobalContext, SP1OuterPcs>> {
-        let wrap_vk = &self.wrap_vk;
+        let wrap_vk: &MachineVerifyingKey<SP1OuterGlobalContext> = &self.wrap_vk;
         if proof.vk != *wrap_vk {
             return Err(MachineVerifierError::InvalidVerificationKey);
         }

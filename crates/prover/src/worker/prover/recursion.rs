@@ -433,7 +433,6 @@ struct WrapProverInit<C: SP1ProverComponents> {
     wrap_air_prover: WrapAirProverInit<C>,
     config: SP1RecursionProverConfig,
     shrink_shape: BTreeMap<String, usize>,
-    expected_wrap_vk: MachineVerifyingKey<SP1OuterGlobalContext>,
 }
 
 impl<A: Clone, C: SP1ProverComponents> Clone for SP1RecursionProver<A, C> {
@@ -599,12 +598,10 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 config.clone(),
             ));
 
-            let expected_wrap_vk = bincode::deserialize(WRAP_VK_BYTES).unwrap();
             let wrap_prover_init = WrapProverInit {
                 wrap_air_prover: wrap_air_prover_init,
                 config: config.clone(),
                 shrink_shape: shrink_prover.shrink_shape.clone(),
-                expected_wrap_vk,
             };
 
             Self {
@@ -661,7 +658,12 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 let wrap_prover_init = wrap_prover_init.clone();
                 let prover_data = prover_data.clone();
                 tokio::task::spawn_blocking(move || {
-                    let expected_wrap_vk = wrap_prover_init.expected_wrap_vk.clone();
+                    let expected_wrap_vk: MachineVerifyingKey<SP1OuterGlobalContext> =
+                        bincode::deserialize(WRAP_VK_BYTES).map_err(|e| {
+                            TaskError::Fatal(anyhow::anyhow!(
+                                "regenerate wrap verification key for this circuit: {e}"
+                            ))
+                        })?;
                     let wrap_air_prover = wrap_prover_init.wrap_air_prover.build();
                     let wrap_air_permits = wrap_prover_init.wrap_air_prover.permits();
                     let wrap_prover = WrapProver::new(
@@ -1244,5 +1246,40 @@ impl<C: SP1ProverComponents> WrapProver<C> {
         C::wrap_verifier()
             .verify_shard(vk, proof, &mut challenger)
             .map_err(|e| TaskError::Fatal(e.into()))
+    }
+}
+
+#[cfg(test)]
+mod artifact_tests {
+    use super::*;
+
+    /// Regenerate the wrap key from circuit setup.
+    #[tokio::test]
+    #[ignore = "regenerates the bundled wrap verification key"]
+    async fn regenerate_wrap_verification_key() {
+        let builder = crate::worker::SP1LocalNodeBuilder::from_worker_client_builder(
+            crate::worker::cpu_worker_builder(),
+        );
+        let worker = builder.worker_builder.build().await.unwrap();
+        let recursion = &worker.prover_engine().recursion_prover;
+        let init = recursion.wrap_prover_init.clone();
+        let data = recursion.prover_data.clone();
+        let vk = tokio::task::spawn_blocking(move || {
+            WrapProver::new(
+                init.wrap_air_prover.build(),
+                init.wrap_air_prover.permits(),
+                data,
+                init.config.clone(),
+                init.shrink_shape.clone(),
+            )
+            .verifying_key
+        })
+        .await
+        .unwrap();
+        #[cfg(not(feature = "mprotect"))]
+        let path = "wrap_vk.bin";
+        #[cfg(feature = "mprotect")]
+        let path = "wrap_vk_mprotect.bin";
+        std::fs::write(path, bincode::serialize(&vk).unwrap()).unwrap();
     }
 }
