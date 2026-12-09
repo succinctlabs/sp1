@@ -1478,15 +1478,15 @@ where
         let mut round_jit_disps =
             Vec::with_capacity(if use_jit_this_round { n_jit_buckets } else { 0 });
         if use_jit_this_round {
-            for b in 0..n_jit_buckets {
+            for chunks in &jit_plan.bucket_chunks {
                 let start = all_jit_dispatches.len();
-                let max_row = jit_plan.bucket_chunks[b]
+                let max_row = chunks
                     .iter()
                     .map(|&(chip_idx, _)| sim_tracker.chip_height_elements(chip_idx as usize) / 2)
                     .max()
                     .unwrap_or(0);
                 let bs = jit_ext_block_size(max_row);
-                for &(chip_idx, local_cid) in &jit_plan.bucket_chunks[b] {
+                for &(chip_idx, local_cid) in chunks {
                     let row_count = sim_tracker.chip_height_elements(chip_idx as usize) / 2;
                     if row_count == 0 {
                         continue;
