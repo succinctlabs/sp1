@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -33,6 +34,7 @@ func modifyPlonkVerifier(file *os.File) {
 		"pragma solidity ^0.8.24;",
 		1,
 	)
+	modifiedContent = checkPairingOutput(modifiedContent)
 
 	// Write the modified content back to the file
 	err = os.WriteFile(file.Name(), []byte(modifiedContent), 0644)
@@ -54,12 +56,25 @@ func modifyGroth16Verifier(file *os.File) {
 	modifiedContent = strings.Replace(modifiedContent, "pragma solidity ^0.8.0;", "pragma solidity ^0.8.20;", 1)
 	modifiedContent = strings.Replace(modifiedContent, "contract Verifier {", "contract Groth16Verifier {", 1)
 	modifiedContent = strings.Replace(modifiedContent, "function verifyProof(", "function Verify(", 1)
+	modifiedContent = checkPairingOutput(modifiedContent)
 
 	// Write the modified content back to the file
 	err = os.WriteFile(file.Name(), []byte(modifiedContent), 0644)
 	if err != nil {
 		panic(err)
 	}
+}
+
+var pairingCall = regexp.MustCompile(`(?m)^(\s*)(\w+) := staticcall\(gas\(\), (PRECOMPILE_)?BLS12_PAIR, .*\)$`)
+
+// checkPairingOutput makes gnark's verifier reject a pairing call that returns no output.
+func checkPairingOutput(verifier string) string {
+	calls := len(pairingCall.FindAllString(verifier, -1))
+	if calls == 0 || calls != strings.Count(verifier, "BLS12_PAIR,") {
+		panic("gnark's verifier does not call the pairing precompile in the expected form")
+	}
+	// Without EIP-2537 the call succeeds with no output, and the verifier would read its own input as the result.
+	return pairingCall.ReplaceAllString(verifier, "$0\n$1$2 := and($2, eq(returndatasize(), 0x20))")
 }
 
 func BuildPlonk(dataDir string) {
