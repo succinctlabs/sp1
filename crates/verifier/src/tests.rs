@@ -280,21 +280,28 @@ async fn test_groth16_verifier(#[case] elf: Elf, #[case] groth16_elf: Elf) {
             use ark_bls12_381::Bls12_381;
             use ark_groth16::{r1cs_to_qap::LibsnarkReduction, Groth16};
             use crate::{
-                decode_sp1_vkey_hash, hash_public_inputs, load_ark_groth16_verifying_key_from_bytes,
-                load_ark_proof_from_bytes, load_ark_public_inputs_from_bytes,
+                blake3_hash, decode_sp1_vkey_hash, hash_public_inputs, hash_public_inputs_with_fn,
+                load_ark_groth16_verifying_key_from_bytes, load_ark_proof_from_bytes,
+                load_ark_public_inputs_from_bytes,
             };
             let ark_proof = load_ark_proof_from_bytes(&proof[4 + 32 + 32 + 32..]).unwrap();
-            let ark_vkey = load_ark_groth16_verifying_key_from_bytes(&crate::GROTH16_VK_BYTES).unwrap();
+            let ark_vkey = load_ark_groth16_verifying_key_from_bytes(&crate::GROTH16_VK_BYTES).unwrap().into();
 
-            let ark_public_inputs = load_ark_public_inputs_from_bytes(
-                &decode_sp1_vkey_hash(&vkey_hash).unwrap(),
-                &hash_public_inputs(&public_inputs),
-                &proof[4..4 + 32].try_into().unwrap(),
-                &proof[4 + 32..4 + 32 + 32].try_into().unwrap(),
-                &proof[4 + 32 + 32..4 + 32 + 32 + 32].try_into().unwrap(),
-            );
-            assert!(Groth16::<Bls12_381, LibsnarkReduction>::verify_proof(&ark_vkey.into(), &ark_proof, &ark_public_inputs)
-            .unwrap());
+            let digests = [
+                hash_public_inputs(&public_inputs),
+                hash_public_inputs_with_fn(&public_inputs, blake3_hash),
+            ];
+            assert!(digests.iter().any(|digest| {
+                let ark_public_inputs = load_ark_public_inputs_from_bytes(
+                    &decode_sp1_vkey_hash(&vkey_hash).unwrap(),
+                    digest,
+                    &proof[4..4 + 32].try_into().unwrap(),
+                    &proof[4 + 32..4 + 32 + 32].try_into().unwrap(),
+                    &proof[4 + 32 + 32..4 + 32 + 32 + 32].try_into().unwrap(),
+                );
+                Groth16::<Bls12_381, LibsnarkReduction>::verify_proof(&ark_vkey, &ark_proof, &ark_public_inputs)
+                    .unwrap()
+            }));
         }
     }
 
@@ -337,21 +344,28 @@ async fn test_verify_invalid_groth16(#[case] elf: Elf) {
             use ark_bls12_381::Bls12_381;
             use ark_groth16::{r1cs_to_qap::LibsnarkReduction, Groth16};
             use crate::{
-                decode_sp1_vkey_hash, hash_public_inputs, load_ark_groth16_verifying_key_from_bytes,
-                load_ark_proof_from_bytes, load_ark_public_inputs_from_bytes,
+                blake3_hash, decode_sp1_vkey_hash, hash_public_inputs, hash_public_inputs_with_fn,
+                load_ark_groth16_verifying_key_from_bytes, load_ark_proof_from_bytes,
+                load_ark_public_inputs_from_bytes,
             };
             let ark_proof = load_ark_proof_from_bytes(&proof[4 + 32 + 32 + 32..]).unwrap();
-            let ark_vkey = load_ark_groth16_verifying_key_from_bytes(&crate::GROTH16_VK_BYTES).unwrap();
+            let ark_vkey = load_ark_groth16_verifying_key_from_bytes(&crate::GROTH16_VK_BYTES).unwrap().into();
 
-            let ark_public_inputs = load_ark_public_inputs_from_bytes(
-                &decode_sp1_vkey_hash(&vkey_hash).unwrap(),
-                &hash_public_inputs(&public_inputs),
-                &proof[4..4 + 32].try_into().unwrap(),
-                &proof[4 + 32..4 + 32 + 32].try_into().unwrap(),
-                &proof[4 + 32 + 32..4 + 32 + 32 + 32].try_into().unwrap(),
-            );
-            assert!(Groth16::<Bls12_381, LibsnarkReduction>::verify_proof(&ark_vkey.into(), &ark_proof, &ark_public_inputs)
-            .unwrap());
+            let digests = [
+                hash_public_inputs(&public_inputs),
+                hash_public_inputs_with_fn(&public_inputs, blake3_hash),
+            ];
+            assert!(digests.iter().any(|digest| {
+                let ark_public_inputs = load_ark_public_inputs_from_bytes(
+                    &decode_sp1_vkey_hash(&vkey_hash).unwrap(),
+                    digest,
+                    &proof[4..4 + 32].try_into().unwrap(),
+                    &proof[4 + 32..4 + 32 + 32].try_into().unwrap(),
+                    &proof[4 + 32 + 32..4 + 32 + 32 + 32].try_into().unwrap(),
+                );
+                Groth16::<Bls12_381, LibsnarkReduction>::verify_proof(&ark_vkey, &ark_proof, &ark_public_inputs)
+                    .unwrap()
+            }));
         }
     }
 
