@@ -70,7 +70,7 @@ pub trait HashableKey {
         let vkey_digest_bls12_381 = self.hash_bls12_381();
         let vkey_bytes = vkey_digest_bls12_381.as_canonical_biguint().to_bytes_be();
         let mut result = [0u8; 32];
-        result[1..].copy_from_slice(&vkey_bytes);
+        result[32 - vkey_bytes.len()..].copy_from_slice(&vkey_bytes);
         result
     }
 
@@ -134,5 +134,34 @@ where
             .collect::<Vec<_>>()
             .try_into()
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Key([SP1Field; DIGEST_SIZE]);
+
+    impl HashableKey for Key {
+        fn hash_koalabear(&self) -> [SP1Field; DIGEST_SIZE] {
+            self.0
+        }
+
+        fn hash_u32(&self) -> [u32; DIGEST_SIZE] {
+            self.0.map(|n| n.as_canonical_u32())
+        }
+    }
+
+    #[test]
+    fn bytes32_raw_matches_bytes32_when_the_digest_starts_with_zeros() {
+        let mut digest = [SP1Field::one(); DIGEST_SIZE];
+        digest[0] = SP1Field::zero();
+        let key = Key(digest);
+
+        let hex = key.bytes32();
+        let expected: Vec<u8> =
+            (1..=32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        assert_eq!(key.bytes32_raw().as_slice(), expected);
     }
 }
