@@ -1,0 +1,20 @@
+{
+  "degree": 11,
+  "reduction_constant": 10,
+  "reduction_linear": 2,
+  "curve_a": 267,
+  "curve_b_z3": 149,
+  "point_seed_prefix": "SP1/global/degree11",
+  "circuit_version": "v6.1.0-global-d11-w24-dev",
+  "certificate": "global-curve-certificate.json",
+  "field_order_minus_one_factors": [
+    [2, 24],
+    [23, 1],
+    [89, 1],
+    [127, 1],
+    [2103839, 1],
+    [2570936171, 1],
+    [34991358471265043, 1],
+    [4977986665844378250223486923728682772908178904745296341787, 1]
+  ]
+}

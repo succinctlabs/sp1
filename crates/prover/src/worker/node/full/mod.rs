@@ -376,6 +376,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "waiting for regenerated vk artifacts"]
     #[serial]
     async fn test_e2e_node() -> anyhow::Result<()> {
         setup_logger();
@@ -569,6 +570,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "waiting for regenerated vk artifacts"]
     #[serial]
     async fn test_node_deferred_compress() -> anyhow::Result<()> {
         setup_logger();

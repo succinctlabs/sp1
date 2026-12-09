@@ -17,9 +17,9 @@ use sp1_core_executor::{
 };
 use sp1_hypercube::{
     air::{AirInteraction, InteractionScope, MachineAir, SP1AirBuilder},
-    septic_curve::{SepticCurve, SepticCurveComplete},
-    septic_digest::SepticDigest,
-    septic_extension::SepticExtension,
+    global_curve::{GlobalCurve, GlobalCurveComplete},
+    global_digest::GlobalDigest,
+    global_extension::GlobalExtension,
     InteractionKind,
 };
 use std::borrow::BorrowMut;
@@ -44,9 +44,13 @@ pub const GLOBAL_INITIAL_DIGEST_POS: usize = GLOBAL_COL_MAP.accumulation.initial
 
 const GLOBAL_OFFSET_POS: usize = GLOBAL_COL_MAP.interaction.offset;
 
-pub const GLOBAL_INITIAL_DIGEST_POS_COPY: usize = 213;
+// cbindgen needs literal offsets. The assertions below check them against the Rust layout.
+pub const GLOBAL_INITIAL_DIGEST_POS_COPY: usize = 304;
 
-pub const GLOBAL_OFFSET_POS_COPY: usize = 204;
+pub const GLOBAL_OFFSET_POS_COPY: usize = 295;
+
+const _: () = assert!(GLOBAL_INITIAL_DIGEST_POS_COPY == GLOBAL_INITIAL_DIGEST_POS);
+const _: () = assert!(GLOBAL_OFFSET_POS_COPY == GLOBAL_OFFSET_POS);
 
 #[repr(C)]
 pub struct Ghost {
@@ -155,7 +159,7 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
             .map(|(i, rows)| {
                 let mut point_chunks = Vec::with_capacity(chunk_size * NUM_GLOBAL_COLS + 1);
                 if i == 0 {
-                    point_chunks.push(SepticCurveComplete::Affine(SepticDigest::<F>::zero().0));
+                    point_chunks.push(GlobalCurveComplete::Affine(GlobalDigest::<F>::zero().0));
                 }
                 let mut blu = Vec::new();
                 rows.chunks_mut(NUM_GLOBAL_COLS).enumerate().for_each(|(j, row)| {
@@ -184,9 +188,9 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
                         F::from_canonical_u16((event.message[0] & 0xffff) as u16);
                     cols.message_0_8bit_limb =
                         F::from_canonical_u8(((event.message[0] >> 16) & 0xff) as u8);
-                    point_chunks.push(SepticCurveComplete::Affine(SepticCurve {
-                        x: SepticExtension(cols.interaction.x_coordinate.0),
-                        y: SepticExtension(cols.interaction.y_coordinate.0),
+                    point_chunks.push(GlobalCurveComplete::Affine(GlobalCurve {
+                        x: GlobalExtension(cols.interaction.x_coordinate.0),
+                        y: GlobalExtension(cols.interaction.y_coordinate.0),
                     }));
                 });
                 point_chunks
@@ -197,21 +201,21 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
         let cumulative_sum = points
             .into_par_iter()
             .with_min_len(1 << 15)
-            .scan(|a, b| *a + *b, SepticCurveComplete::Infinity)
-            .collect::<Vec<SepticCurveComplete<F>>>();
+            .scan(|a, b| *a + *b, GlobalCurveComplete::Infinity)
+            .collect::<Vec<GlobalCurveComplete<F>>>();
 
         let final_digest = match cumulative_sum.last() {
             Some(digest) => digest.point(),
-            None => SepticDigest::<F>::zero().0,
+            None => GlobalDigest::<F>::zero().0,
         };
 
         let mut global_sum = input.global_cumulative_sum.lock().unwrap();
-        *global_sum = SepticDigest(SepticCurve::convert(final_digest, |x| F::as_canonical_u32(&x)));
+        *global_sum = GlobalDigest(GlobalCurve::convert(final_digest, |x| F::as_canonical_u32(&x)));
 
         output.global_interaction_event_count = nb_rows as u32;
 
-        let start_digest = SepticDigest::<F>::zero().0;
-        let dummy = SepticCurve::<F>::dummy();
+        let start_digest = GlobalDigest::<F>::zero().0;
+        let dummy = GlobalCurve::<F>::dummy();
         let start_digest_plus_dummy = start_digest.add_incomplete(dummy);
 
         let chunk_size = std::cmp::max(padded_nb_rows / num_cpus::get(), 0) + 1;

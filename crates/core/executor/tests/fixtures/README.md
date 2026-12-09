@@ -1,15 +1,17 @@
 # Legacy replay fixtures
 
-These small synthetic records were serialized with `bincode::serialize` by
-`origin/main` at `b9957ef932d1808675513edff4761482c2007a97`, before
-`ExecutionRecord::byte_lookups_deferred` existed. They contain a nonempty program,
-a byte-lookup entry, and nonzero record metadata. They are serialization fixtures,
-not valid proving witnesses or benchmark artifacts.
+These small synthetic records use the current Global curve layout, with the final
+`ExecutionRecord::byte_lookups_deferred` field omitted. They contain a nonempty
+program, a byte-lookup entry, and nonzero record metadata. They test compatibility
+with the layout before lookup deferral. They are not valid proving witnesses or
+benchmark artifacts.
 
 There are separate default and `mprotect` fixtures because that feature changes
-the serialized public-values layout independently of lookup deferral.
+the serialized public-values layout independently of lookup deferral. Regenerate
+both when the Global curve degree changes. Replay does not migrate between curve
+degrees.
 
-To regenerate, use a worktree at that commit and save the following source as
+To regenerate from this checkout, save the following source as
 `crates/core/executor/examples/legacy_replay_fixture.rs`:
 
 ```rust
@@ -31,13 +33,15 @@ fn main() {
         ByteLookupEvent { opcode: ByteOpcode::Range, a: 123, b: 16, c: 0 },
         3,
     );
-    std::fs::write(std::env::args().nth(1).unwrap(), bincode::serialize(&record).unwrap()).unwrap();
+    let mut bytes = bincode::serialize(&record).unwrap();
+    assert_eq!(bytes.pop(), Some(0));
+    std::fs::write(std::env::args().nth(1).unwrap(), bytes).unwrap();
 }
 ```
 
-Run from that worktree (the output paths may point into the checkout being tested):
+Run from the repository root, then remove the temporary example:
 
 ```sh
-cargo run --release -p sp1-core-executor --example legacy_replay_fixture -- record-before-lookup-deferral.bin
-cargo run --release -p sp1-core-executor --features mprotect --example legacy_replay_fixture -- record-before-lookup-deferral-mprotect.bin
+cargo run --release -p sp1-core-executor --example legacy_replay_fixture -- crates/core/executor/tests/fixtures/record-before-lookup-deferral.bin
+cargo run --release -p sp1-core-executor --features mprotect --example legacy_replay_fixture -- crates/core/executor/tests/fixtures/record-before-lookup-deferral-mprotect.bin
 ```
