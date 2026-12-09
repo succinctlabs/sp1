@@ -1,7 +1,7 @@
 use crate::{
     constants::{
-        PLONK_CLAIMED_VALUES_COUNT, PLONK_CLAIMED_VALUES_OFFSET, PLONK_Z_SHIFTED_OPENING_H_OFFSET,
-        PLONK_Z_SHIFTED_OPENING_VALUE_OFFSET,
+        PLONK_CLAIMED_VALUES_COUNT, PLONK_CLAIMED_VALUES_OFFSET, PLONK_VK_PAIRING_LINES_LENGTH,
+        PLONK_Z_SHIFTED_OPENING_H_OFFSET, PLONK_Z_SHIFTED_OPENING_VALUE_OFFSET,
     },
     converter::{
         be_bytes_to_fr, unchecked_compressed_x_to_g1_point, unchecked_compressed_x_to_g2_point,
@@ -73,7 +73,7 @@ pub(crate) fn load_plonk_verifying_key_from_bytes(
     let g2_0 = unchecked_compressed_x_to_g2_point(&buffer[offset + 48..offset + 144])?;
     let g2_1 = unchecked_compressed_x_to_g2_point(&buffer[offset + 144..offset + 240])?;
 
-    offset += 240 + 48384;
+    offset += 240 + PLONK_VK_PAIRING_LINES_LENGTH;
 
     let num_commitment_constraint_indexes = u32::from_be_bytes([
         buffer[offset],
