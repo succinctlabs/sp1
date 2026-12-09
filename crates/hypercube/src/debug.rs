@@ -139,6 +139,24 @@ pub struct DebugConstraintBuilder<'a, F: Field, EF: ExtensionField<F>> {
     phantom: std::marker::PhantomData<EF>,
 }
 
+#[cfg(test)]
+pub(crate) fn test_constraints(
+    evaluate: impl FnOnce(
+        &mut DebugConstraintBuilder<'_, sp1_primitives::SP1Field, sp1_primitives::SP1ExtensionField>,
+    ),
+) -> Vec<usize> {
+    let mut builder = DebugConstraintBuilder {
+        preprocessed: RowMajorMatrixView::new_row(&[]),
+        main: RowMajorMatrixView::new_row(&[]),
+        public_values: &[],
+        failing_constraints: Vec::new(),
+        num_constraints_evaluated: 0,
+        phantom: std::marker::PhantomData,
+    };
+    evaluate(&mut builder);
+    builder.failing_constraints
+}
+
 impl<F, EF> ExtensionBuilder for DebugConstraintBuilder<'_, F, EF>
 where
     F: Field,
