@@ -8,7 +8,7 @@ From this crate, run
 make build-circuits PLONK_SRS=<path to srs.bin>
 ```
 
-`PLONK_SRS` is a BLS12-381 KZG SRS in gnark format with at least 2^25 + 3 G1 points. The groth16 keys that this command generates come from a local setup and are not safe to publish.
+`PLONK_SRS` is the KZG SRS that `semaphore-gnark-11 srs <challenge_19> 33554435 srs.bin` extracts from the Filecoin phase 1 ceremony. The build checks its SHA-256. The groth16 keys that this command generates come from a local setup and are not safe to publish.
 
 ## Trusted setup
 

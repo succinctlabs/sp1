@@ -1,8 +1,11 @@
 package sp1
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"regexp"
@@ -18,6 +21,9 @@ import (
 	"github.com/consensys/gnark/test/unsafekzg"
 	"github.com/succinctlabs/sp1-recursion-gnark/sp1/trusted_setup"
 )
+
+// The SHA-256 of the first 2^25 + 3 G1 powers of the Filecoin phase 1 ceremony, as semaphore-gnark-11's srs command writes them.
+const plonkSrsSha256 = "cbf0fdeabf59e04a388a7af6a327ea6800c22a678e28663bb334c347866b493b"
 
 // Modify the PlonkVerifier so that it works with the SP1Verifier.
 func modifyPlonkVerifier(file *os.File) {
@@ -120,12 +126,23 @@ func BuildPlonk(dataDir string) {
 	defer srsLagrangeFile.Close()
 
 	if !strings.HasSuffix(dataDir, "dev") {
-		// No public BLS12-381 ceremony is wired in, so the SRS must be supplied.
+		// The SRS is too large to fetch here, so it must be supplied.
 		srsFile, err := os.Open(srsFileName)
 		if err != nil {
 			panic(fmt.Errorf("a BLS12-381 KZG SRS is required at %s: %w", srsFileName, err))
 		}
 		defer srsFile.Close()
+
+		digest := sha256.New()
+		if _, err := io.Copy(digest, srsFile); err != nil {
+			panic(err)
+		}
+		if hex.EncodeToString(digest.Sum(nil)) != plonkSrsSha256 {
+			panic(fmt.Errorf("%s is not the SRS of the Filecoin phase 1 ceremony", srsFileName))
+		}
+		if _, err := srsFile.Seek(0, io.SeekStart); err != nil {
+			panic(err)
+		}
 
 		_, err = srs.ReadFrom(srsFile)
 		if err != nil {
