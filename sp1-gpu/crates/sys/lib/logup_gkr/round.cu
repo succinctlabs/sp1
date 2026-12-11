@@ -5,6 +5,36 @@
 
 #include <cstdio>
 
+// Race-free single-sync 3-way block reduction for blockDim.x == 256 (8 warps).
+static __device__ __forceinline__ void storeBlockReduce3(
+    ext_t* __restrict__ result,
+    ext_t evalZero,
+    ext_t evalHalf,
+    ext_t eqSum) {
+    __shared__ ext_t s_red[3][8];
+    auto block = cg::this_thread_block();
+    auto tile = cg::tiled_partition<32>(block);
+    evalZero = cg::reduce(tile, evalZero, cg::plus<ext_t>());
+    evalHalf = cg::reduce(tile, evalHalf, cg::plus<ext_t>());
+    eqSum = cg::reduce(tile, eqSum, cg::plus<ext_t>());
+    if (tile.thread_rank() == 0) {
+        const uint32_t w = tile.meta_group_rank();
+        s_red[0][w] = evalZero;
+        s_red[1][w] = evalHalf;
+        s_red[2][w] = eqSum;
+    }
+    __syncthreads();
+    if (threadIdx.x < 3) {
+        const uint32_t k = threadIdx.x;
+        ext_t sum = s_red[k][0];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            sum += s_red[k][w];
+        }
+        ext_t::store(result, k * gridDim.x + blockIdx.x, sum);
+    }
+}
+
 /// Currently not used.
 __global__ void fixLastVariableCircuitLayer(
     ext_t* __restrict__ layer,
@@ -72,21 +102,7 @@ __global__ void sumAsPolyCircuitLayer(
         eqSum += result.eqSum;
     }
 
-    // Allocate shared memory
-    extern __shared__ unsigned char memory[];
-    ext_t* shared = reinterpret_cast<ext_t*>(memory);
-
-    auto block = cg::this_thread_block();
-    auto tile = cg::tiled_partition<32>(block);
-    ext_t evalZeroblockSum = partialBlockReduce(block, tile, evalZero, shared);
-    ext_t evalHalfblockSum = partialBlockReduce(block, tile, evalHalf, shared);
-    ext_t eqSumBlockSum = partialBlockReduce(block, tile, eqSum, shared);
-
-    if (threadIdx.x == 0) {
-        ext_t::store(result, blockIdx.x, evalZeroblockSum);
-        ext_t::store(result, gridDim.x + blockIdx.x, evalHalfblockSum);
-        ext_t::store(result, 2 * gridDim.x + blockIdx.x, eqSumBlockSum);
-    }
+    storeBlockReduce3(result, evalZero, evalHalf, eqSum);
 }
 
 __global__ void firstSumAsPolyCircuitLayer(
@@ -149,21 +165,7 @@ __global__ void firstSumAsPolyCircuitLayer(
         evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
     }
 
-    // Allocate shared memory
-    extern __shared__ unsigned char memory[];
-    ext_t* shared = reinterpret_cast<ext_t*>(memory);
-
-    auto block = cg::this_thread_block();
-    auto tile = cg::tiled_partition<32>(block);
-    ext_t evalZeroblockSum = partialBlockReduce(block, tile, evalZero, shared);
-    ext_t evalHalfblockSum = partialBlockReduce(block, tile, evalHalf, shared);
-    ext_t eqSumBlockSum = partialBlockReduce(block, tile, eqSum, shared);
-
-    if (threadIdx.x == 0) {
-        ext_t::store(result, blockIdx.x, evalZeroblockSum);
-        ext_t::store(result, gridDim.x + blockIdx.x, evalHalfblockSum);
-        ext_t::store(result, 2 * gridDim.x + blockIdx.x, eqSumBlockSum);
-    }
+    storeBlockReduce3(result, evalZero, evalHalf, eqSum);
 }
 
 __global__ void fixLastVariableLastCircuitLayer(
@@ -207,21 +209,7 @@ __global__ void sumAsPolyInteractionsLayer(
         eqSum += result.eqSum;
     }
 
-    // Allocate shared memory
-    extern __shared__ unsigned char memory[];
-    ext_t* shared = reinterpret_cast<ext_t*>(memory);
-
-    auto block = cg::this_thread_block();
-    auto tile = cg::tiled_partition<32>(block);
-    ext_t evalZeroblockSum = partialBlockReduce(block, tile, evalZero, shared);
-    ext_t evalHalfblockSum = partialBlockReduce(block, tile, evalHalf, shared);
-    ext_t eqSumBlockSum = partialBlockReduce(block, tile, eqSum, shared);
-
-    if (threadIdx.x == 0) {
-        ext_t::store(result, blockIdx.x, evalZeroblockSum);
-        ext_t::store(result, gridDim.x + blockIdx.x, evalHalfblockSum);
-        ext_t::store(result, 2 * gridDim.x + blockIdx.x, eqSumBlockSum);
-    }
+    storeBlockReduce3(result, evalZero, evalHalf, eqSum);
 }
 
 __global__ void fixLastVariableInteractionsLayer(
@@ -237,11 +225,12 @@ __global__ void fixLastVariableInteractionsLayer(
 }
 
 
-// Invoke this one during normal circuit layers
-__global__ void fixAndSumCircuitLayer(
+// Invoke this one during normal circuit layers — computes folded values in registers
+// and accumulates the next round's sumcheck evaluations directly without reloading from DRAM.
+static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
     ext_t* __restrict__ univariate_result,
-    const JaggedMle<JaggedGkrLayer> inputJaggedMle,
-    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const JaggedMle<JaggedGkrLayer>& inputJaggedMle,
+    JaggedMle<JaggedGkrLayer>& outputJaggedMle,
     ext_t alpha,
     const ext_t* __restrict__ eqRow,
     const ext_t* __restrict__ eqInteraction,
@@ -251,58 +240,103 @@ __global__ void fixAndSumCircuitLayer(
     ext_t evalHalf = ext_t::zero();
     ext_t eqSum = ext_t::zero();
 
-    // Height is always even, so no need to take ceiling here.
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < inputJaggedMle.denseData.height >> 1;
-         i += blockDim.x * gridDim.x) {
+    const size_t inHeight = inputJaggedMle.denseData.height;
+    const size_t outHeight = outputJaggedMle.denseData.height;
+    const ext_t* __restrict__ inLayer = inputJaggedMle.denseData.layer;
+    ext_t* __restrict__ outLayer = outputJaggedMle.denseData.layer;
+    const bool writeColIdx = (outputJaggedMle.colIndex != nullptr);
 
-        // Process one fixLastVariable. Since height is always even, this is guaranteed to not
-        // require any padding checks.
-        size_t firstIdx = i << 1;
-        inputJaggedMle.fixLastVariableUnchecked(outputJaggedMle, firstIdx, alpha);
+    // Every column's pair-height is even, so firstIdx = 2i and secondIdx = 2i+1 share colIdx.
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < (inHeight >> 1);
+         i += static_cast<size_t>(blockDim.x) * gridDim.x) {
 
-        // The second fix_last_variable could by trying to process the end of the row. We are
-        // guaranteed to be able to access the end of this row, but we need to make sure that the
-        // next row has even length too.
-        size_t secondIdx = firstIdx + 1;
+        const size_t firstIdx = i << 1;
+        const size_t colIdx = inputJaggedMle.colIndex[firstIdx];
+        const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+        const size_t interactionHeight = inputJaggedMle.startIndices[colIdx + 1] - startIdx;
+        const size_t rowIdx0 = firstIdx - startIdx; // always even
+        const size_t outStartElems = static_cast<size_t>(outputJaggedMle.startIndices[colIdx]) << 1;
+        const size_t restricted0 = outStartElems + rowIdx0;
+        const size_t restricted1 = restricted0 + 1;
 
-        size_t restrictedIndex =
-            inputJaggedMle.fixLastVariableTwoPadding(outputJaggedMle, secondIdx, alpha);
+        const size_t inBase = firstIdx << 1; // 4i
+        CircuitValues v00 = CircuitValues::load(inLayer, inBase, inHeight);
+        CircuitValues v01 = CircuitValues::load(inLayer, inBase + 1, inHeight);
+        CircuitValues valuesZero = CircuitValues::fix_last_variable(v00, v01, alpha);
+        valuesZero.store(outLayer, restricted0, outHeight);
 
-        size_t outputIndex = restrictedIndex >> 1;
+        CircuitValues v10 = CircuitValues::load(inLayer, inBase + 2, inHeight);
+        CircuitValues v11 = CircuitValues::load(inLayer, inBase + 3, inHeight);
+        CircuitValues valuesOne = CircuitValues::fix_last_variable(v10, v11, alpha);
+        valuesOne.store(outLayer, restricted1, outHeight);
 
-        // Now set up the sum_as_poly.
-        size_t colIdx = outputJaggedMle.colIndex[outputIndex];
-        size_t startIdx = outputJaggedMle.startIndices[colIdx];
-        SumAsPolyResult result = sumAsPolyCircuitLayerInner(
-            outputJaggedMle.denseData.layer,
-            colIdx,
-            startIdx,
-            eqRow,
-            eqInteraction,
-            lambda,
-            outputJaggedMle.denseData.height,
-            outputIndex);
+        if (writeColIdx) {
+            outputJaggedMle.colIndex[restricted1 >> 1] = colIdx;
+        }
+        if ((interactionHeight & 3) && (rowIdx0 + 1 == interactionHeight - 1)) {
+            CircuitValues pad = CircuitValues::paddingValues();
+            pad.store(outLayer, restricted1 + 1, outHeight);
+            pad.store(outLayer, restricted1 + 2, outHeight);
+            if (writeColIdx) {
+                outputJaggedMle.colIndex[(restricted1 >> 1) + 1] = colIdx;
+            }
+        }
 
-        evalZero += result.evalZero;
-        evalHalf += result.evalHalf;
-        eqSum += result.eqSum;
+        const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
+        const ext_t eqValueZero = ext_t::load(eqRow, rowIdx0) * eqInt;
+        const ext_t eqValueOne = ext_t::load(eqRow, rowIdx0 + 1) * eqInt;
+        const ext_t eqValueHalf = eqValueZero + eqValueOne;
+
+        eqSum += eqValueHalf;
+
+        CircuitValues valuesHalf;
+        valuesHalf.numeratorZero = valuesZero.numeratorZero + valuesOne.numeratorZero;
+        valuesHalf.numeratorOne = valuesZero.numeratorOne + valuesOne.numeratorOne;
+        valuesHalf.denominatorZero = valuesZero.denominatorZero + valuesOne.denominatorZero;
+        valuesHalf.denominatorOne = valuesZero.denominatorOne + valuesOne.denominatorOne;
+
+        evalZero += valuesZero.sumAsPoly(lambda, eqValueZero);
+        evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
     }
 
-    // Allocate shared memory
-    extern __shared__ unsigned char memory[];
-    ext_t* shared = reinterpret_cast<ext_t*>(memory);
+    storeBlockReduce3(univariate_result, evalZero, evalHalf, eqSum);
+}
 
-    auto block = cg::this_thread_block();
-    auto tile = cg::tiled_partition<32>(block);
-    ext_t evalZeroblockSum = partialBlockReduce(block, tile, evalZero, shared);
-    ext_t evalHalfblockSum = partialBlockReduce(block, tile, evalHalf, shared);
-    ext_t eqSumBlockSum = partialBlockReduce(block, tile, eqSum, shared);
+__global__ void fixAndSumCircuitLayer(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<JaggedGkrLayer> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    ext_t alpha,
+    const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+    fixAndSumCircuitLayerBody(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha,
+        eqRow,
+        eqInteraction,
+        lambda);
+}
 
-    if (threadIdx.x == 0) {
-        ext_t::store(univariate_result, blockIdx.x, evalZeroblockSum);
-        ext_t::store(univariate_result, gridDim.x + blockIdx.x, evalHalfblockSum);
-        ext_t::store(univariate_result, 2 * gridDim.x + blockIdx.x, eqSumBlockSum);
-    }
+__global__ void fixAndSumCircuitLayerDevAlpha(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<JaggedGkrLayer> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const ext_t* __restrict__ alpha_ptr,
+    const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+    const ext_t alpha = ext_t::load(alpha_ptr, 0);
+    fixAndSumCircuitLayerBody(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha,
+        eqRow,
+        eqInteraction,
+        lambda);
 }
 
 // Invoke this one for the last circuit layer, when you transition to interactions.
@@ -318,145 +352,128 @@ __global__ void fixAndSumLastCircuitLayer(
     ext_t evalHalf = ext_t::zero();
     ext_t eqSum = ext_t::zero();
 
-    size_t height = inputJaggedMle.height >> 1;
-    ext_t* layer = inputJaggedMle.layer;
+    const size_t height = inputJaggedMle.height >> 1;
+    const ext_t* __restrict__ layer = inputJaggedMle.layer;
+    const size_t outputHeight = (height + 1) >> 1;
 
-    size_t outputHeight = (height + 1) >> 1;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < outputHeight;
+         i += static_cast<size_t>(blockDim.x) * gridDim.x) {
 
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < outputHeight;
-         i += blockDim.x * gridDim.x) {
-
-        // We need to fix 2 pairs from the input, and combine their values with sum_as_poly.
-        // Since every other value from the input is padding, we index into the input layer
-        // as follows:
-        //
-        // zeroIdx_0 = 8i
-        // oneIdx_0 = 8i + 1
-        // zeroIdx_1 = 8i + 4
-        // oneIdx_1 = 8i + 5
-        //
-        // Store the first fix last variable pair at index 2i, and the second at index 2i + 1.
         size_t zeroIdx = i << 3;
-        size_t oneIdx = (i << 3) + 1;
+        size_t oneIdx = zeroIdx + 1;
+        CircuitValues v00 = CircuitValues::load(layer, zeroIdx, height * 2);
+        CircuitValues v01 = CircuitValues::load(layer, oneIdx, height * 2);
+        CircuitValues outZero = CircuitValues::fix_last_variable(v00, v01, alpha);
 
-        // Fix last variable for the actual layer
-        CircuitValues valuesZero = CircuitValues::load(layer, zeroIdx, height * 2);
-        CircuitValues valuesOne = CircuitValues::load(layer, oneIdx, height * 2);
-        CircuitValues values = CircuitValues::fix_last_variable(valuesZero, valuesOne, alpha);
+        const size_t outIdx0 = i << 1;
+        ext_t::store(output, outIdx0, outZero.numeratorZero);
+        ext_t::store(output, height + outIdx0, outZero.numeratorOne);
+        ext_t::store(output, 2 * height + outIdx0, outZero.denominatorZero);
+        ext_t::store(output, 3 * height + outIdx0, outZero.denominatorOne);
 
-        size_t outputIndex = i << 1;
-
-        // Store the restricted values
-        ext_t::store(output, outputIndex, values.numeratorZero);
-        ext_t::store(output, height + outputIndex, values.numeratorOne);
-        ext_t::store(output, 2 * height + outputIndex, values.denominatorZero);
-        ext_t::store(output, 3 * height + outputIndex, values.denominatorOne);
-
+        CircuitValues outOne;
         zeroIdx = (i << 3) + 4;
-        oneIdx = (i << 3) + 5;
+        oneIdx = zeroIdx + 1;
+        if (oneIdx < (height << 2)) {
+            CircuitValues v10 = CircuitValues::load(layer, zeroIdx, height * 2);
+            CircuitValues v11 = CircuitValues::load(layer, oneIdx, height * 2);
+            outOne = CircuitValues::fix_last_variable(v10, v11, alpha);
 
-        // We check if the second fix_last_variable is within bounds. We don't need to materialize
-        // padding if not, because sum_as_poly handles it internally.
-        if (oneIdx < height << 2) {
-            valuesZero = CircuitValues::load(layer, zeroIdx, height * 2);
-            valuesOne = CircuitValues::load(layer, oneIdx, height * 2);
-            values = CircuitValues::fix_last_variable(valuesZero, valuesOne, alpha);
-
-            outputIndex = (i << 1) + 1;
-            // Store the restricted values
-            ext_t::store(output, outputIndex, values.numeratorZero);
-            ext_t::store(output, height + outputIndex, values.numeratorOne);
-            ext_t::store(output, 2 * height + outputIndex, values.denominatorZero);
-            ext_t::store(output, 3 * height + outputIndex, values.denominatorOne);
+            const size_t outIdx1 = outIdx0 + 1;
+            ext_t::store(output, outIdx1, outOne.numeratorZero);
+            ext_t::store(output, height + outIdx1, outOne.numeratorOne);
+            ext_t::store(output, 2 * height + outIdx1, outOne.denominatorZero);
+            ext_t::store(output, 3 * height + outIdx1, outOne.denominatorOne);
+        } else {
+            outOne = CircuitValues::paddingValues();
         }
 
-        // Now set up the sum_as_poly.
-        SumAsPolyResult result =
-            sumAsPolyInteractionLayerInner(output, eqInteraction, lambda, height, i);
-        evalZero += result.evalZero;
-        evalHalf += result.evalHalf;
-        eqSum += result.eqSum;
+        CircuitValues outHalf;
+        outHalf.numeratorZero = outZero.numeratorZero + outOne.numeratorZero;
+        outHalf.numeratorOne = outZero.numeratorOne + outOne.numeratorOne;
+        outHalf.denominatorZero = outZero.denominatorZero + outOne.denominatorZero;
+        outHalf.denominatorOne = outZero.denominatorOne + outOne.denominatorOne;
+
+        const ext_t eqValueZero = ext_t::load(eqInteraction, outIdx0);
+        const ext_t eqValueOne = ext_t::load(eqInteraction, outIdx0 + 1);
+        const ext_t eqValueHalf = eqValueZero + eqValueOne;
+
+        eqSum += eqValueHalf;
+        evalZero += outZero.sumAsPoly(lambda, eqValueZero);
+        evalHalf += outHalf.sumAsPoly(lambda, eqValueHalf);
     }
 
-    // Allocate shared memory
-    extern __shared__ unsigned char memory[];
-    ext_t* shared = reinterpret_cast<ext_t*>(memory);
-
-    auto block = cg::this_thread_block();
-    auto tile = cg::tiled_partition<32>(block);
-    ext_t evalZeroblockSum = partialBlockReduce(block, tile, evalZero, shared);
-    ext_t evalHalfblockSum = partialBlockReduce(block, tile, evalHalf, shared);
-    ext_t eqSumBlockSum = partialBlockReduce(block, tile, eqSum, shared);
-
-    if (threadIdx.x == 0) {
-        ext_t::store(univariate_result, blockIdx.x, evalZeroblockSum);
-        ext_t::store(univariate_result, gridDim.x + blockIdx.x, evalHalfblockSum);
-        ext_t::store(univariate_result, 2 * gridDim.x + blockIdx.x, eqSumBlockSum);
-    }
+    storeBlockReduce3(univariate_result, evalZero, evalHalf, eqSum);
 }
 
-// Invoke this one for interactions layers
+// Invoke this one for interactions layers — keeps folded pair in registers without reloading.
 __global__ void fixAndSumInteractionsLayer(
     ext_t* __restrict__ univariate_result,
-    const ext_t* input,
+    const ext_t* __restrict__ input,
     ext_t* __restrict__ output,
     ext_t alpha,
     size_t height,
     size_t outputHeight,
-    const ext_t* eqInteraction,
+    const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
     ext_t evalZero = ext_t::zero();
     ext_t evalHalf = ext_t::zero();
     ext_t eqSum = ext_t::zero();
 
-    size_t halfOutputHeight = (outputHeight + 1) >> 1;
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < halfOutputHeight;
-         i += blockDim.x * gridDim.x) {
+    const bool inOdd = (height & 1) != 0;
+    const size_t halfOutputHeight = (outputHeight + 1) >> 1;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < halfOutputHeight;
+         i += static_cast<size_t>(blockDim.x) * gridDim.x) {
 
-        size_t firstIdx = i << 1;
-        size_t secondIdx = (i << 1) + 1;
+        auto loadFoldStore = [&](size_t outIdx) -> CircuitValues {
+            const size_t z = outIdx << 1;
+            const size_t o = z + 1;
+            CircuitValues vz;
+            vz.numeratorZero = ext_t::load(input, z);
+            vz.numeratorOne = ext_t::load(input, height + z);
+            vz.denominatorZero = ext_t::load(input, 2 * height + z);
+            vz.denominatorOne = ext_t::load(input, 3 * height + z);
+            CircuitValues vo;
+            if (inOdd && outIdx == outputHeight - 1) {
+                vo = CircuitValues::paddingValues();
+            } else {
+                vo.numeratorZero = ext_t::load(input, o);
+                vo.numeratorOne = ext_t::load(input, height + o);
+                vo.denominatorZero = ext_t::load(input, 2 * height + o);
+                vo.denominatorOne = ext_t::load(input, 3 * height + o);
+            }
+            CircuitValues v = CircuitValues::fix_last_variable(vz, vo, alpha);
+            ext_t::store(output, outIdx, v.numeratorZero);
+            ext_t::store(output, outputHeight + outIdx, v.numeratorOne);
+            ext_t::store(output, 2 * outputHeight + outIdx, v.denominatorZero);
+            ext_t::store(output, 3 * outputHeight + outIdx, v.denominatorOne);
+            return v;
+        };
 
-        // Fix last variable for the actual layer. TODO: this has some padding checks that aren't
-        // needed.
-        fixLastVariableInteractionsLayerInner(input, output, alpha, height, outputHeight, firstIdx);
+        const size_t firstIdx = i << 1;
+        const size_t secondIdx = firstIdx + 1;
+        CircuitValues outZero = loadFoldStore(firstIdx);
+        CircuitValues outOne =
+            (secondIdx < outputHeight) ? loadFoldStore(secondIdx) : CircuitValues::paddingValues();
 
-        // Todo: instead of checking padding conditions twice here ad in sumAsPoly, we should do it
-        // once.
-        if (secondIdx < outputHeight) {
-            fixLastVariableInteractionsLayerInner(
-                input,
-                output,
-                alpha,
-                height,
-                outputHeight,
-                secondIdx);
-        }
+        CircuitValues outHalf;
+        outHalf.numeratorZero = outZero.numeratorZero + outOne.numeratorZero;
+        outHalf.numeratorOne = outZero.numeratorOne + outOne.numeratorOne;
+        outHalf.denominatorZero = outZero.denominatorZero + outOne.denominatorZero;
+        outHalf.denominatorOne = outZero.denominatorOne + outOne.denominatorOne;
 
-        // Now set up the sum_as_poly. Padding is handled in here.
-        SumAsPolyResult result =
-            sumAsPolyInteractionLayerInner(output, eqInteraction, lambda, outputHeight, i);
+        const ext_t eqValueZero = ext_t::load(eqInteraction, firstIdx);
+        const ext_t eqValueOne = ext_t::load(eqInteraction, secondIdx);
+        const ext_t eqValueHalf = eqValueZero + eqValueOne;
 
-        evalZero += result.evalZero;
-        evalHalf += result.evalHalf;
-        eqSum += result.eqSum;
+        eqSum += eqValueHalf;
+        evalZero += outZero.sumAsPoly(lambda, eqValueZero);
+        evalHalf += outHalf.sumAsPoly(lambda, eqValueHalf);
     }
 
-    // Allocate shared memory
-    extern __shared__ unsigned char memory[];
-    ext_t* shared = reinterpret_cast<ext_t*>(memory);
-
-    auto block = cg::this_thread_block();
-    auto tile = cg::tiled_partition<32>(block);
-    ext_t evalZeroblockSum = partialBlockReduce(block, tile, evalZero, shared);
-    ext_t evalHalfblockSum = partialBlockReduce(block, tile, evalHalf, shared);
-    ext_t eqSumBlockSum = partialBlockReduce(block, tile, eqSum, shared);
-
-    if (threadIdx.x == 0) {
-        ext_t::store(univariate_result, blockIdx.x, evalZeroblockSum);
-        ext_t::store(univariate_result, gridDim.x + blockIdx.x, evalHalfblockSum);
-        ext_t::store(univariate_result, 2 * gridDim.x + blockIdx.x, eqSumBlockSum);
-    }
+    storeBlockReduce3(univariate_result, evalZero, evalHalf, eqSum);
 }
 
 extern "C" void* logup_gkr_sum_as_poly_circuit_layer() {
@@ -484,6 +501,10 @@ extern "C" void* logup_gkr_fix_last_variable_interactions_layer() {
 }
 
 extern "C" void* logup_gkr_fix_and_sum_circuit_layer() { return (void*)fixAndSumCircuitLayer; }
+
+extern "C" void* logup_gkr_fix_and_sum_circuit_layer_dev_alpha() {
+    return (void*)fixAndSumCircuitLayerDevAlpha;
+}
 
 extern "C" void* logup_gkr_fix_and_sum_last_circuit_layer() {
     return (void*)fixAndSumLastCircuitLayer;

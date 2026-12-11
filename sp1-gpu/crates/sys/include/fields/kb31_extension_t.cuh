@@ -105,13 +105,28 @@ class kb31_extension_t {
         return a -= b;
     }
 
+    // Direct Montgomery reduction for `a < 4 * MOD^2 < 2^64` (so `h = a >> 32 < 2 * MOD`).
+    // Subtracting `MOD` from `h` removes `2^32 * MOD === 0 (mod MOD)`, putting `h < MOD`, so
+    // `h + ((l + q*MOD) >> 32) < 2 * MOD` fits cleanly in u32 without a 64-bit pre-reduction pass.
+    static __device__ __forceinline__ uint32_t monty_reduce_lt_4mod2(uint64_t a) {
+        uint32_t l, h, q, r;
+        unpack(l, h, a);
+        if (h >= MOD) {
+            h -= MOD;
+        }
+        mul_lo(q, l, M);
+        mad_lo_cc(l, q, MOD, l);
+        madc_hi(r, q, MOD, h);
+        return r >= MOD ? (r - MOD) : r;
+    }
+
     __device__ __forceinline__ kb31_extension_t& operator*=(const kb31_extension_t b) {
         uint32_t x0 = value[0].val, x1 = value[1].val, x2 = value[2].val, x3 = value[3].val,
                  y0 = b.value[0].val, y1 = b.value[1].val, y2 = b.value[2].val, y3 = b.value[3].val;
 
-        uint64_t a0, a1, a2, a3, a4, a5, a6, w;
-        uint32_t l0, l1, l2, l3, l4, l5, l6, l;
-        uint32_t h0, h1, h2, h3, h4, h5, h6, h = 0;
+        uint64_t a0, a1, a2, a3, a4, a5, a6;
+        uint32_t l4, l5, l6;
+        uint32_t h4, h5, h6;
 
         // Compute and accumulate partial products
 
@@ -136,9 +151,7 @@ class kb31_extension_t {
         mul_wide(a6, x3, y3);
 
         // Fold the X^4 = W wrap-around into columns 0..2: a_k += W * a_{k+4} (mod MOD).
-        // Split a_{k+4} = 2^32 * h + l; then W * a_{k+4} = W * l + W_X_MUL2_32 * h (mod MOD),
-        // two single-instruction wide mads per column. Worst case (all inputs < MOD) peaks
-        // at column 2 below 1.38e19 < 2^64, so the accumulators cannot overflow.
+        // Worst case (all inputs < MOD) peaks at column 3 (< 4*(MOD-1)^2 < 2^64, h < 2*MOD).
 
         unpack(l4, h4, a4);
         mad_wide(a0, l4, W_INT, a0);
@@ -150,57 +163,72 @@ class kb31_extension_t {
         mad_wide(a2, l6, W_INT, a2);
         mad_wide(a2, h6, W_X_MUL2_32, a2);
 
-        // One reduction pass: a_k = 2^32 * h + l -> h * MUL2_32 + l < 2^57, which keeps the
-        // Montgomery mad below clear of u64 overflow and bounds each Montgomery-reduced
-        // value by MOD + MUL2_32 (before the final subtractions).
-
-        unpack(l0, h0, a0);
-        l = l0;
-        pack(w, l, h);
-        mad_wide(a0, h0, MUL2_32, w);
-        unpack(l1, h1, a1);
-        l = l1;
-        pack(w, l, h);
-        mad_wide(a1, h1, MUL2_32, w);
-        unpack(l2, h2, a2);
-        l = l2;
-        pack(w, l, h);
-        mad_wide(a2, h2, MUL2_32, w);
-        unpack(l3, h3, a3);
-        l = l3;
-        pack(w, l, h);
-        mad_wide(a3, h3, MUL2_32, w);
-
-        unpack(l0, h0, a0);
-        unpack(l1, h1, a1);
-        unpack(l2, h2, a2);
-        unpack(l3, h3, a3);
-
-        // Montgomery reductions
-
-        mul_lo(y0, l0, M);
-        mul_lo(y1, l1, M);
-        mul_lo(y2, l2, M);
-        mul_lo(y3, l3, M);
-
-        mad_wide(a0, y0, MOD, a0);
-        mad_wide(a1, y1, MOD, a1);
-        mad_wide(a2, y2, MOD, a2);
-        mad_wide(a3, y3, MOD, a3);
-
-        unpack(l0, x0, a0);
-        unpack(l1, x1, a1);
-        unpack(l2, x2, a2);
-        unpack(l3, x3, a3);
-
-        // Final_sub()
-
-        value[0] = x0 >= MOD ? x0 - MOD : x0;
-        value[1] = x1 >= MOD ? x1 - MOD : x1;
-        value[2] = x2 >= MOD ? x2 - MOD : x2;
-        value[3] = x3 >= MOD ? x3 - MOD : x3;
+        value[0] = monty_reduce_lt_4mod2(a0);
+        value[1] = monty_reduce_lt_4mod2(a1);
+        value[2] = monty_reduce_lt_4mod2(a2);
+        value[3] = monty_reduce_lt_4mod2(a3);
 
         return *this;
+    }
+
+    __device__ __forceinline__ kb31_extension_t square() const {
+        uint32_t x0 = value[0].val, x1 = value[1].val, x2 = value[2].val, x3 = value[3].val;
+        uint32_t x0_2 = x0 + x0;
+        uint32_t x1_2 = x1 + x1;
+        uint32_t x2_2 = x2 + x2;
+
+        uint64_t a0, a1, a2, a3, a4, a5, a6;
+        uint32_t l4, l5, l6;
+        uint32_t h4, h5, h6;
+
+        mul_wide(a0, x0, x0);
+        mul_wide(a1, x0_2, x1);
+        mul_wide(a2, x0_2, x2);
+        mad_wide(a2, x1, x1, a2);
+        mul_wide(a3, x0_2, x3);
+        mad_wide(a3, x1_2, x2, a3);
+        mul_wide(a4, x1_2, x3);
+        mad_wide(a4, x2, x2, a4);
+        mul_wide(a5, x2_2, x3);
+        mul_wide(a6, x3, x3);
+
+        unpack(l4, h4, a4);
+        mad_wide(a0, l4, W_INT, a0);
+        mad_wide(a0, h4, W_X_MUL2_32, a0);
+        unpack(l5, h5, a5);
+        mad_wide(a1, l5, W_INT, a1);
+        mad_wide(a1, h5, W_X_MUL2_32, a1);
+        unpack(l6, h6, a6);
+        mad_wide(a2, l6, W_INT, a2);
+        mad_wide(a2, h6, W_X_MUL2_32, a2);
+
+        kb31_extension_t res;
+        res.value[0] = monty_reduce_lt_4mod2(a0);
+        res.value[1] = monty_reduce_lt_4mod2(a1);
+        res.value[2] = monty_reduce_lt_4mod2(a2);
+        res.value[3] = monty_reduce_lt_4mod2(a3);
+        return res;
+    }
+
+    __device__ __forceinline__ kb31_extension_t add_base(kb31_t c) const {
+        kb31_extension_t res = *this;
+        res.value[0] += c;
+        return res;
+    }
+
+    __device__ __forceinline__ kb31_extension_t sub_base(kb31_t c) const {
+        kb31_extension_t res = *this;
+        res.value[0] -= c;
+        return res;
+    }
+
+    __device__ __forceinline__ kb31_extension_t base_sub(kb31_t c) const {
+        kb31_extension_t res;
+        res.value[0] = c - value[0];
+        res.value[1] = -value[1];
+        res.value[2] = -value[2];
+        res.value[3] = -value[3];
+        return res;
     }
 
     __device__ __forceinline__ kb31_extension_t& operator*=(const kb31_t b) {
@@ -309,21 +337,16 @@ class kb31_extension_t {
                  y2 = one.value[2].val - zero.value[2].val,
                  y3 = one.value[3].val - zero.value[3].val;
 
-        uint64_t a0, a1, a2, a3, a4, a5, a6, w;
-        uint32_t l0, l1, l2, l3, l4, l5, l6, l;
-        uint32_t h0, h1, h2, h3, h4, h5, h6, h = 0;
-
-        const uint32_t MOD = kb31_extension_t::MOD;
-        const uint32_t M = kb31_extension_t::M;
+        uint64_t a0, a1, a2, a3, a4, a5, a6;
+        uint32_t l4, l5, l6;
+        uint32_t h4, h5, h6;
 
         y0 = y0 > one.value[0].val ? y0 + MOD : y0;
         y1 = y1 > one.value[1].val ? y1 + MOD : y1;
         y2 = y2 > one.value[2].val ? y2 + MOD : y2;
         y3 = y3 > one.value[3].val ? y3 + MOD : y3;
 
-        // Compute and accumulate partial products
-        // => a = alpha * (one - zero)
-
+        // Compute and accumulate partial products: a = alpha * (one - zero)
         mul_wide(a0, x0, y0);
         mul_wide(a1, x1, y0);
         mul_wide(a2, x2, y0);
@@ -344,11 +367,6 @@ class kb31_extension_t {
         mad_wide(a5, x2, y3, a5);
         mul_wide(a6, x3, y3);
 
-        // Fold the X^4 = W wrap-around into columns 0..2: a_k += W * a_{k+4} (mod MOD).
-        // Split a_{k+4} = 2^32 * h + l; then W * a_{k+4} = W * l + W_X_MUL2_32 * h (mod MOD),
-        // two single-instruction wide mads per column. Worst case (all inputs < MOD) peaks
-        // at column 2 below 1.38e19 < 2^64, so the accumulators cannot overflow.
-
         unpack(l4, h4, a4);
         mad_wide(a0, l4, W_INT, a0);
         mad_wide(a0, h4, W_X_MUL2_32, a0);
@@ -359,160 +377,36 @@ class kb31_extension_t {
         mad_wide(a2, l6, W_INT, a2);
         mad_wide(a2, h6, W_X_MUL2_32, a2);
 
-        // One reduction pass: a_k = 2^32 * h + l -> h * MUL2_32 + l < 2^57, which keeps the
-        // Montgomery mad below clear of u64 overflow and bounds each Montgomery-reduced
-        // value by MOD + MUL2_32 (before the final subtractions).
-
-        unpack(l0, h0, a0);
-        l = l0;
-        pack(w, l, h);
-        mad_wide(a0, h0, MUL2_32, w);
-        unpack(l1, h1, a1);
-        l = l1;
-        pack(w, l, h);
-        mad_wide(a1, h1, MUL2_32, w);
-        unpack(l2, h2, a2);
-        l = l2;
-        pack(w, l, h);
-        mad_wide(a2, h2, MUL2_32, w);
-        unpack(l3, h3, a3);
-        l = l3;
-        pack(w, l, h);
-        mad_wide(a3, h3, MUL2_32, w);
-
-        unpack(l0, h0, a0);
-        unpack(l1, h1, a1);
-        unpack(l2, h2, a2);
-        unpack(l3, h3, a3);
-
-        // Montgomery reductions
-
-        mul_lo(y0, l0, M);
-        mul_lo(y1, l1, M);
-        mul_lo(y2, l2, M);
-        mul_lo(y3, l3, M);
-
-        mad_wide(a0, y0, MOD, a0);
-        mad_wide(a1, y1, MOD, a1);
-        mad_wide(a2, y2, MOD, a2);
-        mad_wide(a3, y3, MOD, a3);
-
-        unpack(l0, x0, a0);
-        unpack(l1, x1, a1);
-        unpack(l2, x2, a2);
-        unpack(l3, x3, a3);
-
-        // Add the zero-value before the final reductions. Each x_k above is bounded by
-        // MOD + MUL2_32 and zero < MOD, so x_k + zero <= 2^32 - 1 exactly: this u32 add
-        // cannot wrap, but there is no slack. Loosening the reduction bounds above (e.g.
-        // dropping the reduction pass) overflows this add.
-
-        add(x0, x0, zero.value[0].val);
-        add(x1, x1, zero.value[1].val);
-        add(x2, x2, zero.value[2].val);
-        add(x3, x3, zero.value[3].val);
-
-        // Final_sub()
-
-        x0 = x0 >= MOD ? x0 - MOD : x0;
-        x1 = x1 >= MOD ? x1 - MOD : x1;
-        x2 = x2 >= MOD ? x2 - MOD : x2;
-        x3 = x3 >= MOD ? x3 - MOD : x3;
-
-        x0 = x0 >= MOD ? x0 - MOD : x0;
-        x1 = x1 >= MOD ? x1 - MOD : x1;
-        x2 = x2 >= MOD ? x2 - MOD : x2;
-        x3 = x3 >= MOD ? x3 - MOD : x3;
+        x0 = monty_reduce_lt_4mod2(a0) + zero.value[0].val;
+        x1 = monty_reduce_lt_4mod2(a1) + zero.value[1].val;
+        x2 = monty_reduce_lt_4mod2(a2) + zero.value[2].val;
+        x3 = monty_reduce_lt_4mod2(a3) + zero.value[3].val;
 
         kb31_extension_t retval;
-        retval.value[0].val = x0;
-        retval.value[1].val = x1;
-        retval.value[2].val = x2;
-        retval.value[3].val = x3;
+        retval.value[0].val = x0 >= MOD ? x0 - MOD : x0;
+        retval.value[1].val = x1 >= MOD ? x1 - MOD : x1;
+        retval.value[2].val = x2 >= MOD ? x2 - MOD : x2;
+        retval.value[3].val = x3 >= MOD ? x3 - MOD : x3;
         return retval;
     }
 
     __device__ __forceinline__ kb31_extension_t
     interpolateLinear(const kb31_t one, const kb31_t zero) const {
-        uint32_t x0 = value[0].val, x1 = value[1].val, x2 = value[2].val, x3 = value[3].val,
-                 y0 = one.val - zero.val, y1, y2, y3;
-
-        uint64_t a0, a1, a2, a3, w;
-        uint32_t l0, l1, l2, l3, l;
-        uint32_t h0, h1, h2, h3, h = 0;
-
-        const uint32_t MOD = 0x7f000001u;
-        const uint32_t M = 0x7effffffu;
-
+        uint32_t y0 = one.val - zero.val;
         y0 = y0 > one.val ? y0 + MOD : y0;
 
-        // Compute and accumulate partial products
-        // => a = alpha * (one - zero)
+        uint64_t a0, a1, a2, a3;
+        mul_wide(a0, value[0].val, y0);
+        mul_wide(a1, value[1].val, y0);
+        mul_wide(a2, value[2].val, y0);
+        mul_wide(a3, value[3].val, y0);
 
-        mul_wide(a0, x0, y0);
-        mul_wide(a1, x1, y0);
-        mul_wide(a2, x2, y0);
-        mul_wide(a3, x3, y0);
-
-        // One reduction pass: a_k = 2^32 * h + l -> h * MUL2_32 + l < 2^55, bounding each
-        // Montgomery-reduced value by MOD + MUL2_32 so the x0 + zero add below cannot wrap.
-
-        unpack(l0, h0, a0);
-        l = l0;
-        pack(w, l, h);
-        mad_wide(a0, h0, MUL2_32, w);
-        unpack(l1, h1, a1);
-        l = l1;
-        pack(w, l, h);
-        mad_wide(a1, h1, MUL2_32, w);
-        unpack(l2, h2, a2);
-        l = l2;
-        pack(w, l, h);
-        mad_wide(a2, h2, MUL2_32, w);
-        unpack(l3, h3, a3);
-        l = l3;
-        pack(w, l, h);
-        mad_wide(a3, h3, MUL2_32, w);
-
-        // Montgomery reductions
-
-        unpack(l0, h0, a0);
-        unpack(l1, h1, a1);
-        unpack(l2, h2, a2);
-        unpack(l3, h3, a3);
-
-        mul_lo(y0, l0, M);
-        mul_lo(y1, l1, M);
-        mul_lo(y2, l2, M);
-        mul_lo(y3, l3, M);
-
-        mad_wide(a0, y0, MOD, a0);
-        mad_wide(a1, y1, MOD, a1);
-        mad_wide(a2, y2, MOD, a2);
-        mad_wide(a3, y3, MOD, a3);
-
-        unpack(l0, x0, a0);
-        unpack(l1, x1, a1);
-        unpack(l2, x2, a2);
-        unpack(l3, x3, a3);
-
-        // Add the zero-value after Montgomery reduction
-
-        add(x0, x0, zero.val);
-        x0 = x0 >= MOD ? x0 - MOD : x0;
-
-        // Final_sub()
-
-        x1 = x1 >= MOD ? x1 - MOD : x1;
-        x2 = x2 >= MOD ? x2 - MOD : x2;
-        x3 = x3 >= MOD ? x3 - MOD : x3;
-        x0 = x0 >= MOD ? x0 - MOD : x0;
-
+        uint32_t x0 = kb31_t::monty_reduce(a0) + zero.val;
         kb31_extension_t retval;
-        retval.value[0].val = x0;
-        retval.value[1].val = x1;
-        retval.value[2].val = x2;
-        retval.value[3].val = x3;
+        retval.value[0].val = x0 >= MOD ? x0 - MOD : x0;
+        retval.value[1].val = kb31_t::monty_reduce(a1);
+        retval.value[2].val = kb31_t::monty_reduce(a2);
+        retval.value[3].val = kb31_t::monty_reduce(a3);
         return retval;
     }
 };

@@ -103,25 +103,69 @@ __global__ void partial_lagrange_eval_step(
 
 template <typename F, typename EF>
 __global__ void
-partial_lagrange_naive(EF* __restrict__ output, EF* point, size_t total_num_variables) {
-    for (size_t i = blockDim.x * blockIdx.x + threadIdx.x; i < (1 << total_num_variables);
-         i += blockDim.x * gridDim.x) {
-        EF value = EF::one();
-        for (size_t k = 0; k < total_num_variables; k++) {
-            bool bit = ((i >> (total_num_variables - 1 - k)) & 1) != 0;
-            EF z = EF::load(point, k);
-            value *= bit ? z : (EF::one() - z);
+partial_lagrange_fast(EF* __restrict__ output, EF* point, size_t total_num_variables) {
+    constexpr int MAX_VARS = 64;
+    constexpr int MAX_LO = 10; // 2^10 = 1024 outputs per block
+    __shared__ EF s_pt[MAX_VARS];
+    __shared__ EF s_tree[1 << (MAX_LO - 1)];
+
+    const int tid = threadIdx.x;
+    if (total_num_variables == 0) {
+        if (blockIdx.x == 0 && tid == 0) {
+            EF::store(output, 0, EF::one());
         }
-        EF::store(output, i, value);
+        return;
+    }
+
+    for (size_t k = tid; k < total_num_variables; k += blockDim.x) {
+        s_pt[k] = EF::load(point, k);
+    }
+    __syncthreads();
+
+    const int lo = total_num_variables < MAX_LO ? static_cast<int>(total_num_variables) : MAX_LO;
+    const int hi = static_cast<int>(total_num_variables) - lo;
+
+    if (tid == 0) {
+        EF hi_val = EF::one();
+        const size_t b = blockIdx.x;
+        for (int k = 0; k < hi; k++) {
+            const bool bit = ((b >> (hi - 1 - k)) & 1ULL) != 0;
+            const EF z = s_pt[k];
+            hi_val *= bit ? z : (EF::one() - z);
+        }
+        s_tree[0] = hi_val;
+    }
+    __syncthreads();
+
+    for (int step = 0; step < lo - 1; step++) {
+        const int stride = 1 << step;
+        const EF z = s_pt[total_num_variables - 1 - step];
+        for (int t = tid; t < stride; t += blockDim.x) {
+            const EF v = s_tree[t];
+            const EF vz = v * z;
+            s_tree[t] = v - vz;
+            s_tree[t + stride] = vz;
+        }
+        __syncthreads();
+    }
+
+    const int last_stride = 1 << (lo - 1);
+    const EF z_last = s_pt[hi];
+    EF* out_base = output + (static_cast<size_t>(blockIdx.x) << lo);
+    for (int t = tid; t < last_stride; t += blockDim.x) {
+        const EF v = s_tree[t];
+        const EF vz = v * z_last;
+        EF::store(out_base, t, v - vz);
+        EF::store(out_base, t + last_stride, vz);
     }
 }
 
 extern "C" void* partial_lagrange_koala_bear() {
-    return (void*)partial_lagrange_naive<kb31_t, kb31_t>;
+    return (void*)partial_lagrange_fast<kb31_t, kb31_t>;
 }
 
 extern "C" void* partial_lagrange_koala_bear_extension() {
-    return (void*)partial_lagrange_naive<kb31_t, kb31_extension_t>;
+    return (void*)partial_lagrange_fast<kb31_t, kb31_extension_t>;
 }
 
 

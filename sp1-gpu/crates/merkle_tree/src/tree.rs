@@ -18,17 +18,24 @@ pub struct MerkleTree<T, A: Backend> {
 }
 
 /// Number of bottom levels dropped from stored trees and recomputed per query.
-pub const MERKLE_TRUNCATED_LEVELS: usize = 8;
+/// Set to 5 (32 leaves = 1 warp) so leaf hashing and bottom-5 compression fuse in warp-local
+/// shared memory with zero temporary full-tree allocation and 8x faster bottom-path recomputation.
+pub const MERKLE_TRUNCATED_LEVELS: usize = 5;
 
 /// Trees shorter than this are stored in full.
-pub const MIN_TRUNCATED_HEIGHT: usize = 15;
+pub const MIN_TRUNCATED_HEIGHT: usize = 12;
 
 impl<T, A: Backend> MerkleTree<T, A> {
     pub fn uninit(height: usize, allocator: A) -> Self {
+        Self::uninit_truncated(height, height, allocator)
+    }
+
+    pub fn uninit_truncated(height: usize, stored_height: usize, allocator: A) -> Self {
+        debug_assert!(stored_height <= height);
         Self {
-            digests: Buffer::with_capacity_in(Self::digests_len(height), allocator),
+            digests: Buffer::with_capacity_in(Self::digests_len(stored_height), allocator),
             height,
-            stored_height: height,
+            stored_height,
         }
     }
 

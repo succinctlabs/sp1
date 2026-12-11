@@ -26,10 +26,9 @@ use std::collections::HashMap;
 
 /// Bytecode opcodes for the per-row register-machine the fused sequential
 /// kernel interprets. Must mirror the constants in `sequential.cuh`.
-/// Asserts are *not* an opcode — they live in the chunk's separate
-/// `asserts: Vec<(reg, alpha_idx)>` table so the interpreter can iterate
-/// them after the main bytecode body, summing `α[αᵢ] · regs[root]` into
-/// the accumulator.
+/// Assertions are emitted inline via `BcOp::Assert` immediately after their
+/// root is computed so constraint roots don't pin registers live across the
+/// entire chunk.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BcOp {
@@ -49,6 +48,18 @@ pub enum BcOp {
     NegF = 6,
     /// out = regs[a] * const_pool[b].
     MulConst = 7,
+    /// Inline assert: acc += powers_of_alpha[chip_alpha_offset + ((out << 16) | b)] * regs[a].
+    Assert = 8,
+    /// out = regs[a] + const_pool[b].
+    AddConst = 9,
+    /// out = regs[a] - const_pool[b].
+    SubConst = 10,
+    /// out = const_pool[b] - regs[a].
+    ConstSub = 11,
+    /// out = regs[a] * regs[a].
+    Square = 12,
+    /// out = regs[a]^3.
+    Cube = 13,
 }
 
 /// One bytecode instruction. 8 bytes.
@@ -162,28 +173,75 @@ fn compact_chunk(
             n @ (InputLeaf { .. } | ConstF { .. } | PublicValue { .. }) => n,
             n => panic!("Sequential kernel cannot lower node kind {n:?} (node id {id})"),
         };
+        let get_const = |n: NodeId| match nodes[n as usize] {
+            ConstF { value } => Some(value),
+            _ => None,
+        };
         let is_const =
             |n: NodeId, v: F| matches!(nodes[n as usize], ConstF { value } if value == v);
-        let replacement = if simplify {
+        enum Rewrite {
+            Alias(NodeId),
+            Node(DagNode),
+        }
+        let rewrite = if simplify {
             match node {
-                MulF { a, .. } if is_const(a, F::zero()) => Some(a),
-                MulF { b, .. } if is_const(b, F::zero()) => Some(b),
-                MulF { a, b } if is_const(a, F::one()) => Some(b),
-                MulF { a, b } if is_const(b, F::one()) => Some(a),
-                AddF { a, b } if is_const(a, F::zero()) => Some(b),
-                AddF { a, b } if is_const(b, F::zero()) => Some(a),
-                SubF { a, b } if is_const(b, F::zero()) => Some(a),
-                NegF { a } if is_const(a, F::zero()) => Some(a),
+                MulF { a, b } => match (get_const(a), get_const(b)) {
+                    (Some(ca), Some(cb)) => Some(Rewrite::Node(ConstF { value: ca * cb })),
+                    (Some(ca), _) if ca == F::zero() => Some(Rewrite::Alias(a)),
+                    (_, Some(cb)) if cb == F::zero() => Some(Rewrite::Alias(b)),
+                    (Some(ca), _) if ca == F::one() => Some(Rewrite::Alias(b)),
+                    (_, Some(cb)) if cb == F::one() => Some(Rewrite::Alias(a)),
+                    (Some(ca), _) if ca == -F::one() => Some(Rewrite::Node(NegF { a: b })),
+                    (_, Some(cb)) if cb == -F::one() => Some(Rewrite::Node(NegF { a })),
+                    _ => None,
+                },
+                AddF { a, b } => match (get_const(a), get_const(b)) {
+                    (Some(ca), Some(cb)) => Some(Rewrite::Node(ConstF { value: ca + cb })),
+                    (Some(ca), _) if ca == F::zero() => Some(Rewrite::Alias(b)),
+                    (_, Some(cb)) if cb == F::zero() => Some(Rewrite::Alias(a)),
+                    _ => None,
+                },
+                SubF { a, b } => {
+                    if a == b {
+                        Some(Rewrite::Node(ConstF { value: F::zero() }))
+                    } else {
+                        match (get_const(a), get_const(b)) {
+                            (Some(ca), Some(cb)) => Some(Rewrite::Node(ConstF { value: ca - cb })),
+                            (_, Some(cb)) if cb == F::zero() => Some(Rewrite::Alias(a)),
+                            (Some(ca), _) if ca == F::zero() => Some(Rewrite::Node(NegF { a: b })),
+                            _ => None,
+                        }
+                    }
+                }
+                NegF { a } => {
+                    if let Some(ca) = get_const(a) {
+                        Some(Rewrite::Node(ConstF { value: -ca }))
+                    } else if let NegF { a: inner } = nodes[a as usize] {
+                        Some(Rewrite::Alias(inner))
+                    } else if is_const(a, F::zero()) {
+                        Some(Rewrite::Alias(a))
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             }
         } else {
             None
         };
-        let local_id = replacement.unwrap_or_else(|| {
-            let n = nodes.len() as NodeId;
-            nodes.push(node);
-            n
-        });
+        let local_id = match rewrite {
+            Some(Rewrite::Alias(existing)) => existing,
+            Some(Rewrite::Node(new_node)) => {
+                let n = nodes.len() as NodeId;
+                nodes.push(new_node);
+                n
+            }
+            None => {
+                let n = nodes.len() as NodeId;
+                nodes.push(node);
+                n
+            }
+        };
         alias.insert(id, local_id);
     }
     let roots = chunk
@@ -198,61 +256,151 @@ fn compact_chunk(
 }
 
 #[derive(Clone, Copy)]
-enum MulKind {
-    General(NodeId, NodeId),
-    Constant(NodeId, F),
+enum OpKind {
+    LoadLeaf { source: TraceSource, col: u32 },
+    LoadConst(F),
+    LoadPublic(u32),
+    Add(NodeId, NodeId),
+    AddConst(NodeId, F),
+    Sub(NodeId, NodeId),
+    SubConst(NodeId, F),
+    ConstSub(NodeId, F),
+    Neg(NodeId),
+    Mul(NodeId, NodeId),
+    MulConst(NodeId, F),
+    Square(NodeId),
+    Cube(NodeId),
 }
 
-fn multiplication(nodes: &[DagNode], a: NodeId, b: NodeId) -> MulKind {
-    for (x, c) in [(a, b), (b, a)] {
-        if let DagNode::ConstF { value } = nodes[c as usize] {
-            return MulKind::Constant(x, value);
+impl OpKind {
+    fn children(self) -> [Option<NodeId>; 2] {
+        match self {
+            OpKind::LoadLeaf { .. } | OpKind::LoadConst(_) | OpKind::LoadPublic(_) => [None, None],
+            OpKind::Add(a, b) | OpKind::Sub(a, b) | OpKind::Mul(a, b) => [Some(a), Some(b)],
+            OpKind::AddConst(a, _)
+            | OpKind::SubConst(a, _)
+            | OpKind::ConstSub(a, _)
+            | OpKind::Neg(a)
+            | OpKind::MulConst(a, _)
+            | OpKind::Square(a)
+            | OpKind::Cube(a) => [Some(a), None],
         }
     }
-    MulKind::General(a, b)
 }
 
-fn execution_children(nodes: &[DagNode], id: NodeId) -> [Option<NodeId>; 2] {
-    if let DagNode::MulF { a, b } = nodes[id as usize] {
-        match multiplication(nodes, a, b) {
-            MulKind::Constant(x, _) => [Some(x), None],
-            MulKind::General(a, b) => [Some(a), Some(b)],
+fn classify_node(nodes: &[DagNode], id: NodeId) -> OpKind {
+    use DagNode::*;
+    match nodes[id as usize] {
+        InputLeaf { source, col } => OpKind::LoadLeaf { source, col },
+        ConstF { value } => OpKind::LoadConst(value),
+        PublicValue { idx } => OpKind::LoadPublic(idx),
+        NegF { a } => OpKind::Neg(a),
+        AddF { a, b } => {
+            if let ConstF { value } = nodes[b as usize] {
+                OpKind::AddConst(a, value)
+            } else if let ConstF { value } = nodes[a as usize] {
+                OpKind::AddConst(b, value)
+            } else {
+                OpKind::Add(a, b)
+            }
         }
-    } else {
-        node_children(&nodes[id as usize])
+        SubF { a, b } => {
+            if let ConstF { value } = nodes[b as usize] {
+                OpKind::SubConst(a, value)
+            } else if let ConstF { value } = nodes[a as usize] {
+                OpKind::ConstSub(b, value)
+            } else {
+                OpKind::Sub(a, b)
+            }
+        }
+        MulF { a, b } => {
+            if let ConstF { value } = nodes[b as usize] {
+                OpKind::MulConst(a, value)
+            } else if let ConstF { value } = nodes[a as usize] {
+                OpKind::MulConst(b, value)
+            } else if a == b {
+                OpKind::Square(a)
+            } else {
+                OpKind::Mul(a, b)
+            }
+        }
+        _ => unreachable!("compact_chunk rejects unsupported nodes"),
     }
 }
 
 fn emit_chunk(local: &LocalChunk) -> ChunkBytecode {
     // Prune after aliasing and operand fusion. Retain even constant-zero roots:
-    // every original assertion and alpha index is emitted below.
+    // every original assertion and alpha index is emitted inline via BcOp::Assert.
     let nodes = &local.nodes;
+    let mut ops: Vec<OpKind> =
+        (0..nodes.len()).map(|i| classify_node(nodes, i as NodeId)).collect();
+
+    let mut is_root = vec![false; nodes.len()];
+    let mut roots_at: HashMap<usize, Vec<u32>> = HashMap::new();
+    for &(n, alpha) in &local.roots {
+        is_root[n as usize] = true;
+        roots_at.entry(n as usize).or_default().push(alpha);
+    }
+
     let mut live = vec![false; nodes.len()];
     let mut pending: Vec<_> = local.roots.iter().map(|&(n, _)| n).collect();
     while let Some(n) = pending.pop() {
         if std::mem::replace(&mut live[n as usize], true) {
             continue;
         }
-        pending.extend(execution_children(nodes, n).into_iter().flatten());
+        pending.extend(ops[n as usize].children().into_iter().flatten());
     }
+
+    // Count uses of each live node so we can safely fuse single-use Square(x)
+    // consumed by Mul(sq, x) into Cube(x).
+    let mut uses = vec![0u32; nodes.len()];
+    for (n, &is_live) in live.iter().enumerate() {
+        if !is_live {
+            continue;
+        }
+        for c in ops[n].children().into_iter().flatten() {
+            uses[c as usize] += 1;
+        }
+    }
+    for n in 0..nodes.len() {
+        if !live[n] {
+            continue;
+        }
+        if let OpKind::Mul(a, b) = ops[n] {
+            for (sq, x) in [(a, b), (b, a)] {
+                let sq_u = sq as usize;
+                if !is_root[sq_u]
+                    && uses[sq_u] == 1
+                    && matches!(ops[sq_u], OpKind::Square(y) if y == x)
+                {
+                    ops[n] = OpKind::Cube(x);
+                    live[sq_u] = false;
+                    break;
+                }
+            }
+        }
+    }
+
     let topo: Vec<_> = (0..nodes.len()).filter(|&n| live[n]).collect();
     let mut last = vec![0; nodes.len()];
     for (i, &n) in topo.iter().enumerate() {
         last[n] = last[n].max(i);
-        for c in execution_children(nodes, n as NodeId).into_iter().flatten() {
+        for c in ops[n].children().into_iter().flatten() {
             last[c as usize] = last[c as usize].max(i);
         }
     }
-    for &(n, _) in &local.roots {
-        last[n as usize] = topo.len();
-    }
+
+    // Linear-scan register allocation without pinning roots to topo.len():
+    // inline BcOp::Assert consumes each root immediately after its definition.
+    // A register whose last use is `i` can be reused as `out` for instruction `i`
+    // because every bytecode op reads its source registers before writing `out`.
     let mut phys = vec![0u16; nodes.len()];
     let mut active = Vec::<(usize, u16)>::new();
     let mut free = Vec::new();
     let mut max_reg = 0u16;
     for (i, &n) in topo.iter().enumerate() {
         active.retain(|&(old, r)| {
-            if last[old] < i {
+            if last[old] <= i {
                 free.push(r);
                 false
             } else {
@@ -278,9 +426,8 @@ fn emit_chunk(local: &LocalChunk) -> ChunkBytecode {
     let mut public_of = HashMap::new();
     for n in topo {
         let out = phys[n];
-        use DagNode::*;
-        let instr = match nodes[n] {
-            InputLeaf { source, col } => {
+        let instr = match ops[n] {
+            OpKind::LoadLeaf { source, col } => {
                 let source = match source {
                     TraceSource::MainLocal => LEAF_SOURCE_MAIN_LOCAL,
                     TraceSource::PreprocessedLocal => LEAF_SOURCE_PREPROCESSED_LOCAL,
@@ -292,11 +439,11 @@ fn emit_chunk(local: &LocalChunk) -> ChunkBytecode {
                 });
                 DagInstr::new(BcOp::LoadLeaf, out, idx, 0)
             }
-            ConstF { value } => {
+            OpKind::LoadConst(value) => {
                 let idx = const_index(value, &mut bc.consts, &mut const_of);
                 DagInstr::new(BcOp::LoadConst, out, idx, 0)
             }
-            PublicValue { idx } => {
+            OpKind::LoadPublic(idx) => {
                 let pidx = *public_of.entry(idx).or_insert_with(|| {
                     let pidx = bc.publics.len() as u16;
                     bc.publics.push(idx);
@@ -304,21 +451,41 @@ fn emit_chunk(local: &LocalChunk) -> ChunkBytecode {
                 });
                 DagInstr::new(BcOp::LoadPublic, out, pidx, 0)
             }
-            AddF { a, b } => DagInstr::new(BcOp::AddF, out, reg(a), reg(b)),
-            SubF { a, b } => DagInstr::new(BcOp::SubF, out, reg(a), reg(b)),
-            NegF { a } => DagInstr::new(BcOp::NegF, out, reg(a), 0),
-            MulF { a, b } => match multiplication(nodes, a, b) {
-                MulKind::General(a, b) => DagInstr::new(BcOp::MulF, out, reg(a), reg(b)),
-                MulKind::Constant(a, value) => {
-                    let idx = const_index(value, &mut bc.consts, &mut const_of);
-                    DagInstr::new(BcOp::MulConst, out, reg(a), idx)
-                }
-            },
-            _ => unreachable!("compact_chunk rejects unsupported nodes"),
+            OpKind::Add(a, b) => DagInstr::new(BcOp::AddF, out, reg(a), reg(b)),
+            OpKind::AddConst(a, value) => {
+                let idx = const_index(value, &mut bc.consts, &mut const_of);
+                DagInstr::new(BcOp::AddConst, out, reg(a), idx)
+            }
+            OpKind::Sub(a, b) => DagInstr::new(BcOp::SubF, out, reg(a), reg(b)),
+            OpKind::SubConst(a, value) => {
+                let idx = const_index(value, &mut bc.consts, &mut const_of);
+                DagInstr::new(BcOp::SubConst, out, reg(a), idx)
+            }
+            OpKind::ConstSub(a, value) => {
+                let idx = const_index(value, &mut bc.consts, &mut const_of);
+                DagInstr::new(BcOp::ConstSub, out, reg(a), idx)
+            }
+            OpKind::Neg(a) => DagInstr::new(BcOp::NegF, out, reg(a), 0),
+            OpKind::Mul(a, b) => DagInstr::new(BcOp::MulF, out, reg(a), reg(b)),
+            OpKind::MulConst(a, value) => {
+                let idx = const_index(value, &mut bc.consts, &mut const_of);
+                DagInstr::new(BcOp::MulConst, out, reg(a), idx)
+            }
+            OpKind::Square(a) => DagInstr::new(BcOp::Square, out, reg(a), 0),
+            OpKind::Cube(a) => DagInstr::new(BcOp::Cube, out, reg(a), 0),
         };
         bc.instrs.push(instr);
+        if let Some(alphas) = roots_at.get(&n) {
+            for &alpha in alphas {
+                bc.instrs.push(DagInstr::new(
+                    BcOp::Assert,
+                    (alpha >> 16) as u16,
+                    out,
+                    (alpha & 0xFFFF) as u16,
+                ));
+            }
+        }
     }
-    bc.asserts = local.roots.iter().map(|&(n, alpha)| (reg(n), alpha)).collect();
     bc
 }
 
@@ -475,12 +642,19 @@ mod tests {
             liveness_allocate(&chunk, &infos, &dag, plan).values().copied().max().unwrap() + 1;
         let bc = lower_sequential(&chunk, &infos, &dag, plan);
         assert!(bc.max_reg <= original_max);
-        assert_eq!(bc.instrs.len(), 2); // Only x and zero remain; the second leaf is dead.
+        assert_eq!(bc.max_reg, 1); // x is asserted & freed before zero is loaded!
         assert_eq!(bc.leaves.len(), 1);
         assert_eq!(bc.consts, vec![F::zero()]);
-        assert_eq!(bc.asserts.iter().map(|&(_, a)| a).collect::<Vec<_>>(), [17, 20, 23, 26, 29]);
-        assert_eq!(bc.asserts[0].0, bc.asserts[1].0);
-        assert_eq!(bc.asserts[0].0, bc.asserts[4].0);
-        assert_eq!(bc.asserts[2].0, bc.asserts[3].0);
+        assert!(bc.asserts.is_empty());
+        // 2 value ops (LoadLeaf x, LoadConst 0) + 5 inline Assert ops.
+        assert_eq!(bc.instrs.len(), 7);
+        let mut alphas: Vec<u32> = bc
+            .instrs
+            .iter()
+            .filter(|ins| ins.opcode == BcOp::Assert as u8)
+            .map(|ins| ((ins.out as u32) << 16) | (ins.b as u32))
+            .collect();
+        alphas.sort();
+        assert_eq!(alphas, [17, 20, 23, 26, 29]);
     }
 }

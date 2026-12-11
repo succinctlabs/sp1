@@ -94,7 +94,13 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
             let chip_set: BTreeSet<_> = machine.chips().iter().cloned().collect();
             let backend = backend.clone();
             let mut upload = UploadThread(Some(std::thread::spawn(move || {
-                Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
+                let mb = Arc::new(upload_machine_bytecode(
+                    &chip_set,
+                    ChunkBudget::recommended(),
+                    &backend,
+                ));
+                mb.warm_jit_in_background();
+                mb
             })));
             LazyLock::new(Box::new(move || upload.0.take().unwrap().join().unwrap()) as Box<_>)
         };
@@ -717,14 +723,16 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         // table claims.
         let device_column_claims = DeviceMle::from(column_claims);
 
+        // Compute eq_z_col once and reuse it for both the claim evaluation and jagged sumcheck.
+        let eq_z_col = z_col_device.partial_lagrange();
+
         // Use the sync GPU evaluation
-        let sumcheck_claims = device_column_claims.eval_at_point(&z_col_device);
+        let sumcheck_claims = device_column_claims.eval_at_eq(&eq_z_col);
         let sumcheck_claims_host = sumcheck_claims.to_host_vec().unwrap();
         let sumcheck_claim = sumcheck_claims_host[0];
 
-        // Compute eq polynomials for the jagged sumcheck
+        // Compute eq_z_row for the jagged sumcheck
         let eq_z_row = z_row_device.partial_lagrange();
-        let eq_z_col = z_col_device.partial_lagrange();
 
         let sumcheck_poly = generate_jagged_sumcheck_poly(all_mles, eq_z_col, eq_z_row);
 

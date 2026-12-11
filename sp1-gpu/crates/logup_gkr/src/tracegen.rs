@@ -4,8 +4,10 @@ use std::{
     sync::Arc,
 };
 
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-use slop_alloc::{Buffer, HasBackend};
+use slop_alloc::{
+    mem::{CopyDirection, DeviceMemory},
+    Buffer, HasBackend,
+};
 use slop_multilinear::Point;
 use slop_tensor::Tensor;
 use sp1_gpu_cudart::{
@@ -15,8 +17,10 @@ use sp1_hypercube::{air::MachineAir, Chip};
 use tracing::instrument;
 
 use crate::{
-    execution::DeviceLogUpGkrOutput,
-    extract_outputs, gkr_transition,
+    execution::{
+        first_layer_transition_with_meta, layer_transition_with_meta, DeviceLogUpGkrOutput,
+    },
+    extract_outputs,
     interactions::Interactions,
     layer::JaggedFirstGkrLayer,
     utils::{FirstGkrLayer, GkrCircuitLayer, GkrInputData, LogUpCudaCircuit},
@@ -37,38 +41,69 @@ pub fn generate_first_layer<'a>(
     input_data: &GkrInputData<'a>,
     backend: &TaskScope,
 ) -> FirstGkrLayer {
+    generate_first_layer_with_counts(input_data, backend, None).0
+}
+
+fn async_d2d_slice(
+    src_flat: &Buffer<u32, TaskScope>,
+    offset: usize,
+    len: usize,
+    backend: &TaskScope,
+) -> Buffer<u32, TaskScope> {
+    let mut dst = Buffer::<u32, TaskScope>::with_capacity_in(len, backend.clone());
+    unsafe {
+        backend
+            .copy_nonoverlapping(
+                src_flat.as_ptr().add(offset) as *const u8,
+                dst.as_mut_ptr() as *mut u8,
+                len * std::mem::size_of::<u32>(),
+                CopyDirection::DeviceToDevice,
+            )
+            .unwrap();
+        dst.assume_init();
+    }
+    dst
+}
+
+struct PreUploadedMeta<'a> {
+    flat: &'a Buffer<u32, TaskScope>,
+    start_off: usize,
+    start_len: usize,
+    cnt_off: usize,
+    cnt_len: usize,
+    height: usize,
+}
+
+fn generate_first_layer_with_counts<'a>(
+    input_data: &GkrInputData<'a>,
+    backend: &TaskScope,
+    pre_uploaded_meta: Option<PreUploadedMeta<'_>>,
+) -> (FirstGkrLayer, Vec<u32>) {
     let num_row_variables = input_data.num_row_variables - 1;
 
-    // interaction_row_counts iterates through the traces by chip order, and returns column sizes for each interaction.
-    let interaction_row_counts =
-        tracing::trace_span!("row counts and start indices").in_scope(|| {
-            input_data
-                .all_interactions
-                .par_iter()
-                .filter(|(name, _)| input_data.chip_set.contains(*name))
-                .flat_map(|(name, interactions)| {
-                    let real_height = input_data.main_poly_height(name).unwrap();
-                    // For padding reasons, `height` always needs to be at least 2.
-                    let height = std::cmp::max(real_height, 8);
-                    // Divide by 2 because each row has even height, so we only store length / 2.
-                    // Divide by 2 again because numerator(x, 0) and numerator(x, 1) are stored separately.
-                    let height = height.div_ceil(4);
-                    vec![height as u32; interactions.num_interactions]
-                })
-                .collect::<Vec<_>>()
-        });
+    let (interaction_row_counts, interaction_start_indices, interaction_row_counts_dev, height) =
+        if let Some(m) = pre_uploaded_meta {
+            let start_dev = async_d2d_slice(m.flat, m.start_off, m.start_len, backend);
+            let counts_dev = async_d2d_slice(m.flat, m.cnt_off, m.cnt_len, backend);
+            (Vec::new(), start_dev, counts_dev, m.height)
+        } else {
+            let counts = compute_first_layer_counts(input_data);
+            let start_indices = once(0u32)
+                .chain(counts.iter().scan(0u32, |acc, &x| {
+                    *acc += x;
+                    Some(*acc)
+                }))
+                .collect::<Vec<_>>();
+            let h = *start_indices.last().unwrap() as usize;
+            let mut flat_host = Vec::with_capacity(start_indices.len() + counts.len());
+            flat_host.extend_from_slice(&start_indices);
+            flat_host.extend_from_slice(&counts);
+            let flat_dev = DeviceBuffer::from_host_slice(&flat_host, backend).unwrap().into_inner();
+            let start_dev = async_d2d_slice(&flat_dev, 0, start_indices.len(), backend);
+            let counts_dev = async_d2d_slice(&flat_dev, start_indices.len(), counts.len(), backend);
+            (counts, start_dev, counts_dev, h)
+        };
 
-    // interaction_start_indices is a prefix sum of interaction_row_counts.
-    let interaction_start_indices = once(0)
-        .chain(interaction_row_counts.iter().scan(0u32, |acc, x| {
-            *acc += x;
-            Some(*acc)
-        }))
-        .collect::<Buffer<_>>();
-    let height = interaction_start_indices.last().copied().unwrap() as usize;
-
-    let interaction_start_indices =
-        DeviceBuffer::from_host(&interaction_start_indices, backend).unwrap().into_inner();
     let mut interaction_data = Buffer::<u32, _>::with_capacity_in(height, backend.clone());
     let mut numerator = Tensor::<Felt, _>::with_sizes_in([2, 1, height * 2], backend.clone());
     let mut denominator = Tensor::<Ext, _>::with_sizes_in([2, 1, height * 2], backend.clone());
@@ -92,8 +127,8 @@ pub fn generate_first_layer<'a>(
         let real_height = input_data.main_poly_height(name).unwrap();
 
         const BLOCK_SIZE: usize = 256;
-        const ROW_STRIDE: usize = 8;
-        const INTERACTION_STRIDE: usize = 4;
+        const ROW_STRIDE: usize = 4;
+        const INTERACTION_STRIDE: usize = 2;
         // To fit the padding requirement, each trace must have even height.
         assert_eq!(real_height % 2, 0);
         let is_padding = real_height == 0;
@@ -151,8 +186,6 @@ pub fn generate_first_layer<'a>(
     let height = numerator.sizes()[2] / 2;
     let jagged_layer = JaggedFirstGkrLayer { numerator, denominator, height };
 
-    let interaction_row_counts_dev =
-        DeviceBuffer::from_host_slice(&interaction_row_counts, backend).unwrap().into_inner();
     let jagged_mle = JaggedMle::new(
         jagged_layer,
         interaction_data,
@@ -162,7 +195,22 @@ pub fn generate_first_layer<'a>(
 
     let num_interaction_variables = interaction_offset.next_power_of_two().ilog2();
 
-    FirstGkrLayer { jagged_mle, num_row_variables, num_interaction_variables }
+    (
+        FirstGkrLayer { jagged_mle, num_row_variables, num_interaction_variables },
+        interaction_row_counts,
+    )
+}
+
+fn compute_first_layer_counts(input_data: &GkrInputData<'_>) -> Vec<u32> {
+    let mut counts = Vec::new();
+    for (name, interactions) in
+        input_data.all_interactions.iter().filter(|(name, _)| input_data.chip_set.contains(*name))
+    {
+        let real_height = input_data.main_poly_height(name).unwrap();
+        let height = std::cmp::max(real_height, 8).div_ceil(4) as u32;
+        counts.resize(counts.len() + interactions.num_interactions, height);
+    }
+    counts
 }
 
 impl<'a> LogUpCudaCircuit<'a, TaskScope> {
@@ -209,15 +257,71 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
     };
 
     let mut materialized_layers = Vec::new();
+    let num_row_variables_first = input_data.num_row_variables - 1;
 
-    // Generate the first layer.
-    let first_layer = generate_first_layer(&input_data, &backend);
+    // Precompute ALL layers' (start_indices, column_heights, output_height) on CPU and upload
+    // them in ONE single H2D transfer before launching any GPU kernels (zero stream syncs across
+    // the entire circuit generation).
+    let mut cur_row_counts = compute_first_layer_counts(&input_data);
+    let n_cols = cur_row_counts.len();
+    let num_layers_total = num_row_variables_first as usize; // first + (num_row_variables_first - 1) transitions
+    let mut flat_host = Vec::with_capacity(num_layers_total * (2 * n_cols + 1));
+    let mut layer_specs: Vec<(usize, usize, usize, usize, usize)> =
+        Vec::with_capacity(num_layers_total);
+
+    let push_spec = |counts: &[u32],
+                     flat: &mut Vec<u32>,
+                     specs: &mut Vec<(usize, usize, usize, usize, usize)>| {
+        let start_off = flat.len();
+        let mut acc = 0u32;
+        flat.push(0u32);
+        for &h in counts {
+            acc += h;
+            flat.push(acc);
+        }
+        let start_len = counts.len() + 1;
+        let cnt_off = flat.len();
+        flat.extend_from_slice(counts);
+        let cnt_len = counts.len();
+        specs.push((start_off, start_len, cnt_off, cnt_len, acc as usize));
+    };
+
+    push_spec(&cur_row_counts, &mut flat_host, &mut layer_specs);
+    for _ in 0..(num_row_variables_first - 1) {
+        for h in cur_row_counts.iter_mut() {
+            *h = h.div_ceil(4) * 2;
+        }
+        push_spec(&cur_row_counts, &mut flat_host, &mut layer_specs);
+    }
+
+    let flat_dev = DeviceBuffer::from_host_slice(&flat_host, &backend).unwrap().into_inner();
+    let (s0, sl0, c0, cl0, h0) = layer_specs[0];
+    let (first_layer, _) = generate_first_layer_with_counts(
+        &input_data,
+        &backend,
+        Some(PreUploadedMeta {
+            flat: &flat_dev,
+            start_off: s0,
+            start_len: sl0,
+            cnt_off: c0,
+            cnt_len: cl0,
+            height: h0,
+        }),
+    );
     let num_row_variables = first_layer.num_row_variables;
     let num_interaction_variables = first_layer.num_interaction_variables;
 
-    let first_layer = GkrCircuitLayer::FirstLayer(first_layer);
-    let layer = gkr_transition(&first_layer);
+    let (s1, sl1, c1, cl1, out_height) = layer_specs[1];
+    let start_dev = async_d2d_slice(&flat_dev, s1, sl1, &backend);
+    let counts_dev = async_d2d_slice(&flat_dev, c1, cl1, &backend);
+    let layer = GkrCircuitLayer::Materialized(first_layer_transition_with_meta(
+        &first_layer,
+        start_dev,
+        counts_dev,
+        out_height,
+    ));
 
+    let first_layer = GkrCircuitLayer::FirstLayer(first_layer);
     if recompute_first_layer {
         drop(first_layer);
     } else {
@@ -227,8 +331,18 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
     // Transition from the previous layer to generate the next one.
     materialized_layers.push(layer);
     for i in 0..num_row_variables - 2 {
-        let layer = tracing::trace_span!("gkr transition", layer = i)
-            .in_scope(|| gkr_transition(materialized_layers.last().unwrap()));
+        let (si, sli, ci, cli, out_height) = layer_specs[i as usize + 2];
+        let start_dev = async_d2d_slice(&flat_dev, si, sli, &backend);
+        let counts_dev = async_d2d_slice(&flat_dev, ci, cli, &backend);
+        let prev = match materialized_layers.last().unwrap() {
+            GkrCircuitLayer::Materialized(l) => l,
+            _ => unreachable!(),
+        };
+        let layer = tracing::trace_span!("gkr transition", layer = i).in_scope(|| {
+            GkrCircuitLayer::Materialized(layer_transition_with_meta(
+                prev, start_dev, counts_dev, out_height,
+            ))
+        });
         materialized_layers.push(layer);
     }
 

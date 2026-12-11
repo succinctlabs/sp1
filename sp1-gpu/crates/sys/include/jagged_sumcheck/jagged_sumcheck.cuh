@@ -5,6 +5,10 @@
 
 extern "C" void* jagged_two_round_sum_as_poly();
 extern "C" void* jagged_two_round_fix_and_sum();
+extern "C" void* jagged_two_round_sum_after_two();
+extern "C" void* jagged_four_round_fix_and_sum();
+extern "C" void* jagged_fold_eq_z_row_2();
+extern "C" void* jagged_sumcheck_fused_tail_duplex();
 
 struct Hadamard {
     ext_t* p;
@@ -22,8 +26,6 @@ __device__ __forceinline__ Pair fixLastVariableInner(
     size_t zeroIdx = i << 1;
     size_t oneIdx = (i << 1) + 1;
 
-    ext_t oneMinusAlpha = ext_t::one() - alpha;
-
     ext_t baseZeroValue = ext_t::load(base_input, zeroIdx);
     ext_t baseOneValue;
     if (oneIdx >= height) {
@@ -31,8 +33,8 @@ __device__ __forceinline__ Pair fixLastVariableInner(
     } else {
         baseOneValue = ext_t::load(base_input, oneIdx);
     }
-    // Compute value = zeroValue * (1 - alpha) + oneValue * alpha
-    ext_t baseValue = alpha * baseOneValue + oneMinusAlpha * baseZeroValue;
+    // Compute value = zeroValue + alpha * (oneValue - zeroValue) (1 ext mul instead of 2)
+    ext_t baseValue = baseZeroValue + alpha * (baseOneValue - baseZeroValue);
 
     ext_t extZeroValue = ext_t::load(ext_input, zeroIdx);
     ext_t extOneValue;
@@ -41,8 +43,7 @@ __device__ __forceinline__ Pair fixLastVariableInner(
     } else {
         extOneValue = ext_t::load(ext_input, oneIdx);
     }
-    // Compute value = zeroValue * (1 - alpha) + oneValue * alpha
-    ext_t extValue = alpha * extOneValue + oneMinusAlpha * extZeroValue;
+    ext_t extValue = extZeroValue + alpha * (extOneValue - extZeroValue);
 
     // Store the restricted values
     return Pair{baseValue, extValue};

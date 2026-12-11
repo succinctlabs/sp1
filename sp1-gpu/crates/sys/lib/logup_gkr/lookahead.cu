@@ -65,7 +65,7 @@ twoRoundFoldQuad(const DenseData& denseData, size_t baseIdx, ext_t alpha1, ext_t
 // restricted to Y = 0 and Y = 1 respectively: the host needs eq[8] + eq[9] for round 1's
 // padding correction and their alpha_1-interpolation for round 2's.
 template <typename DenseData>
-__global__ void logupGkrTwoRoundSumLayer(
+__global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayer(
     ext_t* __restrict__ result,
     const JaggedMle<DenseData> inputJaggedMle,
     const ext_t* __restrict__ eqRow,
@@ -78,65 +78,207 @@ __global__ void logupGkrTwoRoundSumLayer(
         acc[k] = ext_t::zero();
     }
 
-    for (size_t q = blockIdx.x * blockDim.x + threadIdx.x;
-         q < inputJaggedMle.denseData.height >> 1;
-         q += blockDim.x * gridDim.x) {
+    const size_t numQuads = inputJaggedMle.denseData.height >> 1;
+    for (size_t q = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; q < numQuads;
+         q += static_cast<size_t>(blockDim.x) * gridDim.x) {
 
-        size_t pairIdx = q << 1;
-        size_t colIdx = inputJaggedMle.colIndex[pairIdx];
-        size_t startIdx = inputJaggedMle.startIndices[colIdx];
-        size_t quadRow = (pairIdx - startIdx) >> 1;
+        const size_t pairIdx = q << 1;
+        const size_t colIdx = inputJaggedMle.colIndex[pairIdx];
+        const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+        const size_t quadRow = (pairIdx - startIdx) >> 1;
+        const size_t eqBase = quadRow << 2;
 
-        ext_t eqInteractionValue = ext_t::load(eqInteraction, colIdx);
-        ext_t e00 = ext_t::load(eqRow, quadRow << 2) * eqInteractionValue;
-        ext_t e01 = ext_t::load(eqRow, (quadRow << 2) + 1) * eqInteractionValue;
-        ext_t e10 = ext_t::load(eqRow, (quadRow << 2) + 2) * eqInteractionValue;
-        ext_t e11 = ext_t::load(eqRow, (quadRow << 2) + 3) * eqInteractionValue;
+        const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
+        const ext_t e00 = ext_t::load(eqRow, eqBase) * eqInt;
+        const ext_t e01 = ext_t::load(eqRow, eqBase + 1) * eqInt;
+        const ext_t e0h = e00 + e01;
 
         auto v00 = loadLayerValues(inputJaggedMle.denseData, q << 2);
         auto v01 = loadLayerValues(inputJaggedMle.denseData, (q << 2) + 1);
-        auto v10 = loadLayerValues(inputJaggedMle.denseData, (q << 2) + 2);
-        auto v11 = loadLayerValues(inputJaggedMle.denseData, (q << 2) + 3);
-
         acc[0] += v00.sumAsPoly(lambda, e00);
         acc[1] += v01.sumAsPoly(lambda, e01);
-        acc[2] += addValues(v00, v01).sumAsPoly(lambda, e00 + e01);
+        auto v0h = addValues(v00, v01);
+        acc[2] += v0h.sumAsPoly(lambda, e0h);
+
+        const ext_t e10 = ext_t::load(eqRow, eqBase + 2) * eqInt;
+        auto v10 = loadLayerValues(inputJaggedMle.denseData, (q << 2) + 2);
         acc[3] += v10.sumAsPoly(lambda, e10);
-        acc[4] += addValues(v10, v11).sumAsPoly(lambda, e10 + e11);
         acc[5] += addValues(v00, v10).sumAsPoly(lambda, e00 + e10);
-        acc[6] += addValues(v01, v11).sumAsPoly(lambda, e01 + e11);
-        acc[7] += addValues(addValues(v00, v01), addValues(v10, v11))
-                      .sumAsPoly(lambda, e00 + e01 + e10 + e11);
         acc[8] += e00 + e10;
+        // v00 and e00 are now dead.
+
+        const ext_t e11 = ext_t::load(eqRow, eqBase + 3) * eqInt;
+        auto v11 = loadLayerValues(inputJaggedMle.denseData, (q << 2) + 3);
+        acc[6] += addValues(v01, v11).sumAsPoly(lambda, e01 + e11);
         acc[9] += e01 + e11;
+        // v01 and e01 are now dead.
+
+        auto v1h = addValues(v10, v11);
+        const ext_t e1h = e10 + e11;
+        acc[4] += v1h.sumAsPoly(lambda, e1h);
+        acc[7] += addValues(v0h, v1h).sumAsPoly(lambda, e0h + e1h);
     }
 
-    // Allocate shared memory
-    extern __shared__ unsigned char memory[];
-    ext_t* shared = reinterpret_cast<ext_t*>(memory);
-
+    // Single-sync 10-way block reduction across the 8 warps (blockDim.x == 256).
+    __shared__ ext_t s_red[10][8];
     auto block = cg::this_thread_block();
     auto tile = cg::tiled_partition<32>(block);
+    const uint32_t lane = tile.thread_rank();
+    const uint32_t warp = tile.meta_group_rank();
 #pragma unroll
     for (size_t k = 0; k < 10; k++) {
-        ext_t blockSum = partialBlockReduce(block, tile, acc[k], shared);
-        if (threadIdx.x == 0) {
-            ext_t::store(result, k * gridDim.x + blockIdx.x, blockSum);
+        ext_t wsum = cg::reduce(tile, acc[k], cg::plus<ext_t>());
+        if (lane == 0) {
+            s_red[k][warp] = wsum;
         }
+    }
+    __syncthreads();
+    if (threadIdx.x < 10) {
+        const size_t k = threadIdx.x;
+        ext_t blockSum = s_red[k][0];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            blockSum += s_red[k][w];
+        }
+        ext_t::store(result, k * gridDim.x + blockIdx.x, blockSum);
     }
 }
 
-// Folds the first two challenges in one pass, materializing the next circuit layer at a
-// quarter of the input height (the jagged metadata advanced two folds), and accumulates
-// the round-3 (evalZero, evalHalf, eqSum) from the doubly-folded values while they are
-// still in registers. `eqRow` is the host-twice-folded eq row.
-//
-// The thread owning the even quad of an output pair folds both quads of the pair, so the
-// round-3 sums never read another thread's output; odd-quad threads skip. This
-// reproduces exactly the composition of two `fixLastVariableTwoPadding` folds: real
-// folds land at output elements [0, quads), and the column's last active thread writes
-// the trailing pads (the second fold over the intermediate's pads plus the twice-folded
-// metadata's own pads) together with the colIndex entries the tail completes.
+// Folds the first two challenges in one pass with 100% active warp threads: every thread
+// folds one quad and stores coalesced to `outputJaggedMle`, exchanges its folded value via
+// 16 KiB shared memory so even-quadRow threads read their odd-quadRow neighbor in 1 cycle
+// for the round-3 sumcheck accumulation. If `outputJaggedMle.colIndex == nullptr`, skips
+// writing `colIndex` (used when precomputed layer metadata is reused).
+template <typename DenseData>
+static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<DenseData>& inputJaggedMle,
+    JaggedMle<JaggedGkrLayer>& outputJaggedMle,
+    ext_t alpha1,
+    ext_t alpha2,
+    const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+
+    __shared__ CircuitValues s_vals[256];
+
+    ext_t evalZero = ext_t::zero();
+    ext_t evalHalf = ext_t::zero();
+    ext_t eqSum = ext_t::zero();
+
+    const size_t numQuads = inputJaggedMle.denseData.height >> 1;
+    const uint32_t tid = threadIdx.x;
+    const bool writeColIdx = (outputJaggedMle.colIndex != nullptr);
+
+    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < numQuads;
+         base += static_cast<size_t>(blockDim.x) * gridDim.x) {
+        const size_t q = base + tid;
+        bool valid = (q < numQuads);
+        size_t colIdx = 0;
+        size_t quadRow = 0;
+        size_t realQuads = 0;
+        CircuitValues myVal;
+
+        if (valid) {
+            const size_t pairIdx = q << 1;
+            colIdx = inputJaggedMle.colIndex[pairIdx];
+            const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+            const size_t interactionHeight = inputJaggedMle.startIndices[colIdx + 1] - startIdx;
+
+            if (interactionHeight & 1) {
+                __trap();
+            }
+
+            quadRow = (pairIdx - startIdx) >> 1;
+            realQuads = interactionHeight >> 1;
+            const size_t outStartElems = static_cast<size_t>(outputJaggedMle.startIndices[colIdx]) << 1;
+            const size_t restrictedIndex = outStartElems + quadRow;
+
+            myVal = twoRoundFoldQuad(inputJaggedMle.denseData, q << 2, alpha1, alpha2);
+            myVal.store(
+                outputJaggedMle.denseData.layer,
+                restrictedIndex,
+                outputJaggedMle.denseData.height);
+            s_vals[tid] = myVal;
+
+            if (writeColIdx && (quadRow & 1)) {
+                outputJaggedMle.colIndex[restrictedIndex >> 1] = colIdx;
+            }
+
+            if (quadRow == realQuads - 1) {
+                const size_t hp1 = ((interactionHeight + 3) >> 2) << 1;
+                const size_t hp2 = ((hp1 + 3) >> 2) << 1;
+                const size_t totalElems = hp2 << 1;
+                for (size_t t = realQuads; t < totalElems; t++) {
+                    inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + t);
+                    if (writeColIdx && ((outStartElems + t) & 1)) {
+                        outputJaggedMle.colIndex[(outStartElems + t) >> 1] = colIdx;
+                    }
+                }
+            }
+        }
+
+        __syncthreads();
+
+        if (valid && ((quadRow & 1) == 0)) {
+            CircuitValues valuesOne;
+            if (quadRow + 1 < realQuads) {
+                if (tid + 1 < blockDim.x) {
+                    valuesOne = s_vals[tid + 1];
+                } else {
+                    valuesOne =
+                        twoRoundFoldQuad(inputJaggedMle.denseData, (q + 1) << 2, alpha1, alpha2);
+                }
+            } else {
+                valuesOne = CircuitValues::paddingValues();
+            }
+
+            const ext_t eqInteractionValue = ext_t::load(eqInteraction, colIdx);
+            const ext_t eqValueZero = ext_t::load(eqRow, quadRow) * eqInteractionValue;
+            const ext_t eqValueOne = ext_t::load(eqRow, quadRow + 1) * eqInteractionValue;
+            const ext_t eqValueHalf = eqValueZero + eqValueOne;
+
+            eqSum += eqValueHalf;
+
+            CircuitValues valuesHalf = addValues(myVal, valuesOne);
+            evalZero += myVal.sumAsPoly(lambda, eqValueZero);
+            evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
+        }
+
+        __syncthreads();
+    }
+
+    // Single-sync 3-way block reduction reusing s_vals (16 KiB >= 3 * 8 * 16 B).
+    auto block = cg::this_thread_block();
+    auto tile = cg::tiled_partition<32>(block);
+    evalZero = cg::reduce(tile, evalZero, cg::plus<ext_t>());
+    evalHalf = cg::reduce(tile, evalHalf, cg::plus<ext_t>());
+    eqSum = cg::reduce(tile, eqSum, cg::plus<ext_t>());
+    ext_t* s_red = reinterpret_cast<ext_t*>(s_vals);
+    if (tile.thread_rank() == 0) {
+        const uint32_t w = tile.meta_group_rank();
+        s_red[w] = evalZero;
+        s_red[8 + w] = evalHalf;
+        s_red[16 + w] = eqSum;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        ext_t evalZeroblockSum = s_red[0];
+        ext_t evalHalfblockSum = s_red[8];
+        ext_t eqSumBlockSum = s_red[16];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            evalZeroblockSum += s_red[w];
+            evalHalfblockSum += s_red[8 + w];
+            eqSumBlockSum += s_red[16 + w];
+        }
+        ext_t::store(univariate_result, blockIdx.x, evalZeroblockSum);
+        ext_t::store(univariate_result, gridDim.x + blockIdx.x, evalHalfblockSum);
+        ext_t::store(univariate_result, 2 * gridDim.x + blockIdx.x, eqSumBlockSum);
+    }
+}
+
 template <typename DenseData>
 __global__ void logupGkrTwoRoundFixAndSumLayer(
     ext_t* __restrict__ univariate_result,
@@ -147,102 +289,38 @@ __global__ void logupGkrTwoRoundFixAndSumLayer(
     const ext_t* __restrict__ eqRow,
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
+    twoRoundFixAndSumLayerBody(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha1,
+        alpha2,
+        eqRow,
+        eqInteraction,
+        lambda);
+}
 
-    ext_t evalZero = ext_t::zero();
-    ext_t evalHalf = ext_t::zero();
-    ext_t eqSum = ext_t::zero();
-
-    for (size_t q = blockIdx.x * blockDim.x + threadIdx.x;
-         q < inputJaggedMle.denseData.height >> 1;
-         q += blockDim.x * gridDim.x) {
-
-        size_t pairIdx = q << 1;
-        size_t colIdx = inputJaggedMle.colIndex[pairIdx];
-        size_t startIdx = inputJaggedMle.startIndices[colIdx];
-        size_t interactionHeight = inputJaggedMle.startIndices[colIdx + 1] - startIdx;
-
-        // Fail loudly if the even-pair-height invariant is broken — the quad enumeration
-        // would silently mix columns otherwise.
-        if (interactionHeight & 1) {
-            __trap();
-        }
-
-        size_t quadRow = (pairIdx - startIdx) >> 1;
-        if (quadRow & 1) {
-            continue;
-        }
-
-        size_t realQuads = interactionHeight >> 1;
-        size_t outStartElems = outputJaggedMle.startIndices[colIdx] << 1;
-        size_t restrictedIndex = outStartElems + quadRow;
-
-        CircuitValues valuesZero = twoRoundFoldQuad(inputJaggedMle.denseData, q << 2, alpha1, alpha2);
-        valuesZero.store(
-            outputJaggedMle.denseData.layer,
-            restrictedIndex,
-            outputJaggedMle.denseData.height);
-
-        CircuitValues valuesOne;
-        if (quadRow + 1 < realQuads) {
-            valuesOne = twoRoundFoldQuad(inputJaggedMle.denseData, (q + 1) << 2, alpha1, alpha2);
-            valuesOne.store(
-                outputJaggedMle.denseData.layer,
-                restrictedIndex + 1,
-                outputJaggedMle.denseData.height);
-            outputJaggedMle.colIndex[restrictedIndex >> 1] = colIdx;
-        } else {
-            // The two-round fold over the intermediate layer's pads is exactly the padding
-            // value; the tail below materializes it.
-            valuesOne = CircuitValues::paddingValues();
-        }
-
-        // The last active thread of the column writes the zero tail (same rule as
-        // `JaggedMle::fixLastTwoVariablesTwoPadding`): the doubly-folded pads in
-        // [realQuads, 2 * hp2) and the colIndex entries for every output pair the tail
-        // completes.
-        if (quadRow + 2 >= realQuads) {
-            size_t hp1 = ((interactionHeight + 3) >> 2) << 1;
-            size_t hp2 = ((hp1 + 3) >> 2) << 1;
-            size_t totalElems = hp2 << 1;
-            for (size_t t = realQuads; t < totalElems; t++) {
-                inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + t);
-                if ((outStartElems + t) & 1) {
-                    outputJaggedMle.colIndex[(outStartElems + t) >> 1] = colIdx;
-                }
-            }
-        }
-
-        // Round-3 sums from the just-folded output pair. The output element row of
-        // `valuesZero` is `quadRow` (even), so the twice-folded eq row is read at
-        // (quadRow, quadRow + 1) — the same indices `sumAsPolyCircuitLayerInner` would
-        // use on the materialized output.
-        ext_t eqInteractionValue = ext_t::load(eqInteraction, colIdx);
-        ext_t eqValueZero = ext_t::load(eqRow, quadRow) * eqInteractionValue;
-        ext_t eqValueOne = ext_t::load(eqRow, quadRow + 1) * eqInteractionValue;
-        ext_t eqValueHalf = eqValueZero + eqValueOne;
-
-        eqSum += eqValueHalf;
-
-        CircuitValues valuesHalf = addValues(valuesZero, valuesOne);
-        evalZero += valuesZero.sumAsPoly(lambda, eqValueZero);
-        evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
-    }
-
-    // Allocate shared memory
-    extern __shared__ unsigned char memory[];
-    ext_t* shared = reinterpret_cast<ext_t*>(memory);
-
-    auto block = cg::this_thread_block();
-    auto tile = cg::tiled_partition<32>(block);
-    ext_t evalZeroblockSum = partialBlockReduce(block, tile, evalZero, shared);
-    ext_t evalHalfblockSum = partialBlockReduce(block, tile, evalHalf, shared);
-    ext_t eqSumBlockSum = partialBlockReduce(block, tile, eqSum, shared);
-
-    if (threadIdx.x == 0) {
-        ext_t::store(univariate_result, blockIdx.x, evalZeroblockSum);
-        ext_t::store(univariate_result, gridDim.x + blockIdx.x, evalHalfblockSum);
-        ext_t::store(univariate_result, 2 * gridDim.x + blockIdx.x, eqSumBlockSum);
-    }
+template <typename DenseData>
+__global__ void logupGkrTwoRoundFixAndSumLayerDevAlpha(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<DenseData> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const ext_t* __restrict__ alpha1_ptr,
+    const ext_t* __restrict__ alpha2_ptr,
+    const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+    const ext_t alpha1 = ext_t::load(alpha1_ptr, 0);
+    const ext_t alpha2 = ext_t::load(alpha2_ptr, 0);
+    twoRoundFixAndSumLayerBody(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha1,
+        alpha2,
+        eqRow,
+        eqInteraction,
+        lambda);
 }
 
 extern "C" void* logup_gkr_two_round_sum_circuit_layer() {
@@ -259,4 +337,12 @@ extern "C" void* logup_gkr_two_round_fix_and_sum_circuit_layer() {
 
 extern "C" void* logup_gkr_two_round_fix_and_sum_first_layer() {
     return (void*)logupGkrTwoRoundFixAndSumLayer<JaggedFirstGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_fix_and_sum_circuit_layer_dev_alpha() {
+    return (void*)logupGkrTwoRoundFixAndSumLayerDevAlpha<JaggedGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha() {
+    return (void*)logupGkrTwoRoundFixAndSumLayerDevAlpha<JaggedFirstGkrLayer>;
 }

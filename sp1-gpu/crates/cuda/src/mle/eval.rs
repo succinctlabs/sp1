@@ -73,8 +73,8 @@ impl<F: DeviceCopy + Field> DevicePoint<F> {
         let mut eq = DeviceTensor::with_sizes_in([1, num_elements], self.backend().clone());
         unsafe {
             eq.assume_init();
-            let block_dim = 256;
-            let grid_dim = ((1 << dimension) as u32).div_ceil(block_dim);
+            let block_dim = 256u32;
+            let grid_dim = if dimension <= 10 { 1u32 } else { 1u32 << (dimension - 10) };
             let args = args!(eq.as_mut_ptr(), self.as_ptr(), dimension);
             self.backend()
                 .launch_kernel(
