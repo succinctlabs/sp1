@@ -119,6 +119,12 @@ pub fn build_groth16_bls12_381(data_dir: &str) {
     build(ProofSystem::Groth16, data_dir).expect("failed to build with docker");
 }
 
+pub fn export_groth16_bls12_381_verifier(data_dir: &str) {
+    assert_docker();
+    call_docker(&["export-groth16-verifier", "/circuit"], &[(data_dir, "/circuit")])
+        .expect("failed to export the verifier with docker");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify(
     system: ProofSystem,

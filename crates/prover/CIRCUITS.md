@@ -18,6 +18,14 @@ The BLS12-381 circuits have no trusted setup yet. The BN254 groth16 pk and vk up
 
 - [SP1 docs](https://docs.succinct.xyz/docs/sp1/security/security-model#trusted-setup) to see the exact contributors. 
 
+After a ceremony, copy its `pk` and `vk` to `build/groth16/groth16_pk.bin` and `build/groth16/groth16_vk.bin`. Then run
+
+```bash
+cargo run -p sp1-prover --release --bin post_trusted_setup -- --build-dir ./build/groth16
+```
+
+This writes `Groth16Verifier.sol` and `SP1VerifierGroth16.sol` for the new verifying key. Do not deploy the `Groth16Verifier.sol` that the ceremony tool writes. It lacks SP1's check of the pairing precompile output.
+
 ## Publishing (for SP1 maintainers)
 
 Run

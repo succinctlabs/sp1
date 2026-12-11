@@ -19,7 +19,7 @@ use sp1_recursion_compiler::{
 };
 use sp1_recursion_executor::RecursionPublicValues;
 use sp1_recursion_gnark_ffi::{
-    ffi::{build_groth16_bls12_381, build_plonk_bls12_381},
+    ffi::{build_groth16_bls12_381, build_plonk_bls12_381, export_groth16_bls12_381_verifier},
     GnarkWitness,
 };
 use sp1_verifier::VK_ROOT_BYTES;
@@ -335,6 +335,10 @@ pub fn build_plonk_bls12_381_contracts(build_dir: &Path) -> Result<()> {
 
 /// Build the Groth16 contracts.
 pub fn build_groth16_bls12_381_contracts(build_dir: &Path) -> Result<()> {
+    let build_dir_str = build_dir
+        .to_str()
+        .ok_or_else(|| anyhow!("failed to convert path to string: {:?}", build_dir))?;
+    export_groth16_bls12_381_verifier(build_dir_str);
     let sp1_verifier_path = build_dir.join("SP1VerifierGroth16.sol");
     let vkey_hash = get_groth16_vkey_hash(build_dir)?;
     let vk_root = get_vk_root();
