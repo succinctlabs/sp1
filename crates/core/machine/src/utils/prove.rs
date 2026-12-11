@@ -41,6 +41,20 @@ where
     F: PrimeField32,
 {
     let machine = RiscvAir::<F>::machine();
+    generate_records_with_prepare::<F>(program, stdin, opts, proof_nonce, |record| {
+        machine.generate_dependencies(std::iter::once(record), None);
+    })
+}
+
+/// Test utility for comparing backend-specific preparation on raw records.
+/// The callback runs after splitting, before any dependency generation.
+pub fn generate_records_with_prepare<F: PrimeField32>(
+    program: Arc<Program>,
+    stdin: SP1Stdin,
+    opts: SP1CoreOpts,
+    proof_nonce: [u32; PROOF_NONCE_NUM_WORDS],
+    mut prepare_record: impl FnMut(&mut ExecutionRecord),
+) -> Result<(Vec<ExecutionRecord>, u64), SP1CoreProverError> {
     let split_opts = SplitOpts::new(&opts, program.instructions.len(), false);
 
     // Phase 1: Run MinimalExecutorRunner to generate trace chunks
@@ -120,7 +134,9 @@ where
             // Generate dependencies and collect records
             let mut records = vec![record];
             records.extend(deferred_records);
-            machine.generate_dependencies(records.iter_mut(), None);
+            for record in &mut records {
+                prepare_record(record);
+            }
             all_records.extend(records);
         }
     }

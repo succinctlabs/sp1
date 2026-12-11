@@ -18,7 +18,10 @@ use sp1_gpu_cudart::PinnedBuffer;
 use sp1_gpu_cudart::{cuda_pool_available_memory, DeviceMle, DevicePoint, TaskScope};
 use sp1_gpu_jagged_assist::prove_jagged_evaluation_sync;
 use sp1_gpu_jagged_sumcheck::{generate_jagged_sumcheck_poly, jagged_sumcheck};
-use sp1_gpu_jagged_tracegen::{full_tracegen_permit, main_tracegen_permit, CudaShardProverData};
+use sp1_gpu_jagged_tracegen::{
+    copy_program_prefix, full_tracegen_permit, main_tracegen_permit, CudaShardProverData,
+    Preprocessed,
+};
 use sp1_gpu_logup_gkr::{prove_logup_gkr, CudaLogUpGkrOptions, Interactions};
 use sp1_gpu_merkle_tree::{CudaTcsProver, SingleLayerMerkleTreeProverError};
 use sp1_gpu_tracegen::CudaTracegenAir;
@@ -28,7 +31,8 @@ use sp1_hypercube::prover::ZerocheckAir;
 use sp1_hypercube::{
     air::{MachineAir, MachineProgram},
     prover::{AirProver, PreprocessedData, ProverPermit, ProverSemaphore, ProvingKey},
-    Machine, MachineVerifyingKey, ShardProof,
+    septic_digest::SepticDigest,
+    Machine, MachineVerifyingKey, ShardProof, UntrustedConfig,
 };
 use sp1_hypercube::{SP1PcsProof, ShardContextImpl};
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,6 +108,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
                 backend,
                 all_interactions,
                 machine_bytecode,
+                last_setup: Default::default(),
                 recompute_first_layer,
                 drop_ldes,
                 _marker: PhantomData,
@@ -147,6 +152,12 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
 
 type BytecodeUpload = Box<dyn FnOnce() -> Arc<MachineBytecode> + Send>;
 
+type ProgramSetup<GC> = (
+    MachineVerifyingKey<GC>,
+    Arc<JaggedTraceMle<Felt, TaskScope>>,
+    Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
+);
+
 /// The thread uses the task's scope, so a prover that is dropped before its first shard joins it.
 struct UploadThread(Option<std::thread::JoinHandle<Arc<MachineBytecode>>>);
 
@@ -173,6 +184,8 @@ pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents
     /// (cluster-independent — see `compile_chips`), so every shard reuses
     /// this single upload instead of re-compiling + re-uploading per shard.
     pub machine_bytecode: LazyLock<Arc<MachineBytecode>, BytecodeUpload>,
+    /// The preprocessed traces and their commitment from the last setup inside a proof.
+    pub last_setup: std::sync::Mutex<Option<ProgramSetup<GC>>>,
     pub recompute_first_layer: bool,
     pub drop_ldes: bool,
     pub _marker: PhantomData<GC>,
@@ -201,6 +214,10 @@ where
     TaskScope: sp1_gpu_jagged_assist::BranchingProgramKernel<GC::F, GC::EF, PC::DeviceChallenger>,
 {
     type PreprocessedData = Mutex<CudaShardProverData<GC, PC::Air>>;
+
+    fn prepare_record(&self, record: &mut <PC::Air as MachineAir<GC::F>>::Record) {
+        <PC::Air as CudaTracegenAir<GC::F>>::prepare_record(self.machine(), record);
+    }
 
     fn machine(&self) -> &Machine<GC::F, PC::Air> {
         &self.inner.machine
@@ -254,87 +271,41 @@ where
         ShardProof<GC, <PC::C as MultilinearPcsVerifier<GC>>::Proof>,
         ProverPermit,
     ) {
-        // Get the initial global cumulative sum and pc start.
-        let pc_start = program.pc_start();
-        let untrusted_config = program.untrusted_config();
-        let initial_global_cumulative_sum = if let Some(vk) = vk {
-            vk.initial_global_cumulative_sum
-        } else {
-            let program = program.clone();
-            tokio::task::spawn_blocking(move || program.initial_global_cumulative_sum())
-                .instrument(tracing::debug_span!("initial_global_cumulative_sum"))
-                .await
-                .unwrap()
+        // The shards of a program share its setup: the key commits to the preprocessed traces.
+        let setup = self
+            .inner
+            .last_setup
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(setup_vk, _, _)| vk.as_ref() == Some(setup_vk));
+        let Some(setup) = setup else {
+            // Get the initial global cumulative sum and pc start.
+            let pc_start = program.pc_start();
+            let untrusted_config = program.untrusted_config();
+            let keep = vk.is_some();
+            let initial_global_cumulative_sum = if let Some(vk) = vk {
+                vk.initial_global_cumulative_sum
+            } else {
+                let program = program.clone();
+                tokio::task::spawn_blocking(move || program.initial_global_cumulative_sum())
+                    .instrument(tracing::debug_span!("initial_global_cumulative_sum"))
+                    .await
+                    .unwrap()
+            };
+            let setup = ShardSetup::Program {
+                program,
+                pc_start,
+                initial_global_cumulative_sum,
+                untrusted_config,
+                keep,
+            };
+            // A setup that is kept outlives a stream of the pool, so its shard proves alone on
+            // the prover's own stream.
+            let prover_permits = if keep { prover_permits.exclusive() } else { prover_permits };
+            return self.prove_record(setup, record, prover_permits).await;
         };
-
-        let buffer = self.inner.get_buffer().await;
-
-        let record = Arc::new(record);
-
-        // Generate trace.
-        let (public_values, trace_data, chip_set, permit) = full_tracegen_permit(
-            self.machine(),
-            program,
-            record,
-            &buffer,
-            self.inner.max_trace_size,
-            self.inner.basefold_prover.log_height,
-            self.inner.max_log_row_count,
-            &self.inner.backend,
-            prover_permits,
-            true,
-        )
-        .instrument(tracing::debug_span!("generate all traces"))
-        .await;
-        drop(buffer);
-
-        let inner = self.inner.clone();
-        let (pk, vk) = tokio::task::spawn_blocking({
-            let span = tracing::debug_span!("setup_from_preprocessed_data_and_traces");
-            move || {
-                let _guard = span.enter();
-                inner.setup_from_preprocessed_data_and_traces(
-                    pc_start,
-                    initial_global_cumulative_sum,
-                    trace_data,
-                    untrusted_config,
-                )
-            }
-        })
-        .await
-        .unwrap();
-
-        let trace_data = Mutex::new(pk);
-
-        let pk = ProvingKey { vk: vk.clone(), preprocessed_data: trace_data };
-
-        let pk = Arc::new(pk);
-
-        let main_trace_data =
-            MainTraceData { traces: pk, public_values, shard_chips: chip_set, permit };
-
-        // Create a chanllenger
-        let mut challenger = GC::default_challenger();
-        // Observe the preprocessed information.
-        vk.observe_into(&mut challenger);
-
-        let shard_data = ShardData { main_trace_data };
-
-        let inner = self.inner.clone();
-        let (shard_proof, permit) = tokio::task::spawn_blocking({
-            let span = tracing::debug_span!("prove_shard_with_data");
-            move || {
-                let _guard = span.enter();
-                inner.prove_shard_with_data(shard_data, challenger)
-            }
-        })
-        .await
-        .unwrap();
-
-        // tracing::debug_span!("prove shard with data")
-        //     .in_scope(|| self.prove_shard_with_data(shard_data, challenger));
-
-        (vk, shard_proof, permit)
+        self.prove_record(ShardSetup::Shared(setup), record, prover_permits).await
     }
 
     /// Prove a shard with a given proving key.
@@ -344,6 +315,18 @@ where
         record: <PC::Air as MachineAir<GC::F>>::Record,
         prover_permits: ProverSemaphore,
     ) -> (ShardProof<GC, <PC::C as MultilinearPcsVerifier<GC>>::Proof>, ProverPermit) {
+        if prover_permits.allows_concurrent_traces() {
+            // Proofs with a key run side by side: each copies the key's traces into storage of
+            // its own.
+            let key = pk.preprocessed_data.lock().await;
+            let setup =
+                (pk.vk.clone(), key.preprocessed_traces.clone(), key.preprocessed_data.clone());
+            drop(key);
+            let (_, proof, permit) =
+                self.prove_record(ShardSetup::Shared(setup), record, prover_permits).await;
+            return (proof, permit);
+        }
+
         // Generate the traces.
         let record = Arc::new(record);
 
@@ -402,6 +385,218 @@ where
             .iter()
             .map(|(name, offset)| (name.clone(), offset.poly_size))
             .collect()
+    }
+}
+
+// Per four interaction rows, the first layer stores four base-field numerators,
+// four extension-field denominators and one column index (21 bytes per row).
+// The shrinking materialized layers add about 33 bytes per row. Round up for
+// padding and leave room for kernel scratch before deciding to re-encode the trace.
+const LOGUP_BYTES_PER_ROW: usize = 56;
+const SCRATCH_BYTES: usize = 256 << 20;
+
+/// The most device memory that the phases of a shard's proof take beside its traces, in bytes.
+struct ShardWorkspace {
+    /// The codeword of the main traces.
+    codeword: usize,
+    /// LogUp GKR with its first layer.
+    logup: usize,
+    /// The first layer of LogUp GKR.
+    first_layer: usize,
+    /// The openings of a proof that has its codeword.
+    openings: usize,
+    /// The zerocheck.
+    zerocheck: usize,
+}
+
+impl ShardWorkspace {
+    /// From this many interaction rows on, a shard decides at LogUp what it keeps.
+    const LARGE: usize = 1 << 25;
+
+    fn new(codeword: usize, cells: usize, interaction_rows: usize) -> Self {
+        Self {
+            codeword,
+            logup: interaction_rows * LOGUP_BYTES_PER_ROW + SCRATCH_BYTES,
+            first_layer: interaction_rows * 21,
+            // Measured on core and recursion shards: 12 bytes a trace cell at the most.
+            openings: cells * 13 + SCRATCH_BYTES,
+            // Measured the same way: 5 bytes a trace cell at the most.
+            zerocheck: cells * 5 + SCRATCH_BYTES,
+        }
+    }
+
+    /// The peak of a proof that keeps its codeword and its first LogUp layer, or not.
+    fn peak(&self, codeword: bool, first_layer: bool) -> usize {
+        let logup = if first_layer { self.logup } else { self.logup - self.first_layer };
+        if codeword {
+            self.codeword + logup.max(self.openings)
+        } else {
+            // The commit and the openings hold the codeword and its Merkle tree for a while.
+            (self.codeword + 3 * SCRATCH_BYTES).max(logup).max(self.zerocheck)
+        }
+    }
+}
+
+/// What a shard takes its preprocessed traces from.
+enum ShardSetup<GC: IopCtx, P> {
+    /// A setup of its program, whose traces it copies.
+    Shared(ProgramSetup<GC>),
+    /// Its program, with what the program's key takes from it, and whether to keep the setup.
+    Program {
+        program: Arc<P>,
+        pc_start: [GC::F; 3],
+        initial_global_cumulative_sum: SepticDigest<GC::F>,
+        untrusted_config: UntrustedConfig<GC::F>,
+        keep: bool,
+    },
+}
+
+impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShardProver<GC, PC>
+where
+    GC::Challenger: DeviceGrindingChallenger<Witness = GC::F>,
+    GC::Challenger: slop_challenger::FieldChallenger<
+        <GC::Challenger as slop_challenger::GrindingChallenger>::Witness,
+    >,
+    SP1PcsProof<GC>: Into<<PC::C as MultilinearPcsVerifier<GC>>::Proof>,
+    TaskScope: sp1_gpu_jagged_assist::BranchingProgramKernel<GC::F, GC::EF, PC::DeviceChallenger>,
+{
+    /// Prove a shard in storage of its own, on a stream of its own if proofs share the device.
+    async fn prove_record(
+        &self,
+        setup: ShardSetup<GC, <PC::Air as MachineAir<GC::F>>::Program>,
+        record: <PC::Air as MachineAir<GC::F>>::Record,
+        prover_permits: ProverSemaphore,
+    ) -> (
+        MachineVerifyingKey<GC>,
+        ShardProof<GC, <PC::C as MultilinearPcsVerifier<GC>>::Proof>,
+        ProverPermit,
+    ) {
+        let private = prover_permits.allows_concurrent_traces();
+        let prove = |scope: TaskScope| async move {
+            let buffer = self.inner.get_buffer().await;
+
+            let record = Arc::new(record);
+
+            // Generate trace.
+            let (public_values, trace_data, chip_set, permit) = full_tracegen_permit(
+                self.machine(),
+                match &setup {
+                    ShardSetup::Shared((_, prefix, _)) => Preprocessed::Setup(prefix),
+                    ShardSetup::Program { program, .. } => Preprocessed::Program(program.clone()),
+                },
+                record,
+                &buffer,
+                self.inner.max_trace_size,
+                self.inner.basefold_prover.log_height,
+                self.inner.max_log_row_count,
+                &scope,
+                prover_permits,
+                |shape| {
+                    // A cell takes four bytes, its column index two, its codeword the blowup.
+                    let codeword =
+                        size_of::<Felt>() << self.inner.basefold_prover.config.log_blowup();
+                    let cells = shape.preprocessed + shape.main;
+                    let setup = if shape.generates_preprocessed { shape.preprocessed } else { 0 };
+                    let parts =
+                        ShardWorkspace::new(codeword * shape.main, cells, shape.interaction_rows);
+                    // A large shard decides at LogUp what it keeps, and takes permits then.
+                    let small = shape.interaction_rows < ShardWorkspace::LARGE;
+                    6 * cells + codeword * setup + parts.peak(small, small)
+                },
+                true,
+            )
+            .instrument(tracing::debug_span!("generate all traces"))
+            .await;
+            drop(buffer);
+
+            let (pk, vk) = match setup {
+                ShardSetup::Shared((vk, _, preprocessed_data)) => {
+                    (CudaShardProverData::new(trace_data, preprocessed_data), vk)
+                }
+                ShardSetup::Program {
+                    pc_start,
+                    initial_global_cumulative_sum,
+                    untrusted_config,
+                    keep,
+                    ..
+                } => {
+                    let inner = self.inner.clone();
+                    let (pk, vk) = tokio::task::spawn_blocking({
+                        let span = tracing::debug_span!("setup_from_preprocessed_data_and_traces");
+                        move || {
+                            let _guard = span.enter();
+                            inner.setup_from_preprocessed_data_and_traces(
+                                pc_start,
+                                initial_global_cumulative_sum,
+                                trace_data,
+                                untrusted_config,
+                            )
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    if keep {
+                        let prefix = copy_program_prefix(
+                            &pk.preprocessed_traces,
+                            pk.preprocessed_traces.dense().preprocessed_offset,
+                            &scope,
+                        );
+                        // Shards on other streams read the setup once it is kept.
+                        scope.synchronize().await.unwrap();
+                        *self.inner.last_setup.lock().unwrap() =
+                            Some((vk.clone(), Arc::new(prefix), pk.preprocessed_data.clone()));
+                    }
+                    (pk, vk)
+                }
+            };
+
+            let trace_data = Mutex::new(pk);
+
+            let pk = ProvingKey { vk: vk.clone(), preprocessed_data: trace_data };
+
+            let pk = Arc::new(pk);
+
+            let main_trace_data =
+                MainTraceData { traces: pk, public_values, shard_chips: chip_set, permit };
+
+            // Create a chanllenger
+            let mut challenger = GC::default_challenger();
+            // Observe the preprocessed information.
+            vk.observe_into(&mut challenger);
+
+            let shard_data = ShardData { main_trace_data };
+
+            let inner = self.inner.clone();
+            let (shard_proof, permit) = tokio::task::spawn_blocking({
+                let span = tracing::debug_span!("prove_shard_with_data");
+                move || {
+                    let _guard = span.enter();
+                    inner.prove_shard_with_data(shard_data, challenger)
+                }
+            })
+            .await
+            .unwrap();
+
+            (vk, shard_proof, permit)
+        };
+        if !private {
+            return prove(self.inner.backend.clone()).await;
+        }
+        let mut proven = None;
+        self.inner
+            .backend
+            .run_in_place(|scope| {
+                let proven = &mut proven;
+                async move {
+                    *proven = Some(prove(scope.clone()).await);
+                    // The proof's device data is its own: its transfers end before the stream
+                    // goes back to the pool.
+                    scope.synchronize().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        proven.unwrap()
     }
 }
 
@@ -655,7 +850,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             sp1_gpu_jagged_assist::BranchingProgramKernel<GC::F, GC::EF, PC::DeviceChallenger>,
     {
         let ShardData { main_trace_data } = data;
-        let MainTraceData { traces, public_values, shard_chips, permit } = main_trace_data;
+        let MainTraceData { traces, public_values, shard_chips, mut permit } = main_trace_data;
 
         let shard_chips = self.machine().smallest_cluster(&shard_chips).unwrap();
 
@@ -664,7 +859,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
 
         let locked_preprocessed_data = traces.preprocessed_data.blocking_lock();
         let traces = &locked_preprocessed_data.preprocessed_traces;
-        let preprocessed_data = &locked_preprocessed_data.preprocessed_data;
+        let preprocessed_data = locked_preprocessed_data.preprocessed_data.as_ref();
 
         // Commit to the traces.
         let (main_commit, mut main_data) =
@@ -691,17 +886,36 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                     * (chip.sends().len() + chip.receives().len())
             })
             .sum();
-        // Per four interaction rows, the first layer stores four base-field numerators,
-        // four extension-field denominators and one column index (21 bytes per row).
-        // The shrinking materialized layers add about 33 bytes per row. Round up for
-        // padding and leave room for kernel scratch before deciding to re-encode the trace.
-        const LOGUP_BYTES_PER_ROW: usize = 56;
-        const SCRATCH_BYTES: usize = 256 << 20;
         let mut recompute_first_layer = self.recompute_first_layer;
-        if interaction_rows >= 1 << 25 {
+        if interaction_rows >= ShardWorkspace::LARGE {
             let workspace =
                 interaction_rows.saturating_mul(LOGUP_BYTES_PER_ROW).saturating_add(SCRATCH_BYTES);
             if let Ok(mut available) = cuda_pool_available_memory() {
+                if permit.shares_device() {
+                    // What is free now is not this proof's own: other proofs allocate later, up
+                    // to what their permits stand for. This one was admitted for the least it
+                    // can do with. It keeps its codeword and its first layer if it gets permits
+                    // for them.
+                    let codeword_bytes = main_data
+                        .pcs_prover_data
+                        .codeword_mle
+                        .as_ref()
+                        .map_or(0, |codeword| codeword.total_len() * size_of::<Felt>());
+                    let parts = ShardWorkspace::new(
+                        codeword_bytes,
+                        traces.dense().dense.len(),
+                        interaction_rows,
+                    );
+                    let least = parts.peak(false, false);
+                    let own = if permit.try_grow(parts.peak(true, true) - least) {
+                        workspace
+                    } else if permit.try_grow(parts.peak(false, true) - least) {
+                        workspace.saturating_sub(codeword_bytes)
+                    } else {
+                        0
+                    };
+                    available = available.min(own);
+                }
                 if available < workspace {
                     if let Some(codeword) = main_data.pcs_prover_data.codeword_mle.take() {
                         let codeword_bytes = codeword.total_len() * size_of::<Felt>();
@@ -759,7 +973,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         let mut main_host: Vec<GC::EF> = Vec::new();
         let mut has_preprocessed = false;
 
-        let alloc = self.backend.clone();
+        let alloc = traces.backend().clone();
 
         for open_values in shard_open_values.chips.values() {
             let prep_local = &open_values.preprocessed.local;
@@ -914,6 +1128,7 @@ mod tests {
                     trace_buffers: Arc::new(WorkerQueue::new(trace_buffers)),
                     all_interactions,
                     machine_bytecode,
+                    last_setup: Default::default(),
                     max_log_row_count: CORE_MAX_LOG_ROW_COUNT,
                     basefold_prover,
                     max_trace_size: CORE_MAX_TRACE_SIZE as usize,

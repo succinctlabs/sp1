@@ -33,7 +33,11 @@ use sp1_prover_types::{
     network_base_types::ProofMode, Artifact, ArtifactClient, ArtifactType, TaskStatus, TaskType,
 };
 use sp1_verifier::{ProofFromNetwork, SP1Proof};
-use std::{borrow::Borrow, collections::HashSet, sync::Arc};
+use std::{
+    borrow::Borrow,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 use tokio::{
     sync::{oneshot, Mutex, MutexGuard},
     task::JoinSet,
@@ -42,7 +46,10 @@ use tracing::Instrument;
 
 use crate::{
     verify::SP1Verifier,
-    worker::{MessageReceiver, RawTaskRequest, TaskContext, TaskError, TaskId, WorkerClient},
+    worker::{
+        AttemptId, MessageReceiver, RawTaskRequest, Received, TaskContext, TaskError, TaskId,
+        WorkerClient,
+    },
     SP1_CIRCUIT_VERSION,
 };
 
@@ -137,14 +144,13 @@ where
         Arc::new(SplicingEngine::new(splicing_workers, self.config.splicing_buffer_size))
     }
 
-    /// Execute Risc-V program, and trigger shard proofs for each trace chunk.
-    /// Run the core executor and deferred proof emitter for a `CoreExecute` task. Proof shards
-    /// are streamed back to the consumer via the task's message channel.
+    /// Runs the core executor and the deferred proof emitter for a `CoreExecute` task, and
+    /// streams shard proofs on the task's message channel.
     ///
-    /// Redelivery-safe on both sides: if the execution output artifact already exists, a prior
-    /// delivery finished this task and its recorded output is returned without re-executing. A
-    /// redelivery that overlaps the original still streams a second set of shard proofs, which
-    /// the consumers drop by range.
+    /// If the execution output artifact already exists, an earlier delivery finished the task.
+    /// This call then returns that output and does not execute again. A rerun, or a redelivery
+    /// that overlaps the original, streams another set of shard proofs on the same channel. A
+    /// run that succeeds sends a completion marker, and records the output after the marker.
     pub async fn execute(
         &self,
         task_id: TaskId,
@@ -237,7 +243,13 @@ where
                 )));
             }
         }
-        self.artifact_client.upload(&request.execution_output, &output).await?;
+        complete_and_record_output(
+            &self.artifact_client,
+            proof_data_sender,
+            &request.execution_output,
+            &output,
+        )
+        .await?;
         Ok(output)
     }
 
@@ -413,7 +425,7 @@ where
                     self.worker_client.subscriber(context.proof_id.clone()).await?.per_task();
                 let worker_client = self.worker_client.clone();
                 join_set.spawn(async move {
-                    compress_complete_rx.await.unwrap();
+                    compression_completed(compress_complete_rx).await?;
 
                     let shrinkwrap_task_id =
                         worker_client.submit_task(TaskType::ShrinkWrap, shrinkwrap_task).await?;
@@ -444,7 +456,7 @@ where
                     self.worker_client.subscriber(context.proof_id.clone()).await?.per_task();
                 let worker_client = self.worker_client.clone();
                 join_set.spawn(async move {
-                    compress_complete_rx.await.unwrap();
+                    compression_completed(compress_complete_rx).await?;
 
                     let shrinkwrap_task_id =
                         worker_client.submit_task(TaskType::ShrinkWrap, shrinkwrap_task).await?;
@@ -578,41 +590,169 @@ async fn recorded_execution_output<A: ArtifactClient>(
     }
 }
 
-/// Drops shard proofs that have already been streamed for this proof.
-///
-/// A re-delivered `CoreExecute` runs alongside the original and streams a second
-/// full set of shard proofs. Both consumers assume one proof per range, so the
-/// second set has to be dropped rather than accepted.
-///
-/// Precompile shards are exempt: they all share the degenerate
-/// `ShardRange::precompile()` range, so range is no longer an identity for them.
-/// Duplicates of those are prevented upstream by the recovery guard in
-/// [`SP1Controller::execute`].
-#[derive(Default)]
-struct DuplicateShardFilter {
-    task_ids: HashSet<TaskId>,
-    ranges: HashSet<ShardRange>,
+async fn complete_and_record_output<A: ArtifactClient, W: WorkerClient>(
+    artifact_client: &A,
+    proof_data_sender: MessageSender<W, ProofData>,
+    execution_output: &Artifact,
+    output: &ExecutionOutput,
+) -> Result<(), TaskError> {
+    // A redelivery that finds the recorded output returns early and sends nothing, so the
+    // output must not exist before the completion marker is sent.
+    proof_data_sender.finish().await?;
+    artifact_client.upload(execution_output, output).await?;
+    Ok(())
 }
 
-impl DuplicateShardFilter {
-    /// True once this proof has been seen, by task or by range.
-    fn seen(&mut self, proof_data: &ProofData) -> bool {
-        // Guards against the transport itself: the message channel retries
-        // forever and the coordinator replays its buffer on reconnect.
-        if !self.task_ids.insert(proof_data.task_id.clone()) {
-            tracing::warn!("skipping duplicate proof message for task {}", proof_data.task_id);
-            return true;
+/// The shard proofs streamed for one proof, with duplicates dropped.
+///
+/// One stream can carry several attempts of `CoreExecute`. A retryable failure reruns it under
+/// the same task id, and a redelivery can run alongside the original. The consumers assume one
+/// proof per range, so the stream yields a ranged shard the first time its range arrives.
+///
+/// All precompile shards share the range `ShardRange::precompile()`, so the range cannot tell
+/// two attempts apart. Each attempt also packs the precompile events differently, so the sets of
+/// two attempts cannot be mixed. The stream holds precompile shards per attempt. It yields the
+/// set of the first attempt whose completion marker arrives, and drops every other precompile
+/// shard. A sender that predates attempt stamps sends no marker. Its set is yielded when the
+/// stream ends, unless a stamped attempt completed. Two overlapping attempts from such a sender
+/// still get mixed. The stream fails if it ends while only stamped attempts that never completed
+/// hold precompile shards.
+///
+/// A stamped attempt that succeeds ends with its completion marker. A stream that ends with no
+/// marker and no unstamped message was cut short, so the stream fails. A stream cut short after
+/// an unstamped message cannot be told from a complete one.
+///
+/// Holding a set delays the reductions of its shards until the attempt completes. Releasing the
+/// set earlier could put a failed attempt's shards in the tree, where they cannot be taken out.
+struct ShardStream {
+    rx: MessageReceiver<ProofData>,
+    task_ids: HashSet<TaskId>,
+    ranges: HashSet<ShardRange>,
+    precompiles: Precompiles,
+    ready: VecDeque<ProofData>,
+}
+
+enum Precompiles {
+    Held(HeldPrecompiles),
+    // An attempt completed or the stream ended. Later precompile shards are dropped.
+    Settled,
+}
+
+#[derive(Default)]
+struct HeldPrecompiles {
+    stamped: HashMap<AttemptId, Vec<ProofData>>,
+    // From senders that predate stamps.
+    unstamped: Vec<ProofData>,
+    // Set by any unstamped message, precompile or not.
+    unstamped_seen: bool,
+}
+
+impl HeldPrecompiles {
+    // The stream ended and no attempt completed.
+    fn settle_at_end(self) -> Result<Vec<ProofData>, TaskError> {
+        // The consumers would otherwise take a prefix for the whole proof, or wait forever on an
+        // empty stream.
+        if !self.unstamped_seen {
+            return Err(TaskError::Fatal(anyhow::anyhow!(
+                "core proof stream ended before an attempt completed"
+            )));
         }
-        if proof_data.range != ShardRange::precompile() && !self.ranges.insert(proof_data.range) {
+        if !self.stamped.is_empty() {
+            // A proof without its precompile shards fails only at the final reduce or in the
+            // verifier, with an error that hides this cause.
+            if self.unstamped.is_empty() {
+                return Err(TaskError::Fatal(anyhow::anyhow!(
+                    "core proof stream ended before an attempt with precompile shards completed"
+                )));
+            }
             tracing::warn!(
-                "skipping duplicate proof for range {:?} (task {})",
-                proof_data.range,
-                proof_data.task_id
+                "dropping the precompile shards of {} attempt(s) that never completed",
+                self.stamped.len()
             );
-            return true;
         }
-        false
+        Ok(self.unstamped)
     }
+}
+
+impl ShardStream {
+    fn new(rx: MessageReceiver<ProofData>) -> Self {
+        Self {
+            rx,
+            task_ids: HashSet::new(),
+            ranges: HashSet::new(),
+            precompiles: Precompiles::Held(HeldPrecompiles::default()),
+            ready: VecDeque::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<ProofData>, TaskError> {
+        loop {
+            if let Some(proof_data) = self.ready.pop_front() {
+                return Ok(Some(proof_data));
+            }
+            let received = self.rx.recv_stamped().await.map_err(|e| {
+                TaskError::Fatal(anyhow::anyhow!("failed to decode a core proof message: {e}"))
+            })?;
+            let Some(received) = received else {
+                let precompiles = std::mem::replace(&mut self.precompiles, Precompiles::Settled);
+                if let Precompiles::Held(held) = precompiles {
+                    self.ready.extend(held.settle_at_end()?);
+                }
+                // A successful execution streams at least one ranged shard, so a stream with
+                // none lost messages.
+                if self.ranges.is_empty() {
+                    return Err(TaskError::Fatal(anyhow::anyhow!(
+                        "core proof stream ended without a core shard"
+                    )));
+                }
+                return Ok(self.ready.pop_front());
+            };
+            let (proof_data, attempt) = match received {
+                Received::Message { message, attempt } => (message, attempt),
+                Received::Completed(attempt) => {
+                    let precompiles =
+                        std::mem::replace(&mut self.precompiles, Precompiles::Settled);
+                    if let Precompiles::Held(mut held) = precompiles {
+                        self.ready.extend(held.stamped.remove(&attempt).unwrap_or_default());
+                    }
+                    continue;
+                }
+            };
+            if let (None, Precompiles::Held(held)) = (attempt, &mut self.precompiles) {
+                held.unstamped_seen = true;
+            }
+            // The sender retries a send that the coordinator may already hold, so one message
+            // can arrive twice.
+            if !self.task_ids.insert(proof_data.task_id.clone()) {
+                tracing::warn!("skipping duplicate proof message for task {}", proof_data.task_id);
+                continue;
+            }
+            if proof_data.range == ShardRange::precompile() {
+                if let Precompiles::Held(held) = &mut self.precompiles {
+                    match attempt {
+                        Some(attempt) => held.stamped.entry(attempt).or_default().push(proof_data),
+                        None => held.unstamped.push(proof_data),
+                    }
+                }
+                continue;
+            }
+            if !self.ranges.insert(proof_data.range) {
+                tracing::warn!(
+                    "skipping duplicate proof for range {:?} (task {})",
+                    proof_data.range,
+                    proof_data.task_id
+                );
+                continue;
+            }
+            return Ok(Some(proof_data));
+        }
+    }
+}
+
+// The sender is dropped when the reduction fails. The reduction reports that cause itself, so
+// the task that waits on it must not fail the proof first.
+async fn compression_completed(completed: oneshot::Receiver<()>) -> Result<(), TaskError> {
+    completed.await.map_err(|e| splicing::disconnected("compression did not complete", e))
 }
 
 async fn collect_core_proofs(
@@ -620,17 +760,13 @@ async fn collect_core_proofs(
     artifact_client: impl ArtifactClient,
     result_artifact: Artifact,
     context: TaskContext,
-    mut core_proof_rx: MessageReceiver<ProofData>,
+    core_proof_rx: MessageReceiver<ProofData>,
 ) -> Result<(), TaskError> {
     let subscriber = worker_client.subscriber(context.proof_id.clone()).await?.per_task();
     let mut shard_proofs = Vec::new();
     // Here a duplicate lands in the core proof itself, which the verifier rejects.
-    let mut duplicates = DuplicateShardFilter::default();
-    while let Some(proof_data) = core_proof_rx.recv().await {
-        if duplicates.seen(&proof_data) {
-            continue;
-        }
-        let ProofData { task_id, proof, .. } = proof_data;
+    let mut shards = ShardStream::new(core_proof_rx);
+    while let Some(ProofData { task_id, proof, .. }) = shards.next().await? {
         let status = subscriber.wait_task(task_id.clone()).await?;
         if status != TaskStatus::Succeeded {
             tracing::error!("core proof task failed: {:?}", task_id);
@@ -641,14 +777,32 @@ async fn collect_core_proofs(
             .await?;
         shard_proofs.push(proof);
     }
-    shard_proofs.sort_by_key(|shard_proof| {
+    let range = |shard_proof: &ShardProof<SP1GlobalContext, SP1PcsProofInner>| {
         let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
             shard_proof.public_values.as_slice().borrow();
         public_values.range()
-    });
+    };
+    shard_proofs.sort_by_key(range);
+    check_shard_chain(&shard_proofs.iter().map(range).collect::<Vec<_>>())?;
 
     artifact_client.upload(&result_artifact, shard_proofs).await?;
 
+    Ok(())
+}
+
+// Two attempts that cut their shards at different places stream ranges that overlap, and exact
+// range dedup lets both through. The verifier requires each shard to start where the previous
+// one ends, so such a proof must not be reported as complete.
+fn check_shard_chain(sorted: &[ShardRange]) -> Result<(), TaskError> {
+    for pair in sorted.windows(2) {
+        if pair[0].end() != pair[1].start() {
+            return Err(TaskError::Fatal(anyhow::anyhow!(
+                "core shards are not contiguous: {:?} is followed by {:?}",
+                pair[0],
+                pair[1]
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -727,7 +881,13 @@ impl ControllerInputMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::{
+        test_utils::{completion, stamped},
+        TrivialWorkerClient,
+    };
+    use futures::FutureExt;
     use sp1_prover_types::InMemoryArtifactClient;
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn a_first_delivery_executes() {
@@ -773,40 +933,249 @@ mod tests {
         ShardRange { timestamp_range: (timestamp, timestamp + 1), ..Default::default() }
     }
 
-    #[test]
-    fn distinct_shards_pass_through() {
-        let mut filter = DuplicateShardFilter::default();
+    #[tokio::test]
+    async fn the_output_is_not_recorded_unless_the_marker_was_sent() {
+        let artifact_client = InMemoryArtifactClient::new();
+        let execution_output = artifact_client.create_artifact().unwrap();
+        let worker_client = TrivialWorkerClient::new(1, artifact_client.clone());
+        let task_id = TaskId::new("core-execute");
+        let messages = worker_client.subscribe_task_messages(&task_id).await.unwrap();
+        let sender = MessageSender::new(worker_client, task_id.clone());
+        sender.send(proof_data("t1", shard(1))).await.unwrap();
+        // The trivial client rejects a send once the subscriber is gone.
+        drop(messages);
 
-        assert!(!filter.seen(&proof_data("t1", shard(1))));
-        assert!(!filter.seen(&proof_data("t2", shard(2))));
+        let output = ExecutionOutput { public_value_stream: vec![7], cycles: 42 };
+        complete_and_record_output(&artifact_client, sender, &execution_output, &output)
+            .await
+            .expect_err("the marker was not sent before recording the output");
+
+        let recorded =
+            recorded_execution_output(&artifact_client, &task_id, &execution_output).await.unwrap();
+        assert!(recorded.is_none());
+    }
+
+    fn unstamped(proof_data: &ProofData) -> Vec<u8> {
+        bincode::serialize(proof_data).unwrap()
+    }
+
+    fn shard_stream() -> (mpsc::UnboundedSender<Vec<u8>>, ShardStream) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (tx, ShardStream::new(MessageReceiver::new(rx)))
+    }
+
+    async fn yielded(mut shards: ShardStream) -> Vec<String> {
+        let mut task_ids = Vec::new();
+        while let Some(proof_data) = shards.next().await.unwrap() {
+            task_ids.push(proof_data.task_id.to_string());
+        }
+        task_ids
+    }
+
+    type Case = (&'static str, Vec<Vec<u8>>, &'static [&'static str]);
+
+    async fn yielded_from(payloads: Vec<Vec<u8>>) -> Vec<String> {
+        let (tx, shards) = shard_stream();
+        for payload in payloads {
+            tx.send(payload).unwrap();
+        }
+        drop(tx);
+        yielded(shards).await
+    }
+
+    #[tokio::test]
+    async fn each_range_is_yielded_once() {
+        let cases: [Case; 3] = [
+            (
+                "distinct shards pass through",
+                vec![
+                    stamped(&proof_data("t1", shard(1)), 1),
+                    stamped(&proof_data("t2", shard(2)), 1),
+                    completion(&proof_data("t1", shard(1)), 1),
+                ],
+                &["t1", "t2"],
+            ),
+            // Re-execution proves the same range under a new task id, so the range
+            // identifies the shard.
+            (
+                "a re-executed shard is dropped",
+                vec![
+                    stamped(&proof_data("t1", shard(1)), 1),
+                    stamped(&proof_data("t2", shard(1)), 2),
+                    completion(&proof_data("t2", shard(1)), 2),
+                ],
+                &["t1"],
+            ),
+            (
+                "a redelivered message is dropped",
+                vec![
+                    stamped(&proof_data("t1", shard(1)), 1),
+                    stamped(&proof_data("t1", shard(1)), 1),
+                    completion(&proof_data("t1", shard(1)), 1),
+                ],
+                &["t1"],
+            ),
+        ];
+        for (case, payloads, expected) in cases {
+            assert_eq!(yielded_from(payloads).await, expected, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn precompile_shards_wait_for_their_attempt_to_complete() {
+        let (tx, mut shards) = shard_stream();
+        let first = proof_data("t1", shard(1));
+        tx.send(stamped(&first, 1)).unwrap();
+        tx.send(stamped(&proof_data("t2", ShardRange::precompile()), 1)).unwrap();
+
+        assert_eq!(shards.next().await.unwrap().unwrap().task_id, first.task_id);
+        assert!(shards.next().now_or_never().is_none());
+
+        tx.send(completion(&first, 1)).unwrap();
+        drop(tx);
+
+        assert_eq!(yielded(shards).await, ["t2"]);
+    }
+
+    #[tokio::test]
+    async fn the_first_completed_attempts_precompile_shards_are_yielded() {
+        let precompile = |task_id| proof_data(task_id, ShardRange::precompile());
+        // A stream without a core shard fails, so each case sends one. It is yielded first.
+        let core = || unstamped(&proof_data("core", shard(1)));
+        let cases: [Case; 4] = [
+            (
+                "only the completed attempt's shards are released",
+                vec![
+                    core(),
+                    stamped(&precompile("a1"), 1),
+                    stamped(&precompile("b1"), 2),
+                    stamped(&precompile("b2"), 2),
+                    completion(&precompile("b1"), 2),
+                ],
+                &["core", "b1", "b2"],
+            ),
+            (
+                "a later attempt does not change the choice",
+                vec![
+                    core(),
+                    stamped(&precompile("a1"), 1),
+                    completion(&precompile("a1"), 1),
+                    stamped(&precompile("b1"), 2),
+                    stamped(&precompile("b2"), 2),
+                    completion(&precompile("b1"), 2),
+                ],
+                &["core", "a1"],
+            ),
+            (
+                "an attempt that never completes is dropped",
+                vec![core(), unstamped(&precompile("old1")), stamped(&precompile("new1"), 1)],
+                &["core", "old1"],
+            ),
+            (
+                "unstamped shards are dropped once an attempt completes",
+                vec![
+                    core(),
+                    unstamped(&precompile("old1")),
+                    stamped(&precompile("new1"), 1),
+                    completion(&precompile("new1"), 1),
+                    unstamped(&precompile("old2")),
+                ],
+                &["core", "new1"],
+            ),
+        ];
+        for (case, payloads, expected) in cases {
+            assert_eq!(yielded_from(payloads).await, expected, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_stream_fails() {
+        let (tx, mut shards) = shard_stream();
+        drop(tx);
+
+        assert!(matches!(shards.next().await, Err(TaskError::Fatal(_))));
     }
 
     #[test]
-    fn a_re_executed_shard_is_dropped() {
-        let mut filter = DuplicateShardFilter::default();
-        filter.seen(&proof_data("t1", shard(1)));
-
-        // Re-execution proves the same range under a new task, so the task id
-        // says nothing — the range is what identifies the shard.
-        assert!(filter.seen(&proof_data("t2", shard(1))));
+    fn a_core_proof_must_be_a_chain_of_shards() {
+        let memory = ShardRange {
+            timestamp_range: (9, 9),
+            initialized_address_range: (0, 4),
+            ..Default::default()
+        };
+        let span = |start, end| ShardRange { timestamp_range: (start, end), ..Default::default() };
+        let cases = [
+            (
+                "precompile, core and memory shards in order",
+                vec![
+                    ShardRange::precompile(),
+                    ShardRange::precompile(),
+                    span(1, 5),
+                    span(5, 9),
+                    memory,
+                ],
+                true,
+            ),
+            ("two attempts cut differently", vec![span(1, 5), span(1, 6), span(5, 9)], false),
+            ("a shard is missing", vec![span(1, 5), span(6, 9)], false),
+        ];
+        for (case, mut ranges, valid) in cases {
+            ranges.sort();
+            assert_eq!(check_shard_chain(&ranges).is_ok(), valid, "{case}");
+        }
     }
 
-    #[test]
-    fn a_redelivered_message_is_dropped() {
-        let mut filter = DuplicateShardFilter::default();
-        filter.seen(&proof_data("t1", shard(1)));
+    #[tokio::test]
+    async fn a_stream_without_a_core_shard_fails() {
+        let (tx, mut shards) = shard_stream();
+        tx.send(unstamped(&proof_data("t1", ShardRange::precompile()))).unwrap();
+        drop(tx);
 
-        assert!(filter.seen(&proof_data("t1", shard(1))));
+        assert!(matches!(shards.next().await, Err(TaskError::Fatal(_))));
     }
 
-    #[test]
-    fn precompile_shards_are_exempt() {
-        let mut filter = DuplicateShardFilter::default();
+    #[tokio::test]
+    async fn a_failed_compression_does_not_fail_the_proof_first() {
+        let (completed_tx, completed_rx) = oneshot::channel::<()>();
+        drop(completed_tx);
 
-        // They share one degenerate range, so dropping by range would discard every
-        // precompile shard after the first. The cost: a redelivery's precompile
-        // duplicates get through, until they carry an identity of their own.
-        assert!(!filter.seen(&proof_data("t1", ShardRange::precompile())));
-        assert!(!filter.seen(&proof_data("t2", ShardRange::precompile())));
+        assert!(matches!(compression_completed(completed_rx).await, Err(TaskError::Retryable(_))));
+    }
+
+    #[tokio::test]
+    async fn a_stamped_stream_without_a_completion_marker_fails() {
+        let (tx, mut shards) = shard_stream();
+        tx.send(stamped(&proof_data("t1", shard(1)), 1)).unwrap();
+        drop(tx);
+
+        assert_eq!(shards.next().await.unwrap().unwrap().task_id, TaskId::new("t1"));
+        assert!(matches!(shards.next().await, Err(TaskError::Fatal(_))));
+    }
+
+    #[tokio::test]
+    async fn stamped_precompile_shards_without_a_completed_attempt_fail() {
+        let (tx, mut shards) = shard_stream();
+        // The unstamped shard rules out the missing marker as the cause.
+        tx.send(unstamped(&proof_data("t1", shard(1)))).unwrap();
+        tx.send(stamped(&proof_data("t2", ShardRange::precompile()), 1)).unwrap();
+        drop(tx);
+
+        assert_eq!(shards.next().await.unwrap().unwrap().task_id, TaskId::new("t1"));
+        assert!(matches!(shards.next().await, Err(TaskError::Fatal(_))));
+    }
+
+    #[tokio::test]
+    async fn unstamped_precompile_shards_are_released_when_the_stream_ends() {
+        let (tx, mut shards) = shard_stream();
+        tx.send(unstamped(&proof_data("t1", ShardRange::precompile()))).unwrap();
+        tx.send(unstamped(&proof_data("t2", ShardRange::precompile()))).unwrap();
+        tx.send(unstamped(&proof_data("t3", shard(1)))).unwrap();
+
+        assert_eq!(shards.next().await.unwrap().unwrap().task_id, TaskId::new("t3"));
+        assert!(shards.next().now_or_never().is_none());
+
+        drop(tx);
+
+        assert_eq!(yielded(shards).await, ["t1", "t2"]);
     }
 }
