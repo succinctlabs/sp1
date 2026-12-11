@@ -8,7 +8,7 @@ From this crate, run
 make build-circuits PLONK_SRS=<path to srs.bin>
 ```
 
-`PLONK_SRS` is the KZG SRS that `semaphore-gnark-11 srs <challenge_19> 33554435 srs.bin` extracts from the Filecoin phase 1 ceremony. The build checks its SHA-256. The groth16 keys that this command generates come from a local setup and are not safe to publish.
+`PLONK_SRS` is the KZG SRS that `semaphore-gnark-11 srs <phase1> 33554435 srs.bin` extracts from a phase 1 file. The build checks its SHA-256 against `plonkSrsSha256` in `crates/recursion/gnark-ffi/go/sp1/build.go`. That value is for the Filecoin phase 1 ceremony as `semaphore-gnark-11 p1i <challenge_19> 25 <phase1>` imports it. When the phase 1 gets more contributions, set `plonkSrsSha256` to the SHA-256 of the SRS from the last contribution. The groth16 keys that this command generates come from a local setup and are not safe to publish.
 
 ## Trusted setup
 
