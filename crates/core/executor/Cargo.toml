@@ -36,7 +36,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 strum = { workspace = true, features = ["derive"] }
-tiny-keccak = { workspace = true, features = ["keccak"] }
+tiny-keccak = { workspace = true, features = ["keccak", "k12"] }
 enum-map = { workspace = true, features = ["serde"] }
 subenum = { workspace = true }
 serde_arrays = { workspace = true }
