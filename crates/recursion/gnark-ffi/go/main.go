@@ -158,6 +158,11 @@ func BuildGroth16Bls12381(dataDir *C.char) {
 	sp1.BuildGroth16(dataDirString)
 }
 
+//export ExportGroth16Bls12381Verifier
+func ExportGroth16Bls12381Verifier(dataDir *C.char) {
+	sp1.ExportGroth16Verifier(C.GoString(dataDir))
+}
+
 //export VerifyGroth16Bls12381
 func VerifyGroth16Bls12381(dataDir *C.char, proof *C.char, vkeyHash *C.char, committedValuesDigest *C.char, exitCode *C.char, vkRoot *C.char, proofNonce *C.char) *C.char {
 	dataDirString := C.GoString(dataDir)

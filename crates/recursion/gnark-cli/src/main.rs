@@ -3,8 +3,9 @@
 
 use sp1_recursion_gnark_ffi::{
     ffi::{
-        build_groth16_bls12_381, build_plonk_bls12_381, test_groth16_bls12_381,
-        test_plonk_bls12_381, verify_groth16_bls12_381, verify_plonk_bls12_381,
+        build_groth16_bls12_381, build_plonk_bls12_381, export_groth16_bls12_381_verifier,
+        test_groth16_bls12_381, test_plonk_bls12_381, verify_groth16_bls12_381,
+        verify_plonk_bls12_381,
     },
     ProofBls12381,
 };
@@ -27,6 +28,7 @@ enum Command {
     Prove(ProveArgs),
     Verify(VerifyArgs),
     Test(TestArgs),
+    ExportGroth16Verifier { data_dir: String },
 }
 
 #[derive(Debug, Args)]
@@ -165,5 +167,6 @@ fn main() {
         Command::Prove(args) => run_prove(args),
         Command::Verify(args) => run_verify(args),
         Command::Test(args) => run_test(args),
+        Command::ExportGroth16Verifier { data_dir } => export_groth16_bls12_381_verifier(&data_dir),
     }
 }

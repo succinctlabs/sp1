@@ -313,17 +313,6 @@ func BuildGroth16(dataDir string) {
 	// Create the build directory.
 	os.MkdirAll(dataDir, 0755)
 
-	// Write the solidity verifier.
-	solidityVerifierFile, err := os.Create(dataDir + "/" + groth16VerifierContractPath)
-	if err != nil {
-		panic(err)
-	}
-	vk.ExportSolidity(solidityVerifierFile)
-
-	// Modify the solidity verifier.
-	modifyGroth16Verifier(solidityVerifierFile)
-	defer solidityVerifierFile.Close()
-
 	// Write the R1CS.
 	r1csFile, err := os.Create(dataDir + "/" + groth16CircuitPath)
 	if err != nil {
@@ -356,4 +345,27 @@ func BuildGroth16(dataDir string) {
 	if err != nil {
 		panic(err)
 	}
+}
+
+// ExportGroth16Verifier writes the Solidity verifier of the verifying key in dataDir.
+func ExportGroth16Verifier(dataDir string) {
+	vkFile, err := os.Open(dataDir + "/" + groth16VkPath)
+	if err != nil {
+		panic(err)
+	}
+	defer vkFile.Close()
+	vk := groth16.NewVerifyingKey(ecc.BLS12_381)
+	if _, err := vk.ReadFrom(vkFile); err != nil {
+		panic(err)
+	}
+
+	solidityVerifierFile, err := os.Create(dataDir + "/" + groth16VerifierContractPath)
+	if err != nil {
+		panic(err)
+	}
+	defer solidityVerifierFile.Close()
+	if err := vk.ExportSolidity(solidityVerifierFile); err != nil {
+		panic(err)
+	}
+	modifyGroth16Verifier(solidityVerifierFile)
 }
