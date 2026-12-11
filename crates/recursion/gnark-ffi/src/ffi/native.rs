@@ -201,6 +201,13 @@ pub fn build_groth16_bls12_381(data_dir: &str) {
     build(ProofSystem::Groth16, data_dir)
 }
 
+pub fn export_groth16_bls12_381_verifier(data_dir: &str) {
+    let data_dir = CString::new(data_dir).expect("CString::new failed");
+    unsafe {
+        bind::ExportGroth16Bls12381Verifier(data_dir.as_ptr() as *mut c_char);
+    }
+}
+
 pub fn prove_groth16_bls12_381(data_dir: &str, witness_path: &str) -> Groth16Bls12381Proof {
     match prove(ProofSystem::Groth16, data_dir, witness_path) {
         ProofResult::Groth16(proof) => unsafe { groth16_bls12_381_proof_from_raw(proof) },
