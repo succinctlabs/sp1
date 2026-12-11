@@ -1,4 +1,4 @@
-use super::{KeccakPermuteControlChip, STATE_NUM_WORDS};
+use super::{KeccakPermuteControlChip, STATE_NUM_WORDS, SYSCALLS};
 use crate::{
     air::SP1CoreAirBuilder,
     memory::MemoryAccessCols,
@@ -44,6 +44,7 @@ pub struct KeccakPermuteControlCols<T, M: TrustMode> {
     pub state_addr: SyscallAddrOperation<T>,
     pub addrs: [AddrAddOperation<T>; 25],
     pub is_real: T,
+    pub is_12_rounds: T,
     pub initial_memory_access: [MemoryAccessCols<T>; 25],
     pub final_memory_access: [MemoryAccessCols<T>; 25],
     pub final_value: [Word<T>; 25],
@@ -82,7 +83,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for KeccakPermuteControlChip<M
 
         let width = <KeccakPermuteControlChip<M> as BaseAir<F>>::width(self);
         let mut blu_events = vec![];
-        for (_, event) in input.get_precompile_events(SyscallCode::KECCAK_PERMUTE).iter() {
+        for (_, event) in SYSCALLS.iter().flat_map(|code| input.get_precompile_events(*code)) {
             let event = if let PrecompileEvent::KeccakPermute(event) = event {
                 event
             } else {
@@ -146,7 +147,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for KeccakPermuteControlChip<M
         if input.program.enable_untrusted_programs == M::IS_TRUSTED {
             return Some(0);
         }
-        let nb_rows = input.get_precompile_events(SyscallCode::KECCAK_PERMUTE).len();
+        let nb_rows = SYSCALLS.iter().map(|code| input.get_precompile_events(*code).len()).sum();
         let size_log2 = input.fixed_log2_rows::<F, _>(self);
         let padded_nb_rows = next_multiple_of_32(nb_rows, size_log2);
         Some(padded_nb_rows)
@@ -165,7 +166,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for KeccakPermuteControlChip<M
         let width = <KeccakPermuteControlChip<M> as BaseAir<F>>::width(self);
         let padded_nb_rows =
             <KeccakPermuteControlChip<M> as MachineAir<F>>::num_rows(self, input).unwrap();
-        let events = input.get_precompile_events(SyscallCode::KECCAK_PERMUTE);
+        let events: Vec<_> =
+            SYSCALLS.iter().flat_map(|code| input.get_precompile_events(*code)).collect();
         let num_event_rows = events.len();
 
         unsafe {
@@ -192,6 +194,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for KeccakPermuteControlChip<M
             cols.clk_low = F::from_canonical_u32((event.clk & 0xFFFFFF) as u32);
             cols.state_addr.populate(&mut blu_events, event.state_addr, 200);
             cols.is_real = F::one();
+            cols.is_12_rounds =
+                F::from_bool(events[idx].0.syscall_code == SyscallCode::KECCAK_PERMUTE_12);
 
             let mut is_not_trap = true;
             let mut trap_code = 0u8;
@@ -250,7 +254,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for KeccakPermuteControlChip<M
         if let Some(shape) = shard.shape.as_ref() {
             shape.included::<F, _>(self)
         } else {
-            !shard.get_precompile_events(SyscallCode::KECCAK_PERMUTE).is_empty()
+            SYSCALLS.iter().any(|code| !shard.get_precompile_events(*code).is_empty())
         }
     }
 }
@@ -266,6 +270,7 @@ where
         let local: &KeccakPermuteControlCols<AB::Var, M> = (*local).borrow();
 
         builder.assert_bool(local.is_real);
+        builder.assert_bool(local.is_12_rounds);
 
         let state_addr = SyscallAddrOperation::<AB::F>::eval(
             builder,
@@ -310,11 +315,14 @@ where
             );
         }
 
+        let [syscall_id, syscall_id_12] =
+            SYSCALLS.map(|code| AB::F::from_canonical_u32(code.syscall_id()));
+
         // Receive the syscall.
         builder.receive_syscall(
             local.clk_high,
             local.clk_low,
-            AB::F::from_canonical_u32(SyscallCode::KECCAK_PERMUTE.syscall_id()),
+            local.is_12_rounds * (syscall_id_12 - syscall_id) + syscall_id,
             trap_code.clone(),
             state_addr.map(Into::into),
             [AB::Expr::zero(), AB::Expr::zero(), AB::Expr::zero()],
@@ -325,7 +333,7 @@ where
         let send_values = once(local.clk_high.into())
             .chain(once(local.clk_low.into()))
             .chain(state_addr.map(Into::into))
-            .chain(once(AB::Expr::zero()))
+            .chain(once(local.is_12_rounds * AB::F::from_canonical_u32(12)))
             .chain(
                 local
                     .initial_memory_access

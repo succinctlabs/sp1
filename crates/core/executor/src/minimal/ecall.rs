@@ -32,6 +32,7 @@ use sp1_curves::{
     },
 };
 use sp1_jit::{Interrupt, RiscRegister, SyscallContext};
+use tiny_keccak::{keccakf, keccakp};
 
 // Used by the x86_64 JIT executor. When profiling is enabled, only compiled for tests.
 #[cfg(all(
@@ -89,7 +90,8 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
     match code {
         SyscallCode::SHA_EXTEND => unsafe { sha256_extend(ctx, arg1, arg2) },
         SyscallCode::SHA_COMPRESS => unsafe { sha256_compress(ctx, arg1, arg2) },
-        SyscallCode::KECCAK_PERMUTE => unsafe { keccak_permute(ctx, arg1, arg2) },
+        SyscallCode::KECCAK_PERMUTE => unsafe { keccak_permute(ctx, arg1, arg2, keccakf) },
+        SyscallCode::KECCAK_PERMUTE_12 => unsafe { keccak_permute(ctx, arg1, arg2, keccakp) },
         SyscallCode::SECP256K1_ADD => unsafe {
             weierstrass_add_assign_syscall::<Secp256k1>(ctx, arg1, arg2)
         },
