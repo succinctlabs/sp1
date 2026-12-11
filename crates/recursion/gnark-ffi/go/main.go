@@ -8,13 +8,13 @@ typedef struct {
 	char *PublicInputs[5];
 	char *EncodedProof;
 	char *RawProof;
-} C_PlonkBn254Proof;
+} C_PlonkBls12381Proof;
 
 typedef struct {
 	char *PublicInputs[5];
 	char *EncodedProof;
 	char *RawProof;
-} C_Groth16Bn254Proof;
+} C_Groth16Bls12381Proof;
 */
 import "C"
 import (
@@ -38,31 +38,31 @@ import (
 
 func main() {}
 
-//export ProvePlonkBn254
-func ProvePlonkBn254(dataDir *C.char, witnessPath *C.char) *C.C_PlonkBn254Proof {
+//export ProvePlonkBls12381
+func ProvePlonkBls12381(dataDir *C.char, witnessPath *C.char) *C.C_PlonkBls12381Proof {
 	dataDirString := C.GoString(dataDir)
 	witnessPathString := C.GoString(witnessPath)
 
-	sp1PlonkBn254Proof := sp1.ProvePlonk(dataDirString, witnessPathString)
+	sp1PlonkBls12381Proof := sp1.ProvePlonk(dataDirString, witnessPathString)
 
-	ms := C.malloc(C.sizeof_C_PlonkBn254Proof)
+	ms := C.malloc(C.sizeof_C_PlonkBls12381Proof)
 	if ms == nil {
 		return nil
 	}
 
-	structPtr := (*C.C_PlonkBn254Proof)(ms)
-	structPtr.PublicInputs[0] = C.CString(sp1PlonkBn254Proof.PublicInputs[0])
-	structPtr.PublicInputs[1] = C.CString(sp1PlonkBn254Proof.PublicInputs[1])
-	structPtr.PublicInputs[2] = C.CString(sp1PlonkBn254Proof.PublicInputs[2])
-	structPtr.PublicInputs[3] = C.CString(sp1PlonkBn254Proof.PublicInputs[3])
-	structPtr.PublicInputs[4] = C.CString(sp1PlonkBn254Proof.PublicInputs[4])
-	structPtr.EncodedProof = C.CString(sp1PlonkBn254Proof.EncodedProof)
-	structPtr.RawProof = C.CString(sp1PlonkBn254Proof.RawProof)
+	structPtr := (*C.C_PlonkBls12381Proof)(ms)
+	structPtr.PublicInputs[0] = C.CString(sp1PlonkBls12381Proof.PublicInputs[0])
+	structPtr.PublicInputs[1] = C.CString(sp1PlonkBls12381Proof.PublicInputs[1])
+	structPtr.PublicInputs[2] = C.CString(sp1PlonkBls12381Proof.PublicInputs[2])
+	structPtr.PublicInputs[3] = C.CString(sp1PlonkBls12381Proof.PublicInputs[3])
+	structPtr.PublicInputs[4] = C.CString(sp1PlonkBls12381Proof.PublicInputs[4])
+	structPtr.EncodedProof = C.CString(sp1PlonkBls12381Proof.EncodedProof)
+	structPtr.RawProof = C.CString(sp1PlonkBls12381Proof.RawProof)
 	return structPtr
 }
 
-//export FreePlonkBn254Proof
-func FreePlonkBn254Proof(proof *C.C_PlonkBn254Proof) {
+//export FreePlonkBls12381Proof
+func FreePlonkBls12381Proof(proof *C.C_PlonkBls12381Proof) {
 	C.free(unsafe.Pointer(proof.EncodedProof))
 	C.free(unsafe.Pointer(proof.RawProof))
 	C.free(unsafe.Pointer(proof.PublicInputs[0]))
@@ -73,16 +73,16 @@ func FreePlonkBn254Proof(proof *C.C_PlonkBn254Proof) {
 	C.free(unsafe.Pointer(proof))
 }
 
-//export BuildPlonkBn254
-func BuildPlonkBn254(dataDir *C.char) {
+//export BuildPlonkBls12381
+func BuildPlonkBls12381(dataDir *C.char) {
 	// Sanity check the required arguments have been provided.
 	dataDirString := C.GoString(dataDir)
 
 	sp1.BuildPlonk(dataDirString)
 }
 
-//export VerifyPlonkBn254
-func VerifyPlonkBn254(dataDir *C.char, proof *C.char, vkeyHash *C.char, committedValuesDigest *C.char, exitCode *C.char, vkRoot *C.char, proofNonce *C.char) *C.char {
+//export VerifyPlonkBls12381
+func VerifyPlonkBls12381(dataDir *C.char, proof *C.char, vkeyHash *C.char, committedValuesDigest *C.char, exitCode *C.char, vkRoot *C.char, proofNonce *C.char) *C.char {
 	dataDirString := C.GoString(dataDir)
 	proofString := C.GoString(proof)
 	vkeyHashString := C.GoString(vkeyHash)
@@ -99,8 +99,8 @@ func VerifyPlonkBn254(dataDir *C.char, proof *C.char, vkeyHash *C.char, committe
 
 var testMutex = &sync.Mutex{}
 
-//export TestPlonkBn254
-func TestPlonkBn254(witnessPath *C.char, constraintsJson *C.char) *C.char {
+//export TestPlonkBls12381
+func TestPlonkBls12381(witnessPath *C.char, constraintsJson *C.char) *C.char {
 	// Because of the global env variables used here, we need to lock this function
 	testMutex.Lock()
 	witnessPathString := C.GoString(witnessPath)
@@ -115,31 +115,31 @@ func TestPlonkBn254(witnessPath *C.char, constraintsJson *C.char) *C.char {
 	return nil
 }
 
-//export ProveGroth16Bn254
-func ProveGroth16Bn254(dataDir *C.char, witnessPath *C.char) *C.C_Groth16Bn254Proof {
+//export ProveGroth16Bls12381
+func ProveGroth16Bls12381(dataDir *C.char, witnessPath *C.char) *C.C_Groth16Bls12381Proof {
 	dataDirString := C.GoString(dataDir)
 	witnessPathString := C.GoString(witnessPath)
 
-	sp1Groth16Bn254Proof := sp1.ProveGroth16(dataDirString, witnessPathString)
+	sp1Groth16Bls12381Proof := sp1.ProveGroth16(dataDirString, witnessPathString)
 
-	ms := C.malloc(C.sizeof_C_Groth16Bn254Proof)
+	ms := C.malloc(C.sizeof_C_Groth16Bls12381Proof)
 	if ms == nil {
 		return nil
 	}
 
-	structPtr := (*C.C_Groth16Bn254Proof)(ms)
-	structPtr.PublicInputs[0] = C.CString(sp1Groth16Bn254Proof.PublicInputs[0])
-	structPtr.PublicInputs[1] = C.CString(sp1Groth16Bn254Proof.PublicInputs[1])
-	structPtr.PublicInputs[2] = C.CString(sp1Groth16Bn254Proof.PublicInputs[2])
-	structPtr.PublicInputs[3] = C.CString(sp1Groth16Bn254Proof.PublicInputs[3])
-	structPtr.PublicInputs[4] = C.CString(sp1Groth16Bn254Proof.PublicInputs[4])
-	structPtr.EncodedProof = C.CString(sp1Groth16Bn254Proof.EncodedProof)
-	structPtr.RawProof = C.CString(sp1Groth16Bn254Proof.RawProof)
+	structPtr := (*C.C_Groth16Bls12381Proof)(ms)
+	structPtr.PublicInputs[0] = C.CString(sp1Groth16Bls12381Proof.PublicInputs[0])
+	structPtr.PublicInputs[1] = C.CString(sp1Groth16Bls12381Proof.PublicInputs[1])
+	structPtr.PublicInputs[2] = C.CString(sp1Groth16Bls12381Proof.PublicInputs[2])
+	structPtr.PublicInputs[3] = C.CString(sp1Groth16Bls12381Proof.PublicInputs[3])
+	structPtr.PublicInputs[4] = C.CString(sp1Groth16Bls12381Proof.PublicInputs[4])
+	structPtr.EncodedProof = C.CString(sp1Groth16Bls12381Proof.EncodedProof)
+	structPtr.RawProof = C.CString(sp1Groth16Bls12381Proof.RawProof)
 	return structPtr
 }
 
-//export FreeGroth16Bn254Proof
-func FreeGroth16Bn254Proof(proof *C.C_Groth16Bn254Proof) {
+//export FreeGroth16Bls12381Proof
+func FreeGroth16Bls12381Proof(proof *C.C_Groth16Bls12381Proof) {
 	C.free(unsafe.Pointer(proof.EncodedProof))
 	C.free(unsafe.Pointer(proof.RawProof))
 	C.free(unsafe.Pointer(proof.PublicInputs[0]))
@@ -150,16 +150,21 @@ func FreeGroth16Bn254Proof(proof *C.C_Groth16Bn254Proof) {
 	C.free(unsafe.Pointer(proof))
 }
 
-//export BuildGroth16Bn254
-func BuildGroth16Bn254(dataDir *C.char) {
+//export BuildGroth16Bls12381
+func BuildGroth16Bls12381(dataDir *C.char) {
 	// Sanity check the required arguments have been provided.
 	dataDirString := C.GoString(dataDir)
 
 	sp1.BuildGroth16(dataDirString)
 }
 
-//export VerifyGroth16Bn254
-func VerifyGroth16Bn254(dataDir *C.char, proof *C.char, vkeyHash *C.char, committedValuesDigest *C.char, exitCode *C.char, vkRoot *C.char, proofNonce *C.char) *C.char {
+//export ExportGroth16Bls12381Verifier
+func ExportGroth16Bls12381Verifier(dataDir *C.char) {
+	sp1.ExportGroth16Verifier(C.GoString(dataDir))
+}
+
+//export VerifyGroth16Bls12381
+func VerifyGroth16Bls12381(dataDir *C.char, proof *C.char, vkeyHash *C.char, committedValuesDigest *C.char, exitCode *C.char, vkRoot *C.char, proofNonce *C.char) *C.char {
 	dataDirString := C.GoString(dataDir)
 	proofString := C.GoString(proof)
 	vkeyHashString := C.GoString(vkeyHash)
@@ -174,8 +179,8 @@ func VerifyGroth16Bn254(dataDir *C.char, proof *C.char, vkeyHash *C.char, commit
 	return nil
 }
 
-//export TestGroth16Bn254
-func TestGroth16Bn254(witnessJson *C.char, constraintsJson *C.char) *C.char {
+//export TestGroth16Bls12381
+func TestGroth16Bls12381(witnessJson *C.char, constraintsJson *C.char) *C.char {
 	// Because of the global env variables used here, we need to lock this function
 	testMutex.Lock()
 	witnessPathString := C.GoString(witnessJson)
@@ -213,7 +218,7 @@ func TestMain() error {
 
 	// Compile the circuit.
 	circuit := sp1.NewCircuit(inputs)
-	scs, err := frontend.Compile(ecc.BN254.ScalarField(), scs.NewBuilder, &circuit)
+	scs, err := frontend.Compile(ecc.BLS12_381.ScalarField(), scs.NewBuilder, &circuit)
 	if err != nil {
 		return err
 	}
@@ -232,7 +237,7 @@ func TestMain() error {
 
 	// Generate witness.
 	assignment := sp1.NewCircuit(inputs)
-	witness, err := frontend.NewWitness(&assignment, ecc.BN254.ScalarField())
+	witness, err := frontend.NewWitness(&assignment, ecc.BLS12_381.ScalarField())
 	if err != nil {
 		return err
 	}
@@ -289,7 +294,7 @@ func TestPoseidonKoalaBear2() *C.char {
 	circuit := sp1.TestPoseidon2KoalaBearCircuit{Input: input, ExpectedOutput: expectedOutput}
 	assignment := sp1.TestPoseidon2KoalaBearCircuit{Input: input, ExpectedOutput: expectedOutput}
 
-	r1cs, err := frontend.Compile(ecc.BN254.ScalarField(), r1cs.NewBuilder, &circuit)
+	r1cs, err := frontend.Compile(ecc.BLS12_381.ScalarField(), r1cs.NewBuilder, &circuit)
 	if err != nil {
 		return C.CString(err.Error())
 	}
@@ -301,7 +306,7 @@ func TestPoseidonKoalaBear2() *C.char {
 	}
 
 	// Generate witness.
-	witness, err := frontend.NewWitness(&assignment, ecc.BN254.ScalarField())
+	witness, err := frontend.NewWitness(&assignment, ecc.BLS12_381.ScalarField())
 	if err != nil {
 		return C.CString(err.Error())
 	}

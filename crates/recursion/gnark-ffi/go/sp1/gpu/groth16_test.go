@@ -9,12 +9,12 @@ import (
 	"testing"
 	"unsafe"
 
-	curve "github.com/consensys/gnark-crypto/ecc/bn254"
-	groth16_bn254 "github.com/consensys/gnark/backend/groth16/bn254"
+	curve "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	groth16_bls12381 "github.com/consensys/gnark/backend/groth16/bls12-381"
 )
 
 func TestNativeKeyTableRange(t *testing.T) {
-	const size = 64 << 20
+	const size = 96 << 20
 	file, err := os.CreateTemp(t.TempDir(), "points")
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +33,7 @@ func TestNativeKeyTableRange(t *testing.T) {
 	if err := file.Truncate(size + 8); err != nil {
 		t.Fatal(err)
 	}
-	pk := &groth16_bn254.ProvingKey{InfinityB: []bool{}}
+	pk := &groth16_bls12381.ProvingKey{InfinityB: []bool{}}
 	r := &dumpReader{
 		source: io.NewSectionReader(file, 0, size+8), pk: pk, tables: make(map[*byte]*io.SectionReader),
 	}

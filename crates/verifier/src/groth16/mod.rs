@@ -2,15 +2,14 @@ mod converter;
 pub mod error;
 mod verify;
 
-use bn::Fr;
 pub(crate) use converter::{load_groth16_proof_from_bytes, load_groth16_verifying_key_from_bytes};
 pub(crate) use verify::*;
 
 use error::Groth16Error;
 
 use crate::{
-    blake3_hash, constants::VK_HASH_PREFIX_LENGTH, decode_sp1_vkey_hash, error::Error,
-    hash_public_inputs, hash_public_inputs_with_fn, VK_ROOT_BYTES,
+    blake3_hash, constants::VK_HASH_PREFIX_LENGTH, converter::be_bytes_to_fr, decode_sp1_vkey_hash,
+    error::Error, hash_public_inputs, hash_public_inputs_with_fn, VK_ROOT_BYTES,
 };
 
 use alloc::vec::Vec;
@@ -188,9 +187,8 @@ impl Groth16Verifier {
 
         let public_inputs = public_inputs
             .iter()
-            .map(|input| Fr::from_slice(input))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| Groth16Error::GeneralError(crate::groth16::Error::Field(e)))?;
+            .map(|input| be_bytes_to_fr(input))
+            .collect::<Result<Vec<_>, _>>()?;
 
         verify_groth16_algebraic(&groth16_vk, &proof, &public_inputs)
     }

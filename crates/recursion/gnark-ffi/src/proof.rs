@@ -1,1 +1,1 @@
-pub use sp1_verifier::{Groth16Bn254Proof, PlonkBn254Proof, ProofBn254};
+pub use sp1_verifier::{Groth16Bls12381Proof, PlonkBls12381Proof, ProofBls12381};

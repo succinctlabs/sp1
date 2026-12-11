@@ -14,13 +14,13 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark/constraint"
-	cs "github.com/consensys/gnark/constraint/bn254"
+	cs "github.com/consensys/gnark/constraint/bls12-381"
 	csolver "github.com/consensys/gnark/constraint/solver"
 )
 
-// levelSolver mirrors gnark's bn254 solver. It differs in what it settles when the circuit is loaded: the
+// levelSolver mirrors gnark's bls12-381 solver. It differs in what it settles when the circuit is loaded: the
 // levels fix which wire every constraint solves and how a level splits between workers, so a proof neither
 // tracks solved wires nor shares a work counter. It frees the instructions and calldata, reading PLONK gates
 // from the trace and R1CS constraints from packed terms.
@@ -180,9 +180,6 @@ func newSolver(spr *cs.SparseR1CS, n int, trace func() ([]uint32, [5]selector, e
 // newR1CSSolver solves r1cs from its constraints' terms, packed in as few bytes as its wires and coefficients allow.
 // The terms come from the calldata: that of r1cs, or the section of its file when r1cs was read without it.
 func newR1CSSolver(r1cs *cs.R1CS, calldata *io.SectionReader) (*levelSolver, error) {
-	if r1cs.GkrInfo.Is() {
-		return nil, errors.New("gpu: GKR is not supported")
-	}
 	if r1cs.NbConstraints > r1cIndexMask {
 		return nil, errors.New("gpu: R1CS constraints do not fit in a level code")
 	}
@@ -351,6 +348,28 @@ func (s *levelSolver) compile(gate func(constraint.PackedInstruction, constraint
 		if bh, ok := b.(constraint.BlueprintHint); ok {
 			var h constraint.HintMapping
 			bh.DecompressHint(&h, inst.Unpack(&s.System))
+			code[i] = hintCode | uint32(len(s.mappings))
+			s.mappings = append(s.mappings, h)
+			continue
+		}
+		if _, ok := b.(*constraint.BlueprintBatchInverse[constraint.U64]); ok {
+			if _, taken := s.MHintsDependencies[batchInverseID]; taken {
+				return errors.New("gpu: a hint has the id that stands for batch inversions")
+			}
+			// The calldata after its size: the number of inputs, then for each one its number of terms and those.
+			cd := inst.Unpack(&s.System).Calldata[1:]
+			h := constraint.HintMapping{HintID: batchInverseID, Inputs: make([]constraint.LinearExpression, cd[0])}
+			h.OutputRange.Start, h.OutputRange.End = inst.WireOffset, inst.WireOffset+cd[0]
+			terms := make([]constraint.Term, 0, (len(cd)-1-len(h.Inputs))/2)
+			cd = cd[1:]
+			for k := range h.Inputs {
+				nb := int(cd[0])
+				for t := range nb {
+					terms = append(terms, constraint.Term{CID: cd[1+2*t], VID: cd[2+2*t]})
+				}
+				h.Inputs[k] = terms[len(terms)-nb:]
+				cd = cd[1+2*nb:]
+			}
 			code[i] = hintCode | uint32(len(s.mappings))
 			s.mappings = append(s.mappings, h)
 			continue
@@ -546,6 +565,9 @@ var errNotNative = errors.New("gpu: no native hint for these inputs")
 
 const countHintName = "github.com/consensys/gnark/std/internal/logderivarg.countHint"
 
+// batchInverseID stands for gnark's batch inverse blueprint among the hints, which run it as batchInverse.
+const batchInverseID = csolver.HintID(0)
+
 // solve computes the wire values, which the caller frees. A hint with an entry in native is not called.
 func (s *levelSolver) solve(witness fr.Vector, native map[csolver.HintID]nativeHint, opts ...csolver.Option) error {
 	opt, err := csolver.NewConfig(opts...)
@@ -569,7 +591,7 @@ func (s *levelSolver) solve(witness fr.Vector, native map[csolver.HintID]nativeH
 	if len(missing) > 0 {
 		return fmt.Errorf("solver missing hint(s): %v", missing)
 	}
-	s.hints, s.native = opt.HintFunctions, map[csolver.HintID]nativeHint{}
+	s.hints, s.native = opt.HintFunctions, map[csolver.HintID]nativeHint{batchInverseID: batchInverse}
 	for id, name := range s.MHintsDependencies {
 		// Only stands for gnark's own hint, not for one that the caller put in its place.
 		if f, registered := opt.HintFunctions[id], csolver.GetRegisteredHint(id); name == countHintName &&
@@ -758,7 +780,7 @@ func (s *levelSolver) term(j int) uint64 {
 
 // lazySum accumulates products of field elements by one- or two-word integers without reducing them.
 // Elements are in Montgomery form, which such a sum keeps. A constraint has fewer than 2^32 terms, each
-// below 2^382, so the sum fits.
+// below 2^383, so the sum fits.
 type lazySum [7]uint64
 
 // addMul adds c*v.
@@ -1145,6 +1167,14 @@ func countNative(inputs, outputs []fr.Element) error {
 	for i := range outputs {
 		outputs[i].SetUint64(counts[i])
 	}
+	return nil
+}
+
+// batchInverse mirrors gnark's BlueprintBatchInverse.Solve, which leaves the inverse of zero at zero.
+func batchInverse(inputs, outputs []fr.Element) error {
+	parallelRanges(len(inputs), 4096, func(lo, hi int) {
+		copy(outputs[lo:hi], fr.BatchInvert(inputs[lo:hi]))
+	})
 	return nil
 }
 

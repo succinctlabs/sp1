@@ -3,7 +3,7 @@ use slop_alloc::CpuBackend;
 use slop_baby_bear::baby_bear_poseidon2::BabyBearDegree4Duplex;
 use slop_basefold::{BasefoldVerifier, FriConfig};
 use slop_basefold_prover::BasefoldProver;
-use slop_bn254::BNGC;
+use slop_bls12_381::Bls12381GC;
 use slop_challenger::IopCtx;
 use slop_koala_bear::KoalaBearDegree4Duplex;
 use slop_merkle_tree::ComputeTcsOpenings;
@@ -15,7 +15,7 @@ pub type BabyBearStackedBasefoldVerifier = StackedPcsVerifier<BabyBearDegree4Dup
 
 pub type KoalaBearStackedBasefoldVerifier = StackedPcsVerifier<KoalaBearDegree4Duplex>;
 
-pub type Bn254StackedBasefoldVerifier<F, EF> = StackedPcsVerifier<BNGC<F, EF>>;
+pub type Bls12381StackedBasefoldVerifier<F, EF> = StackedPcsVerifier<Bls12381GC<F, EF>>;
 
 impl<GC> JaggedPcsVerifier<GC, StackedPcsVerifier<GC>>
 where
@@ -83,7 +83,7 @@ mod tests {
     use slop_challenger::CanObserve;
     use slop_commit::Rounds;
     use slop_koala_bear::KoalaBear;
-    use slop_merkle_tree::{BnProver, Poseidon2BabyBear16Prover, Poseidon2KoalaBear16Prover};
+    use slop_merkle_tree::{Bls12381Prover, Poseidon2BabyBear16Prover, Poseidon2KoalaBear16Prover};
     use slop_multilinear::{Evaluations, Mle, MleEval, MultilinearPcsProver, PaddedMle, Point};
 
     use super::*;
@@ -103,18 +103,18 @@ mod tests {
     }
 
     #[test]
-    fn test_bn254_jagged_basefold() {
+    fn test_bls12_381_jagged_basefold() {
         test_jagged_basefold::<
-            BNGC<BabyBear, BinomialExtensionField<BabyBear, 4>>,
-            StackedPcsProver<BnProver<BabyBear, BinomialExtensionField<BabyBear, 4>>, _>,
+            Bls12381GC<BabyBear, BinomialExtensionField<BabyBear, 4>>,
+            StackedPcsProver<Bls12381Prover<BabyBear, BinomialExtensionField<BabyBear, 4>>, _>,
         >();
     }
 
     #[test]
-    fn test_bn254_jagged_kb_basefold() {
+    fn test_bls12_381_jagged_kb_basefold() {
         test_jagged_basefold::<
-            BNGC<KoalaBear, BinomialExtensionField<KoalaBear, 4>>,
-            StackedPcsProver<BnProver<KoalaBear, BinomialExtensionField<KoalaBear, 4>>, _>,
+            Bls12381GC<KoalaBear, BinomialExtensionField<KoalaBear, 4>>,
+            StackedPcsProver<Bls12381Prover<KoalaBear, BinomialExtensionField<KoalaBear, 4>>, _>,
         >();
     }
 

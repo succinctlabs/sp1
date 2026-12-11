@@ -22,7 +22,7 @@ The following crates re-export Plonky3 primitives with minimal modifications:
 Additional crates build on Plonky3 with SP1-specific extensions:
 
 - `slop-algebra` - Built on `p3_field` with univariate polynomial operations
-- `slop-baby-bear`, `slop-koala-bear`, `slop-bn254` - Field implementations with custom Poseidon2 configurations
+- `slop-baby-bear`, `slop-koala-bear`, `slop-bls12-381` - Field implementations with custom Poseidon2 configurations
 - `slop-challenger` - Built on `p3_challenger` with additional traits
 - `slop-commit` - Built on `p3_commit` with message/rounds modules
 - `slop-dft` - Built on `p3_dft` with tensor DFT trait

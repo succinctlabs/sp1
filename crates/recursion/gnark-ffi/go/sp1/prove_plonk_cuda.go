@@ -12,16 +12,16 @@ import (
 	"sync"
 
 	"github.com/consensys/gnark-crypto/ecc"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark/backend/plonk"
-	plonk_bn254 "github.com/consensys/gnark/backend/plonk/bn254"
-	cs "github.com/consensys/gnark/constraint/bn254"
+	plonk_bls12381 "github.com/consensys/gnark/backend/plonk/bls12-381"
+	cs "github.com/consensys/gnark/constraint/bls12-381"
 	"github.com/succinctlabs/sp1-recursion-gnark/sp1/gpu"
 )
 
 type plonkCudaProver struct {
 	prover *gpu.PlonkProver
-	vk     *plonk_bn254.VerifyingKey
+	vk     *plonk_bls12381.VerifyingKey
 }
 
 var (
@@ -39,7 +39,7 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 		panic(err)
 	}
 	defer circuitFile.Close()
-	scs := plonk.NewCS(ecc.BN254)
+	scs := plonk.NewCS(ecc.BLS12_381)
 	if _, err := readCircuit(circuitFile, scs.(*cs.SparseR1CS), false); err != nil {
 		panic(err)
 	}
@@ -65,7 +65,7 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 		panic(err)
 	}
 	defer vkFile.Close()
-	vk := plonk.NewVerifyingKey(ecc.BN254)
+	vk := plonk.NewVerifyingKey(ecc.BLS12_381)
 	if _, err := vk.ReadFrom(vkFile); err != nil {
 		panic(err)
 	}
@@ -79,7 +79,7 @@ func loadPlonkCudaProver(dataDir string) *plonkCudaProver {
 	runtime.GC()
 	debug.FreeOSMemory()
 
-	p := &plonkCudaProver{prover: prover, vk: vk.(*plonk_bn254.VerifyingKey)}
+	p := &plonkCudaProver{prover: prover, vk: vk.(*plonk_bls12381.VerifyingKey)}
 	plonkCudaProvers[dataDir] = p
 	return p
 }
@@ -145,13 +145,13 @@ func ProvePlonk(dataDir string, witnessPath string) Proof {
 		panic(err)
 	}
 
-	bn254Proof, err := p.prover.Prove(witness)
+	bls12381Proof, err := p.prover.Prove(witness)
 	if err != nil {
 		panic(err)
 	}
-	if err := plonk_bn254.Verify(bn254Proof, p.vk, witness[:p.vk.NbPublicVariables]); err != nil {
+	if err := plonk_bls12381.Verify(bls12381Proof, p.vk, witness[:p.vk.NbPublicVariables]); err != nil {
 		panic(err)
 	}
-	var proof plonk.Proof = bn254Proof
-	return NewSP1PlonkBn254Proof(&proof, witnessInput)
+	var proof plonk.Proof = bls12381Proof
+	return NewSP1PlonkBls12381Proof(&proof, witnessInput)
 }

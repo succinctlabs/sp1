@@ -15,12 +15,12 @@ tracing = "0.1"
 sp1-build = { workspace = true }
 
 [[bin]]
-name = "plonk_bn254"
-path = "bin/plonk_bn254.rs"
+name = "plonk_bls12_381"
+path = "bin/plonk_bls12_381.rs"
 
 [[bin]]
-name = "groth16_bn254"
-path = "bin/groth16_bn254.rs"
+name = "groth16_bls12_381"
+path = "bin/groth16_bls12_381.rs"
 
 [[bin]]
 name = "compressed"

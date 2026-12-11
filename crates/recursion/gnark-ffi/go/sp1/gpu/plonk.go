@@ -1,7 +1,7 @@
 //go:build cuda
 
-// Package gpu implements gnark's BN254 PLONK and Groth16 provers in CUDA. The proofs are those of
-// backend/plonk/bn254 and backend/groth16/bn254, for the same keys, transcripts and verifiers. Nothing
+// Package gpu implements gnark's BLS12-381 PLONK and Groth16 provers in CUDA. The proofs are those of
+// backend/plonk/bls12-381 and backend/groth16/bls12-381, for the same keys, transcripts and verifiers. Nothing
 // stays on the GPU between proofs.
 package gpu
 
@@ -19,15 +19,15 @@ import (
 	"unsafe"
 
 	"github.com/consensys/gnark-crypto/ecc"
-	curve "github.com/consensys/gnark-crypto/ecc/bn254"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr/fft"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr/hash_to_field"
-	"github.com/consensys/gnark-crypto/ecc/bn254/kzg"
+	curve "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr/fft"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr/hash_to_field"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/kzg"
 	fiatshamir "github.com/consensys/gnark-crypto/fiat-shamir"
-	plonk_bn254 "github.com/consensys/gnark/backend/plonk/bn254"
+	plonk_bls12381 "github.com/consensys/gnark/backend/plonk/bls12-381"
 	"github.com/consensys/gnark/constraint"
-	cs "github.com/consensys/gnark/constraint/bn254"
+	cs "github.com/consensys/gnark/constraint/bls12-381"
 	"github.com/consensys/gnark/constraint/solver"
 	fcs "github.com/consensys/gnark/frontend/cs"
 )
@@ -50,7 +50,7 @@ type selector struct {
 // PlonkProver holds one circuit's proving key in host memory, the selectors in compact form.
 type PlonkProver struct {
 	spr     *cs.SparseR1CS
-	vk      *plonk_bn254.VerifyingKey
+	vk      *plonk_bls12381.VerifyingKey
 	n       int
 	logN    int
 	nbPub   int
@@ -81,7 +81,7 @@ type PlonkProver struct {
 // NewPlonkProver prepares a circuit for proving. Proofs read the SRS from key, the proving key that gnark wrote.
 func NewPlonkProver(spr *cs.SparseR1CS, key *io.SectionReader) (*PlonkProver, error) {
 	r := io.NewSectionReader(key, 0, key.Size())
-	vk := &plonk_bn254.VerifyingKey{}
+	vk := &plonk_bls12381.VerifyingKey{}
 	if _, err := vk.ReadFrom(r); err != nil {
 		return nil, err
 	}
@@ -263,7 +263,7 @@ func powTable(c fr.Element) []fr.Element {
 }
 
 // Prove computes a PLONK proof for the given full witness: the public inputs, then the secret ones.
-func (p *PlonkProver) Prove(fullWitness fr.Vector) (proof *plonk_bn254.Proof, err error) {
+func (p *PlonkProver) Prove(fullWitness fr.Vector) (proof *plonk_bls12381.Proof, err error) {
 	defer p.solver.free()
 	defer freeAll()
 	defer func() {
@@ -442,9 +442,9 @@ func randomPoly(deg int) []fr.Element {
 	return a
 }
 
-func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, error) {
+func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bls12381.Proof, error) {
 	n := p.n
-	proof := &plonk_bn254.Proof{Bsb22Commitments: make([]kzg.Digest, 1)}
+	proof := &plonk_bls12381.Proof{Bsb22Commitments: make([]kzg.Digest, 1)}
 	bp := blinding{l: randomPoly(1), r: randomPoly(1), o: randomPoly(1), z: randomPoly(2)}
 	public := wWitness[:p.nbPub]
 
@@ -1122,7 +1122,7 @@ func evalPoly(p []fr.Element, z fr.Element) fr.Element {
 	return r
 }
 
-func bindPublicData(fs *fiatshamir.Transcript, challenge string, vk *plonk_bn254.VerifyingKey, publicInputs []fr.Element) error {
+func bindPublicData(fs *fiatshamir.Transcript, challenge string, vk *plonk_bls12381.VerifyingKey, publicInputs []fr.Element) error {
 	for _, d := range []kzg.Digest{vk.S[0], vk.S[1], vk.S[2], vk.Ql, vk.Qr, vk.Qm, vk.Qo, vk.Qk} {
 		if err := fs.Bind(challenge, d.Marshal()); err != nil {
 			return err

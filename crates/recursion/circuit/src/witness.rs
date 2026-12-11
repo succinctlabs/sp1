@@ -7,7 +7,7 @@ use crate::{
     CircuitConfig, SP1FieldConfigVariable,
 };
 use slop_algebra::{extension::BinomialExtensionField, AbstractExtensionField, AbstractField};
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 use slop_challenger::{GrindingChallenger, IopCtx};
 use slop_commit::Rounds;
 use sp1_hypercube::{
@@ -35,10 +35,10 @@ pub trait WitnessWriter<C: CircuitConfig>: Sized {
 
 impl WitnessWriter<OuterConfig> for OuterWitness<OuterConfig> {
     fn write_bit(&mut self, value: bool) {
-        self.vars.push(Bn254Fr::from_bool(value));
+        self.vars.push(Bls12381Fr::from_bool(value));
     }
 
-    fn write_var(&mut self, value: Bn254Fr) {
+    fn write_var(&mut self, value: Bls12381Fr) {
         self.vars.push(value);
     }
 
@@ -148,8 +148,8 @@ impl<C: CircuitConfig> Witnessable<C> for BinomialExtensionField<SP1Field, 4> {
     }
 }
 
-impl<C: CircuitConfig<N = Bn254Fr>> Witnessable<C> for Bn254Fr {
-    type WitnessVariable = Var<Bn254Fr>;
+impl<C: CircuitConfig<N = Bls12381Fr>> Witnessable<C> for Bls12381Fr {
+    type WitnessVariable = Var<Bls12381Fr>;
 
     fn read(&self, builder: &mut Builder<C>) -> Self::WitnessVariable {
         builder.witness_var()

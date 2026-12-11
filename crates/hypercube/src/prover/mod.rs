@@ -13,7 +13,7 @@ pub use memory_permit::*;
 pub use permits::*;
 pub use shard::*;
 pub use simple::*;
-use slop_merkle_tree::BnProver;
+use slop_merkle_tree::Bls12381Prover;
 use slop_stacked::StackedPcsProver;
 use sp1_primitives::{SP1ExtensionField, SP1Field, SP1GlobalContext, SP1OuterGlobalContext};
 pub use trace::*;
@@ -27,4 +27,4 @@ pub type SP1InnerPcsProver = StackedPcsProver<SP1MerkleTreeProver, SP1GlobalCont
 
 /// The Jagged CPU prover components for the wrap step of recursion in SP1.
 pub type SP1OuterPcsProver =
-    StackedPcsProver<BnProver<SP1Field, SP1ExtensionField>, SP1OuterGlobalContext>;
+    StackedPcsProver<Bls12381Prover<SP1Field, SP1ExtensionField>, SP1OuterGlobalContext>;

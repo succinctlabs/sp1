@@ -1,33 +1,22 @@
 use alloc::{string::ToString, vec, vec::Vec};
-use bn::{pairing_batch, AffineG1, Fr, G1, G2};
+use bls12_381::{
+    multi_miller_loop, G1Affine as AffineG1, G1Projective as G1, G2Affine as AffineG2, G2Prepared,
+    Gt, Scalar as Fr,
+};
 
-use crate::{error::Error, plonk::transcript::Transcript};
+use crate::{
+    converter::{be_bytes_to_fr_mod_order, fr_to_be_bytes},
+    plonk::transcript::Transcript,
+};
 
 use super::{converter::g1_to_bytes, error::PlonkError, GAMMA, U};
 
 pub(crate) type Digest = AffineG1;
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-pub(crate) struct E2 {
-    pub(crate) a0: Fr,
-    pub(crate) a1: Fr,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-pub(crate) struct LineEvaluationAff {
-    pub(crate) r0: E2,
-    pub(crate) r1: E2,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) struct KZGVerifyingKey {
-    pub(crate) g2: [G2; 2], // [G₂, [α]G₂]
-    pub(crate) g1: G1,
-    // Precomputed pairing lines corresponding to G₂, [α]G₂
-    pub(crate) lines: [[[LineEvaluationAff; 66]; 2]; 2],
+    pub(crate) g2: [AffineG2; 2], // [G₂, [α]G₂]
+    pub(crate) g1: AffineG1,
 }
 
 #[derive(Clone, Debug)]
@@ -52,14 +41,14 @@ fn derive_gamma(
     data_transcript: Option<Vec<u8>>,
 ) -> Result<Fr, PlonkError> {
     let mut transcript = Transcript::new(Some([GAMMA.to_string()].to_vec()));
-    transcript.bind(GAMMA, &point.into_u256().to_bytes_be())?;
+    transcript.bind(GAMMA, &fr_to_be_bytes(point))?;
 
     for digest in digests.iter() {
         transcript.bind(GAMMA, &g1_to_bytes(digest)?)?;
     }
 
     for claimed_value in claimed_values.iter() {
-        transcript.bind(GAMMA, &claimed_value.into_u256().to_bytes_be())?;
+        transcript.bind(GAMMA, &fr_to_be_bytes(claimed_value))?;
     }
 
     if let Some(data_transcript) = data_transcript {
@@ -68,10 +57,14 @@ fn derive_gamma(
 
     let gamma_byte = transcript.compute_challenge(GAMMA)?;
 
-    let x = Fr::from_bytes_be_mod_order(gamma_byte.as_slice())
-        .map_err(|e| PlonkError::GeneralError(Error::Field(e)))?;
+    let x = be_bytes_to_fr_mod_order(gamma_byte.as_slice())?;
 
     Ok(x)
+}
+
+pub(crate) fn msm(points: &[AffineG1], scalars: &[Fr]) -> AffineG1 {
+    let points: Vec<G1> = points.iter().map(G1::from).collect();
+    G1::msm_variable_base(&points, scalars).into()
 }
 
 fn fold(di: Vec<Digest>, fai: Vec<Fr>, ci: Vec<Fr>) -> (AffineG1, Fr) {
@@ -82,7 +75,7 @@ fn fold(di: Vec<Digest>, fai: Vec<Fr>, ci: Vec<Fr>) -> (AffineG1, Fr) {
         folded_evaluations += fai[i] * ci[i];
     }
 
-    let folded_digests = AffineG1::msm(&di, &ci);
+    let folded_digests = msm(&di, &ci);
 
     (folded_digests, folded_evaluations)
 }
@@ -108,7 +101,7 @@ pub(crate) fn fold_proof(
     )?;
 
     // Bind gamma to the transcript to challenge U.
-    global_transcript.bind(U, &gamma.into_u256().to_bytes_be())?;
+    global_transcript.bind(U, &fr_to_be_bytes(&gamma))?;
 
     let mut gammai = vec![Fr::zero(); nb_digests];
     gammai[0] = Fr::one();
@@ -155,29 +148,32 @@ pub(crate) fn batch_verify_multi_points(
         quotients.push(item.h);
     }
 
-    let mut folded_quotients = AffineG1::msm(&quotients, &random_numbers);
+    let mut folded_quotients = msm(&quotients, &random_numbers);
     let mut evals = Vec::with_capacity(nb_digests);
 
     for item in proofs.iter() {
         evals.push(item.claimed_value);
     }
 
-    let (mut folded_digests, folded_evals) = fold(digests, evals, random_numbers.clone());
+    let (folded_digests, folded_evals) = fold(digests, evals, random_numbers.clone());
     let folded_evals_commit = vk.g1 * folded_evals;
-    folded_digests = folded_digests - folded_evals_commit.into();
+    let folded_digests = folded_digests - folded_evals_commit;
 
     for i in 0..random_numbers.len() {
         random_numbers[i] *= points[i];
     }
-    let folded_points_quotients = AffineG1::msm(&quotients, &random_numbers);
+    let folded_points_quotients = msm(&quotients, &random_numbers);
 
-    folded_digests = folded_digests + folded_points_quotients;
+    let folded_digests = AffineG1::from(folded_digests + folded_points_quotients);
     folded_quotients = -folded_quotients;
 
-    let pairing_result =
-        pairing_batch(&[(folded_digests.into(), vk.g2[0]), (folded_quotients.into(), vk.g2[1])]);
+    let pairing_result = multi_miller_loop(&[
+        (&folded_digests, &G2Prepared::from(vk.g2[0])),
+        (&folded_quotients, &G2Prepared::from(vk.g2[1])),
+    ])
+    .final_exponentiation();
 
-    if !pairing_result.is_one() {
+    if pairing_result != Gt::identity() {
         return Err(PlonkError::PairingCheckFailed);
     }
 

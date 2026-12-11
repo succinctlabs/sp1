@@ -3791,21 +3791,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "p3-bn254-fr"
-version = "0.4.3-succinct"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2077757c7cb514202ccb5368f521f23f5709c720599e6545c683c66e0a52d2d8"
-dependencies = [
- "ff",
- "num-bigint 0.4.6",
- "p3-field",
- "p3-poseidon2",
- "p3-symmetric",
- "rand 0.8.5",
- "serde",
-]
-
-[[package]]
 name = "p3-challenger"
 version = "0.4.3-succinct"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6257,7 +6242,7 @@ dependencies = [
  "slop-algebra",
  "slop-alloc",
  "slop-baby-bear",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-koala-bear",
  "slop-merkle-tree",
@@ -6293,11 +6278,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "slop-bn254"
+name = "slop-bls12-381"
 version = "6.10.0"
 dependencies = [
  "ff",
- "p3-bn254-fr",
+ "num-bigint 0.4.6",
  "serde",
  "slop-algebra",
  "slop-challenger",
@@ -6370,7 +6355,7 @@ dependencies = [
  "slop-baby-bear",
  "slop-basefold",
  "slop-basefold-prover",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-commit",
  "slop-koala-bear",
@@ -6425,11 +6410,12 @@ version = "6.10.0"
 dependencies = [
  "itertools 0.14.0",
  "p3-merkle-tree",
+ "rayon",
  "serde",
  "slop-algebra",
  "slop-alloc",
  "slop-baby-bear",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-commit",
  "slop-futures",
@@ -6787,7 +6773,7 @@ dependencies = [
  "slop-algebra",
  "slop-alloc",
  "slop-basefold",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-commit",
  "slop-futures",
@@ -6852,7 +6838,7 @@ dependencies = [
  "serde",
  "sha2 0.10.8",
  "slop-algebra",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-koala-bear",
  "slop-poseidon2",
@@ -6889,7 +6875,7 @@ dependencies = [
  "slop-air",
  "slop-algebra",
  "slop-basefold",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-futures",
  "slop-symmetric",
@@ -6952,7 +6938,7 @@ dependencies = [
  "slop-alloc",
  "slop-basefold",
  "slop-basefold-prover",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-commit",
  "slop-jagged",
@@ -6985,7 +6971,7 @@ dependencies = [
  "itertools 0.14.0",
  "serde",
  "slop-algebra",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-symmetric",
  "sp1-core-machine",
  "sp1-hypercube",
@@ -7109,8 +7095,8 @@ dependencies = [
  "sp1-primitives",
  "sp1-recursion-executor",
  "sp1-recursion-machine",
+ "sp1_bls12_381",
  "strum 0.27.2",
- "substrate-bn-succinct-rs",
  "thiserror 2.0.17",
 ]
 
@@ -7327,23 +7313,6 @@ dependencies = [
 name = "substrate-bn"
 version = "0.6.0"
 source = "git+https://github.com/sp1-patches/bn?tag=patch-0.6.0-sp1-6.10.0-substrate-bn-r1#2bc7d524f4e799031701dd7e31c1d7b0011cdfc4"
-dependencies = [
- "bytemuck",
- "byteorder",
- "cfg-if",
- "crunchy",
- "lazy_static",
- "num-bigint 0.4.6",
- "rand 0.8.5",
- "rustc-hex",
- "sp1-lib",
-]
-
-[[package]]
-name = "substrate-bn-succinct-rs"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e96045ac8bc2bc3b1dbb0d3c94adc4913d61e52400cd9ba03a8e90cc52fc1753"
 dependencies = [
  "bytemuck",
  "byteorder",

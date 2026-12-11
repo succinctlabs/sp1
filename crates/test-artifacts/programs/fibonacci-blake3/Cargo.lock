@@ -354,21 +354,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42f5e15c9953c5e4ccceeb2e7382a716482c34515315f7b03532b8b4e8393d2d"
 
 [[package]]
-name = "p3-bn254-fr"
-version = "0.4.3-succinct"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2077757c7cb514202ccb5368f521f23f5709c720599e6545c683c66e0a52d2d8"
-dependencies = [
- "ff",
- "num-bigint 0.4.6",
- "p3-field",
- "p3-poseidon2",
- "p3-symmetric",
- "rand",
- "serde",
-]
-
-[[package]]
 name = "p3-challenger"
 version = "0.4.3-succinct"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -655,11 +640,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "slop-bn254"
+name = "slop-bls12-381"
 version = "6.10.0"
 dependencies = [
  "ff",
- "p3-bn254-fr",
+ "num-bigint 0.4.6",
  "serde",
  "slop-algebra",
  "slop-challenger",
@@ -731,7 +716,7 @@ dependencies = [
  "serde",
  "sha2",
  "slop-algebra",
- "slop-bn254",
+ "slop-bls12-381",
  "slop-challenger",
  "slop-koala-bear",
  "slop-poseidon2",

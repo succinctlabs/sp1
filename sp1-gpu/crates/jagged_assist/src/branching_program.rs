@@ -1,6 +1,6 @@
 use slop_algebra::{ExtensionField, Field};
 use slop_alloc::Buffer;
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 use slop_multilinear::Point;
 use slop_tensor::Tensor;
 use sp1_gpu_challenger::{DuplexChallenger, MultiField32Challenger};
@@ -70,7 +70,7 @@ unsafe impl<F: Field, EF: ExtensionField<F>>
 }
 
 unsafe impl<F: Field, EF: ExtensionField<F>>
-    BranchingProgramKernel<F, EF, MultiField32Challenger<F, Bn254Fr, TaskScope>> for TaskScope
+    BranchingProgramKernel<F, EF, MultiField32Challenger<F, Bls12381Fr, TaskScope>> for TaskScope
 {
     fn branching_program_kernel() -> KernelPtr {
         unsafe { branching_program_kernel() }
