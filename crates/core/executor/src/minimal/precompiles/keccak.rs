@@ -1,7 +1,5 @@
 use sp1_jit::{Interrupt, SyscallContext};
 
-use tiny_keccak::keccakf;
-
 pub(crate) const STATE_SIZE: usize = 25;
 
 // The permutation state is 25 u64's.  Our word size is 32 bits, so it is 50 words.
@@ -11,6 +9,7 @@ pub unsafe fn keccak_permute(
     ctx: &mut impl SyscallContext,
     arg1: u64,
     arg2: u64,
+    permute: fn(&mut [u64; STATE_SIZE]),
 ) -> Result<Option<u64>, Interrupt> {
     let state_ptr = arg1;
     if arg2 != 0 {
@@ -32,7 +31,7 @@ pub unsafe fn keccak_permute(
     state.extend(state_values);
 
     let mut state = state.try_into().unwrap();
-    keccakf(&mut state);
+    permute(&mut state);
 
     // Bump the clock before writing to memory.
     ctx.bump_memory_clk();

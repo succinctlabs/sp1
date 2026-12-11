@@ -79,16 +79,12 @@ impl ReportGenerator {
         let mut total_syscall_counts = EnumMap::default();
         for (syscall_code, &count) in self.syscall_counts.iter() {
             if count > 0 {
-                if let Some(air_id) = syscall_code.as_air_id() {
-                    total_syscall_counts[syscall_code] += count / air_id.rows_per_event() as u64;
-                }
+                total_syscall_counts[syscall_code] += count / syscall_code.rows_per_event() as u64;
             }
         }
         for (syscall_code, &count) in self.deferred_syscall_counts.iter() {
             if count > 0 {
-                if let Some(air_id) = syscall_code.as_air_id() {
-                    total_syscall_counts[syscall_code] += count / air_id.rows_per_event() as u64;
-                }
+                total_syscall_counts[syscall_code] += count / syscall_code.rows_per_event() as u64;
             }
         }
 
@@ -264,11 +260,7 @@ impl ReportGenerator {
 
     #[inline]
     pub fn handle_retained_syscall(&mut self, syscall_code: SyscallCode) {
-        if let Some(syscall_air_id) = syscall_code.as_air_id() {
-            let rows_per_event = syscall_air_id.rows_per_event() as u64;
-
-            self.syscall_counts[syscall_code] += rows_per_event;
-        }
+        self.syscall_counts[syscall_code] += syscall_code.rows_per_event() as u64;
     }
 
     #[inline]
@@ -357,11 +349,7 @@ impl ReportGenerator {
     #[inline]
     pub fn syscall_sent(&mut self, syscall_code: SyscallCode) {
         self.syscall_sent = true;
-        if let Some(syscall_air_id) = syscall_code.as_air_id() {
-            let rows_per_event = syscall_air_id.rows_per_event() as u64;
-
-            self.deferred_syscall_counts[syscall_code] += rows_per_event;
-        }
+        self.deferred_syscall_counts[syscall_code] += syscall_code.rows_per_event() as u64;
     }
 }
 

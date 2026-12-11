@@ -375,7 +375,7 @@ pub(crate) fn sp1_ecall_handler<'a, M: ExecutionMode, RT: SyscallRuntime<'a, M>>
         }
         SyscallCode::SHA_COMPRESS => precompiles::sha256::sha256_compress(rt, code, args1, args2),
         SyscallCode::SHA_EXTEND => precompiles::sha256::sha256_extend(rt, code, args1, args2),
-        SyscallCode::KECCAK_PERMUTE => {
+        SyscallCode::KECCAK_PERMUTE | SyscallCode::KECCAK_PERMUTE_12 => {
             precompiles::keccak256::keccak256_permute(rt, code, args1, args2)
         }
         SyscallCode::BLS12381_FP2_ADD | SyscallCode::BLS12381_FP2_SUB => {
