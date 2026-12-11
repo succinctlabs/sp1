@@ -158,7 +158,7 @@ impl<M: ExecutionMode> ShapeChecker<M> {
             syscall_code.as_air_id().unwrap()
         };
 
-        let rows_per_event = syscall_air_id.rows_per_event() as u64;
+        let rows_per_event = syscall_code.rows_per_event() as u64;
         self.heights[syscall_air_id] += rows_per_event;
 
         self.trace_area += rows_per_event * self.costs[syscall_air_id];

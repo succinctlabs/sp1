@@ -125,7 +125,7 @@ pub fn cost_and_height_per_syscall(
         syscall_code.as_air_id().unwrap()
     };
 
-    let rows_per_event = air_id.rows_per_event();
+    let rows_per_event = syscall_code.rows_per_event();
     let mut cost_per_syscall = 0;
     let mut max_height_per_syscall = rows_per_event;
 
