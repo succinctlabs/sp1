@@ -140,9 +140,8 @@ impl NetworkProverBuilder {
     /// Sets the network signer to use for signing requests.
     ///
     /// # Details
-    /// This method allows you to provide a custom signer implementation, such as AWS KMS or
-    /// a local private key signer. If both `signer` and `private_key` are provided, the signer
-    /// takes precedence.
+    /// This method accepts a local private key signer or an AWS KMS signer with the `aws-kms`
+    /// feature. If both `signer` and `private_key` are provided, the signer takes precedence.
     #[must_use]
     pub fn signer(mut self, signer: NetworkSigner) -> Self {
         self.signer = Some(signer);

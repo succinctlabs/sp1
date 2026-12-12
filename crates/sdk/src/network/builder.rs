@@ -205,9 +205,8 @@ impl NetworkProverBuilder {
     /// Sets the network signer to use for signing requests.
     ///
     /// # Details
-    /// This method allows you to provide a custom signer implementation, such as AWS KMS or
-    /// a local private key signer. If both `signer` and `private_key` are provided, the signer
-    /// takes precedence.
+    /// This method accepts a local private key signer or an AWS KMS signer with the `aws-kms`
+    /// feature. If both `signer` and `private_key` are provided, the signer takes precedence.
     ///
     /// # Examples
     ///
@@ -220,14 +219,16 @@ impl NetworkProverBuilder {
     /// let prover = ProverClient::builder().network().signer(signer).build();
     /// ```
     ///
-    /// Using AWS KMS:
+    /// The `aws-kms` feature enables KMS signing.
+    ///
     /// ```rust,no_run
+    /// # #[cfg(feature = "aws-kms")]
+    /// # async fn example() {
     /// use sp1_sdk::{network::signer::NetworkSigner, ProverClient};
     ///
-    /// # async fn example() {
     /// let kms_key_arn = "arn:aws:kms:us-east-1:123456789:key/key-id";
     /// let signer = NetworkSigner::aws_kms(kms_key_arn).await.unwrap();
-    /// let prover = ProverClient::builder().network().signer(signer).build();
+    /// let prover = ProverClient::builder().network().signer(signer).build().await;
     /// # }
     /// ```
     #[must_use]
@@ -287,14 +288,16 @@ impl NetworkProverBuilder {
     /// let prover = ProverClient::builder().network().signer(signer).build();
     /// ```
     ///
-    /// Using AWS KMS:
+    /// The `aws-kms` feature enables KMS signing.
+    ///
     /// ```rust,no_run
+    /// # #[cfg(feature = "aws-kms")]
+    /// # async fn example() {
     /// use sp1_sdk::{network::signer::NetworkSigner, ProverClient};
     ///
-    /// # async fn example() {
     /// let kms_key_arn = "arn:aws:kms:us-east-1:123456789:key/key-id";
     /// let signer = NetworkSigner::aws_kms(kms_key_arn).await.unwrap();
-    /// let prover = ProverClient::builder().network().signer(signer).build();
+    /// let prover = ProverClient::builder().network().signer(signer).build().await;
     /// # }
     /// ```
     #[must_use]

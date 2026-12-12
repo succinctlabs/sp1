@@ -89,13 +89,11 @@ default = []
 native-gnark = ["dep:sp1-recursion-gnark-ffi", "sp1-prover/native-gnark"]
 # TODO: Once alloy has a 1.* release, we can likely remove this feature flag, as there will be less
 # dependency resolution issues.
-network = [
+network = ["network-core", "aws-kms"]
+network-core = [
   "dep:prost",
-  "dep:aws-config",
-  "dep:aws-sdk-kms",
   "dep:rustls",
   "dep:alloy-signer",
-  "dep:alloy-signer-aws",
   "dep:alloy-signer-local",
   "dep:alloy-primitives",
   "dep:reqwest",
@@ -104,6 +102,12 @@ network = [
   "dep:tonic-prost",
   "dep:backoff",
   "dep:zstd",
+]
+aws-kms = [
+  "network-core",
+  "dep:aws-config",
+  "dep:aws-sdk-kms",
+  "dep:alloy-signer-aws",
 ]
 tee-2fa = []
 reserved-capacity = ["network"]

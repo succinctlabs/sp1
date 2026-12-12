@@ -2,6 +2,9 @@
 //!
 //! A library for interacting with the SP1 RISC-V zkVM.
 //!
+//! Enable `network-core` to use the network client with local private keys or a custom signer.
+//! The `network` feature also includes AWS KMS signing.
+//!
 //! Visit the [Getting Started](https://docs.succinct.xyz/docs/sp1/getting-started/install) section
 //! in the official SP1 documentation for a quick start guide.
 
@@ -39,9 +42,9 @@ pub use cuda::CudaProver;
 pub mod env;
 
 pub mod install;
-#[cfg(feature = "network")]
+#[cfg(feature = "network-core")]
 pub mod network;
-#[cfg(feature = "network")]
+#[cfg(feature = "network-core")]
 pub use network::prover::NetworkProver;
 
 #[cfg(feature = "blocking")]
