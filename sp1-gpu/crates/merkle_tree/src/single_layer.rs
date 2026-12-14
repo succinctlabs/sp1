@@ -215,7 +215,7 @@ where
         if count == 0 {
             return Ok(());
         }
-        let scope = tree.backend();
+        let scope = out.backend().clone();
         unsafe {
             let out_ptr = out.as_mut_ptr().add(out_offset);
             if bottom > 0 {
@@ -276,7 +276,7 @@ where
         if total == 0 {
             return;
         }
-        let scope = tensor.backend();
+        let scope = out.backend().clone();
         unsafe {
             let out_ptr = out.as_mut_ptr().add(out_offset);
             let block_dim = 256usize;
@@ -510,6 +510,46 @@ mod tests {
                 let (actual, _) = gpu.commit_tensors(&device.into_inner()).unwrap();
                 assert_eq!(actual, expected, "row width {width}");
             }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn enqueued_openings_and_paths_run_on_the_stream_of_their_output() {
+        use sp1_gpu_cudart::run_sync_in_place;
+
+        run_sync_in_place(|scope| {
+            let prover = Poseidon2SP1Field16CudaProver::new(&scope);
+            let height = 1 << MIN_TRUNCATED_HEIGHT;
+            let leaves = (1..=4 * height)
+                .map(SP1Field::from_canonical_usize)
+                .collect::<Tensor<_>>()
+                .reshape([4, height]);
+            let leaves = DeviceTensor::from_host(&leaves, &scope).unwrap().into_inner();
+            let (_, data) = prover.commit_tensors(&leaves).unwrap();
+            let indices = [5, height - 3];
+            let openings = prover.compute_openings_at_indices(&leaves, &indices);
+            let paths = prover.prove_openings_at_indices(&data, &leaves, &indices).unwrap().paths;
+
+            scope.sleep(std::time::Duration::from_millis(100));
+            run_sync_in_place(|other| {
+                let mut device_indices = Buffer::with_capacity_in(indices.len(), other.clone());
+                device_indices.extend_from_host_slice(&indices).unwrap();
+                let mut device_openings =
+                    Buffer::with_capacity_in(openings.total_len(), other.clone());
+                let mut device_paths = Buffer::with_capacity_in(paths.total_len(), other);
+                device_openings.write_bytes(0, size_of_val(openings.as_slice())).unwrap();
+                device_paths.write_bytes(0, size_of_val(paths.as_slice())).unwrap();
+                prover.enqueue_openings_into(&leaves, &device_indices, 0, &mut device_openings, 0);
+                prover
+                    .enqueue_paths_into(&data, &leaves, &device_indices, 0, &mut device_paths, 0)
+                    .unwrap();
+                unsafe {
+                    assert_eq!(device_openings.copy_into_host_vec(), openings.as_slice());
+                    assert_eq!(device_paths.copy_into_host_vec(), paths.as_slice());
+                }
+            })
+            .unwrap();
         })
         .unwrap();
     }
