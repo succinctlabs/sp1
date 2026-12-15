@@ -33,8 +33,5 @@ thiserror = { workspace = true }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 bytes = { workspace = true }
 
-[dev-dependencies]
-sp1-core-machine = { workspace = true }
-
 [lints]
 workspace = true
