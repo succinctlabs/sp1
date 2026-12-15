@@ -331,10 +331,67 @@ pub trait ArtifactClient: Send + Sync + Clone + 'static {
     }
 }
 
+/// A proof-scoped index of live in-memory artifacts, shared between the local
+/// worker client (which records a proof's artifacts as it submits tasks) and
+/// [`InMemoryArtifactClient`] (which drops them as they are deleted). Because the
+/// deleter maintains it, it only ever holds artifacts that are still live - so it
+/// stays bounded - and `take` returns whatever a proof leaked so it can be freed.
+#[derive(Clone, Default)]
+pub struct ProofArtifacts(Arc<std::sync::Mutex<ProofArtifactsInner>>);
+
+#[derive(Default)]
+struct ProofArtifactsInner {
+    by_proof: HashMap<String, HashSet<String>>,
+    of_artifact: HashMap<String, String>,
+}
+
+impl ProofArtifacts {
+    /// Record `artifact` as belonging to `proof`.
+    pub fn track(&self, proof: &str, artifact: &str) {
+        let mut g = self.0.lock().unwrap();
+        g.by_proof.entry(proof.to_owned()).or_default().insert(artifact.to_owned());
+        g.of_artifact.insert(artifact.to_owned(), proof.to_owned());
+    }
+
+    /// Drop `artifact` from the index (called when it is deleted).
+    pub fn untrack(&self, artifact: &str) {
+        let mut g = self.0.lock().unwrap();
+        if let Some(proof) = g.of_artifact.remove(artifact) {
+            if let Some(set) = g.by_proof.get_mut(&proof) {
+                set.remove(artifact);
+                if set.is_empty() {
+                    g.by_proof.remove(&proof);
+                }
+            }
+        }
+    }
+
+    /// Remove and return the artifacts still tracked for `proof` (the ones it
+    /// leaked - everything else was already deleted and untracked).
+    pub fn take(&self, proof: &str) -> HashSet<String> {
+        let mut g = self.0.lock().unwrap();
+        let ids = g.by_proof.remove(proof).unwrap_or_default();
+        for id in &ids {
+            g.of_artifact.remove(id);
+        }
+        ids
+    }
+
+    /// Total number of tracked (live) artifacts across all proofs.
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap().of_artifact.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[derive(Clone)]
 pub struct InMemoryArtifactClient {
-    artifacts: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    artifacts: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
     refs: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    index: ProofArtifacts,
 }
 
 impl fmt::Debug for InMemoryArtifactClient {
@@ -345,10 +402,22 @@ impl fmt::Debug for InMemoryArtifactClient {
 
 impl InMemoryArtifactClient {
     pub fn new() -> Self {
+        Self::with_index(ProofArtifacts::default())
+    }
+
+    /// Create a client whose deletions also prune `index`. Share one index with
+    /// the local worker client so a proof's artifacts drop out as they go.
+    pub fn with_index(index: ProofArtifacts) -> Self {
         Self {
             artifacts: Arc::new(RwLock::new(HashMap::new())),
             refs: Arc::new(Mutex::new(HashMap::new())),
+            index,
         }
+    }
+
+    async fn shared_bytes(&self, artifact: &impl ArtifactId) -> Result<Arc<Vec<u8>>> {
+        let artifacts = self.artifacts.read().await;
+        artifacts.get(artifact.id()).cloned().ok_or_else(|| anyhow!("artifact not found"))
     }
 }
 
@@ -366,7 +435,7 @@ impl ArtifactClient for InMemoryArtifactClient {
         data: Vec<u8>,
     ) -> Result<()> {
         let mut artifacts = self.artifacts.write().await;
-        artifacts.insert(artifact.id().to_string(), data.clone());
+        artifacts.insert(artifact.id().to_string(), Arc::new(data));
         Ok(())
     }
 
@@ -375,9 +444,17 @@ impl ArtifactClient for InMemoryArtifactClient {
         artifact: &impl ArtifactId,
         _artifact_type: ArtifactType,
     ) -> Result<Vec<u8>> {
-        let artifacts = self.artifacts.read().await;
-        let bytes = artifacts.get(artifact.id()).ok_or_else(|| anyhow!("artifact not found"))?;
-        Ok(bytes.clone())
+        Ok(self.shared_bytes(artifact).await?.as_ref().clone())
+    }
+
+    async fn download_with_type<T: DeserializeOwned + Send + Sync + 'static>(
+        &self,
+        artifact: &impl ArtifactId,
+        _artifact_type: ArtifactType,
+    ) -> Result<T> {
+        // Keep the stored bytes alive while decoding, without copying them or holding the lock.
+        let bytes = self.shared_bytes(artifact).await?;
+        Ok(tokio::task::spawn_blocking(move || bincode::deserialize(bytes.as_slice())).await??)
     }
 
     async fn exists(
@@ -390,8 +467,8 @@ impl ArtifactClient for InMemoryArtifactClient {
     }
 
     async fn delete(&self, artifact: &impl ArtifactId, _artifact_type: ArtifactType) -> Result<()> {
-        let mut artifacts = self.artifacts.write().await;
-        artifacts.remove(artifact.id());
+        self.artifacts.write().await.remove(artifact.id());
+        self.index.untrack(artifact.id());
         Ok(())
     }
 
@@ -400,9 +477,17 @@ impl ArtifactClient for InMemoryArtifactClient {
         artifacts: &[impl ArtifactId],
         _artifact_type: ArtifactType,
     ) -> Result<()> {
-        let mut artifact_map = self.artifacts.write().await;
+        // Drop bytes first under the tokio lock, then prune the (independent)
+        // proof-artifact index. Splitting the critical sections keeps the tokio
+        // write lock from being held while we churn the index's std mutex.
+        {
+            let mut artifact_map = self.artifacts.write().await;
+            for artifact in artifacts {
+                artifact_map.remove(artifact.id());
+            }
+        }
         for artifact in artifacts {
-            artifact_map.remove(artifact.id());
+            self.index.untrack(artifact.id());
         }
         Ok(())
     }
@@ -434,5 +519,35 @@ impl ArtifactClient for InMemoryArtifactClient {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_artifact_snapshots_survive_replacement_and_deletion() {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let client = InMemoryArtifactClient::new();
+            let artifact = client.create_artifact().unwrap();
+            let original = vec![17u8; 4096];
+            client.upload(&artifact, &original).await.unwrap();
+            assert_eq!(client.download::<Vec<u8>>(&artifact).await.unwrap(), original);
+
+            let snapshot = client.shared_bytes(&artifact).await.unwrap();
+            let mut raw = client
+                .download_raw(&artifact, ArtifactType::UnspecifiedArtifactType)
+                .await
+                .unwrap();
+            raw.fill(0);
+            assert_eq!(client.download::<Vec<u8>>(&artifact).await.unwrap(), original);
+
+            client.upload(&artifact, vec![23u8; 16]).await.unwrap();
+            assert_eq!(client.download::<Vec<u8>>(&artifact).await.unwrap(), vec![23u8; 16]);
+            client.delete(&artifact, ArtifactType::UnspecifiedArtifactType).await.unwrap();
+            assert!(client.download::<Vec<u8>>(&artifact).await.is_err());
+            assert_eq!(bincode::deserialize::<Vec<u8>>(snapshot.as_slice()).unwrap(), original);
+        });
     }
 }

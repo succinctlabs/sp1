@@ -828,17 +828,29 @@ impl TranspilerBackend {
     fn jump_to_pc(&mut self) {
         self.load_pc_into_register(TEMP_A);
 
-        let pc_base = self.pc_base as i32;
         dynasm! {
             self;
             .arch x64;
 
             // If the PC we want to jump to is 1, jump to the exit label.
             cmp Rq(TEMP_A), 1;
-            je ->exit;
+            je ->exit
+        }
 
-            // Subtract the pc base to get the offset from the start of the program.
-            sub Rq(TEMP_A), pc_base;
+        let pc_base = self.pc_base;
+        if pc_base as i64 == (pc_base as i32) as i64 {
+            // `pc_base` is sign-extended `i32`, so direct subtraction works.
+            dynasm! { self; .arch x64; sub Rq(TEMP_A), pc_base as i32 }
+        } else {
+            // In this case, load the full `pc_base` into a register, then subtract.
+            do_load_imm_var!(self, TEMP_B, pc_base);
+            dynasm! { self; .arch x64; sub Rq(TEMP_A), Rq(TEMP_B) }
+        }
+
+        dynasm! {
+            self;
+            .arch x64;
+
             // Divide by 4 to get the index (each instruction is 4 bytes).
             shr Rq(TEMP_A), 2;
             // Lookup into the jump table, scaling by 8 since the pointers are 8 bytes.
@@ -876,6 +888,38 @@ impl TranspilerBackend {
             // Add the inverted value to global_clk
             add Rq(GLOBAL_CLK), Rq(TEMP_A)
         }
+    }
+
+    fn end_jalr(&mut self, jump_target: Option<u64>) {
+        self.branch_generated = true;
+        if self.may_early_exit {
+            self.exit_if_trace_exceeds(self.max_trace_size);
+        }
+
+        if let Some(target_pc) = jump_target {
+            if let Some(label) = self.label_for_pc(target_pc) {
+                // A compile-time register value may be stale when JALR is a jump target.
+                // Only use its direct jump if it agrees with the runtime PC.
+                if target_pc as i64 == (target_pc as i32) as i64 {
+                    dynasm! {
+                        self;
+                        .arch x64;
+                        cmp rax, target_pc as i32;
+                        je =>label
+                    }
+                } else {
+                    do_load_imm_var!(self, TEMP_A, target_pc);
+                    dynasm! {
+                        self;
+                        .arch x64;
+                        cmp rax, Rq(TEMP_A);
+                        je =>label
+                    }
+                }
+            }
+        }
+
+        self.jump_to_pc();
     }
 
     fn end_branch(&mut self, jump_target: Option<u64>) {

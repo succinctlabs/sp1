@@ -33,7 +33,6 @@ sp1-core-executor-runner = { workspace = true }
 sp1-primitives = { workspace = true }
 slop-algebra = { workspace = true }
 slop-bn254 = { workspace = true }
-# slop-util = { workspace = true }
 bincode = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 itertools = { workspace = true }
@@ -51,6 +50,7 @@ tokio = { workspace = true, features = [
     "process",
 ] }
 futures = { workspace = true }
+fd-lock = { workspace = true }
 serial_test = { workspace = true }
 num-bigint = { workspace = true }
 thiserror = { workspace = true }
@@ -71,7 +71,6 @@ hex = { workspace = true }
 
 [dev-dependencies]
 test-artifacts = { path = "../test-artifacts" }
-anyhow = { workspace = true }
 
 [[bin]]
 name = "build_recursion_vks"
@@ -98,7 +97,11 @@ path = "scripts/gen_soundcalc_toml.rs"
 native-gnark = ["sp1-recursion-gnark-ffi/native"]
 debug = ["sp1-core-machine/debug"]
 bigint-rug = ["sp1-core-machine/bigint-rug"]
-experimental = []
+experimental = [
+  "sp1-core-executor/experimental",
+  "sp1-verifier/experimental",
+  "sp1-recursion-gnark-ffi/experimental",
+]
 profiling = ["sp1-core-executor/profiling", "sp1-jit/profiling"]
 mprotect = [
   "experimental",

@@ -202,8 +202,8 @@ async fn main() {
         for (i, job) in jobs.iter().enumerate() {
             // Deserialize the record.
             let record_bytes = std::fs::read(&job.record_path).expect("failed to read record file");
-            let record: ExecutionRecord =
-                bincode::deserialize(&record_bytes).expect("failed to deserialize record");
+            let record = ExecutionRecord::from_replay_bytes(&record_bytes)
+                .expect("failed to deserialize record");
 
             // Deserialize the VK.
             let vk_bytes = std::fs::read(&job.vk_path).expect("failed to read vk file");

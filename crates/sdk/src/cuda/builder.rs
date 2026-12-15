@@ -109,12 +109,11 @@ impl CudaProverBuilder {
     pub async fn build(self) -> CudaProver {
         tracing::info!("initializing cuda prover");
         let machine = self.machine;
-        let node =
-            SP1LightNode::with_opts_and_machine(machine, self.core_opts.unwrap_or_default()).await;
-        let cuda_prover = match self.cuda_device_id {
-            Some(id) => CudaProverImpl::new_with_id(id).await,
-            None => CudaProverImpl::new().await,
-        };
+        let (node, cuda_prover) = futures::future::join(
+            SP1LightNode::with_opts_and_machine(machine, self.core_opts.unwrap_or_default()),
+            CudaProverImpl::new_with_id(self.cuda_device_id.unwrap_or(0)),
+        )
+        .await;
 
         CudaProver { node, prover: cuda_prover.expect("Failed to create the CUDA prover impl") }
     }

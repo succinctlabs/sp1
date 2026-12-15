@@ -1,11 +1,12 @@
-use hashbrown::HashMap;
-use itertools::Itertools;
 use slop_algebra::PrimeField32;
 use slop_maybe_rayon::prelude::{
     IndexedParallelIterator, ParallelIterator, ParallelSlice, ParallelSliceMut,
 };
 use sp1_core_executor::{
-    events::{ByteLookupEvent, ByteRecord, MemoryRecordEnum, PrecompileEvent, ShaExtendEvent},
+    events::{
+        ByteLookupEvent, ByteRecord, DenseByteLookupCounts, MemoryRecordEnum, PrecompileEvent,
+        ShaExtendEvent,
+    },
     ByteOpcode, ExecutionRecord, Program, SyscallCode, TrapError,
 };
 use sp1_hypercube::air::MachineAir;
@@ -57,7 +58,7 @@ impl<F: PrimeField32> MachineAir<F> for ShaExtendChip {
         };
 
         values.par_chunks_mut(NUM_SHA_EXTEND_COLS * 48).enumerate().for_each(|(idx, row)| {
-            let mut blu = Vec::new();
+            let mut blu = ();
             let event = &events[idx].1;
             let event =
                 if let PrecompileEvent::ShaExtend(event) = event { event } else { unreachable!() };
@@ -70,12 +71,12 @@ impl<F: PrimeField32> MachineAir<F> for ShaExtendChip {
 
     fn generate_dependencies(&self, input: &Self::Record, output: &mut Self::Record) {
         let events = input.get_precompile_events(SyscallCode::SHA_EXTEND);
-        let chunk_size = std::cmp::max(events.len() / num_cpus::get(), 1);
+        let chunk_size = std::cmp::max(events.len() / num_cpus::get(), 256);
 
-        let blu_batches = events
+        let counts = events
             .par_chunks(chunk_size)
             .map(|events| {
-                let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
+                let mut blu = DenseByteLookupCounts::default();
                 let mut row = vec![F::zero(); NUM_SHA_EXTEND_COLS * 48];
                 events.iter().for_each(|(syscall_event, event)| {
                     let event = if let PrecompileEvent::ShaExtend(event) = event {
@@ -87,9 +88,11 @@ impl<F: PrimeField32> MachineAir<F> for ShaExtendChip {
                 });
                 blu
             })
-            .collect::<Vec<_>>();
+            .reduce_with(DenseByteLookupCounts::merge);
 
-        output.add_byte_lookup_events_from_maps(blu_batches.iter().collect_vec());
+        if let Some(counts) = counts {
+            output.add_byte_lookup_counts(counts.finish());
+        }
     }
 
     fn included(&self, shard: &Self::Record) -> bool {

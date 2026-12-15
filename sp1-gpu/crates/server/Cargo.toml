@@ -18,7 +18,7 @@ sp1-prover = { workspace = true, features = ["native-gnark"] }
 sp1-primitives = { workspace = true }
 sp1-gpu-prover = { workspace = true }
 sp1-gpu-cudart = { workspace = true }
-sp1-recursion-gnark-ffi = { workspace = true }
+sp1-recursion-gnark-ffi = { workspace = true, features = ["cuda"] }
 sha2 = "0.10.9"
 bincode = "1.3.3"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
@@ -33,4 +33,12 @@ tikv-jemallocator = { version = "0.6", features = ["profiling", "stats"] }
 workspace = true
 
 [features]
-groth16-cuda = ["sp1-recursion-gnark-ffi/groth16-cuda"]
+nvidia-ntt = ["sp1-gpu-prover/nvidia-ntt"]
+experimental = ["sp1-prover/experimental", "sp1-gpu-prover/experimental"]
+mprotect = [
+  "experimental",
+  "sp1-core-executor/mprotect",
+  "sp1-core-machine/mprotect",
+  "sp1-gpu-prover/mprotect",
+  "sp1-prover/mprotect",
+]

@@ -34,9 +34,9 @@ num = { workspace = true }
 typenum = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 strum = { workspace = true, features = ["derive"] }
 tiny-keccak = { workspace = true, features = ["keccak"] }
-vec_map = { workspace = true, features = ["serde"] }
 enum-map = { workspace = true, features = ["serde"] }
 subenum = { workspace = true }
 serde_arrays = { workspace = true }
@@ -58,6 +58,7 @@ test-artifacts = { path = "../../test-artifacts" }
 
 [features]
 bigint-rug = ["sp1-curves/bigint-rug"]
+experimental = []
 profiling = [
   "dep:rustc-demangle",
   "dep:gecko_profile",

@@ -1,5 +1,5 @@
 use core::pin::pin;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use slop_alloc::mem::DeviceMemory;
 use slop_futures::queue::Worker;
 use slop_tensor::{Dimensions, Tensor};
@@ -21,7 +21,7 @@ use slop_alloc::{Backend, Buffer, HasBackend, Slice};
 use slop_challenger::IopCtx;
 use slop_jagged::JaggedProverData;
 use slop_multilinear::Mle;
-use sp1_gpu_cudart::sys::v2_kernels::{
+use sp1_gpu_cudart::sys::kernels::{
     count_and_add_kernel, fill_buffer, generate_col_index, generate_start_indices,
     sum_to_trace_kernel,
 };
@@ -35,6 +35,8 @@ use sp1_hypercube::{Chip, ChipStatistics, MachineRecord};
 
 use sp1_gpu_basefold::CudaStackedPcsProverData;
 use sp1_gpu_utils::{Felt, JaggedMle, JaggedTraceMle, TraceDenseData, TraceOffset};
+
+mod lookup_counts;
 
 pub mod test_utils;
 
@@ -76,20 +78,32 @@ impl Trace<TaskScope> {
     }
 }
 
+/// Where the preprocessed traces of a shard come from.
+pub enum Preprocessed<'a, P> {
+    /// They are generated from the program.
+    Program(Arc<P>),
+    /// They are copied from the traces of a setup.
+    Setup(&'a JaggedTraceMle<Felt, TaskScope>),
+}
+
 pub struct CudaShardProverData<GC: IopCtx, Air: MachineAir<GC::F>> {
     /// The preprocessed traces.
-    pub preprocessed_traces: JaggedTraceMle<Felt, TaskScope>,
+    pub preprocessed_traces: Arc<JaggedTraceMle<Felt, TaskScope>>,
     /// The pcs data for the preprocessed traces.
-    pub preprocessed_data: JaggedProverData<GC, CudaStackedPcsProverData<GC>>,
+    pub preprocessed_data: Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
     phantom: PhantomData<Air>,
 }
 
 impl<GC: IopCtx, Air: MachineAir<GC::F>> CudaShardProverData<GC, Air> {
     pub fn new(
         preprocessed_traces: JaggedTraceMle<Felt, TaskScope>,
-        preprocessed_data: JaggedProverData<GC, CudaStackedPcsProverData<GC>>,
+        preprocessed_data: Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
     ) -> Self {
-        Self { preprocessed_traces, preprocessed_data, phantom: PhantomData }
+        Self {
+            preprocessed_traces: Arc::new(preprocessed_traces),
+            preprocessed_data,
+            phantom: PhantomData,
+        }
     }
 
     pub fn preprocessed_table_heights(&self) -> BTreeMap<String, usize> {
@@ -153,7 +167,13 @@ async fn generate_jagged_traces(
     initial_cols: usize,
     log_stacking_height: u32,
     max_log_row_count: u32,
-) -> (usize, usize, usize, BTreeMap<String, TraceOffset>) {
+) -> (usize, usize, usize, usize, BTreeMap<String, TraceOffset>) {
+    // Returns (final_offset, final_cols, padding_size_elements,
+    // padding_col_count, table_index). `padding_col_count` is the number of
+    // padding *columns* the "final padding" closure appended (always ≥ 1);
+    // both callers (prep and main phases) propagate it into
+    // `TraceDenseData.{prep,main}_padding_col_count` so downstream consumers
+    // don't have to guess.
     let mut offset = initial_offset;
     let mut cols_so_far = initial_cols;
     let mut table_index = BTreeMap::new();
@@ -308,7 +328,7 @@ async fn generate_jagged_traces(
             }
             column_heights.push(0);
             cols_so_far += 1;
-            return (next_multiple, cols_so_far, 0, table_index);
+            return (next_multiple, cols_so_far, 0, 1, table_index);
         }
         let dst_dense_slice = &mut dense_data[offset..next_multiple];
         let dst_col_idx_slice = &mut col_index[offset >> 1..(next_multiple >> 1)];
@@ -352,7 +372,7 @@ async fn generate_jagged_traces(
             .extend((0..num_added_cols - 1).map(|_| (1 << (max_log_row_count - 1)) as u32));
         column_heights.push((remainder >> 1) as u32);
         cols_so_far += num_added_cols;
-        (next_multiple, cols_so_far, next_multiple - offset, table_index)
+        (next_multiple, cols_so_far, next_multiple - offset, num_added_cols, table_index)
     });
 
     result
@@ -475,23 +495,44 @@ async fn device_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
     named_traces
 }
 
+/// The cells that `traces` take in the dense data, with its padding.
+fn padded_trace_size(traces: &BTreeMap<String, Trace>, log_stacking_height: u32) -> usize {
+    traces
+        .values()
+        .map(|trace| match trace {
+            Trace::Real(mle) => mle.guts().as_buffer().len(),
+            Trace::Padding(_) => 0,
+        })
+        .sum::<usize>()
+        .next_multiple_of(1 << log_stacking_height)
+}
+
+/// Grow the storage of a key to `required` cells, keeping the `prefix` that it holds.
+fn reserve_trace<T: Copy>(buffer: &mut Buffer<T, TaskScope>, prefix: usize, required: usize) {
+    if required > buffer.capacity() {
+        let mut grown = Buffer::with_capacity_in(required, buffer.backend().clone());
+        grown.extend_from_device_slice(&buffer[..prefix]).unwrap();
+        *buffer = grown;
+    }
+}
+
 async fn allocate_and_initialize_traces(
     preprocessed_traces: BTreeMap<String, Trace<TaskScope>>,
-    max_trace_size: usize,
+    capacity: usize,
     log_stacking_height: u32,
     max_log_row_count: u32,
     backend: &TaskScope,
 ) -> JaggedTraceMle<Felt, TaskScope> {
-    let total_bytes = max_trace_size * std::mem::size_of::<Felt>()
-        + (max_trace_size >> 1) * std::mem::size_of::<u32>()
+    let total_bytes = capacity * std::mem::size_of::<Felt>()
+        + (capacity >> 1) * std::mem::size_of::<u32>()
         + MAX_COLS_PER_TRACE * std::mem::size_of::<u32>();
 
     let total_gb = total_bytes as f64 / (1 << 30) as f64;
     tracing::debug!("Allocating {:?} GB of traces", total_gb);
     let mut dense_data: Buffer<Felt, TaskScope> =
-        Buffer::with_capacity_in(max_trace_size, backend.clone());
+        Buffer::with_capacity_in(capacity, backend.clone());
     let mut col_index: Buffer<u32, TaskScope> =
-        Buffer::with_capacity_in(max_trace_size >> 1, backend.clone());
+        Buffer::with_capacity_in(capacity >> 1, backend.clone());
 
     let mut start_indices: Buffer<u32, TaskScope> =
         Buffer::with_capacity_in(MAX_COLS_PER_TRACE, backend.clone());
@@ -505,19 +546,24 @@ async fn allocate_and_initialize_traces(
     }
 
     // Put them in right places. Todo: parallelize.
-    let (preprocessed_offset, preprocessed_cols, preprocessed_padding, preprocessed_table_index) =
-        generate_jagged_traces(
-            &mut dense_data,
-            &mut col_index,
-            &mut start_indices,
-            &mut column_heights,
-            preprocessed_traces,
-            0,
-            0,
-            log_stacking_height,
-            max_log_row_count,
-        )
-        .await;
+    let (
+        preprocessed_offset,
+        preprocessed_cols,
+        preprocessed_padding,
+        prep_padding_col_count,
+        preprocessed_table_index,
+    ) = generate_jagged_traces(
+        &mut dense_data,
+        &mut col_index,
+        &mut start_indices,
+        &mut column_heights,
+        preprocessed_traces,
+        0,
+        0,
+        log_stacking_height,
+        max_log_row_count,
+    )
+    .await;
 
     let trace_dense_data: TraceDenseData<Felt, TaskScope> = TraceDenseData {
         dense: dense_data,
@@ -527,13 +573,56 @@ async fn allocate_and_initialize_traces(
         main_table_index: BTreeMap::new(),
         preprocessed_padding,
         main_padding: 0,
+        prep_padding_col_count,
+        // Main phase hasn't run yet; updated in `copy_main_jagged_traces`.
+        main_padding_col_count: 0,
     };
 
+    // Upload column_heights once at the end of tracegen — the rest of the
+    // pipeline (zerocheck, fix-last-variable) consumes it on device.
+    let column_heights_dev =
+        DeviceBuffer::from_host_slice(&column_heights, backend).unwrap().into_inner();
     JaggedTraceMle(JaggedMle {
         dense_data: trace_dense_data,
         col_index,
         start_indices,
-        column_heights,
+        column_heights: column_heights_dev,
+    })
+}
+
+/// Copy the preprocessed traces of `source` into storage for `capacity` cells.
+pub fn copy_program_prefix(
+    source: &JaggedTraceMle<Felt, TaskScope>,
+    capacity: usize,
+    backend: &TaskScope,
+) -> JaggedTraceMle<Felt, TaskScope> {
+    fn copy<T: Copy>(
+        source: &Slice<T, TaskScope>,
+        capacity: usize,
+        backend: &TaskScope,
+    ) -> Buffer<T, TaskScope> {
+        let mut target = Buffer::with_capacity_in(capacity, backend.clone());
+        target.extend_from_device_slice(source).unwrap();
+        target
+    }
+    let prefix = source.dense();
+    let cells = prefix.preprocessed_offset;
+    let cols = prefix.preprocessed_cols;
+    JaggedTraceMle(JaggedMle {
+        dense_data: TraceDenseData {
+            dense: copy(&prefix.dense[..cells], capacity, backend),
+            preprocessed_offset: cells,
+            preprocessed_cols: cols,
+            preprocessed_table_index: prefix.preprocessed_table_index.clone(),
+            main_table_index: BTreeMap::new(),
+            preprocessed_padding: prefix.preprocessed_padding,
+            main_padding: 0,
+            prep_padding_col_count: prefix.prep_padding_col_count,
+            main_padding_col_count: 0,
+        },
+        col_index: copy(&source.col_index[..cells >> 1], capacity >> 1, backend),
+        start_indices: copy(&source.start_indices[..cols + 1], MAX_COLS_PER_TRACE, backend),
+        column_heights: copy(&source.column_heights[..cols], MAX_COLS_PER_TRACE, backend),
     })
 }
 
@@ -581,8 +670,13 @@ async fn copy_main_jagged_traces(
         preprocessed_cols,
         main_table_index,
         main_padding,
+        main_padding_col_count,
         ..
     } = trace_dense_data;
+
+    let required = *preprocessed_offset + padded_trace_size(&traces, log_stacking_height);
+    reserve_trace(dense_data, *preprocessed_offset, required);
+    reserve_trace(col_index, *preprocessed_offset >> 1, required >> 1);
 
     unsafe {
         dense_data.set_len(dense_data.capacity());
@@ -590,23 +684,38 @@ async fn copy_main_jagged_traces(
         start_indices.set_len(start_indices.capacity());
     }
 
-    // Put them in right places. Todo: parallelize.
-    let (final_offset, final_cols, final_main_padding, new_main_table_index) =
-        generate_jagged_traces(
-            dense_data,
-            col_index,
-            start_indices,
-            column_heights,
-            traces,
-            *preprocessed_offset,
-            *preprocessed_cols,
-            log_stacking_height,
-            max_log_row_count,
-        )
-        .await;
+    // `column_heights` is device-resident; download for the host-side
+    // generation loop, then upload the new vector back. The loop is the
+    // host's tracegen — no benefit to keeping the device buffer live during
+    // it.
+    let backend = dense_data.backend().clone();
+    let mut column_heights_host: Vec<u32> = unsafe { column_heights.copy_into_host_vec() };
 
+    // Put them in right places. Todo: parallelize.
+    let (
+        final_offset,
+        final_cols,
+        final_main_padding,
+        final_main_padding_col_count,
+        new_main_table_index,
+    ) = generate_jagged_traces(
+        dense_data,
+        col_index,
+        start_indices,
+        &mut column_heights_host,
+        traces,
+        *preprocessed_offset,
+        *preprocessed_cols,
+        log_stacking_height,
+        max_log_row_count,
+    )
+    .await;
+
+    *column_heights =
+        DeviceBuffer::from_host_slice(&column_heights_host, &backend).unwrap().into_inner();
     *main_table_index = new_main_table_index;
     *main_padding = final_main_padding;
+    *main_padding_col_count = final_main_padding_col_count;
 
     if main_table_index.contains_key("Global") && global_dependencies_opt {
         update_global_dependencies(dense_data, main_table_index);
@@ -643,9 +752,11 @@ pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
     let preprocessed_traces =
         device_preprocessed_tracegen(program, host_phase_tracegen, backend).await;
 
+    let capacity = padded_trace_size(&preprocessed_traces, log_stacking_height);
+    assert!(capacity <= max_trace_size, "trace exceeds the configured maximum");
     let jagged_traces = allocate_and_initialize_traces(
         preprocessed_traces,
-        max_trace_size,
+        capacity,
         log_stacking_height,
         max_log_row_count,
         backend,
@@ -678,6 +789,18 @@ pub async fn setup_tracegen_permit<A: CudaTracegenAir<Felt>>(
     )
     .await;
     (jagged_traces, permit)
+}
+
+/// The sizes of a shard's traces, known before they are on the device.
+pub struct TraceShape {
+    /// The cells of the preprocessed traces, with their padding.
+    pub preprocessed: usize,
+    /// Whether the shard generates its preprocessed traces, or copies those of a setup.
+    pub generates_preprocessed: bool,
+    /// The cells of the main traces, with their padding.
+    pub main: usize,
+    /// The rows of the main traces, counted once for each interaction of their chip.
+    pub interaction_rows: usize,
 }
 
 /// Returns a tuple of (host phase tracegen, shape info).
@@ -774,6 +897,7 @@ where
 /// Puts traces on device. Returns (traces, public values).
 #[instrument(skip_all, level = "debug")]
 async fn device_main_tracegen<A: CudaTracegenAir<Felt>>(
+    machine: &Machine<Felt, A>,
     host_phase_tracegen: HostPhaseTracegen<A>,
     record: Arc<<A as MachineAir<Felt>>::Record>,
     initial_traces: BTreeMap<String, Trace>,
@@ -818,16 +942,27 @@ async fn device_main_tracegen<A: CudaTracegenAir<Felt>>(
         })
         .collect::<FuturesUnordered<_>>();
 
+    let mut counts = A::byte_lookups_deferred(&record)
+        .then(|| lookup_counts::LookupCounts::new(machine, &record, backend));
     let mut all_traces = initial_traces;
 
     // Combine the host and device trace streams and insert them into `all_traces`.
     futures::stream_select!(copied_host_traces, device_traces)
         .for_each(|(name, trace)| {
+            if let Some(counts) = &mut counts {
+                counts.count(&name, &trace);
+            }
             all_traces.insert(name, Trace::Real(trace));
             ready(())
         })
         .instrument(tracing::debug_span!("wait for device traces"))
         .await;
+
+    if let Some(counts) = counts {
+        // All producer counts are queued on the same stream as the uploads.
+        // Patch the receiving tables before jagged assembly and commitment.
+        counts.finalize(&mut all_traces);
+    }
 
     // All traces are now generated, so the public values are ready.
     // That is, this value will have the correct global cumulative sum.
@@ -855,6 +990,9 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     prover_permit: ProverSemaphore,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
+    // Deferred counting includes Global's sends. Its native trace generator
+    // remains enabled, but the legacy five-send histogram must not be added twice.
+    let patch_global_lookups = global_dependencies_opt && !A::byte_lookups_deferred(&record);
     // Start generating traces on host.
     let (host_phase_tracegen, host_phase_shape_info) =
         host_main_tracegen(machine, buffer.as_ptr() as usize, 0, record.clone()).await;
@@ -868,16 +1006,16 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     // - Copying host traces to the device.
     // - Generating traces on the device.
     let (traces, public_values) =
-        device_main_tracegen(host_phase_tracegen, record, initial_traces, backend).await;
+        device_main_tracegen(machine, host_phase_tracegen, record, initial_traces, backend).await;
 
     log_chip_stats(machine, &chip_set, &traces);
 
     copy_main_jagged_traces(
         traces,
-        &mut jagged_traces.preprocessed_traces,
+        Arc::make_mut(&mut jagged_traces.preprocessed_traces),
         log_stacking_height,
         max_log_row_count,
-        global_dependencies_opt,
+        patch_global_lookups,
     )
     .await;
 
@@ -915,7 +1053,6 @@ pub async fn main_tracegen_permit<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>
 /// Does tracegen for both preprocessed and main.
 ///
 /// TODO: output a `MainTraceData` (from shard_prover/types.rs)
-#[instrument(skip_all, level = "debug")]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
@@ -929,52 +1066,28 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     prover_permits: ProverSemaphore,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
-    let (prep_host_phase_tracegen, start_idx) =
-        host_preprocessed_tracegen(machine, buffer.as_ptr() as usize, program.clone()).await;
-
-    let (main_host_phase_tracegen, HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set }) =
-        host_main_tracegen(machine, buffer.as_ptr() as usize, start_idx, record.clone()).await;
-
-    // Wait for a prover to be available.
-    let permit =
-        prover_permits.acquire().instrument(tracing::debug_span!("acquire")).await.unwrap();
-
-    // Now that the permit is acquired, we can begin the following two tasks:
-    // - Copying host traces to the device.
-    // - Generating traces on the device.
-
-    let (preprocessed_traces, (main_traces, public_values)) = join!(
-        device_preprocessed_tracegen(program, prep_host_phase_tracegen, backend),
-        device_main_tracegen(main_host_phase_tracegen, record, initial_traces, backend)
-    );
-
-    log_chip_stats(machine, &chip_set, &main_traces);
-
-    let mut jagged_mle = allocate_and_initialize_traces(
-        preprocessed_traces,
+    full_tracegen_permit(
+        machine,
+        Preprocessed::Program(program),
+        record,
+        buffer,
         max_trace_size,
         log_stacking_height,
         max_log_row_count,
         backend,
-    )
-    .await;
-
-    copy_main_jagged_traces(
-        main_traces,
-        &mut jagged_mle,
-        log_stacking_height,
-        max_log_row_count,
+        prover_permits.exclusive(),
+        |_| unreachable!("a handle that takes the whole device does not ask for a workspace"),
         global_dependencies_opt,
     )
-    .await;
-
-    (public_values, jagged_mle, chip_set, permit)
+    .await
 }
 
+/// Does tracegen for main, and for preprocessed unless a setup has those traces.
+#[instrument(skip_all, level = "debug", name = "full_tracegen")]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
-    program: Arc<<A as MachineAir<Felt>>::Program>,
+    preprocessed: Preprocessed<'_, <A as MachineAir<Felt>>::Program>,
     record: Arc<<A as MachineAir<Felt>>::Record>,
     buffer: &Worker<PinnedBuffer<Felt>>,
     max_trace_size: usize,
@@ -982,21 +1095,110 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     max_log_row_count: u32,
     backend: &TaskScope,
     prover_permits: ProverSemaphore,
+    workspace: impl FnOnce(TraceShape) -> usize,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
-    let (public_values, jagged_mle, chip_set, permit) = full_tracegen(
-        machine,
-        program,
-        record,
-        buffer,
-        max_trace_size,
+    // Deferred counting includes Global's sends. Its native trace generator
+    // remains enabled, but the legacy five-send histogram must not be added twice.
+    let patch_global_lookups = global_dependencies_opt && !A::byte_lookups_deferred(&record);
+    let preprocessed = match preprocessed {
+        Preprocessed::Setup(prefix) => Either::Left(prefix),
+        Preprocessed::Program(program) => {
+            let host_phase_tracegen =
+                host_preprocessed_tracegen(machine, buffer.as_ptr() as usize, program.clone())
+                    .await;
+            Either::Right((program, host_phase_tracegen))
+        }
+    };
+    let start_idx = preprocessed.as_ref().right().map_or(0, |(_, (_, start_idx))| *start_idx);
+
+    let (main_host_phase_tracegen, HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set }) =
+        host_main_tracegen(machine, buffer.as_ptr() as usize, start_idx, record.clone()).await;
+
+    // Wait for a prover to be available.
+    let permit = prover_permits
+        .acquire_for_trace(|| {
+            let stacking = 1 << log_stacking_height;
+            let generates_preprocessed = preprocessed.is_right();
+            let preprocessed = match &preprocessed {
+                Either::Left(prefix) => prefix.dense().preprocessed_offset,
+                Either::Right((program, _)) => machine
+                    .chips()
+                    .iter()
+                    .map(|chip| {
+                        chip.preprocessed_num_rows(program).unwrap_or(0) * chip.preprocessed_width()
+                    })
+                    .sum::<usize>()
+                    .next_multiple_of(stacking),
+            };
+            let rows = |chip: &Chip<Felt, A>| chip.num_rows(record.as_ref()).unwrap_or(0);
+            workspace(TraceShape {
+                preprocessed,
+                generates_preprocessed,
+                main: chip_set
+                    .iter()
+                    .map(|chip| rows(chip) * chip.width())
+                    .sum::<usize>()
+                    .next_multiple_of(stacking),
+                interaction_rows: chip_set
+                    .iter()
+                    .map(|chip| rows(chip) * (chip.sends().len() + chip.receives().len()))
+                    .sum(),
+            })
+        })
+        .instrument(tracing::debug_span!("acquire"))
+        .await
+        .unwrap();
+
+    // Now that the permit is acquired, we can begin the following two tasks:
+    // - Copying host traces to the device.
+    // - Generating traces on the device.
+
+    let (preprocessed, (main_traces, public_values)) = join!(
+        async {
+            match preprocessed {
+                Either::Left(prefix) => Either::Left(prefix),
+                Either::Right((program, (host_phase_tracegen, _))) => Either::Right(
+                    device_preprocessed_tracegen(program, host_phase_tracegen, backend).await,
+                ),
+            }
+        },
+        device_main_tracegen(machine, main_host_phase_tracegen, record, initial_traces, backend)
+    );
+
+    log_chip_stats(machine, &chip_set, &main_traces);
+
+    let preprocessed_size = match &preprocessed {
+        Either::Left(prefix) => prefix.dense().preprocessed_offset,
+        Either::Right(preprocessed_traces) => {
+            padded_trace_size(preprocessed_traces, log_stacking_height)
+        }
+    };
+    let capacity = preprocessed_size + padded_trace_size(&main_traces, log_stacking_height);
+    assert!(capacity <= max_trace_size, "trace exceeds the configured maximum");
+    let mut jagged_mle = match preprocessed {
+        Either::Left(prefix) => copy_program_prefix(prefix, capacity, backend),
+        Either::Right(preprocessed_traces) => {
+            allocate_and_initialize_traces(
+                preprocessed_traces,
+                capacity,
+                log_stacking_height,
+                max_log_row_count,
+                backend,
+            )
+            .await
+        }
+    };
+
+    copy_main_jagged_traces(
+        main_traces,
+        &mut jagged_mle,
         log_stacking_height,
         max_log_row_count,
-        backend,
-        prover_permits,
-        global_dependencies_opt,
+        patch_global_lookups,
     )
     .await;
+
     (public_values, jagged_mle, chip_set, permit)
 }
 
@@ -1035,7 +1237,7 @@ mod tests {
     use serial_test::serial;
     use slop_algebra::AbstractField;
     use slop_alloc::{Buffer, GLOBAL_CPU_BACKEND};
-    use sp1_gpu_cudart::sys::v2_kernels::jagged_eval_kernel_chunked_felt;
+    use sp1_gpu_cudart::sys::kernels::jagged_eval_kernel_chunked_felt;
     use sp1_gpu_cudart::{
         run_in_place, DeviceBuffer, DevicePoint, DeviceTensor, PinnedBuffer, TaskScope,
     };
@@ -1097,7 +1299,7 @@ mod tests {
 
                 let trace = trace.eval_at(&z_row);
 
-                num_cols += trace.num_polynomials();
+                num_cols += trace.num_evaluations();
                 let tensor = trace.into_evaluations();
 
                 all_evals_host.extend_from_slice(tensor.as_buffer());
@@ -1112,7 +1314,7 @@ mod tests {
 
                 let trace = trace.eval_at(&z_row);
 
-                num_cols += trace.num_polynomials();
+                num_cols += trace.num_evaluations();
                 let tensor = trace.into_evaluations();
 
                 all_evals_host.extend_from_slice(tensor.as_buffer());
@@ -1250,18 +1452,19 @@ mod tests {
                 start_indices.assume_init();
             }
 
-            let (final_offset, final_cols, padding, table_index) = generate_jagged_traces(
-                &mut dense_data,
-                &mut col_index,
-                &mut start_indices,
-                &mut column_heights,
-                traces,
-                0,
-                0,
-                log_stacking_height,
-                max_log_row_count,
-            )
-            .await;
+            let (final_offset, final_cols, padding, prep_padding_col_count, table_index) =
+                generate_jagged_traces(
+                    &mut dense_data,
+                    &mut col_index,
+                    &mut start_indices,
+                    &mut column_heights,
+                    traces,
+                    0,
+                    0,
+                    log_stacking_height,
+                    max_log_row_count,
+                )
+                .await;
 
             assert_eq!(padding, 0, "Expected zero padding for perfect multiple");
 
@@ -1281,9 +1484,13 @@ mod tests {
                 main_table_index: BTreeMap::new(),
                 preprocessed_padding: padding,
                 main_padding: 0,
+                prep_padding_col_count,
+                main_padding_col_count: 0,
             };
+            let column_heights_dev =
+                DeviceBuffer::from_host_slice(&column_heights, &scope).unwrap().into_inner();
             let jagged_trace_mle =
-                JaggedTraceMle::new(trace_dense_data, col_index, start_indices, column_heights);
+                JaggedTraceMle::new(trace_dense_data, col_index, start_indices, column_heights_dev);
 
             // Evaluate the jagged MLE at a random point using the GPU pipeline.
             let z_row: Point<Ext, _> = Point::rand(&mut rng, max_log_row_count);
@@ -1353,18 +1560,19 @@ mod tests {
                 start_indices.assume_init();
             }
 
-            let (final_offset, final_cols, padding, table_index) = generate_jagged_traces(
-                &mut dense_data,
-                &mut col_index,
-                &mut start_indices,
-                &mut column_heights,
-                traces,
-                0,
-                0,
-                log_stacking_height,
-                max_log_row_count,
-            )
-            .await;
+            let (final_offset, final_cols, padding, prep_padding_col_count, table_index) =
+                generate_jagged_traces(
+                    &mut dense_data,
+                    &mut col_index,
+                    &mut start_indices,
+                    &mut column_heights,
+                    traces,
+                    0,
+                    0,
+                    log_stacking_height,
+                    max_log_row_count,
+                )
+                .await;
 
             assert!(padding > 0, "Expected non-zero padding for non-perfect-multiple");
 
@@ -1382,9 +1590,13 @@ mod tests {
                 main_table_index: BTreeMap::new(),
                 preprocessed_padding: padding,
                 main_padding: 0,
+                prep_padding_col_count,
+                main_padding_col_count: 0,
             };
+            let column_heights_dev =
+                DeviceBuffer::from_host_slice(&column_heights, &scope).unwrap().into_inner();
             let jagged_trace_mle =
-                JaggedTraceMle::new(trace_dense_data, col_index, start_indices, column_heights);
+                JaggedTraceMle::new(trace_dense_data, col_index, start_indices, column_heights_dev);
 
             let z_row: Point<Ext, _> = Point::rand(&mut rng, max_log_row_count);
             let gpu_evals = evaluate_traces(&jagged_trace_mle, &z_row);

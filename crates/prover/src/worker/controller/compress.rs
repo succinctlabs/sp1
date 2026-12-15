@@ -15,6 +15,7 @@ use sp1_recursion_circuit::machine::SP1ShapedWitnessValues;
 use tokio::{sync::mpsc, task::JoinSet};
 use tracing::Instrument;
 
+use super::ShardStream;
 use crate::{
     worker::{
         MessageReceiver, ProofData, RecursionProverData, ReduceTaskRequest, TaskContext, TaskError,
@@ -77,7 +78,9 @@ impl RangeProofs {
         let shard_range =
             serde_json::from_str(artifacts[0].id()).map_err(|e| TaskError::Fatal(e.into()))?;
         let proofs = artifacts[1..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|chunk| -> Result<RecursionProof, TaskError> {
                 let shard_range =
                     serde_json::from_str(chunk[0].id()).map_err(|e| TaskError::Fatal(e.into()))?;
@@ -323,7 +326,7 @@ impl CompressTree {
         &mut self,
         context: TaskContext,
         output: Artifact,
-        mut core_proofs_rx: MessageReceiver<ProofData>,
+        core_proofs_rx: MessageReceiver<ProofData>,
         artifact_client: &impl ArtifactClient,
         worker_client: &impl WorkerClient,
     ) -> Result<(), TaskError> {
@@ -354,13 +357,18 @@ impl CompressTree {
             let core_proof_map = core_proof_map.clone();
             async move {
                 let mut num_core_proofs = 0;
-                while let Some(proof_data) = core_proofs_rx.recv().await {
-                    core_proofs_subscriber
-                        .subscribe(proof_data.task_id.clone())
-                        .map_err(|e| TaskError::Fatal(e.into()))?;
+                // The compress tree assumes disjoint ranges. A duplicate range corrupts
+                // it and stalls the reduction.
+                let mut shards = ShardStream::new(core_proofs_rx);
+                while let Some(proof_data) = shards.next().await? {
+                    // A finished task's status can arrive as soon as it is subscribed, and the
+                    // main loop drops a status whose proof is not in the map yet.
                     let proof =
                         RecursionProof { shard_range: proof_data.range, proof: proof_data.proof };
-                    core_proof_map.lock().unwrap().insert(proof_data.task_id, proof);
+                    core_proof_map.lock().unwrap().insert(proof_data.task_id.clone(), proof);
+                    core_proofs_subscriber
+                        .subscribe(proof_data.task_id)
+                        .map_err(|e| TaskError::Fatal(e.into()))?;
                     num_core_proofs += 1;
                 }
                 tracing::debug!(
@@ -378,6 +386,10 @@ impl CompressTree {
         let mut last_core_proof = None;
         loop {
             tokio::select! {
+                // A reader that fails never sends the proof count, so the loop would wait forever.
+                Some(result) = join_set.join_next() => {
+                    result.map_err(|e| TaskError::Fatal(e.into()))??;
+                }
                 Some(num_proofs) = num_core_proofs_rx.recv() => {
                     tracing::debug!("Number of core proofs completed: {:?}", num_proofs);
                     num_core_proofs = Some(num_proofs);
@@ -460,6 +472,19 @@ impl CompressTree {
                         let proofs = RangeProofs::new(range, queue);
                         self.insert(proofs);
                     }
+                    // `full_range.is_some()` implies every core proof has completed and been
+                    // counted into `pending_tasks`; from then on `pending_tasks` tracks all
+                    // possible future `proof_rx` items (queued completions and in-flight
+                    // reduce tasks). If nothing is pending and completion hasn't been
+                    // reached, the tree can never progress — fail now rather than wait
+                    // silently until the proof deadline.
+                    if pending_tasks == 0 && full_range.is_some() {
+                        return Err(TaskError::Fatal(anyhow::anyhow!(
+                            "compress tree wedged with no pending work: full_range={:?}, tree ranges={:?}",
+                            full_range,
+                            self.map.values().map(|p| p.shard_range).collect::<Vec<_>>()
+                        )));
+                    }
                 }
                 Some((task_id, status)) = event_stream.recv() => {
                     if status != TaskStatus::Succeeded {
@@ -534,7 +559,9 @@ impl CompressTree {
             }
         }
 
-        Err(TaskError::Fatal(anyhow::anyhow!("todo explain this")))
+        Err(TaskError::Fatal(anyhow::anyhow!(
+            "compress tree inputs closed before the reduction completed"
+        )))
     }
 }
 
@@ -547,10 +574,31 @@ mod test_utils {
 
     use crate::{
         shapes::DEFAULT_ARITY,
-        worker::{test_utils::mock_worker_client, ProofId, ProveShardTaskRequest, RequesterId},
+        worker::{
+            test_utils::{completion, mock_worker_client, stamped},
+            LocalWorkerClient, ProofId, ProveShardTaskRequest, RequesterId, TaskMetadata,
+        },
     };
 
     use super::*;
+
+    /// Task-duration ranges for `mock_worker_client`, which requires an entry for
+    /// every task type it dispatches.
+    fn default_random_intervals() -> HashMap<TaskType, std::ops::Range<Duration>> {
+        HashMap::from([
+            (TaskType::Controller, Duration::from_millis(20)..Duration::from_millis(100)),
+            (TaskType::SetupVkey, Duration::from_millis(20)..Duration::from_millis(100)),
+            (TaskType::RecursionReduce, Duration::from_millis(100)..Duration::from_millis(200)),
+            (TaskType::ProveShard, Duration::from_millis(200)..Duration::from_millis(500)),
+            (TaskType::MarkerDeferredRecord, Duration::from_millis(20)..Duration::from_millis(100)),
+            (TaskType::RecursionDeferred, Duration::from_millis(20)..Duration::from_millis(100)),
+            (TaskType::ShrinkWrap, Duration::from_millis(20)..Duration::from_millis(100)),
+            (TaskType::PlonkWrap, Duration::from_millis(20)..Duration::from_millis(100)),
+            (TaskType::Groth16Wrap, Duration::from_millis(20)..Duration::from_millis(100)),
+            (TaskType::ExecuteOnly, Duration::from_millis(20)..Duration::from_millis(100)),
+            (TaskType::CoreExecute, Duration::from_millis(20)..Duration::from_millis(100)),
+        ])
+    }
 
     async fn create_dummy_prove_shard_task(
         range: ShardRange,
@@ -570,7 +618,7 @@ mod test_utils {
             record: record_artifact,
             output: proof_artifact.clone(),
             deferred_marker_task: Artifact::from("dummy marker task".to_string()),
-            deferred_output: Artifact::from("dummy output artifact".to_string()),
+            deferred_output: None,
             context: context.clone(),
         };
 
@@ -594,19 +642,7 @@ mod test_utils {
         let num_deferred_shards = 100;
         let deferred_start_delay = Duration::from_millis(1);
         let num_iterations = 1;
-        let random_intervals = HashMap::from([
-            (TaskType::Controller, Duration::from_millis(20)..Duration::from_millis(100)),
-            (TaskType::SetupVkey, Duration::from_millis(20)..Duration::from_millis(100)),
-            (TaskType::RecursionReduce, Duration::from_millis(100)..Duration::from_millis(200)),
-            (TaskType::ProveShard, Duration::from_millis(200)..Duration::from_millis(500)),
-            (TaskType::MarkerDeferredRecord, Duration::from_millis(20)..Duration::from_millis(100)),
-            (TaskType::RecursionDeferred, Duration::from_millis(20)..Duration::from_millis(100)),
-            (TaskType::ShrinkWrap, Duration::from_millis(20)..Duration::from_millis(100)),
-            (TaskType::PlonkWrap, Duration::from_millis(20)..Duration::from_millis(100)),
-            (TaskType::Groth16Wrap, Duration::from_millis(20)..Duration::from_millis(100)),
-            (TaskType::ExecuteOnly, Duration::from_millis(20)..Duration::from_millis(100)),
-            (TaskType::CoreExecute, Duration::from_millis(20)..Duration::from_millis(100)),
-        ]);
+        let random_intervals = default_random_intervals();
 
         for _ in 0..num_iterations {
             let worker_client = mock_worker_client(random_intervals.clone());
@@ -750,5 +786,354 @@ mod test_utils {
                 .await
                 .unwrap();
         }
+    }
+
+    /// A re-delivered CoreExecute runs the full execution again and streams a second,
+    /// identical set of shard proofs into the controller. The compress tree must ignore
+    /// the duplicates and finish the reduction without a stall.
+    ///
+    /// The mocks report completion and prove nothing, so this test checks only the tree's
+    /// shape. The payloads carry no attempt stamp, like those from a sender that predates
+    /// stamps. So the precompile shards of both runs are released when the stream ends. The
+    /// tree merges them without a stall, but verification downstream would reject them.
+    #[tokio::test]
+    async fn test_compress_tree_ignores_redelivered_core_proofs() {
+        setup_logger();
+        let num_core_shards = 50;
+        let num_memory_shards = 10;
+        let num_precompile_shards = 5;
+        let num_deferred_shards = 10;
+        let random_intervals = default_random_intervals();
+
+        let worker_client = mock_worker_client(random_intervals);
+        let artifact_client = InMemoryArtifactClient::new();
+        let mut compress_tree = CompressTree::new(DEFAULT_ARITY);
+
+        let context = TaskContext {
+            proof_id: ProofId::new("test_compress_tree_redelivery"),
+            parent_id: None,
+            parent_context: None,
+            requester_id: RequesterId::new("test_compress_tree_redelivery"),
+        };
+
+        let (core_proofs_tx, core_proofs_rx_inner) = mpsc::unbounded_channel::<Vec<u8>>();
+        let core_proofs_rx = MessageReceiver::<ProofData>::new(core_proofs_rx_inner);
+
+        let elf_artifact = artifact_client.create_artifact().unwrap();
+        let common_input_artifact = artifact_client.create_artifact().unwrap();
+
+        // Two identical passes over every shard range — what a re-delivered
+        // CoreExecute produces.
+        for execution in 0..2u64 {
+            tokio::task::spawn({
+                let worker_client = worker_client.clone();
+                let artifact_client = artifact_client.clone();
+                let elf_artifact = elf_artifact.clone();
+                let common_input_artifact = common_input_artifact.clone();
+                let context = context.clone();
+                let core_proofs_tx = core_proofs_tx.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(10 + execution * 300)).await;
+                    for i in 0..num_deferred_shards {
+                        let range = ShardRange::deferred(i, i + 1);
+                        create_dummy_prove_shard_task(
+                            range,
+                            elf_artifact.clone(),
+                            common_input_artifact.clone(),
+                            context.clone(),
+                            &core_proofs_tx,
+                            &worker_client,
+                            &artifact_client,
+                        )
+                        .await;
+                    }
+                    for _ in 0..num_precompile_shards {
+                        let range = ShardRange::precompile();
+                        create_dummy_prove_shard_task(
+                            range,
+                            elf_artifact.clone(),
+                            common_input_artifact.clone(),
+                            context.clone(),
+                            &core_proofs_tx,
+                            &worker_client,
+                            &artifact_client,
+                        )
+                        .await;
+                    }
+                    for i in 1..=num_core_shards {
+                        let range = ShardRange {
+                            timestamp_range: (i, i + 1),
+                            initialized_address_range: (0, 0),
+                            finalized_address_range: (0, 0),
+                            initialized_page_index_range: (0, 0),
+                            finalized_page_index_range: (0, 0),
+                            deferred_proof_range: (num_deferred_shards, num_deferred_shards),
+                        };
+                        create_dummy_prove_shard_task(
+                            range,
+                            elf_artifact.clone(),
+                            common_input_artifact.clone(),
+                            context.clone(),
+                            &core_proofs_tx,
+                            &worker_client,
+                            &artifact_client,
+                        )
+                        .await;
+                    }
+                    for i in 0..num_memory_shards {
+                        let range = ShardRange {
+                            timestamp_range: (num_core_shards + 1, num_core_shards + 1),
+                            initialized_address_range: (i, i + 1),
+                            finalized_address_range: (i, i + 1),
+                            initialized_page_index_range: (0, 0),
+                            finalized_page_index_range: (0, 0),
+                            deferred_proof_range: (num_deferred_shards, num_deferred_shards),
+                        };
+                        create_dummy_prove_shard_task(
+                            range,
+                            elf_artifact.clone(),
+                            common_input_artifact.clone(),
+                            context.clone(),
+                            &core_proofs_tx,
+                            &worker_client,
+                            &artifact_client,
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+        drop(core_proofs_tx);
+
+        let output = artifact_client.create_artifact().unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            compress_tree.reduce_proofs(
+                context,
+                output,
+                core_proofs_rx,
+                &artifact_client,
+                &worker_client,
+            ),
+        )
+        .await
+        .expect("reduce_proofs did not terminate — compress tree wedged on duplicates")
+        .unwrap();
+    }
+
+    // A CoreExecute that fails with a retryable error reruns under the same task id. So
+    // one stream carries the shard proofs of the failed attempt, then those of the rerun.
+    // The two attempts pack the precompile events into different shards. The tree must
+    // reduce only the precompile shards of the rerun.
+    #[tokio::test]
+    async fn test_compress_tree_uses_one_attempts_precompile_shards() {
+        setup_logger();
+
+        // A worker that completes every task at once and records the inputs of the reduce
+        // tasks. `mock_worker_client` does not expose those inputs.
+        let (worker_client, mut channels) = LocalWorkerClient::init();
+        let reduce_inputs = Arc::new(Mutex::new(Vec::new()));
+        for task_type in [TaskType::ProveShard, TaskType::RecursionReduce] {
+            let mut tasks = channels.task_receivers.remove(&task_type).unwrap();
+            let worker_client = worker_client.clone();
+            let reduce_inputs = reduce_inputs.clone();
+            tokio::task::spawn(async move {
+                while let Some((task_id, request)) = tasks.recv().await {
+                    if task_type == TaskType::RecursionReduce {
+                        reduce_inputs.lock().unwrap().extend(request.inputs);
+                    }
+                    worker_client
+                        .complete_task(
+                            request.context.proof_id,
+                            task_id,
+                            TaskMetadata { gpu_ms: None },
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+        }
+        let artifact_client = InMemoryArtifactClient::new();
+        let mut compress_tree = CompressTree::new(DEFAULT_ARITY);
+
+        let context = TaskContext {
+            proof_id: ProofId::new("test_compress_tree_attempts"),
+            parent_id: None,
+            parent_context: None,
+            requester_id: RequesterId::new("test_compress_tree_attempts"),
+        };
+
+        let (core_proofs_tx, core_proofs_rx_inner) = mpsc::unbounded_channel::<Vec<u8>>();
+        let core_proofs_rx = MessageReceiver::<ProofData>::new(core_proofs_rx_inner);
+
+        let elf_artifact = artifact_client.create_artifact().unwrap();
+        let common_input_artifact = artifact_client.create_artifact().unwrap();
+
+        let (unstamped_tx, mut unstamped_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let mut attempts = Vec::new();
+        for (num_core_shards, num_precompile_shards) in [(10, 3), (20, 2)] {
+            let core_ranges = (1..=num_core_shards)
+                .map(|i| ShardRange { timestamp_range: (i, i + 1), ..Default::default() });
+            let precompile_ranges =
+                std::iter::repeat_n(ShardRange::precompile(), num_precompile_shards);
+            for range in core_ranges.chain(precompile_ranges) {
+                create_dummy_prove_shard_task(
+                    range,
+                    elf_artifact.clone(),
+                    common_input_artifact.clone(),
+                    context.clone(),
+                    &unstamped_tx,
+                    &worker_client,
+                    &artifact_client,
+                )
+                .await;
+            }
+            let shards: Vec<ProofData> = std::iter::from_fn(|| unstamped_rx.try_recv().ok())
+                .map(|payload| bincode::deserialize(&payload).unwrap())
+                .collect();
+            attempts.push(shards);
+        }
+        let [failed, rerun]: [Vec<ProofData>; 2] = attempts.try_into().unwrap();
+
+        for proof_data in &failed {
+            core_proofs_tx.send(stamped(proof_data, 1)).unwrap();
+        }
+        for proof_data in &rerun {
+            core_proofs_tx.send(stamped(proof_data, 2)).unwrap();
+        }
+        core_proofs_tx.send(completion(&rerun[0], 2)).unwrap();
+        drop(core_proofs_tx);
+
+        let output = artifact_client.create_artifact().unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            compress_tree.reduce_proofs(
+                context,
+                output,
+                core_proofs_rx,
+                &artifact_client,
+                &worker_client,
+            ),
+        )
+        .await
+        .expect("reduce_proofs did not terminate")
+        .unwrap();
+
+        let reduce_inputs = reduce_inputs.lock().unwrap();
+        let precompile_proofs = |shards: &[ProofData]| {
+            shards
+                .iter()
+                .filter(|proof_data| proof_data.range == ShardRange::precompile())
+                .map(|proof_data| proof_data.proof.clone())
+                .collect::<Vec<_>>()
+        };
+        for proof in precompile_proofs(&failed) {
+            assert!(!reduce_inputs.contains(&proof), "reduced a failed attempt's shard: {proof:?}");
+        }
+        for proof in precompile_proofs(&rerun) {
+            assert!(reduce_inputs.contains(&proof), "did not reduce the rerun's shard: {proof:?}");
+        }
+    }
+
+    /// Overlapping-but-unequal ranges pass the range dedup (they are distinct keys) and
+    /// corrupt the tree: the fragments can never merge to the full range. The fail-fast
+    /// must turn that into an immediate `Fatal` instead of waiting forever.
+    #[tokio::test]
+    async fn test_compress_tree_fails_fast_on_overlapping_ranges() {
+        setup_logger();
+        let random_intervals = default_random_intervals();
+
+        let worker_client = mock_worker_client(random_intervals);
+        let artifact_client = InMemoryArtifactClient::new();
+        let mut compress_tree = CompressTree::new(DEFAULT_ARITY);
+
+        let context = TaskContext {
+            proof_id: ProofId::new("test_compress_tree_fail_fast"),
+            parent_id: None,
+            parent_context: None,
+            requester_id: RequesterId::new("test_compress_tree_fail_fast"),
+        };
+
+        let (core_proofs_tx, core_proofs_rx_inner) = mpsc::unbounded_channel::<Vec<u8>>();
+        let core_proofs_rx = MessageReceiver::<ProofData>::new(core_proofs_rx_inner);
+
+        let elf_artifact = artifact_client.create_artifact().unwrap();
+        let common_input_artifact = artifact_client.create_artifact().unwrap();
+
+        for timestamp_range in [(1, 3), (2, 4)] {
+            let range = ShardRange {
+                timestamp_range,
+                initialized_address_range: (0, 0),
+                finalized_address_range: (0, 0),
+                initialized_page_index_range: (0, 0),
+                finalized_page_index_range: (0, 0),
+                deferred_proof_range: (0, 0),
+            };
+            create_dummy_prove_shard_task(
+                range,
+                elf_artifact.clone(),
+                common_input_artifact.clone(),
+                context.clone(),
+                &core_proofs_tx,
+                &worker_client,
+                &artifact_client,
+            )
+            .await;
+        }
+        drop(core_proofs_tx);
+
+        let output = artifact_client.create_artifact().unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            compress_tree.reduce_proofs(
+                context,
+                output,
+                core_proofs_rx,
+                &artifact_client,
+                &worker_client,
+            ),
+        )
+        .await
+        .expect("reduce_proofs did not terminate — fail-fast did not fire");
+
+        let err = result.expect_err("overlapping ranges must fail, not complete");
+        assert!(err.to_string().contains("compress tree wedged"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_compress_tree_fails_on_an_undecodable_core_proof_message() {
+        setup_logger();
+        let worker_client = mock_worker_client(default_random_intervals());
+        let artifact_client = InMemoryArtifactClient::new();
+        let mut compress_tree = CompressTree::new(DEFAULT_ARITY);
+        let context = TaskContext {
+            proof_id: ProofId::new("test_compress_tree_undecodable"),
+            parent_id: None,
+            parent_context: None,
+            requester_id: RequesterId::new("test_compress_tree_undecodable"),
+        };
+
+        let (core_proofs_tx, core_proofs_rx_inner) = mpsc::unbounded_channel::<Vec<u8>>();
+        core_proofs_tx.send(vec![0xff; 3]).unwrap();
+        let output = artifact_client.create_artifact().unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            compress_tree.reduce_proofs(
+                context,
+                output,
+                MessageReceiver::<ProofData>::new(core_proofs_rx_inner),
+                &artifact_client,
+                &worker_client,
+            ),
+        )
+        .await
+        .expect("reduce_proofs did not notice its reader failed");
+
+        let err = result.expect_err("an undecodable message must fail the reduction");
+        assert!(err.to_string().contains("failed to decode"), "unexpected error: {err}");
     }
 }

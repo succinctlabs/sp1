@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use sp1_core_machine::riscv::RiscvAir;
-use sp1_gpu_cudart::{cuda_memory_info, TaskScope};
+use sp1_gpu_cudart::{cuda_memory_info, cuda_pool_available_memory, TaskScope};
 
 use sp1_core_executor::{SP1CoreOpts, ELEMENT_THRESHOLD};
 use sp1_gpu_shard_prover::CudaShardProver;
@@ -19,11 +19,12 @@ pub const SHRINK_TRACE_ALLOCATION: usize = 1 << 25;
 pub const WRAP_TRACE_ALLOCATION: usize = 85_376_340;
 
 use crate::{
+    components::{new_cuda_prover_with_buffers, trace_buffers},
     new_cuda_prover, CudaProverCoreComponents, CudaProverRecursionComponents,
     SP1CudaProverComponents,
 };
 
-pub fn local_gpu_opts() -> (SP1CoreOpts, bool) {
+pub fn local_gpu_opts() -> SP1CoreOpts {
     let mut opts = SP1CoreOpts::default();
 
     let log2_shard_size = 24;
@@ -38,8 +39,8 @@ pub fn local_gpu_opts() -> (SP1CoreOpts, bool) {
         panic!("Unsupported GPU memory: {gpu_memory_gb}, must be at least 24GB");
     }
 
-    let shard_threshold = if gpu_memory_gb <= 30 {
-        ELEMENT_THRESHOLD - (1 << 26) - (1 << 25)
+    let shard_threshold = if !opts.full_size_shards && gpu_memory_gb <= 30 {
+        ELEMENT_THRESHOLD - (1 << 26) - (1 << 25) - (1 << 24)
     } else {
         ELEMENT_THRESHOLD
     };
@@ -48,13 +49,19 @@ pub fn local_gpu_opts() -> (SP1CoreOpts, bool) {
     opts.sharding_threshold.element_threshold = shard_threshold;
 
     opts.global_dependencies_opt = true;
+    opts.recompute_gkr_trace = false;
+    opts.drop_ldes = opts.full_size_shards && gpu_memory_gb <= 30;
 
-    (opts, gpu_memory_gb <= 30)
+    opts
 }
 
 /// Create a [SP1CudaProverWorkerBuilder] with a default machine.
 pub async fn cuda_worker_builder(scope: TaskScope) -> SP1WorkerBuilder<SP1CudaProverComponents> {
     cuda_worker_builder_with_machine(scope, RiscvAir::machine()).await
+}
+
+fn core_trace_allocation(opts: &SP1CoreOpts) -> usize {
+    opts.sharding_threshold.element_threshold as usize + (1 << CORE_LOG_STACKING_HEIGHT)
 }
 
 pub async fn core_prover_and_verifier(
@@ -64,12 +71,18 @@ pub async fn core_prover_and_verifier(
     CudaShardProver<SP1GlobalContext, CudaProverCoreComponents>,
     MachineVerifier<SP1GlobalContext, InnerSC<RiscvAir<SP1Field>>>,
 ) {
-    let (opts, recompute_first_layer) = local_gpu_opts();
-    let num_elts =
-        opts.sharding_threshold.element_threshold as usize + (1 << CORE_LOG_STACKING_HEIGHT);
+    let opts = local_gpu_opts();
     let core_verifier = SP1CudaProverComponents::core_verifier(machine);
     (
-        new_cuda_prover(&core_verifier, num_elts, 4, recompute_first_layer, scope).await,
+        new_cuda_prover(
+            &core_verifier,
+            core_trace_allocation(&opts),
+            4,
+            opts.recompute_gkr_trace,
+            opts.drop_ldes,
+            scope,
+        )
+        .await,
         core_verifier,
     )
 }
@@ -82,7 +95,8 @@ pub async fn recursion_prover_and_verifier(
 ) {
     let recursion_verifier = SP1CudaProverComponents::compress_verifier();
     (
-        new_cuda_prover(&recursion_verifier, RECURSION_TRACE_ALLOCATION, 4, false, scope).await,
+        new_cuda_prover(&recursion_verifier, RECURSION_TRACE_ALLOCATION, 4, false, false, scope)
+            .await,
         recursion_verifier,
     )
 }
@@ -92,29 +106,84 @@ pub async fn cuda_worker_builder_with_machine(
     scope: TaskScope,
     machine: Machine<SP1Field, RiscvAir<SP1Field>>,
 ) -> SP1WorkerBuilder<SP1CudaProverComponents> {
-    // Create a prover permits, assuming a single proof happens at a time.
-    let prover_permits = ProverSemaphore::new(1);
+    // A permit is a small part of a recursion proof: with coarser ones, what rounding gives each
+    // proof adds up to a proof less that runs next to a core shard.
+    const DEVICE_PERMITS: u32 = 96;
+    let prover_permits = if cuda_memory_info().unwrap().0 >= 16usize << 30 {
+        // Gnark keeps its key on the device between requests, and cached recursion keys live in
+        // the pool: count the pool's reusable pages and what is still free on the device. What a
+        // proof takes is an estimate, so an eighth of that stays out of the budget.
+        ProverSemaphore::with_trace_budget(DEVICE_PERMITS, || {
+            cuda_pool_available_memory()
+                .map_or(0, |available| (available - available / 8) / DEVICE_PERMITS as usize)
+        })
+    } else {
+        ProverSemaphore::new(1)
+    };
 
     // Get the core options.
-    let (opts, _) = local_gpu_opts();
+    let opts = local_gpu_opts();
 
-    let core_prover = Arc::new(core_prover_and_verifier(scope.clone(), machine.clone()).await.0);
-
-    // TODO: tune this more precisely and make it a constant.
-    let recursion_prover = Arc::new(recursion_prover_and_verifier(scope.clone()).await.0);
+    // A core shard can generate host rows while a recursive shard fills its own buffers.
+    // Compress, shrink and wrap reuse the recursion queue.
+    let buffers = trace_buffers(
+        RECURSION_TRACE_ALLOCATION.max(SHRINK_TRACE_ALLOCATION).max(WRAP_TRACE_ALLOCATION),
+        1,
+    );
+    let core_verifier = SP1CudaProverComponents::core_verifier(machine.clone());
+    let core_prover = Arc::new(
+        new_cuda_prover(
+            &core_verifier,
+            core_trace_allocation(&opts),
+            1,
+            opts.recompute_gkr_trace,
+            opts.drop_ldes,
+            scope.clone(),
+        )
+        .await,
+    );
+    let recursion_prover = Arc::new(new_cuda_prover_with_buffers(
+        &SP1CudaProverComponents::compress_verifier(),
+        RECURSION_TRACE_ALLOCATION,
+        buffers.clone(),
+        false,
+        false,
+        scope.clone(),
+    ));
 
     let shrink_verifier = SP1CudaProverComponents::shrink_verifier();
-    let shrink_prover = Arc::new(
-        new_cuda_prover(&shrink_verifier, SHRINK_TRACE_ALLOCATION, 4, false, scope.clone()).await,
-    );
+    let shrink_prover = Arc::new(new_cuda_prover_with_buffers(
+        &shrink_verifier,
+        SHRINK_TRACE_ALLOCATION,
+        buffers.clone(),
+        false,
+        false,
+        scope.clone(),
+    ));
 
     let wrap_verifier = SP1CudaProverComponents::wrap_verifier();
-    let wrap_prover = Arc::new(
-        new_cuda_prover(&wrap_verifier, WRAP_TRACE_ALLOCATION, 4, false, scope.clone()).await,
-    );
+    let wrap_prover = Arc::new(new_cuda_prover_with_buffers(
+        &wrap_verifier,
+        WRAP_TRACE_ALLOCATION,
+        buffers,
+        false,
+        false,
+        scope,
+    ));
 
     let base_builder = SP1WorkerBuilder::new_with_machine(machine)
         .with_core_opts(opts)
+        .with_config(|config| {
+            // A shard gives its record up when it gets the device, and its worker stays with it
+            // until its normalize proof. More workers than records keep the device busy.
+            let core = &mut config.prover_config.core_prover_config;
+            if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
+                core.num_core_workers = 8;
+            }
+            if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
+                core.num_record_slots = 3;
+            }
+        })
         .with_core_air_prover(core_prover, prover_permits.clone())
         .with_compress_air_prover(recursion_prover, prover_permits.clone())
         .with_shrink_air_prover(shrink_prover, prover_permits.clone())

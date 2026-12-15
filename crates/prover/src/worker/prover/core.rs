@@ -3,11 +3,13 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
 use anyhow::anyhow;
+use lru::LruCache;
+use sha2::{Digest, Sha256};
 use slop_futures::pipeline::{AsyncEngine, AsyncWorker, Pipeline, SubmitError, SubmitHandle};
 use sp1_core_executor::{
     events::{PrecompileEvent, SyscallEvent},
@@ -17,7 +19,7 @@ use sp1_core_machine::executor::trace_chunk;
 use sp1_core_machine::riscv::RiscvAir;
 use sp1_hypercube::{
     prover::{shape_from_record, CoreProofShape, ProverSemaphore, ProvingKey},
-    InnerSC, Machine, MachineProof, MachineVerifier, SP1VerifyingKey,
+    InnerSC, Machine, MachineProof, MachineVerifier, MachineVerifyingKey, SP1VerifyingKey,
 };
 use sp1_jit::TraceChunk;
 use sp1_primitives::{SP1Field, SP1GlobalContext};
@@ -27,7 +29,7 @@ use sp1_prover_types::{
 use sp1_recursion_circuit::shard::RecursiveShardVerifier;
 use sp1_recursion_compiler::{circuit::AsmConfig, config::InnerConfig};
 use sp1_recursion_executor::RecursionProgram;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 use tracing::Instrument;
 
 use crate::{
@@ -60,7 +62,7 @@ pub struct ProveShardTaskRequest {
     /// The deferred marker task id.
     pub deferred_marker_task: Artifact,
     /// The deferred output artifact.
-    pub deferred_output: Artifact,
+    pub deferred_output: Option<Artifact>,
     /// The task context.
     pub context: TaskContext,
 }
@@ -74,7 +76,7 @@ impl ProveShardTaskRequest {
         let deferred_marker_task = inputs[3].clone();
 
         let output = outputs[0].clone();
-        let deferred_output = outputs[1].clone();
+        let deferred_output = outputs.get(1).cloned();
 
         Ok(ProveShardTaskRequest {
             elf,
@@ -99,9 +101,63 @@ impl ProveShardTaskRequest {
         } = self;
 
         let inputs = vec![elf, common_input, record, deferred_marker_task];
-        let outputs = vec![output, deferred_output];
+        let mut outputs = vec![output];
+        outputs.extend(deferred_output);
         let raw_task_request = RawTaskRequest { inputs, outputs, context };
         Ok(raw_task_request)
+    }
+
+    // An earlier run finished if the proof exists and either the deferred
+    // output exists or the record is gone. The controller deletes the deferred
+    // output after it reads it. The worker deletes the record last.
+    async fn prior_run_finished(&self, artifact_client: &impl ArtifactClient) -> bool {
+        let proof_exists = artifact_client
+            .exists(&self.output, ArtifactType::UnspecifiedArtifactType)
+            .await
+            .unwrap_or(false);
+        if !proof_exists {
+            return false;
+        }
+        let Some(deferred_output) = &self.deferred_output else {
+            return true;
+        };
+        if artifact_client
+            .exists(deferred_output, ArtifactType::UnspecifiedArtifactType)
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        // If the check fails, treat the record as present.
+        !artifact_client
+            .exists(&self.record, ArtifactType::UnspecifiedArtifactType)
+            .await
+            .unwrap_or(true)
+    }
+}
+
+impl RawTaskRequest {
+    // Returns success when this run failed but an earlier run finished the
+    // shard. `recover_if_complete` fails for core shards because the
+    // controller deletes their deferred output.
+    pub async fn recover_prove_shard_if_complete(
+        &self,
+        result: Result<TaskMetadata, TaskError>,
+        artifact_client: &impl ArtifactClient,
+    ) -> Result<TaskMetadata, TaskError> {
+        match result {
+            Err(_)
+                if ProveShardTaskRequest::from_raw(self.clone())?
+                    .prior_run_finished(artifact_client)
+                    .await =>
+            {
+                tracing::info!(
+                    "task already completed by a prior execution; skipping re-execution"
+                );
+                Ok(TaskMetadata { gpu_ms: None })
+            }
+            other => other,
+        }
     }
 }
 
@@ -120,7 +176,7 @@ pub struct CoreProvingTask {
     /// The deferred marker task id.
     pub deferred_marker_task: Artifact,
     /// The deferred output artifact.
-    pub deferred_output: Artifact,
+    pub deferred_output: Option<Artifact>,
     /// The metrics for the prover.
     pub metrics: ProverMetrics,
 }
@@ -195,9 +251,33 @@ pub fn get_normalize_program(
     program
 }
 
+/// One parsed program shared by all core workers. Compare the contents, since an artifact ID
+/// can be overwritten. Keep parsing under the blocking mutex so concurrent misses parse only once.
+#[derive(Default)]
+struct ParsedProgramCache {
+    entry: std::sync::Mutex<Option<(Vec<u8>, Arc<Program>)>>,
+}
+
+impl ParsedProgramCache {
+    fn get(&self, elf: Vec<u8>) -> Result<Arc<Program>, TaskError> {
+        let mut entry = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_elf, program)) = entry.as_ref() {
+            if cached_elf == &elf {
+                return Ok(program.clone());
+            }
+        }
+        let program = Arc::new(Program::from(&elf).map_err(|e| {
+            TaskError::Fatal(anyhow::anyhow!("failed to disassemble program: {}", e))
+        })?);
+        *entry = Some((elf, program.clone()));
+        Ok(program)
+    }
+}
+
 /// Unified worker that combines tracing, core proving, and normalize proving.
 pub struct CoreWorker<A, W, C: SP1ProverComponents> {
     normalize_program_compiler: Arc<NormalizeProgramCompiler>,
+    parsed_program_cache: Arc<ParsedProgramCache>,
     opts: SP1CoreOpts,
     artifact_client: A,
     worker_client: W,
@@ -208,12 +288,14 @@ pub struct CoreWorker<A, W, C: SP1ProverComponents> {
     pk: Option<CoreProvingKeyCache<C>>,
     verify_intermediates: bool,
     record_write_dir_and_frequency: Option<(String, usize)>,
+    record_slots: Arc<Semaphore>,
 }
 
 impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         normalize_program_compiler: Arc<NormalizeProgramCompiler>,
+        parsed_program_cache: Arc<ParsedProgramCache>,
         opts: SP1CoreOpts,
         artifact_client: A,
         worker_client: W,
@@ -223,9 +305,11 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
         pk: Option<CoreProvingKeyCache<C>>,
         verify_intermediates: bool,
         record_write_dir_and_frequency: Option<(String, usize)>,
+        record_slots: Arc<Semaphore>,
     ) -> Self {
         Self {
             normalize_program_compiler,
+            parsed_program_cache,
             opts,
             artifact_client,
             worker_client,
@@ -235,6 +319,7 @@ impl<A, W, C: SP1ProverComponents> CoreWorker<A, W, C> {
             pk,
             verify_intermediates,
             record_write_dir_and_frequency,
+            record_slots,
         }
     }
 
@@ -252,12 +337,21 @@ where
     C: SP1ProverComponents,
 {
     async fn call(&self, input: CoreProvingTask) -> Result<TaskMetadata, TaskError> {
+        // Held until the shard has the device, so that the workers past this limit only normalize.
+        let record_slot = self
+            .record_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| TaskError::Fatal(e.into()))?;
+
         // === Phase 1: Tracing ===
-        // Save the trace input artifact for later use in the task
+        // Keep the record id for reclamation after the proof is uploaded (below).
         let record_artifact = input.record.clone();
         let metrics = input.metrics.clone();
 
-        // Ok to panic because it will send a JoinError.
+        // On a re-delivery these inputs can be gone.
+        // `recover_prove_shard_if_complete` handles that case.
         let (elf, common_input, record) = tokio::try_join!(
             self.artifact_client.download_program(&input.elf),
             self.artifact_client.download::<CommonProverInput>(&input.common_input),
@@ -281,13 +375,11 @@ where
         let (program, mut record, deferred_record, is_precompile) = tokio::task::spawn_blocking({
             let artifact_client = self.artifact_client.clone();
             let opts = self.opts.clone();
+            let parsed_program_cache = self.parsed_program_cache.clone();
             move || {
                 let _guard = span.enter();
                 {
-                    let program = Program::from(&elf).map_err(|e| {
-                        TaskError::Fatal(anyhow::anyhow!("failed to disassemble program: {}", e))
-                    })?;
-                    let program = Arc::new(program);
+                    let program = parsed_program_cache.get(elf)?;
                     let (record, deferred_record, is_precompile) = match record {
                         TraceData::Core(chunk_bytes) => {
                             let chunk: TraceChunk =
@@ -480,7 +572,8 @@ where
         let deferred_upload_handle = deferred_record.map(|deferred_record| {
             let artifact_client = self.artifact_client.clone();
             let worker_client = self.worker_client.clone();
-            let output_artifact = input.deferred_output.clone();
+            let output_artifact =
+                input.deferred_output.clone().expect("core shard must have a deferred output");
             let deferred_marker_task = TaskId::new(input.deferred_marker_task.clone().to_id());
             let opts = self.opts.clone();
             let program = program.clone();
@@ -514,11 +607,10 @@ where
 
         // Generate dependencies on the main record.
         let span = tracing::debug_span!("generate dependencies");
-        let machine_clone = self.machine().clone();
+        let core_prover = self.core_prover.clone();
         let record = tokio::task::spawn_blocking(move || {
             let _guard = span.enter();
-            let record_iter = std::iter::once(&mut record);
-            machine_clone.generate_dependencies(record_iter, None);
+            sp1_hypercube::prover::AirProver::prepare_record(core_prover.as_ref(), &mut record);
             record
         })
         .await
@@ -569,7 +661,7 @@ where
         };
 
         // === Phase 2: Core Proving ===
-        let permits = self.permits.clone();
+        let permits = self.permits.clone().releasing(record_slot);
 
         let (proof, permit) = if let Some(pk_cache) = &self.pk {
             // We have a fixed PK cache - use get_or_init to ensure only one worker does setup
@@ -651,11 +743,6 @@ where
             self.artifact_client.upload(&output, proof).await?;
         }
 
-        // Remove the record artifact since it is no longer needed
-        self.artifact_client
-            .try_delete(&record_artifact, ArtifactType::UnspecifiedArtifactType)
-            .await?;
-
         // Remove task reference for precompile artifacts only at successful completion
         if let Some(artifacts) = precompile_artifacts {
             for range in artifacts {
@@ -675,6 +762,13 @@ where
             deferred_upload_handle.await.map_err(|e| TaskError::Fatal(e.into()))??;
         }
 
+        // Reclaim the input record only after every output (`output` and the
+        // deferred upload above) is durable. The re-run guard treats "record
+        // gone" as "task fully complete", so the record must be deleted last.
+        self.artifact_client
+            .try_delete(&record_artifact, ArtifactType::UnspecifiedArtifactType)
+            .await?;
+
         // Get the metadata
         let metadata = metrics.to_metadata();
         Ok(metadata)
@@ -687,11 +781,15 @@ pub type CoreProvingKey<C> =
 /// The Core Proving Key cache is initialized once and shared across all CoreAndNormalizeWorkers.
 pub type CoreProvingKeyCache<C> = Arc<OnceCell<Arc<CoreProvingKey<C>>>>;
 
+/// Verifying keys by ELF digest: a local node uploads the ELF as a new artifact for every proof.
+pub type SetupVkCache = Arc<Mutex<LruCache<[u8; 32], MachineVerifyingKey<SP1GlobalContext>>>>;
+
 /// Worker for handling setup tasks only.
 pub struct CoreAndNormalizeWorker<A, C: SP1ProverComponents> {
     artifact_client: A,
     core_prover: Arc<C::CoreProver>,
     permits: ProverSemaphore,
+    vks: SetupVkCache,
     _marker: std::marker::PhantomData<C>,
 }
 
@@ -700,8 +798,9 @@ impl<A, C: SP1ProverComponents> CoreAndNormalizeWorker<A, C> {
         artifact_client: A,
         core_prover: Arc<C::CoreProver>,
         permits: ProverSemaphore,
+        vks: SetupVkCache,
     ) -> Self {
-        Self { artifact_client, core_prover, permits, _marker: std::marker::PhantomData }
+        Self { artifact_client, core_prover, permits, vks, _marker: std::marker::PhantomData }
     }
 }
 
@@ -714,11 +813,20 @@ impl<A: ArtifactClient, C: SP1ProverComponents>
 
         let elf = self.artifact_client.download_program(&elf).await?;
 
-        let program = Program::from(&elf)?;
-        let program = Arc::new(program);
+        let digest: [u8; 32] = Sha256::digest(&elf).into();
+        let cached = self.vks.lock().unwrap().get(&digest).cloned();
+        let vk = match cached {
+            Some(vk) => vk,
+            None => {
+                let program = Program::from(&elf)?;
+                let program = Arc::new(program);
 
-        let permits = self.permits.clone();
-        let (_pk, vk) = self.core_prover.setup(program, permits).await;
+                let permits = self.permits.clone();
+                let (_pk, vk) = self.core_prover.setup(program, permits).await;
+                self.vks.lock().unwrap().put(digest, vk.clone());
+                vk
+            }
+        };
         tracing::debug!("setup completed for task {}", id);
 
         // Upload the vk
@@ -800,6 +908,8 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
 pub struct SP1CoreProverConfig {
     /// The number of core workers (handles both tracing and proving).
     pub num_core_workers: usize,
+    /// The number of shards that hold an execution record at once.
+    pub num_record_slots: usize,
     /// The buffer size for the core engine.
     pub core_buffer_size: usize,
     /// The number of setup workers.
@@ -852,11 +962,15 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
         let record_write_dir_and_frequency =
             record_write_dir.map(|dir| (dir, record_write_frequency));
 
+        let parsed_program_cache = Arc::new(ParsedProgramCache::default());
+
         // Initialize the unified core engine (handles both tracing and proving)
+        let record_slots = Arc::new(Semaphore::new(config.num_record_slots));
         let core_workers = (0..config.num_core_workers)
             .map(|_| {
                 CoreWorker::new(
                     normalize_program_compiler.clone(),
+                    parsed_program_cache.clone(),
                     opts.clone(),
                     artifact_client.clone(),
                     worker_client.clone(),
@@ -866,23 +980,136 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
                     pk_cache.clone(),
                     config.verify_intermediates,
                     record_write_dir_and_frequency.clone(),
+                    record_slots.clone(),
                 )
             })
             .collect::<Vec<_>>();
         let prove_shard_engine = Arc::new(AsyncEngine::new(core_workers, config.core_buffer_size));
 
         // Make the setup engine
+        let vks = Arc::new(Mutex::new(LruCache::new(20.try_into().unwrap())));
         let setup_workers = (0..config.num_setup_workers)
             .map(|_| {
                 CoreAndNormalizeWorker::new(
                     artifact_client.clone(),
                     air_prover.clone(),
                     permits.clone(),
+                    vks.clone(),
                 )
             })
             .collect::<Vec<_>>();
         let setup_engine = Arc::new(AsyncEngine::new(setup_workers, config.setup_buffer_size));
 
         Self { prove_shard_engine, setup_engine }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sp1_prover_types::{ArtifactClient, ArtifactType, InMemoryArtifactClient};
+
+    use crate::worker::{
+        ProofId, RawTaskRequest, RequesterId, TaskContext, TaskError, TaskMetadata,
+    };
+
+    use super::Artifact;
+
+    #[test]
+    fn parsed_program_cache_invalidates_when_elf_changes() {
+        let cache = super::ParsedProgramCache::default();
+        for elf in [
+            test_artifacts::FIBONACCI_ELF,
+            test_artifacts::KECCAK256_ELF,
+            test_artifacts::FIBONACCI_ELF,
+        ] {
+            let actual = cache.get(elf.to_vec()).unwrap();
+            let expected = super::Program::from(&elf).unwrap();
+            assert_eq!(
+                bincode::serialize(&actual.instructions).unwrap(),
+                bincode::serialize(&expected.instructions).unwrap()
+            );
+            assert_eq!(actual.memory_image, expected.memory_image);
+        }
+    }
+
+    fn ctx() -> TaskContext {
+        TaskContext {
+            proof_id: ProofId::new("test"),
+            parent_id: None,
+            parent_context: None,
+            requester_id: RequesterId::new("test"),
+        }
+    }
+
+    fn fatal() -> Result<TaskMetadata, TaskError> {
+        Err(TaskError::Fatal(anyhow::anyhow!("missing input")))
+    }
+
+    async fn put(client: &InMemoryArtifactClient, name: &str) {
+        client
+            .upload_raw(
+                &Artifact::from(name.to_string()),
+                ArtifactType::UnspecifiedArtifactType,
+                vec![1],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn del(client: &InMemoryArtifactClient, name: &str) {
+        client
+            .delete(&Artifact::from(name.to_string()), ArtifactType::UnspecifiedArtifactType)
+            .await
+            .unwrap();
+    }
+
+    // The controller deletes a core shard's deferred output after it reads it.
+    #[tokio::test]
+    async fn a_core_shard_recovers_once_its_record_is_gone() {
+        let client = InMemoryArtifactClient::new();
+        let request = RawTaskRequest {
+            inputs: ["elf", "common", "record", "marker"]
+                .map(|n| Artifact::from(n.to_string()))
+                .to_vec(),
+            outputs: ["proof", "deferred"].map(|n| Artifact::from(n.to_string())).to_vec(),
+            context: ctx(),
+        };
+
+        // Nothing uploaded.
+        assert!(request.recover_prove_shard_if_complete(fatal(), &client).await.is_err());
+
+        // Proof only. The deferred upload may have failed.
+        put(&client, "record").await;
+        put(&client, "proof").await;
+        assert!(request.recover_prove_shard_if_complete(fatal(), &client).await.is_err());
+
+        // Proof and deferred output.
+        put(&client, "deferred").await;
+        assert!(request.recover_prove_shard_if_complete(fatal(), &client).await.is_ok());
+
+        // The controller deleted the deferred output. The record is still there.
+        del(&client, "deferred").await;
+        assert!(request.recover_prove_shard_if_complete(fatal(), &client).await.is_err());
+
+        // The worker deleted the record, so the earlier run finished.
+        del(&client, "record").await;
+        assert!(request.recover_prove_shard_if_complete(fatal(), &client).await.is_ok());
+    }
+
+    // Precompile and memory shards have no deferred output.
+    #[tokio::test]
+    async fn a_precompile_shard_recovers_on_its_proof() {
+        let client = InMemoryArtifactClient::new();
+        let request = RawTaskRequest {
+            inputs: ["elf", "common", "record", "marker"]
+                .map(|n| Artifact::from(n.to_string()))
+                .to_vec(),
+            outputs: vec![Artifact::from("proof".to_string())],
+            context: ctx(),
+        };
+
+        assert!(request.recover_prove_shard_if_complete(fatal(), &client).await.is_err());
+        put(&client, "proof").await;
+        assert!(request.recover_prove_shard_if_complete(fatal(), &client).await.is_ok());
     }
 }

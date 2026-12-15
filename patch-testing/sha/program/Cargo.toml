@@ -25,8 +25,25 @@ path = "bin/sha2.rs"
 required-features = ["v0-10-9"]
 
 [[bin]]
+name = "sha2_v0_11_0"
+path = "bin/sha2.rs"
+required-features = ["v0-11-0"]
+
+[[bin]]
 name = "sha3"
 path = "bin/sha3.rs"
+
+[[bin]]
+name = "turbo_shake"
+path = "bin/turbo_shake.rs"
+
+[[bin]]
+name = "shake_xof"
+path = "bin/shake_xof.rs"
+
+[[bin]]
+name = "keccak256"
+path = "bin/keccak256.rs"
 
 [dependencies]
 sp1-zkvm = {  path = "../../../crates/zkvm/entrypoint" }
@@ -36,19 +53,22 @@ sha2-v0-9-9 = { version = "0.9.9", package = "sha2", optional = true }
 sha2-v0-10-6 = { version = "0.10.6", package = "sha2", optional = true }
 sha2-v0-10-8 = { version = "0.10.8", package = "sha2", optional = true }
 sha2-v0-10-9 = { version = "0.10.9", package = "sha2", optional = true }
+sha2-v0-11-0 = { version = "0.11.0", package = "sha2", optional = true }
 
-sha3 = { version = "0.10.8", package = "sha3" }
+sha3 = { version = "=0.10.8", package = "sha3", features = ["reset"] }
 
 [features]
 v0-9-9 = ["dep:sha2-v0-9-9"]
 v0-10-6 = ["dep:sha2-v0-10-6"]
 v0-10-8 = ["dep:sha2-v0-10-8"]
 v0-10-9 = ["dep:sha2-v0-10-9"]
+v0-11-0 = ["dep:sha2-v0-11-0"]
 
 [patch.crates-io]
-sha3 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha3", tag = "patch-sha3-0.10.8-sp1-6.2.0" }
+sha3 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", tag = "patch-sha3-0.10.8-sp1-6.10.0-r1" }
 
-sha2-v0-9-9 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.9.9-sp1-6.2.0" }
-sha2-v0-10-6 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.10.6-sp1-6.2.0" }
-sha2-v0-10-8 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.10.8-sp1-6.2.0" }
-sha2-v0-10-9 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.10.9-sp1-6.2.0" }
+sha2-v0-9-9 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.9.9-sp1-6.10.0" }
+sha2-v0-10-6 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.10.6-sp1-6.10.0" }
+sha2-v0-10-8 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.10.8-sp1-6.10.0" }
+sha2-v0-10-9 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.10.9-sp1-6.10.0" }
+sha2-v0-11-0 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.11.0-sp1-6.10.0" }

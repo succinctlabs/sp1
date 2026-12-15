@@ -10,7 +10,9 @@ use sp1_gpu_cudart::{
     args,
     sys::{
         jagged::{
-            branching_program_kernel, fixLastVariable_kernel, interpolateAndObserve_kernel_duplex,
+            branching_program_kernel, fixLastVariable_kernel,
+            fused_jagged_eval_sumcheck_kernel_duplex,
+            fused_jagged_eval_sumcheck_kernel_multi_field_32, interpolateAndObserve_kernel_duplex,
             interpolateAndObserve_kernel_multi_field_32,
         },
         runtime::KernelPtr,
@@ -49,6 +51,8 @@ pub unsafe trait BranchingProgramKernel<F: Field, EF: ExtensionField<F>, Challen
     fn interpolate_and_observe_kernel() -> KernelPtr;
 
     fn fix_last_variable() -> KernelPtr;
+
+    fn fused_jagged_eval_sumcheck_kernel() -> KernelPtr;
 }
 
 /// # Safety
@@ -67,6 +71,10 @@ unsafe impl<F: Field, EF: ExtensionField<F>>
     fn fix_last_variable() -> KernelPtr {
         unsafe { fixLastVariable_kernel() }
     }
+
+    fn fused_jagged_eval_sumcheck_kernel() -> KernelPtr {
+        unsafe { fused_jagged_eval_sumcheck_kernel_duplex() }
+    }
 }
 
 unsafe impl<F: Field, EF: ExtensionField<F>>
@@ -82,6 +90,10 @@ unsafe impl<F: Field, EF: ExtensionField<F>>
 
     fn fix_last_variable() -> KernelPtr {
         unsafe { fixLastVariable_kernel() }
+    }
+
+    fn fused_jagged_eval_sumcheck_kernel() -> KernelPtr {
+        unsafe { fused_jagged_eval_sumcheck_kernel_multi_field_32() }
     }
 }
 

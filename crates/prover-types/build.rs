@@ -1,5 +1,5 @@
-use chrono::prelude::*;
 use std::{env, path::Path};
+use time::{macros::format_description, UtcDateTime};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Add /usr/include if it exists
@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Generate protobuf code to OUT_DIR (default behavior)
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .protoc_arg("--experimental_allow_proto3_optional")
         .type_attribute(".", "#[derive(serde::Serialize,serde::Deserialize)]")
         .compile_protos(&["proto/worker.proto", "proto/cluster.proto"], &includes)?;
@@ -21,7 +21,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => "unknown".to_string(),
     };
 
-    let pretty_time = Utc::now().format("%Y-%m-%dT%H:%M:%S");
+    let pretty_time = UtcDateTime::now()
+        .format(format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]"))?;
     let version_string = format!("{} {}", git_sha, pretty_time);
     println!("cargo:rustc-env=BUILD_VERSION={}", version_string);
     Ok(())

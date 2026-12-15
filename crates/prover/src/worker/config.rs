@@ -85,6 +85,10 @@ impl SP1WorkerConfig {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(DEFAULT_NUM_CORE_WORKERS);
+        let num_record_slots = env::var("SP1_WORKER_NUM_RECORD_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(num_core_workers);
         let core_buffer_size = env::var("SP1_WORKER_CORE_BUFFER_SIZE")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -104,6 +108,7 @@ impl SP1WorkerConfig {
 
         let core_prover_config = SP1CoreProverConfig {
             num_core_workers,
+            num_record_slots,
             core_buffer_size,
             num_setup_workers,
             setup_buffer_size,
@@ -205,5 +210,9 @@ pub(crate) const DEFAULT_NUM_DEFERRED_WORKERS: usize = 4;
 pub(crate) const DEFAULT_DEFERRED_BUFFER_SIZE: usize = 2;
 
 // Default values for the gas executor config.
-pub(crate) const DEFAULT_NUM_GAS_EXECUTOR_WORKERS: usize = 4;
-pub(crate) const DEFAULT_GAS_EXECUTOR_BUFFER_SIZE: usize = 4;
+//
+// Matched to `DEFAULT_GAS_TRACE_CHUNK_SLOTS` (2): each in-flight gas chunk pins one SHM ring slot,
+// so only ~`gas_trace_chunk_slots` chunks can be processed concurrently. More workers than slots
+// would just sit idle, so the defaults are kept in step with the gas ring-buffer size.
+pub(crate) const DEFAULT_NUM_GAS_EXECUTOR_WORKERS: usize = 2;
+pub(crate) const DEFAULT_GAS_EXECUTOR_BUFFER_SIZE: usize = 2;

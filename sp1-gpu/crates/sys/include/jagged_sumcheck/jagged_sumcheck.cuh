@@ -3,8 +3,10 @@
 #include "config.cuh"
 #include <stdio.h>
 
-extern "C" void* jagged_sum_as_poly();
-extern "C" void* jagged_fix_and_sum();
+extern "C" void* jagged_two_round_sum_as_poly();
+extern "C" void* jagged_two_round_fix_and_sum();
+extern "C" void* jagged_two_round_sum_after_two();
+extern "C" void* jagged_four_round_fix_and_sum();
 
 struct Hadamard {
     ext_t* p;
@@ -22,8 +24,6 @@ __device__ __forceinline__ Pair fixLastVariableInner(
     size_t zeroIdx = i << 1;
     size_t oneIdx = (i << 1) + 1;
 
-    ext_t oneMinusAlpha = ext_t::one() - alpha;
-
     ext_t baseZeroValue = ext_t::load(base_input, zeroIdx);
     ext_t baseOneValue;
     if (oneIdx >= height) {
@@ -31,8 +31,8 @@ __device__ __forceinline__ Pair fixLastVariableInner(
     } else {
         baseOneValue = ext_t::load(base_input, oneIdx);
     }
-    // Compute value = zeroValue * (1 - alpha) + oneValue * alpha
-    ext_t baseValue = alpha * baseOneValue + oneMinusAlpha * baseZeroValue;
+    // Compute value = zeroValue + alpha * (oneValue - zeroValue) (1 ext mul instead of 2)
+    ext_t baseValue = baseZeroValue + alpha * (baseOneValue - baseZeroValue);
 
     ext_t extZeroValue = ext_t::load(ext_input, zeroIdx);
     ext_t extOneValue;
@@ -41,8 +41,7 @@ __device__ __forceinline__ Pair fixLastVariableInner(
     } else {
         extOneValue = ext_t::load(ext_input, oneIdx);
     }
-    // Compute value = zeroValue * (1 - alpha) + oneValue * alpha
-    ext_t extValue = alpha * extOneValue + oneMinusAlpha * extZeroValue;
+    ext_t extValue = extZeroValue + alpha * (extOneValue - extZeroValue);
 
     // Store the restricted values
     return Pair{baseValue, extValue};
@@ -62,11 +61,9 @@ struct JaggedSumcheckData {
     /// Half of the length of the base vlaues.
     size_t height;
 
-    // Fixes last variable with no concern for padding, since the inputs are guaranteed to be
-    // multiples of 16.
-    __forceinline__ __device__ void fixLastVariable(
-        Hadamard* output,
-        size_t restrictedIdx,
+    // Fixes the last variable with no concern for padding, since the inputs are guaranteed
+    // to be multiples of 16, returning the restricted (p, q) values instead of storing them.
+    __forceinline__ __device__ Pair fixLastVariableValue(
         size_t baseZeroIdx,
         size_t eqZColIdx,
         size_t eqZRowZeroIdx,
@@ -87,7 +84,6 @@ struct JaggedSumcheckData {
 
         ext_t value_p = alpha.interpolateLinear(baseOne, baseZero);
 
-        output->p[restrictedIdx] = value_p;
-        output->q[restrictedIdx] = value_q;
+        return Pair{value_p, value_q};
     }
 };
