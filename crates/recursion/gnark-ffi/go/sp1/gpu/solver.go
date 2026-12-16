@@ -116,6 +116,12 @@ const (
 
 	// Gates that divide by a wire wait for this many of them to share one inversion.
 	inversionBatch = 256
+
+	// A wait yields to the scheduler every pollsPerYield polls, a few milliseconds apart: often enough
+	// for a garbage collection, and rare enough to cost no time. Without a yield only a signal stops a
+	// waiting goroutine for the collector, and the runtime sends no further signal to a thread that it
+	// did not create once one has reached that thread outside of Go.
+	pollsPerYield = 1 << 24
 )
 
 // Coefficients by how a term multiplies its wire by them.
@@ -642,7 +648,10 @@ func (s *levelSolver) run() error {
 		s.running.Store(int64(p.nb - 1))
 		s.cur.Store(p)
 		s.runLevel(p, 0, &scratch)
-		for s.running.Load() != 0 {
+		for polls := 1; s.running.Load() != 0; polls++ {
+			if polls%pollsPerYield == 0 {
+				runtime.Gosched()
+			}
 		}
 		if s.failed.Load() {
 			s.errMu.Lock()
@@ -656,15 +665,18 @@ func (s *levelSolver) run() error {
 func (s *levelSolver) worker(w uint32) {
 	var scratch scratch
 	var seen *parLevel
-	for {
+	for polls := 1; ; polls++ {
 		p := s.cur.Load()
 		if p == seen {
+			if polls%pollsPerYield == 0 {
+				runtime.Gosched()
+			}
 			continue
 		}
 		if p == &stop {
 			return
 		}
-		seen = p
+		seen, polls = p, 0
 		// The main goroutine waits for the workers of a level before it publishes the next one.
 		if w < p.nb {
 			s.runLevel(p, w, &scratch)
