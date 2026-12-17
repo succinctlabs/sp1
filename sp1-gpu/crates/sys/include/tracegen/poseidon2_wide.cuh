@@ -687,44 +687,83 @@ namespace poseidon2_wide
         }
     }
 
-    __device__ __forceinline__ void event_to_row(const kb31_t input[WIDTH], kb31_t *input_row,
-                                 size_t start, size_t stride
-                                 )
-    {
-        kb31_t external_rounds_state[WIDTH * NUM_EXTERNAL_ROUNDS];
-        kb31_t internal_rounds_state[WIDTH];
-        kb31_t internal_rounds_s0[NUM_INTERNAL_ROUNDS - 1];
-        kb31_t output_state[WIDTH];
-        // kb31_t external_sbox[WIDTH * NUM_EXTERNAL_ROUNDS];
-        // kb31_t internal_sbox[NUM_INTERNAL_ROUNDS];
-
-        populate_perm(input, external_rounds_state, internal_rounds_state,
-                      internal_rounds_s0, 
-                      output_state);
-
-        size_t cursor = 0;
-        for (size_t i = 0; i < (WIDTH * NUM_EXTERNAL_ROUNDS); i++)
-        {
-            input_row[start + (cursor + i) * stride] = external_rounds_state[i];
+    __device__ __forceinline__ void event_to_row_direct(
+        const kb31_t input[WIDTH], kb31_t* input_row, size_t start, size_t stride) {
+        kb31_t state[WIDTH];
+#pragma unroll
+        for (size_t i = 0; i < WIDTH; i++) {
+            state[i] = input[i];
+            input_row[start + i * stride] = state[i];
         }
 
-        cursor += WIDTH * NUM_EXTERNAL_ROUNDS;
-        for (size_t i = 0; i < WIDTH; i++)
-        {
-            input_row[start + (cursor + i) * stride] = internal_rounds_state[i];
+        // Round 0 applies an initial external linear layer before adding RC.
+        poseidon2_kb31_16::KoalaBear::externalLinearLayer(state);
+
+#pragma unroll
+        for (size_t r = 0; r < NUM_EXTERNAL_ROUNDS / 2; r++) {
+            if (r > 0) {
+#pragma unroll
+                for (size_t i = 0; i < WIDTH; i++) {
+                    input_row[start + (r * WIDTH + i) * stride] = state[i];
+                }
+            }
+#pragma unroll
+            for (size_t i = 0; i < WIDTH; i++) {
+                kb31_t x = state[i] + kb31_t(kb31_t::to_monty(RC_16_30_U32[r][i]));
+                kb31_t x2 = x * x;
+                state[i] = x2 * x;
+            }
+            poseidon2_kb31_16::KoalaBear::externalLinearLayer(state);
         }
 
-        cursor += WIDTH;
-        for (size_t i = 0; i < (NUM_INTERNAL_ROUNDS - 1); i++)
-        {
-            input_row[start + (cursor + i) * stride] = internal_rounds_s0[i];
+        // Write internal_rounds_state at offset WIDTH * NUM_EXTERNAL_ROUNDS.
+        constexpr size_t INTERNAL_STATE_OFF = WIDTH * NUM_EXTERNAL_ROUNDS;
+        constexpr size_t INTERNAL_S0_OFF = INTERNAL_STATE_OFF + WIDTH;
+        constexpr size_t OUTPUT_STATE_OFF = INTERNAL_S0_OFF + (NUM_INTERNAL_ROUNDS - 1);
+
+#pragma unroll
+        for (size_t i = 0; i < WIDTH; i++) {
+            input_row[start + (INTERNAL_STATE_OFF + i) * stride] = state[i];
         }
 
-        cursor += NUM_INTERNAL_ROUNDS - 1;
-        for (size_t i = 0; i < WIDTH; i++)
-        {
-            input_row[start + (cursor + i) * stride] = output_state[i];
+#pragma unroll 1
+        for (size_t r = 0; r < NUM_INTERNAL_ROUNDS; r++) {
+            const size_t round = r + NUM_EXTERNAL_ROUNDS / 2;
+            kb31_t x = state[0] + kb31_t(kb31_t::to_monty(RC_16_30_U32[round][0]));
+            kb31_t x2 = x * x;
+            state[0] = x2 * x;
+            poseidon2_kb31_16::KoalaBear::internalLinearLayer(
+                state, MAT_INTERNAL_DIAG_M1, MONTY_INVERSE);
+            if (r < NUM_INTERNAL_ROUNDS - 1) {
+                input_row[start + (INTERNAL_S0_OFF + r) * stride] = state[0];
+            }
         }
+
+#pragma unroll
+        for (size_t r = NUM_EXTERNAL_ROUNDS / 2; r < NUM_EXTERNAL_ROUNDS; r++) {
+#pragma unroll
+            for (size_t i = 0; i < WIDTH; i++) {
+                input_row[start + (r * WIDTH + i) * stride] = state[i];
+            }
+            const size_t round = r + NUM_INTERNAL_ROUNDS;
+#pragma unroll
+            for (size_t i = 0; i < WIDTH; i++) {
+                kb31_t x = state[i] + kb31_t(kb31_t::to_monty(RC_16_30_U32[round][i]));
+                kb31_t x2 = x * x;
+                state[i] = x2 * x;
+            }
+            poseidon2_kb31_16::KoalaBear::externalLinearLayer(state);
+        }
+
+#pragma unroll
+        for (size_t i = 0; i < WIDTH; i++) {
+            input_row[start + (OUTPUT_STATE_OFF + i) * stride] = state[i];
+        }
+    }
+
+    __device__ __forceinline__ void event_to_row(
+        const kb31_t input[WIDTH], kb31_t* input_row, size_t start, size_t stride) {
+        event_to_row_direct(input, input_row, start, stride);
     }
 
 } // namespace poseidon2_wide
