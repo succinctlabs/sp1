@@ -406,6 +406,12 @@ impl TaskScope {
         self.stream().launch_kernel(kernel, grid_dim, block_dim, args, shared_mem)
     }
 
+    /// Returns the raw `cudaStream_t` (`CUstream`) handle for this task's stream.
+    #[inline]
+    pub fn raw_stream(&self) -> *mut c_void {
+        unsafe { self.stream().raw_handle() }
+    }
+
     /// Sends the CUDA task to sleep for **at least** the given duration.
     ///
     /// This function will not block the calling host thread. The function does a small allocation

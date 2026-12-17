@@ -463,6 +463,8 @@ pub(crate) struct CompiledChipDevice {
     pub main_width: u32,
     pub prep_width: u32,
     pub chunks: Vec<ChunkDeviceBufs>,
+    /// Lazy per-chip native SSA CUDA JIT compiler/cache handle.
+    pub jit: Option<std::sync::Arc<crate::jit::LazyChipJit>>,
 }
 
 /// The whole machine's compiled v2 bytecode, uploaded once (at prover
@@ -632,9 +634,15 @@ pub(crate) fn upload_compiled_bytecode(
     let assert_alphas_base = flat_assert_alphas_buf.as_ptr();
     let terms_base = flat_terms_buf.as_ptr();
 
-    let mut device_chips = Vec::with_capacity(compiled.len());
+    let chip_meta: Vec<(String, u32, u32, u32)> =
+        compiled.iter().map(|c| (c.name.clone(), c.chip_idx, c.main_width, c.prep_width)).collect();
+    let lazy_jits = crate::jit::prepare_machine_jit(compiled);
+
+    let mut device_chips = Vec::with_capacity(chip_meta.len());
     let mut chip_index = BTreeMap::new();
-    for (chip, offsets) in compiled.iter().zip(chip_offsets.iter()) {
+    for (((name, chip_idx, main_width, prep_width), offsets), jit) in
+        chip_meta.into_iter().zip(chip_offsets.iter()).zip(lazy_jits)
+    {
         // SAFETY: each `o.<arr>.0` is the start offset into its corresponding
         // flat buffer, computed during the upload pass above by running a
         // prefix-sum over per-chunk lengths. By construction every offset
@@ -661,13 +669,8 @@ pub(crate) fn upload_compiled_bytecode(
                 n_terms: o.terms.1 as u32,
             })
             .collect();
-        chip_index.insert(chip.name.clone(), device_chips.len());
-        device_chips.push(CompiledChipDevice {
-            chip_idx: chip.chip_idx,
-            main_width: chip.main_width,
-            prep_width: chip.prep_width,
-            chunks,
-        });
+        chip_index.insert(name, device_chips.len());
+        device_chips.push(CompiledChipDevice { chip_idx, main_width, prep_width, chunks, jit });
     }
 
     MachineBytecode {
@@ -787,6 +790,9 @@ pub(crate) struct SeqTierStatic {
     /// Same length as `static_host`; the chip_idx for chunk `i`, kept in
     /// host memory so dispatch building can look up `chip_heights[chip_idx]`.
     pub chip_indices: Vec<u32>,
+    /// Same length as `static_host`; the index of this chunk inside
+    /// `compiled[chip_idx].chunks`, used to resolve per-chunk JIT handles.
+    pub chunk_positions: Vec<usize>,
     /// Worst-case `max_reg` across all chunks in this tier — drives the
     /// kernel template choice at launch.
     pub max_reg: u16,
@@ -807,6 +813,9 @@ pub(crate) trait EvalKernels<K: Field> {
     /// Per-chip GKR column sweep — one block per (chip, row-tile), warp-
     /// per-row with lane-strided column reduction so wide chips scale.
     fn gkr_sweep_kernel() -> KernelPtr;
+    /// Select the JIT univariate kernel handle if available for `K` (`Ext` only;
+    /// round-0 base-field uses the fused bivariate kernel instead).
+    fn jit_uni_kernel(k: crate::jit::JitChunkKernels) -> Option<*mut std::ffi::c_void>;
 }
 
 impl EvalKernels<Felt> for TaskScope {
@@ -833,6 +842,9 @@ impl EvalKernels<Felt> for TaskScope {
     fn gkr_sweep_kernel() -> KernelPtr {
         unsafe { zerocheck_gkr_sweep_kb_kernel() }
     }
+    fn jit_uni_kernel(_k: crate::jit::JitChunkKernels) -> Option<*mut std::ffi::c_void> {
+        None
+    }
 }
 
 impl EvalKernels<Ext> for TaskScope {
@@ -858,6 +870,9 @@ impl EvalKernels<Ext> for TaskScope {
     }
     fn gkr_sweep_kernel() -> KernelPtr {
         unsafe { zerocheck_gkr_sweep_ext_kernel() }
+    }
+    fn jit_uni_kernel(k: crate::jit::JitChunkKernels) -> Option<*mut std::ffi::c_void> {
+        Some(k.uni_ext)
     }
 }
 
@@ -1112,6 +1127,7 @@ fn build_seq_tiers(
     let mut tiers: [SeqTierStatic; 2] = std::array::from_fn(|_| SeqTierStatic {
         static_host: Vec::new(),
         chip_indices: Vec::new(),
+        chunk_positions: Vec::new(),
         max_reg: 0,
         static_buf: None,
     });
@@ -1122,7 +1138,7 @@ fn build_seq_tiers(
         // sequential kernel skips the in-line column sweep (the decoupled
         // kernel handles them).
         let decoupled = chip_uses_decoupled_gkr(chip.main_width, chip.prep_width);
-        for chunk in chip.chunks.iter() {
+        for (chunk_pos, chunk) in chip.chunks.iter().enumerate() {
             if !matches!(chunk.kind, ChunkKind::Sequential) {
                 continue;
             }
@@ -1130,6 +1146,7 @@ fn build_seq_tiers(
                 if do_tier_split && chunk.max_reg > TIER_SPLIT_MAX_REG { 1 } else { 0 };
             tiers[tier].max_reg = tiers[tier].max_reg.max(chunk.max_reg);
             tiers[tier].chip_indices.push(chip_idx);
+            tiers[tier].chunk_positions.push(chunk_pos);
             tiers[tier].static_host.push(ChunkStaticC {
                 instrs: chunk.instrs,
                 leaves: chunk.leaves,
@@ -1515,31 +1532,44 @@ where
         }
     }
 
-    // ---- Per-tier dispatch tables ----
-    //
-    // For each Sequential chunk in the tier, emit `ceil(row_count / tile)`
-    // BlockDispatch entries. The kernel reads one entry per block and
-    // strides through `n_rows` rows of `chunk_id`.
+    // ---- Sequential chunks: mixed per-chunk JIT native SSA + interpreter tiers ----
+    // `(chip_idx, func, row_count, tile_rows, n_blocks)`
+    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32, u32)> = Vec::new();
     let mut dispatch_tiers: [Vec<BlockDispatchC>; 2] = [Vec::new(), Vec::new()];
     for (t, tier) in poly.seq_tiers.iter().enumerate() {
-        let tile = block_size_for(t) * ROWS_PER_THREAD;
-        for (chunk_idx_in_tier, &chip_idx) in tier.chip_indices.iter().enumerate() {
+        let interp_tile = block_size_for(t) * ROWS_PER_THREAD;
+        for (chunk_idx_in_tier, (&chip_idx, &chunk_pos)) in
+            tier.chip_indices.iter().zip(tier.chunk_positions.iter()).enumerate()
+        {
             let row_count = poly.layout_tracker.chip_height_elements(chip_idx as usize) / 2;
             if row_count == 0 {
                 continue;
             }
-            let mut row_offset = 0u32;
-            while row_offset < row_count {
-                let n_rows = (row_count - row_offset).min(tile);
-                dispatch_tiers[t].push(BlockDispatchC {
-                    chunk_id: chunk_idx_in_tier as u32,
-                    row_offset,
-                    n_rows,
-                });
-                row_offset += tile;
+            let jit_fn = poly.compiled[chip_idx as usize]
+                .jit
+                .as_ref()
+                .and_then(|j| j.get_chunk(chunk_pos))
+                .and_then(<TaskScope as EvalKernels<K>>::jit_uni_kernel);
+            if let Some(func) = jit_fn {
+                let tile_rows = crate::jit::adaptive_uni_tile_rows(row_count);
+                let n_blocks = row_count.div_ceil(tile_rows);
+                jit_launches.push((chip_idx, func, row_count, tile_rows, n_blocks));
+            } else {
+                let mut row_offset = 0u32;
+                while row_offset < row_count {
+                    let n_rows = (row_count - row_offset).min(interp_tile);
+                    dispatch_tiers[t].push(BlockDispatchC {
+                        chunk_id: chunk_idx_in_tier as u32,
+                        row_offset,
+                        n_rows,
+                    });
+                    row_offset += interp_tile;
+                }
             }
         }
     }
+    // Longest-processing-time-first ordering for multi-stream load balancing.
+    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.4));
 
     // ---- GKR dispatch table ----
     //
@@ -1576,7 +1606,12 @@ where
 
     // ---- Slot allocation in the shared output ----
     let mut tier_slot: [usize; 2] = [0, 0];
+    let mut jit_slots: Vec<usize> = Vec::with_capacity(jit_launches.len());
     let mut total_slots: usize = 0;
+    for &(_, _, _, _, n_blocks) in &jit_launches {
+        jit_slots.push(total_slots);
+        total_slots += (n_blocks as usize) * NUM_EVAL_POINT;
+    }
     for t in 0..2 {
         tier_slot[t] = total_slots;
         total_slots += dispatch_tiers[t].len() * NUM_EVAL_POINT;
@@ -1609,8 +1644,48 @@ where
     }
     let shared_output_ptr = shared_output.as_mut_ptr();
 
-    // ---- Launch one fused kernel per non-empty tier ----
-    //
+    // ---- Launch Sequential chunks (JIT native SSA kernels + any interpreter tiers) ----
+    let jit_pool_guard = if jit_launches.len() > 1 {
+        Some(crate::jit::JitStreamPoolGuard::checkout())
+    } else {
+        None
+    };
+    if !jit_launches.is_empty() {
+        let raw_stream = backend.raw_stream();
+        let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
+            let (chip_idx, func, row_count, tile_rows, n_blocks) = jit_launches[i];
+            let out_ptr = unsafe { shared_output_ptr.add(jit_slots[i]) };
+            unsafe {
+                crate::jit::launch_jit_uni(
+                    func,
+                    n_blocks,
+                    stream,
+                    crate::jit::UniLaunchArgs {
+                        chip_layouts: chip_layouts_ptr,
+                        trace_data: trace_ptr.cast(),
+                        public_values: poly.public_values.as_ptr(),
+                        powers_of_alpha: poly.powers_of_alpha.as_ptr(),
+                        partial_lagrange: partial_lagrange.as_ptr(),
+                        powers_of_lambda: poly.powers_of_lambda.as_ptr(),
+                        gkr_powers: poly.gkr_powers.as_ptr(),
+                        chip_idx,
+                        chip_alpha_offset: poly.chip_alpha_offset[chip_idx as usize],
+                        row_count,
+                        tile_rows,
+                        rest_point_dim,
+                        partials: out_ptr,
+                    },
+                );
+            }
+        };
+        if let Some(pool) = jit_pool_guard.as_ref() {
+            unsafe {
+                pool.fan_out(raw_stream, jit_launches.len(), launch_one);
+            }
+        } else {
+            launch_one(0, raw_stream);
+        }
+    }
     // Per-tier dispatch buffers are pooled in `poly.cached_seq_dispatch`
     // (grow-only) so we don't pay a CUDA malloc per round per tier.
     for t in 0..2 {
@@ -1785,8 +1860,9 @@ where
     // ---- Single host sync + copy of 3 totals ----
     let totals_vec: Vec<Ext> = unsafe { totals_buf.into_buffer().copy_into_host_vec() };
     let totals: [Ext; NUM_EVAL_POINT] = [totals_vec[0], totals_vec[1], totals_vec[2]];
-    // `shared_output` is no longer needed; drop it after the sync so the
-    // device allocation can be freed.
+    // `shared_output` and `jit_pool_guard` are no longer needed once the
+    // stream sync above has completed all worker-stream kernels.
+    drop(jit_pool_guard);
     drop(shared_output);
 
     // Apply last_var_eq and eq_adjustment (mirror v1's evaluate_zerocheck).
@@ -1950,28 +2026,43 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         }
     };
 
-    // ---- Per-tier dispatch tables over row QUADRUPLES ----
+    // ---- Sequential chunks over row QUADRUPLES: mixed JIT + interpreter tiers ----
+    // `(chip_idx, biv_fn, quad_count, n_tiles)`
+    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32)> = Vec::new();
     let mut dispatch_tiers: [Vec<BlockDispatchC>; 2] = [Vec::new(), Vec::new()];
     for (t, tier) in poly.seq_tiers.iter().enumerate() {
-        let tile = block_size_for(t) * ROWS_PER_THREAD;
-        for (chunk_idx_in_tier, &chip_idx) in tier.chip_indices.iter().enumerate() {
+        let interp_tile = block_size_for(t) * ROWS_PER_THREAD;
+        for (chunk_idx_in_tier, (&chip_idx, &chunk_pos)) in
+            tier.chip_indices.iter().zip(tier.chunk_positions.iter()).enumerate()
+        {
             let quad_count =
                 poly.layout_tracker.chip_height_elements(chip_idx as usize).div_ceil(4);
             if quad_count == 0 {
                 continue;
             }
-            let mut row_offset = 0u32;
-            while row_offset < quad_count {
-                let n_rows = (quad_count - row_offset).min(tile);
-                dispatch_tiers[t].push(BlockDispatchC {
-                    chunk_id: chunk_idx_in_tier as u32,
-                    row_offset,
-                    n_rows,
-                });
-                row_offset += tile;
+            let jit_fn = poly.compiled[chip_idx as usize]
+                .jit
+                .as_ref()
+                .and_then(|j| j.get_chunk(chunk_pos))
+                .map(|k| k.biv_kb);
+            if let Some(func) = jit_fn {
+                let n_tiles = quad_count.div_ceil(crate::jit::JIT_BLOCK_SIZE);
+                jit_launches.push((chip_idx, func, quad_count, n_tiles));
+            } else {
+                let mut row_offset = 0u32;
+                while row_offset < quad_count {
+                    let n_rows = (quad_count - row_offset).min(interp_tile);
+                    dispatch_tiers[t].push(BlockDispatchC {
+                        chunk_id: chunk_idx_in_tier as u32,
+                        row_offset,
+                        n_rows,
+                    });
+                    row_offset += interp_tile;
+                }
             }
         }
     }
+    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.3));
 
     // ---- GKR corner-sweep dispatch: EVERY chip with non-zero width ----
     //
@@ -2003,7 +2094,12 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     // 12 slots per group — sequential tiers + geq chips) and the corner
     // buffer (4 slots per corner-sweep block).
     let mut tier_slot: [usize; 2] = [0, 0];
+    let mut jit_slots: Vec<usize> = Vec::with_capacity(jit_launches.len());
     let mut node_slots: usize = 0;
+    for &(_, _, _, n_tiles) in &jit_launches {
+        jit_slots.push(node_slots);
+        node_slots += (n_tiles as usize) * NUM_NODES;
+    }
     for t in 0..2 {
         tier_slot[t] = node_slots;
         node_slots += dispatch_tiers[t].len() * NUM_NODES;
@@ -2023,7 +2119,46 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     let node_partials_ptr = node_partials.as_mut_ptr();
     let corner_partials_ptr = corner_partials.as_mut_ptr();
 
-    // ---- Launch one bivariate fused kernel per non-empty tier ----
+    // ---- Launch bivariate Sequential chunks (JIT + any interpreter tiers) ----
+    let jit_pool_guard = if jit_launches.len() > 1 {
+        Some(crate::jit::JitStreamPoolGuard::checkout())
+    } else {
+        None
+    };
+    if !jit_launches.is_empty() {
+        let raw_stream = backend.raw_stream();
+        let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
+            let (chip_idx, func, quad_count, n_tiles) = jit_launches[i];
+            let out_ptr = unsafe { node_partials_ptr.add(jit_slots[i]) };
+            unsafe {
+                crate::jit::launch_jit_biv(
+                    func,
+                    n_tiles * NUM_NODES as u32,
+                    stream,
+                    crate::jit::BivLaunchArgs {
+                        chip_layouts: chip_layouts_ptr,
+                        trace_data: trace_ptr,
+                        public_values: poly.public_values.as_ptr(),
+                        powers_of_alpha: poly.powers_of_alpha.as_ptr(),
+                        partial_lagrange: partial_lagrange.as_ptr(),
+                        powers_of_lambda: poly.powers_of_lambda.as_ptr(),
+                        chip_idx,
+                        chip_alpha_offset: poly.chip_alpha_offset[chip_idx as usize],
+                        quad_count,
+                        rest_point_dim,
+                        partials: out_ptr,
+                    },
+                );
+            }
+        };
+        if let Some(pool) = jit_pool_guard.as_ref() {
+            unsafe {
+                pool.fan_out(raw_stream, jit_launches.len(), launch_one);
+            }
+        } else {
+            launch_one(0, raw_stream);
+        }
+    }
     for t in 0..2 {
         if dispatch_tiers[t].is_empty() {
             continue;
@@ -2167,6 +2302,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
 
     // ---- Single host sync + copy of the 16 totals ----
     let totals: Vec<Ext> = unsafe { totals_buf.into_buffer().copy_into_host_vec() };
+    drop(jit_pool_guard);
     drop(node_partials);
     drop(corner_partials);
 
