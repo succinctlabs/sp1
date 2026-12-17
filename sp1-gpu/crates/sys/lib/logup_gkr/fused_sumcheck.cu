@@ -28,29 +28,30 @@ __device__ __forceinline__ uint64_t shfl_xor_u64(unsigned mask, uint64_t v, int 
 
 __device__ __forceinline__ uint32_t
 ext_linear_warp16(uint32_t sv, uint32_t lane, uint32_t add_rc) {
+    using KB = poseidon2_kb31_16::KoalaBear;
+    uint32_t sum = KB::kb_add32(sv, __shfl_xor_sync(0xffffu, sv, 4));
+    sum = KB::kb_add32(sum, __shfl_xor_sync(0xffffu, sum, 8));
+    const uint32_t x = KB::kb_add32(sv, sum);
     const int base = static_cast<int>(lane & ~3u);
-    const uint32_t s0 = __shfl_sync(0xffffu, sv, base + 0);
-    const uint32_t s1 = __shfl_sync(0xffffu, sv, base + 1);
-    const uint32_t s2 = __shfl_sync(0xffffu, sv, base + 2);
-    const uint32_t s3 = __shfl_sync(0xffffu, sv, base + 3);
-    const uint32_t t01 = s0 + s1;
-    const uint32_t t23 = s2 + s3;
-    const uint64_t t0123 = static_cast<uint64_t>(t01) + static_cast<uint64_t>(t23);
-    uint64_t yi;
+    const uint32_t s0 = __shfl_sync(0xffffu, x, base + 0);
+    const uint32_t s1 = __shfl_sync(0xffffu, x, base + 1);
+    const uint32_t s2 = __shfl_sync(0xffffu, x, base + 2);
+    const uint32_t s3 = __shfl_sync(0xffffu, x, base + 3);
+    const uint32_t t01 = KB::kb_add32(s0, s1);
+    const uint32_t t23 = KB::kb_add32(s2, s3);
+    const uint32_t t0123 = KB::kb_add32(t01, t23);
     const uint32_t sub = lane & 3u;
+    uint32_t yi;
     if (sub == 0u) {
-        yi = (t0123 + static_cast<uint64_t>(s1)) + static_cast<uint64_t>(t01);
+        yi = KB::kb_add32(KB::kb_add32(t0123, s1), t01);
     } else if (sub == 1u) {
-        yi = (t0123 + static_cast<uint64_t>(s1)) + static_cast<uint64_t>(s2 << 1);
+        yi = KB::kb_add32(KB::kb_add32(t0123, s1), KB::kb_add32(s2, s2));
     } else if (sub == 2u) {
-        yi = (t0123 + static_cast<uint64_t>(s3)) + static_cast<uint64_t>(t23);
+        yi = KB::kb_add32(KB::kb_add32(t0123, s3), t23);
     } else {
-        yi = (t0123 + static_cast<uint64_t>(s3)) + static_cast<uint64_t>(s0 << 1);
+        yi = KB::kb_add32(KB::kb_add32(t0123, s3), KB::kb_add32(s0, s0));
     }
-    uint64_t sum = yi + shfl_xor_u64(0xffffu, yi, 4);
-    sum += shfl_xor_u64(0xffffu, sum, 8);
-    return poseidon2_kb31_16::KoalaBear::reduce_lt_36mod(
-        yi + sum + static_cast<uint64_t>(add_rc));
+    return KB::kb_add32(yi, add_rc);
 }
 
 // 16-lane warp-parallel KoalaBear16 Poseidon2 permutation (lanes 0..15 of warp 0).
@@ -71,28 +72,27 @@ __device__ __noinline__ kb31_t poseidon2_permute_warp16(kb31_t s, uint32_t lane)
 #pragma unroll 1
     for (int r = 0; r < ROUNDS_P; r++) {
         if (lane == 0u) {
-            s += INTERNAL_ROUND_CONSTANTS[r];
+            s.val = KB::kb_add32(s.val, INTERNAL_ROUND_CONSTANTS[r].val);
             s = KB::sbox3(s);
         }
-        uint64_t sum64 = static_cast<uint64_t>(s.val);
-        sum64 += shfl_xor_u64(0xffffu, sum64, 1);
+        const uint32_t pair_sum = s.val + __shfl_xor_sync(0xffffu, s.val, 1);
+        uint64_t sum64 = static_cast<uint64_t>(pair_sum);
         sum64 += shfl_xor_u64(0xffffu, sum64, 2);
         sum64 += shfl_xor_u64(0xffffu, sum64, 4);
         sum64 += shfl_xor_u64(0xffffu, sum64, 8);
         if (lane == 0u) {
             const uint64_t s0 = sum64 + static_cast<uint64_t>(2u * kb31_t::MOD - (s.val << 1));
-            s.val = kb31_t::monty_reduce(s0);
+            s.val = KB::monty_reduce_32(s0);
         } else {
-            uint64_t si;
-            mad_wide(si, s.val, mul_sh, sum64);
+            const uint64_t si = KB::mad_wide_u32(s.val, mul_sh, sum64);
             s.val = KB::monty_reduce_unreduced(si);
         }
     }
-    if (lane != 0u && s.val >= kb31_t::MOD) {
-        s.val -= kb31_t::MOD;
+    if (lane != 0u) {
+        s.val = min(s.val, s.val - kb31_t::MOD);
     }
 
-    s += EXTERNAL_ROUND_CONSTANTS[4 * 16 + lane];
+    s.val = KB::kb_add32(s.val, EXTERNAL_ROUND_CONSTANTS[4 * 16 + lane].val);
     s = KB::sbox3(s);
 #pragma unroll 1
     for (int r = 5; r < 8; r++) {
@@ -257,8 +257,8 @@ __device__ __forceinline__ void run_fused_tail_body(
     uint32_t init_num_int_vars,
     ext_t lambda,
     uint32_t has_pending_alpha,
-    const FusedPointArg& point_arg,
-    const FusedDepthMeta& meta,
+    const FusedPointArg& s_point,
+    const FusedDepthMeta& s_meta,
     ext_t* __restrict__ workspace,
     ext_t* __restrict__ out_polys,
     ext_t* __restrict__ out_alphas,
@@ -272,7 +272,13 @@ __device__ __forceinline__ void run_fused_tail_body(
     ext_t& s_alpha,
     PackedDuplexState& s_ch,
     ext_t s_poly[4],
-    ext_t s_reduce[3][8]) {
+    ext_t s_reduce[3][8],
+    ext_t* s_layer_a,
+    ext_t* s_layer_b,
+    ext_t* s_eq_row_a,
+    ext_t* s_eq_row_b,
+    ext_t* s_eq_int_a,
+    ext_t* s_eq_int_b) {
 
     const uint32_t tid = threadIdx.x;
     auto block = cg::this_thread_block();
@@ -281,6 +287,10 @@ __device__ __forceinline__ void run_fused_tail_body(
     constexpr size_t LAYER_STRIDE = static_cast<size_t>(LOGUP_FUSED_MAX_PAIRS) * 8u;
     constexpr size_t EQ_ROW_STRIDE = static_cast<size_t>(1u) << LOGUP_FUSED_MAX_ROW_VARS;
     constexpr size_t EQ_INT_STRIDE = static_cast<size_t>(1u) << LOGUP_FUSED_MAX_INT_VARS;
+    constexpr uint32_t SMEM_LAYER_EXTS = 1024u;
+    constexpr uint32_t SMEM_EQ_ROW_EXTS = 128u;
+    constexpr uint32_t SMEM_EQ_INT_EXTS = 256u;
+
     ext_t* ws_layer_a = workspace;
     ext_t* ws_layer_b = ws_layer_a + LAYER_STRIDE;
     ext_t* ws_eq_row_a = ws_layer_b + LAYER_STRIDE;
@@ -288,27 +298,42 @@ __device__ __forceinline__ void run_fused_tail_body(
     ext_t* ws_eq_int_a = ws_eq_row_b + EQ_ROW_STRIDE;
     ext_t* ws_eq_int_b = ws_eq_int_a + EQ_INT_STRIDE;
 
-    // Initialize eq_interaction and eq_row (either from provided pointers or built from point_arg).
+    auto pick_nxt_layer = [&](const ext_t* cur, uint32_t needed_exts) -> ext_t* {
+        if (needed_exts <= SMEM_LAYER_EXTS) {
+            return (cur == s_layer_a) ? s_layer_b : s_layer_a;
+        }
+        return (cur == ws_layer_a) ? ws_layer_b : ws_layer_a;
+    };
+    auto pick_nxt_eq_row = [&](const ext_t* cur, uint32_t needed_exts) -> ext_t* {
+        if (needed_exts <= SMEM_EQ_ROW_EXTS) {
+            return (cur == s_eq_row_a) ? s_eq_row_b : s_eq_row_a;
+        }
+        return (cur == ws_eq_row_a) ? ws_eq_row_b : ws_eq_row_a;
+    };
+    auto pick_nxt_eq_int = [&](const ext_t* cur, uint32_t needed_exts) -> ext_t* {
+        if (needed_exts <= SMEM_EQ_INT_EXTS) {
+            return (cur == s_eq_int_a) ? s_eq_int_b : s_eq_int_a;
+        }
+        return (cur == ws_eq_int_a) ? ws_eq_int_b : ws_eq_int_a;
+    };
+
+    // Initialize eq_interaction and eq_row (in SMEM whenever they fit).
     const ext_t* cur_eq_int = init_eq_int;
-    ext_t* nxt_eq_int = ws_eq_int_a;
     if (cur_eq_int == nullptr) {
-        ext_t* built = build_partial_lagrange_block(
-            point_arg.coords, init_num_int_vars, ws_eq_int_a, ws_eq_int_b);
-        cur_eq_int = built;
-        nxt_eq_int = (built == ws_eq_int_a) ? ws_eq_int_b : ws_eq_int_a;
+        ext_t* ba = ((1u << init_num_int_vars) <= SMEM_EQ_INT_EXTS) ? s_eq_int_a : ws_eq_int_a;
+        ext_t* bb = ((1u << init_num_int_vars) <= SMEM_EQ_INT_EXTS) ? s_eq_int_b : ws_eq_int_b;
+        cur_eq_int = build_partial_lagrange_block(s_point.coords, init_num_int_vars, ba, bb);
     }
 
     const ext_t* cur_eq_row = init_eq_row;
-    ext_t* nxt_eq_row = ws_eq_row_a;
     if (init_num_row_vars > 0 && cur_eq_row == nullptr) {
-        ext_t* built = build_partial_lagrange_block(
-            point_arg.coords + init_num_int_vars, init_num_row_vars, ws_eq_row_a, ws_eq_row_b);
-        cur_eq_row = built;
-        nxt_eq_row = (built == ws_eq_row_a) ? ws_eq_row_b : ws_eq_row_a;
+        ext_t* ba = ((1u << init_num_row_vars) <= SMEM_EQ_ROW_EXTS) ? s_eq_row_a : ws_eq_row_a;
+        ext_t* bb = ((1u << init_num_row_vars) <= SMEM_EQ_ROW_EXTS) ? s_eq_row_b : ws_eq_row_b;
+        cur_eq_row = build_partial_lagrange_block(
+            s_point.coords + init_num_int_vars, init_num_row_vars, ba, bb);
     }
 
     const ext_t* cur_layer = init_layer;
-    ext_t* nxt_layer = ws_layer_a;
 
     uint32_t cur_row_vars = init_num_row_vars;
     uint32_t cur_int_vars = init_num_int_vars;
@@ -320,15 +345,18 @@ __device__ __forceinline__ void run_fused_tail_body(
     const ext_t four = ext_t(kb31_t::from_canonical_u32(4u));
 
     auto fold_step = [&](const ext_t& alpha) {
-        const ext_t z_last = point_arg.coords[cur_point_len - 1];
+        const ext_t z_last = s_point.coords[cur_point_len - 1];
         const ext_t eq_factor = z_last * alpha + (ext_t::one() - z_last) * (ext_t::one() - alpha);
 
         if (cur_row_vars >= 2) {
             const uint32_t next_depth = cur_row_vars - 1;
-            const uint32_t next_height = meta.heights[next_depth];
-            const uint32_t* cur_col_idx = meta.col_idx[cur_row_vars];
-            const uint32_t* cur_start = meta.start_idx[cur_row_vars];
-            const uint32_t* nxt_start = meta.start_idx[next_depth];
+            const uint32_t next_height = s_meta.heights[next_depth];
+            const uint32_t* cur_col_idx = s_meta.col_idx[cur_row_vars];
+            const uint32_t* cur_start = s_meta.start_idx[cur_row_vars];
+            const uint32_t* nxt_start = s_meta.start_idx[next_depth];
+            ext_t* nxt_layer = pick_nxt_layer(cur_layer, next_height * 8u);
+            const uint32_t next_eq_len = 1u << next_depth;
+            ext_t* nxt_eq_row = pick_nxt_eq_row(cur_eq_row, next_eq_len);
 
             for (uint32_t i = tid; i < cur_height; i += blockDim.x) {
                 const uint32_t colIdx = cur_col_idx[i];
@@ -352,7 +380,6 @@ __device__ __forceinline__ void run_fused_tail_body(
                 }
             }
 
-            const uint32_t next_eq_len = 1u << next_depth;
             for (uint32_t i = tid; i < next_eq_len; i += blockDim.x) {
                 const ext_t e0 = ext_t::load(cur_eq_row, i << 1);
                 const ext_t e1 = ext_t::load(cur_eq_row, (i << 1) | 1u);
@@ -365,14 +392,13 @@ __device__ __forceinline__ void run_fused_tail_body(
             __syncthreads();
 
             cur_layer = nxt_layer;
-            nxt_layer = (nxt_layer == ws_layer_a) ? ws_layer_b : ws_layer_a;
             cur_eq_row = nxt_eq_row;
-            nxt_eq_row = (nxt_eq_row == ws_eq_row_a) ? ws_eq_row_b : ws_eq_row_a;
             cur_height = next_height;
             cur_row_vars = next_depth;
             cur_point_len -= 1;
         } else if (cur_row_vars == 1) {
             const uint32_t out_height = cur_height >> 1;
+            ext_t* nxt_layer = pick_nxt_layer(cur_layer, out_height * 4u);
             for (uint32_t i = tid; i < out_height; i += blockDim.x) {
                 const uint32_t zeroIdx = i << 2;
                 const uint32_t oneIdx = zeroIdx + 1;
@@ -393,19 +419,21 @@ __device__ __forceinline__ void run_fused_tail_body(
             __syncthreads();
 
             cur_layer = nxt_layer;
-            nxt_layer = (nxt_layer == ws_layer_a) ? ws_layer_b : ws_layer_a;
             cur_height = out_height;
             cur_row_vars = 0;
             cur_point_len -= 1;
         } else {
             const uint32_t out_height = (cur_height + 1) >> 1;
+            ext_t* nxt_layer = pick_nxt_layer(cur_layer, out_height * 4u);
             for (uint32_t i = tid; i < out_height; i += blockDim.x) {
                 fixLastVariableInteractionsLayerInner(
                     cur_layer, nxt_layer, alpha, cur_height, out_height, i);
             }
 
+            ext_t* nxt_eq_int = nullptr;
             if (cur_int_vars > 1) {
                 const uint32_t next_eq_len = 1u << (cur_int_vars - 1);
+                nxt_eq_int = pick_nxt_eq_int(cur_eq_int, next_eq_len);
                 for (uint32_t i = tid; i < next_eq_len; i += blockDim.x) {
                     const ext_t e0 = ext_t::load(cur_eq_int, i << 1);
                     const ext_t e1 = ext_t::load(cur_eq_int, (i << 1) | 1u);
@@ -419,10 +447,8 @@ __device__ __forceinline__ void run_fused_tail_body(
             __syncthreads();
 
             cur_layer = nxt_layer;
-            nxt_layer = (nxt_layer == ws_layer_a) ? ws_layer_b : ws_layer_a;
             if (cur_int_vars > 1) {
                 cur_eq_int = nxt_eq_int;
-                nxt_eq_int = (nxt_eq_int == ws_eq_int_a) ? ws_eq_int_b : ws_eq_int_a;
             }
             cur_height = out_height;
             cur_int_vars -= 1;
@@ -439,10 +465,12 @@ __device__ __forceinline__ void run_fused_tail_body(
         ext_t evalZero = ext_t::zero();
         ext_t evalHalf = ext_t::zero();
         ext_t eqSum = ext_t::zero();
+        uint32_t work = 0u;
 
         if (cur_row_vars >= 2) {
-            const uint32_t* cur_col_idx = meta.col_idx[cur_row_vars];
-            const uint32_t* cur_start = meta.start_idx[cur_row_vars];
+            work = cur_height;
+            const uint32_t* cur_col_idx = s_meta.col_idx[cur_row_vars];
+            const uint32_t* cur_start = s_meta.start_idx[cur_row_vars];
             for (uint32_t i = tid; i < cur_height; i += blockDim.x) {
                 const uint32_t colIdx = cur_col_idx[i];
                 const uint32_t startIdx = cur_start[colIdx];
@@ -454,7 +482,8 @@ __device__ __forceinline__ void run_fused_tail_body(
             }
         } else if (cur_row_vars == 1) {
             const uint32_t num_int = cur_height >> 1;
-            const uint32_t* cur_col_idx = meta.col_idx[1];
+            work = num_int;
+            const uint32_t* cur_col_idx = s_meta.col_idx[1];
             const ext_t eqRow0 = ext_t::load(cur_eq_row, 0);
             const ext_t eqRow1 = ext_t::load(cur_eq_row, 1);
             for (uint32_t j = tid; j < num_int; j += blockDim.x) {
@@ -480,6 +509,7 @@ __device__ __forceinline__ void run_fused_tail_body(
             }
         } else {
             const uint32_t half_h = (cur_height + 1) >> 1;
+            work = half_h;
             for (uint32_t i = tid; i < half_h; i += blockDim.x) {
                 SumAsPolyResult res = sumAsPolyInteractionLayerInner(
                     const_cast<ext_t*>(cur_layer), cur_eq_int, lambda, cur_height, i);
@@ -489,29 +519,40 @@ __device__ __forceinline__ void run_fused_tail_body(
             }
         }
 
-        evalZero = cg::reduce(tile, evalZero, cg::plus<ext_t>());
-        evalHalf = cg::reduce(tile, evalHalf, cg::plus<ext_t>());
-        eqSum = cg::reduce(tile, eqSum, cg::plus<ext_t>());
-        if (tile.thread_rank() == 0) {
-            const uint32_t w = tile.meta_group_rank();
-            s_reduce[0][w] = evalZero;
-            s_reduce[1][w] = evalHalf;
-            s_reduce[2][w] = eqSum;
-        }
-        __syncthreads();
-
-        if (tid < 16u) {
+        ext_t blkZero, blkHalf, blkEq;
+        if (work <= 32u) {
+            if (tid < 32u) {
+                blkZero = cg::reduce(tile, evalZero, cg::plus<ext_t>());
+                blkHalf = cg::reduce(tile, evalHalf, cg::plus<ext_t>());
+                blkEq = cg::reduce(tile, eqSum, cg::plus<ext_t>());
+            }
+        } else {
+            evalZero = cg::reduce(tile, evalZero, cg::plus<ext_t>());
+            evalHalf = cg::reduce(tile, evalHalf, cg::plus<ext_t>());
+            eqSum = cg::reduce(tile, eqSum, cg::plus<ext_t>());
+            if (tile.thread_rank() == 0) {
+                const uint32_t w = tile.meta_group_rank();
+                s_reduce[0][w] = evalZero;
+                s_reduce[1][w] = evalHalf;
+                s_reduce[2][w] = eqSum;
+            }
+            __syncthreads();
             if (tid == 0u) {
-                ext_t blkZero = s_reduce[0][0];
-                ext_t blkHalf = s_reduce[1][0];
-                ext_t blkEq = s_reduce[2][0];
+                blkZero = s_reduce[0][0];
+                blkHalf = s_reduce[1][0];
+                blkEq = s_reduce[2][0];
 #pragma unroll
                 for (int w = 1; w < 8; w++) {
                     blkZero += s_reduce[0][w];
                     blkHalf += s_reduce[1][w];
                     blkEq += s_reduce[2][w];
                 }
-                const ext_t z_last = point_arg.coords[cur_point_len - 1];
+            }
+        }
+
+        if (tid < 16u) {
+            if (tid == 0u) {
+                const ext_t z_last = s_point.coords[cur_point_len - 1];
                 const ext_t eq_corr = s_pad_adj - blkEq;
                 ext_t ez = (blkZero + eq_corr * (ext_t::one() - z_last)) * s_eq_adj;
                 ext_t eh = (blkHalf + eq_corr * four) * inv_eight * s_eq_adj;
@@ -578,6 +619,14 @@ __global__ void logupGkrFusedTailSumcheckDuplex(
     FusedTailOutput* __restrict__ output) {
 
     const uint32_t tid = threadIdx.x;
+    __shared__ ext_t s_layer_a[1024];
+    __shared__ ext_t s_layer_b[1024];
+    __shared__ ext_t s_eq_row_a[128];
+    __shared__ ext_t s_eq_row_b[128];
+    __shared__ ext_t s_eq_int_a[256];
+    __shared__ ext_t s_eq_int_b[256];
+    __shared__ FusedPointArg s_point;
+    __shared__ FusedDepthMeta s_meta;
     __shared__ ext_t s_reduce[3][8];
     __shared__ ext_t s_poly[4];
     __shared__ ext_t s_alpha;
@@ -596,6 +645,8 @@ __global__ void logupGkrFusedTailSumcheckDuplex(
         s_pad_adj = padding_adjustment;
         s_alpha = pending_alpha;
         s_ch = init_challenger;
+        s_point = point_arg;
+        s_meta = meta;
     }
     __syncthreads();
 
@@ -608,8 +659,8 @@ __global__ void logupGkrFusedTailSumcheckDuplex(
         init_num_int_vars,
         lambda,
         has_pending_alpha,
-        point_arg,
-        meta,
+        s_point,
+        s_meta,
         workspace,
         output->polys,
         output->alphas,
@@ -623,7 +674,13 @@ __global__ void logupGkrFusedTailSumcheckDuplex(
         s_alpha,
         s_ch,
         s_poly,
-        s_reduce);
+        s_reduce,
+        s_layer_a,
+        s_layer_b,
+        s_eq_row_a,
+        s_eq_row_b,
+        s_eq_int_a,
+        s_eq_int_b);
 }
 
 __global__ void logupGkrFusedTailFromState(
@@ -641,6 +698,14 @@ __global__ void logupGkrFusedTailFromState(
     AsyncGkrState* __restrict__ state) {
 
     const uint32_t tid = threadIdx.x;
+    __shared__ ext_t s_layer_a[1024];
+    __shared__ ext_t s_layer_b[1024];
+    __shared__ ext_t s_eq_row_a[128];
+    __shared__ ext_t s_eq_row_b[128];
+    __shared__ ext_t s_eq_int_a[256];
+    __shared__ ext_t s_eq_int_b[256];
+    __shared__ FusedPointArg s_point;
+    __shared__ FusedDepthMeta s_meta;
     __shared__ ext_t s_reduce[3][8];
     __shared__ ext_t s_poly[4];
     __shared__ ext_t s_alpha;
@@ -659,6 +724,8 @@ __global__ void logupGkrFusedTailFromState(
         s_pad_adj = state->padding_adjustment;
         s_alpha = state->cur_alpha;
         s_ch = state->challenger;
+        s_point = point_arg;
+        s_meta = meta;
     }
     __syncthreads();
 
@@ -671,8 +738,8 @@ __global__ void logupGkrFusedTailFromState(
         init_num_int_vars,
         lambda,
         1u,
-        point_arg,
-        meta,
+        s_point,
+        s_meta,
         workspace,
         state->polys + round_offset * 4u,
         state->alphas + round_offset,
@@ -686,7 +753,13 @@ __global__ void logupGkrFusedTailFromState(
         s_alpha,
         s_ch,
         s_poly,
-        s_reduce);
+        s_reduce,
+        s_layer_a,
+        s_layer_b,
+        s_eq_row_a,
+        s_eq_row_b,
+        s_eq_int_a,
+        s_eq_int_b);
 }
 
 // Single-warp (32 threads) device-side stepper for the 10-slot two-round lookahead grid.
@@ -703,7 +776,14 @@ __global__ void logupGkrStepTwoRoundDuplex(
     auto block = cg::this_thread_block();
     auto tile = cg::tiled_partition<32>(block);
 
-    ext_t g[10];
+    __shared__ ext_t s_g[10];
+    __shared__ ext_t s_poly[4];
+    __shared__ ext_t s_alpha;
+    __shared__ PackedDuplexState s_ch;
+    __shared__ ext_t s_eq_adj;
+    __shared__ ext_t s_pad_adj;
+    __shared__ ext_t s_claim;
+
 #pragma unroll
     for (uint32_t k = 0; k < 10; k++) {
         ext_t acc = ext_t::zero();
@@ -711,17 +791,19 @@ __global__ void logupGkrStepTwoRoundDuplex(
         for (uint32_t i = tid; i < grid_dim; i += 32u) {
             acc += ext_t::load(row, i);
         }
-        g[k] = cg::reduce(tile, acc, cg::plus<ext_t>());
+        const ext_t sum = cg::reduce(tile, acc, cg::plus<ext_t>());
+        if (tid == 0u) {
+            s_g[k] = sum;
+        }
     }
-
-    __shared__ ext_t s_poly[4];
-    __shared__ ext_t s_alpha;
-    __shared__ PackedDuplexState s_ch;
 
     if (tid < 16u) {
         kb31_t sponge_lane = init_header.challenger.sponge_state[tid];
         if (tid == 0u) {
             s_ch = init_header.challenger;
+            s_eq_adj = init_header.eq_adjustment;
+            s_pad_adj = init_header.padding_adjustment;
+            s_claim = init_header.claim;
             state->eq_adjustment = init_header.eq_adjustment;
         }
         __syncwarp(0xffffu);
@@ -733,12 +815,12 @@ __global__ void logupGkrStepTwoRoundDuplex(
         ext_t alpha_1 = ext_t::zero();
 
         if (tid == 0u) {
-            const ext_t eq_adj = init_header.eq_adjustment;
-            const ext_t pad_adj = init_header.padding_adjustment;
-            const ext_t eq_corr = pad_adj - (g[8] + g[9]);
-            const ext_t ez = (g[0] + g[3] + eq_corr * (one - z_y)) * eq_adj;
-            const ext_t eh = (g[2] + g[4] + eq_corr * four) * inv_eight * eq_adj;
-            const ext_t e1 = init_header.claim - ez;
+            const ext_t eq_adj = s_eq_adj;
+            const ext_t pad_adj = s_pad_adj;
+            const ext_t eq_corr = pad_adj - (s_g[8] + s_g[9]);
+            const ext_t ez = (s_g[0] + s_g[3] + eq_corr * (one - z_y)) * eq_adj;
+            const ext_t eh = (s_g[2] + s_g[4] + eq_corr * four) * inv_eight * eq_adj;
+            const ext_t e1 = s_claim - ez;
             ext_t c0, c1, c2, c3;
             interpolate_gkr_device(z_y, ez, e1, eh, c0, c1, c2, c3);
             s_poly[0] = c0;
@@ -760,16 +842,16 @@ __global__ void logupGkrStepTwoRoundDuplex(
             claim_2 = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha_1);
 
             ext_t c0, c1, c2, c3;
-            interpolate_gkr_device(z_y, g[0], g[1], g[2] * inv_eight, c0, c1, c2, c3);
+            interpolate_gkr_device(z_y, s_g[0], s_g[1], s_g[2] * inv_eight, c0, c1, c2, c3);
             const ext_t folded_ez = eval_cubic_device(c0, c1, c2, c3, alpha_1);
 
-            interpolate_gkr_device(z_y, g[5], g[6], g[7] * inv_eight, c0, c1, c2, c3);
+            interpolate_gkr_device(z_y, s_g[5], s_g[6], s_g[7] * inv_eight, c0, c1, c2, c3);
             const ext_t folded_eh = eval_cubic_device(c0, c1, c2, c3, alpha_1);
 
-            const ext_t eq_adj = init_header.eq_adjustment;
+            const ext_t eq_adj = s_eq_adj;
             const ext_t pad_adj_1 =
-                init_header.padding_adjustment * (z_y * alpha_1 + (one - z_y) * (one - alpha_1));
-            const ext_t eq_sum = g[8] + alpha_1 * (g[9] - g[8]);
+                s_pad_adj * (z_y * alpha_1 + (one - z_y) * (one - alpha_1));
+            const ext_t eq_sum = s_g[8] + alpha_1 * (s_g[9] - s_g[8]);
             const ext_t eq_corr2 = pad_adj_1 - eq_sum;
             const ext_t ez2 = (folded_ez + eq_corr2 * (one - z_x)) * eq_adj;
             const ext_t eh2 = (folded_eh + eq_corr2 * four) * inv_eight * eq_adj;

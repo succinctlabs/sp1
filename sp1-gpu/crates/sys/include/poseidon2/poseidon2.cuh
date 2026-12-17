@@ -214,15 +214,90 @@ class StaticHasher : public Hasher<Params> {
         Params::MAT_INTERNAL_DIAG_M1,
         Params::MONTY_INVERSE};
 
+    __device__ __forceinline__ static void permute_inline(F_t state[Params::WIDTH]) {
+        if constexpr (Params::WIDTH == 16 && Params::ROUNDS_F == 8 && Params::D == 3) {
+            using KB = poseidon2_kb31_16::KoalaBear;
+            using namespace poseidon2_kb31_16::constants;
+            auto ext_round = [](F_t s[16], const F_t* rc) {
+                const uint32_t c0 = KB::kb_add32(
+                    KB::kb_add32(s[0].val, s[4].val), KB::kb_add32(s[8].val, s[12].val));
+                const uint32_t c1 = KB::kb_add32(
+                    KB::kb_add32(s[1].val, s[5].val), KB::kb_add32(s[9].val, s[13].val));
+                const uint32_t c2 = KB::kb_add32(
+                    KB::kb_add32(s[2].val, s[6].val), KB::kb_add32(s[10].val, s[14].val));
+                const uint32_t c3 = KB::kb_add32(
+                    KB::kb_add32(s[3].val, s[7].val), KB::kb_add32(s[11].val, s[15].val));
+#pragma unroll
+                for (int i = 0; i < 16; i += 4) {
+                    uint32_t x0 = KB::kb_add32(s[i + 0].val, c0);
+                    uint32_t x1 = KB::kb_add32(s[i + 1].val, c1);
+                    uint32_t x2 = KB::kb_add32(s[i + 2].val, c2);
+                    uint32_t x3 = KB::kb_add32(s[i + 3].val, c3);
+                    KB::m4_32(x0, x1, x2, x3);
+                    s[i + 0] = KB::sbox3(F_t(KB::kb_add32(x0, rc[i + 0].val)));
+                    s[i + 1] = KB::sbox3(F_t(KB::kb_add32(x1, rc[i + 1].val)));
+                    s[i + 2] = KB::sbox3(F_t(KB::kb_add32(x2, rc[i + 2].val)));
+                    s[i + 3] = KB::sbox3(F_t(KB::kb_add32(x3, rc[i + 3].val)));
+                }
+            };
+#pragma unroll 1
+            for (int i = 0; i < 4; i++) {
+                ext_round(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
+            }
+            KB::externalLinearLayer(state);
+
+#pragma unroll 1
+            for (int i = 0; i < ROUNDS_P; i++) {
+                KB::internalRoundLazy(state, INTERNAL_ROUND_CONSTANTS[i]);
+            }
+            KB::finalizeLazyState(state);
+
+#pragma unroll
+            for (int k = 0; k < 16; k++) {
+                state[k] = KB::sbox3(
+                    F_t(KB::kb_add32(state[k].val, EXTERNAL_ROUND_CONSTANTS[4 * 16 + k].val)));
+            }
+#pragma unroll 1
+            for (int i = 5; i < 8; i++) {
+                ext_round(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
+            }
+            KB::externalLinearLayer(state);
+        } else {
+            Hasher_t::permute(state, state, roundConstants);
+        }
+    }
+
     __device__ static void permute(F_t in[Params::WIDTH], F_t out[Params::WIDTH]) {
-        Hasher_t::permute(in, out, roundConstants);
+        if constexpr (Params::WIDTH == 16 && Params::ROUNDS_F == 8 && Params::D == 3) {
+            F_t state[Params::WIDTH];
+#pragma unroll
+            for (int i = 0; i < Params::WIDTH; i++) {
+                state[i] = in[i];
+            }
+            permute_inline(state);
+#pragma unroll
+            for (int i = 0; i < Params::WIDTH; i++) {
+                out[i] = state[i];
+            }
+        } else {
+            Hasher_t::permute(in, out, roundConstants);
+        }
     }
 
     __device__ static void compress(
         F_t left[Params::DIGEST_WIDTH],
         F_t right[Params::DIGEST_WIDTH],
         F_t out[Params::DIGEST_WIDTH]) {
-        Hasher_t::compress(left, right, out, roundConstants);
+        if constexpr (Params::WIDTH == 16 && Params::ROUNDS_F == 8 && Params::D == 3) {
+            __align__(16) F_t state[Params::WIDTH];
+            FDW_t<Params>* stateWidth = reinterpret_cast<FDW_t<Params>*>(state);
+            stateWidth[0] = *reinterpret_cast<FDW_t<Params>*>(left);
+            stateWidth[1] = *reinterpret_cast<FDW_t<Params>*>(right);
+            permute_inline(state);
+            *reinterpret_cast<FDW_t<Params>*>(out) = stateWidth[0];
+        } else {
+            Hasher_t::compress(left, right, out, roundConstants);
+        }
     }
 
     __device__ static void hash(F_t* in, size_t nIn, F_t out[Params::DIGEST_WIDTH]) {

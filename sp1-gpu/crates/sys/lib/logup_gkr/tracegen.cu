@@ -116,18 +116,26 @@ __global__ void populateLastCircuitLayer(
         const felt_t multConst = interactions.mult_constants[j];
 
         // Precompute the row-independent constant part of the denominator once per interaction.
-        ext_t baseDenom = alpha + beta[0] * interactions.arg_indices[j];
+        const size_t numVals = valEnd - valStart;
+        __shared__ ext_t s_beta[64];
+        const bool useSharedBeta = (numVals + 1u <= 64u);
+        if (useSharedBeta) {
+            for (size_t b = threadIdx.x; b <= numVals; b += blockDim.x) {
+                s_beta[b] = beta[b];
+            }
+            __syncthreads();
+        }
+        const ext_t* betaSrc = useSharedBeta ? s_beta : beta;
+
+        ext_t baseDenom = alpha + betaSrc[0] * interactions.arg_indices[j];
         for (size_t k = valStart; k < valEnd; k++) {
             const felt_t vc = interactions.values_constants[k];
             if (vc.val != 0u) {
-                baseDenom += beta[k - valStart + 1] * vc;
+                baseDenom += betaSrc[k - valStart + 1] * vc;
             }
         }
 
         for (size_t i = rowStart; i < halfTraceHeight; i += rowStride) {
-            const size_t zeroIdx = i << 1;
-            const size_t oneIdx = zeroIdx + 1;
-
             ext_t denom0 = baseDenom;
             ext_t denom1 = baseDenom;
 
@@ -141,8 +149,10 @@ __global__ void populateLastCircuitLayer(
                         const PairCol<felt_t> pc = interactions.values_col_weights[l];
                         const felt_t* colBase =
                             (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
-                        felt_t v0 = colBase[zeroIdx];
-                        felt_t v1 = colBase[oneIdx];
+                        const uint2 pair = reinterpret_cast<const uint2*>(colBase)[i];
+                        felt_t v0, v1;
+                        v0.val = pair.x;
+                        v1.val = pair.y;
                         if (pc.weight != kb31_t::one()) {
                             v0 *= pc.weight;
                             v1 *= pc.weight;
@@ -150,7 +160,7 @@ __global__ void populateLastCircuitLayer(
                         acc0 += v0;
                         acc1 += v1;
                     }
-                    const ext_t bk = beta[k - valStart + 1];
+                    const ext_t bk = betaSrc[k - valStart + 1];
                     denom0 += bk * acc0;
                     denom1 += bk * acc1;
                 }
@@ -162,8 +172,10 @@ __global__ void populateLastCircuitLayer(
                 const PairCol<felt_t> pc = interactions.mult_col_weights[k];
                 const felt_t* colBase =
                     (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
-                felt_t v0 = colBase[zeroIdx];
-                felt_t v1 = colBase[oneIdx];
+                const uint2 pair = reinterpret_cast<const uint2*>(colBase)[i];
+                felt_t v0, v1;
+                v0.val = pair.x;
+                v1.val = pair.y;
                 if (pc.weight != kb31_t::one()) {
                     v0 *= pc.weight;
                     v1 *= pc.weight;
@@ -187,6 +199,9 @@ __global__ void populateLastCircuitLayer(
             if ((i & 1) == 0) {
                 colIndex[restrictedIndex >> 1] = colIdx;
             }
+        }
+        if (useSharedBeta) {
+            __syncthreads();
         }
     }
 }

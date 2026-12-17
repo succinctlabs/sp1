@@ -54,6 +54,55 @@ twoRoundFoldQuad(const DenseData& denseData, size_t baseIdx, ext_t alpha1, ext_t
     return CircuitValues::fix_last_variable(lo, hi, alpha2);
 }
 
+// Pre-scaled GKR values: n0_d0 = lambda * n0 + d0, n1_l = lambda * n1.
+// Linearity is preserved under componentwise addition while reducing each sumAsPoly
+// evaluation from 4 ext*ext muls (n0*d1, n1*d0, d0*d1, *lambda) to 2 (n0_d0*d1 + n1_l*d0).
+struct ScaledGkrVal {
+    ext_t n0_d0;
+    ext_t n1_l;
+    ext_t d0;
+    ext_t d1;
+
+    static __device__ __forceinline__ ScaledGkrVal
+    loadScaled(const JaggedGkrLayer& denseData, size_t i, ext_t lambda) {
+        CircuitValues v = CircuitValues::load(denseData.layer, i, denseData.height);
+        ScaledGkrVal s;
+        s.n0_d0 = lambda * v.numeratorZero + v.denominatorZero;
+        s.n1_l = lambda * v.numeratorOne;
+        s.d0 = v.denominatorZero;
+        s.d1 = v.denominatorOne;
+        return s;
+    }
+
+    static __device__ __forceinline__ ScaledGkrVal
+    loadScaled(const JaggedFirstGkrLayer& denseData, size_t i, ext_t lambda) {
+        FirstLayerCircuitValues v = FirstLayerCircuitValues::load(
+            denseData.numeratorValues, denseData.denominatorValues, i, denseData.height);
+        ScaledGkrVal s;
+        s.n0_d0 = lambda * v.numeratorZero + v.denominatorZero;
+        s.n1_l = lambda * v.numeratorOne;
+        s.d0 = v.denominatorZero;
+        s.d1 = v.denominatorOne;
+        return s;
+    }
+
+    __device__ __forceinline__ ScaledGkrVal operator+(const ScaledGkrVal& o) const {
+        return ScaledGkrVal{n0_d0 + o.n0_d0, n1_l + o.n1_l, d0 + o.d0, d1 + o.d1};
+    }
+
+    __device__ __forceinline__ ScaledGkrVal& operator+=(const ScaledGkrVal& o) {
+        n0_d0 += o.n0_d0;
+        n1_l += o.n1_l;
+        d0 += o.d0;
+        d1 += o.d1;
+        return *this;
+    }
+
+    __device__ __forceinline__ ext_t eval(ext_t eqValue) const {
+        return eqValue * (n0_d0 * d1 + n1_l * d0);
+    }
+};
+
 // One pass over the layer accumulating the two-round polynomial
 // h(X, Y) = sum_i eq * (lambda * (n0*d1 + n1*d0) + d0*d1) on the grid {0, 1, 1/2}^2.
 // h(1, 1) is deducible from the round claim, so only 8 grid values are accumulated, in
@@ -91,32 +140,33 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayer(
         const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
         const ext_t e00 = ext_t::load(eqRow, eqBase) * eqInt;
         const ext_t e01 = ext_t::load(eqRow, eqBase + 1) * eqInt;
-        const ext_t e0h = e00 + e01;
 
-        auto v00 = loadLayerValues(inputJaggedMle.denseData, q << 2);
-        auto v01 = loadLayerValues(inputJaggedMle.denseData, (q << 2) + 1);
-        acc[0] += v00.sumAsPoly(lambda, e00);
-        acc[1] += v01.sumAsPoly(lambda, e01);
-        auto v0h = addValues(v00, v01);
-        acc[2] += v0h.sumAsPoly(lambda, e0h);
+        ScaledGkrVal v00 = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
+        ScaledGkrVal v01 = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1, lambda);
+        acc[0] += v00.eval(e00);
+        acc[1] += v01.eval(e01);
+        acc[2] += (v00 + v01).eval(e00 + e01);
 
         const ext_t e10 = ext_t::load(eqRow, eqBase + 2) * eqInt;
-        auto v10 = loadLayerValues(inputJaggedMle.denseData, (q << 2) + 2);
-        acc[3] += v10.sumAsPoly(lambda, e10);
-        acc[5] += addValues(v00, v10).sumAsPoly(lambda, e00 + e10);
-        acc[8] += e00 + e10;
-        // v00 and e00 are now dead.
+        ScaledGkrVal v10 = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2, lambda);
+        acc[3] += v10.eval(e10);
+        const ext_t e00_10 = e00 + e10;
+        acc[8] += e00_10;
+        v00 += v10; // v00 now holds (v00 + v10)
+        acc[5] += v00.eval(e00_10);
 
         const ext_t e11 = ext_t::load(eqRow, eqBase + 3) * eqInt;
-        auto v11 = loadLayerValues(inputJaggedMle.denseData, (q << 2) + 3);
-        acc[6] += addValues(v01, v11).sumAsPoly(lambda, e01 + e11);
-        acc[9] += e01 + e11;
-        // v01 and e01 are now dead.
+        ScaledGkrVal v11 = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3, lambda);
+        const ext_t e01_11 = e01 + e11;
+        acc[9] += e01_11;
+        v01 += v11; // v01 now holds (v01 + v11)
+        acc[6] += v01.eval(e01_11);
 
-        auto v1h = addValues(v10, v11);
-        const ext_t e1h = e10 + e11;
-        acc[4] += v1h.sumAsPoly(lambda, e1h);
-        acc[7] += addValues(v0h, v1h).sumAsPoly(lambda, e0h + e1h);
+        v10 += v11; // v10 now holds (v10 + v11)
+        acc[4] += v10.eval(e10 + e11);
+
+        v00 += v01; // v00 now holds (v00 + v10 + v01 + v11)
+        acc[7] += v00.eval(e00_10 + e01_11);
     }
 
     // Single-sync 10-way block reduction across the 8 warps (blockDim.x == 256).
@@ -146,8 +196,8 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayer(
 
 // Folds the first two challenges in one pass with 100% active warp threads: every thread
 // folds one quad and stores coalesced to `outputJaggedMle`, exchanges its folded value via
-// 16 KiB shared memory so even-quadRow threads read their odd-quadRow neighbor in 1 cycle
-// for the round-3 sumcheck accumulation. If `outputJaggedMle.colIndex == nullptr`, skips
+// warp shuffles (and a 1 KiB ping-pong SMEM buffer only for warp-boundary lane 31) with a
+// single __syncthreads() per iteration. If `outputJaggedMle.colIndex == nullptr`, skips
 // writing `colIndex` (used when precomputed layer metadata is reused).
 template <typename DenseData>
 static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
@@ -160,7 +210,8 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
-    __shared__ CircuitValues s_vals[256];
+    __shared__ CircuitValues s_warp_head[2][8];
+    __shared__ ext_t s_red[3][8];
 
     ext_t evalZero = ext_t::zero();
     ext_t evalHalf = ext_t::zero();
@@ -168,7 +219,10 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
 
     const size_t numQuads = inputJaggedMle.denseData.height >> 1;
     const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
     const bool writeColIdx = (outputJaggedMle.colIndex != nullptr);
+    uint32_t buf = 0u;
 
     for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < numQuads;
          base += static_cast<size_t>(blockDim.x) * gridDim.x) {
@@ -177,7 +231,7 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
         size_t colIdx = 0;
         size_t quadRow = 0;
         size_t realQuads = 0;
-        CircuitValues myVal;
+        CircuitValues myVal = CircuitValues::paddingValues();
 
         if (valid) {
             const size_t pairIdx = q << 1;
@@ -199,7 +253,6 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
                 outputJaggedMle.denseData.layer,
                 restrictedIndex,
                 outputJaggedMle.denseData.height);
-            s_vals[tid] = myVal;
 
             if (writeColIdx && (quadRow & 1)) {
                 outputJaggedMle.colIndex[restrictedIndex >> 1] = colIdx;
@@ -218,13 +271,30 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
             }
         }
 
+        if (lane == 0u) {
+            s_warp_head[buf][warp] = myVal;
+        }
+        CircuitValues shflNext;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            shflNext.numeratorZero.value[k].val =
+                __shfl_down_sync(0xffffffffu, myVal.numeratorZero.value[k].val, 1);
+            shflNext.numeratorOne.value[k].val =
+                __shfl_down_sync(0xffffffffu, myVal.numeratorOne.value[k].val, 1);
+            shflNext.denominatorZero.value[k].val =
+                __shfl_down_sync(0xffffffffu, myVal.denominatorZero.value[k].val, 1);
+            shflNext.denominatorOne.value[k].val =
+                __shfl_down_sync(0xffffffffu, myVal.denominatorOne.value[k].val, 1);
+        }
         __syncthreads();
 
         if (valid && ((quadRow & 1) == 0)) {
             CircuitValues valuesOne;
             if (quadRow + 1 < realQuads) {
-                if (tid + 1 < blockDim.x) {
-                    valuesOne = s_vals[tid + 1];
+                if (lane < 31u) {
+                    valuesOne = shflNext;
+                } else if (tid + 1 < blockDim.x) {
+                    valuesOne = s_warp_head[buf][warp + 1];
                 } else {
                     valuesOne =
                         twoRoundFoldQuad(inputJaggedMle.denseData, (q + 1) << 2, alpha1, alpha2);
@@ -245,37 +315,30 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
             evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
         }
 
-        __syncthreads();
+        buf ^= 1u;
     }
 
-    // Single-sync 3-way block reduction reusing s_vals (16 KiB >= 3 * 8 * 16 B).
+    // Single-sync 3-way block reduction.
     auto block = cg::this_thread_block();
     auto tile = cg::tiled_partition<32>(block);
     evalZero = cg::reduce(tile, evalZero, cg::plus<ext_t>());
     evalHalf = cg::reduce(tile, evalHalf, cg::plus<ext_t>());
     eqSum = cg::reduce(tile, eqSum, cg::plus<ext_t>());
-    ext_t* s_red = reinterpret_cast<ext_t*>(s_vals);
-    if (tile.thread_rank() == 0) {
-        const uint32_t w = tile.meta_group_rank();
-        s_red[w] = evalZero;
-        s_red[8 + w] = evalHalf;
-        s_red[16 + w] = eqSum;
+    if (lane == 0u) {
+        s_red[0][warp] = evalZero;
+        s_red[1][warp] = evalHalf;
+        s_red[2][warp] = eqSum;
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        ext_t evalZeroblockSum = s_red[0];
-        ext_t evalHalfblockSum = s_red[8];
-        ext_t eqSumBlockSum = s_red[16];
+    if (threadIdx.x < 3u) {
+        const uint32_t k = threadIdx.x;
+        ext_t sum = s_red[k][0];
 #pragma unroll
         for (int w = 1; w < 8; w++) {
-            evalZeroblockSum += s_red[w];
-            evalHalfblockSum += s_red[8 + w];
-            eqSumBlockSum += s_red[16 + w];
+            sum += s_red[k][w];
         }
-        ext_t::store(univariate_result, blockIdx.x, evalZeroblockSum);
-        ext_t::store(univariate_result, gridDim.x + blockIdx.x, evalHalfblockSum);
-        ext_t::store(univariate_result, 2 * gridDim.x + blockIdx.x, eqSumBlockSum);
+        ext_t::store(univariate_result, k * gridDim.x + blockIdx.x, sum);
     }
 }
 

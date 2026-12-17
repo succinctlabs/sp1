@@ -110,29 +110,30 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_halfwarp16(kb31_t s, uin
 
 __device__ __forceinline__ uint32_t
 ext_linear_warp16(uint32_t sv, uint32_t lane, uint32_t add_rc) {
+    using KB = poseidon2_kb31_16::KoalaBear;
+    uint32_t sum = KB::kb_add32(sv, __shfl_xor_sync(0xffffu, sv, 4));
+    sum = KB::kb_add32(sum, __shfl_xor_sync(0xffffu, sum, 8));
+    const uint32_t x = KB::kb_add32(sv, sum);
     const int base = static_cast<int>(lane & ~3u);
-    const uint32_t s0 = __shfl_sync(0xffffu, sv, base + 0);
-    const uint32_t s1 = __shfl_sync(0xffffu, sv, base + 1);
-    const uint32_t s2 = __shfl_sync(0xffffu, sv, base + 2);
-    const uint32_t s3 = __shfl_sync(0xffffu, sv, base + 3);
-    const uint32_t t01 = s0 + s1;
-    const uint32_t t23 = s2 + s3;
-    const uint64_t t0123 = static_cast<uint64_t>(t01) + static_cast<uint64_t>(t23);
-    uint64_t yi;
+    const uint32_t s0 = __shfl_sync(0xffffu, x, base + 0);
+    const uint32_t s1 = __shfl_sync(0xffffu, x, base + 1);
+    const uint32_t s2 = __shfl_sync(0xffffu, x, base + 2);
+    const uint32_t s3 = __shfl_sync(0xffffu, x, base + 3);
+    const uint32_t t01 = KB::kb_add32(s0, s1);
+    const uint32_t t23 = KB::kb_add32(s2, s3);
+    const uint32_t t0123 = KB::kb_add32(t01, t23);
     const uint32_t sub = lane & 3u;
+    uint32_t yi;
     if (sub == 0u) {
-        yi = (t0123 + static_cast<uint64_t>(s1)) + static_cast<uint64_t>(t01);
+        yi = KB::kb_add32(KB::kb_add32(t0123, s1), t01);
     } else if (sub == 1u) {
-        yi = (t0123 + static_cast<uint64_t>(s1)) + static_cast<uint64_t>(s2 << 1);
+        yi = KB::kb_add32(KB::kb_add32(t0123, s1), KB::kb_add32(s2, s2));
     } else if (sub == 2u) {
-        yi = (t0123 + static_cast<uint64_t>(s3)) + static_cast<uint64_t>(t23);
+        yi = KB::kb_add32(KB::kb_add32(t0123, s3), t23);
     } else {
-        yi = (t0123 + static_cast<uint64_t>(s3)) + static_cast<uint64_t>(s0 << 1);
+        yi = KB::kb_add32(KB::kb_add32(t0123, s3), KB::kb_add32(s0, s0));
     }
-    uint64_t sum = yi + shfl_xor_u64(0xffffu, yi, 4);
-    sum += shfl_xor_u64(0xffffu, sum, 8);
-    return poseidon2_kb31_16::KoalaBear::reduce_lt_36mod(
-        yi + sum + static_cast<uint64_t>(add_rc));
+    return KB::kb_add32(yi, add_rc);
 }
 
 // 16-lane warp-parallel KoalaBear16 Poseidon2 permutation (lanes 0..15 of warp 0).
@@ -153,28 +154,28 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_warp16(kb31_t s, uint32_
 #pragma unroll 1
     for (int r = 0; r < ROUNDS_P; r++) {
         if (lane == 0u) {
-            s += INTERNAL_ROUND_CONSTANTS[r];
+            s.val = KB::kb_add32(s.val, INTERNAL_ROUND_CONSTANTS[r].val);
             s = KB::sbox3(s);
         }
-        uint64_t sum64 = static_cast<uint64_t>(s.val);
-        sum64 += shfl_xor_u64(0xffffu, sum64, 1);
+        // Two unreduced lanes satisfy 2*(MOD + 16264) < UINT32_MAX, saving one 64-bit shuffle.
+        const uint32_t pair_sum = s.val + __shfl_xor_sync(0xffffu, s.val, 1);
+        uint64_t sum64 = static_cast<uint64_t>(pair_sum);
         sum64 += shfl_xor_u64(0xffffu, sum64, 2);
         sum64 += shfl_xor_u64(0xffffu, sum64, 4);
         sum64 += shfl_xor_u64(0xffffu, sum64, 8);
         if (lane == 0u) {
             const uint64_t s0 = sum64 + static_cast<uint64_t>(2u * kb31_t::MOD - (s.val << 1));
-            s.val = kb31_t::monty_reduce(s0);
+            s.val = KB::monty_reduce_32(s0);
         } else {
-            uint64_t si;
-            mad_wide(si, s.val, mul_sh, sum64);
+            const uint64_t si = KB::mad_wide_u32(s.val, mul_sh, sum64);
             s.val = KB::monty_reduce_unreduced(si);
         }
     }
-    if (lane != 0u && s.val >= kb31_t::MOD) {
-        s.val -= kb31_t::MOD;
+    if (lane != 0u) {
+        s.val = min(s.val, s.val - kb31_t::MOD);
     }
 
-    s += EXTERNAL_ROUND_CONSTANTS[4 * 16 + lane];
+    s.val = KB::kb_add32(s.val, EXTERNAL_ROUND_CONSTANTS[4 * 16 + lane].val);
     s = KB::sbox3(s);
 #pragma unroll 1
     for (int r = 5; r < 8; r++) {
@@ -208,15 +209,13 @@ __device__ __noinline__ inline void poseidon2_permute_kb31_16_const(kb31_t state
 
 #pragma unroll 1
     for (int i = 0; i < ROUNDS_P; i++) {
-        state[0] += INTERNAL_ROUND_CONSTANTS[i];
-        state[0] = KB::sbox3(state[0]);
-        KB::internalLinearLayerLazy(state);
+        KB::internalRoundLazy(state, INTERNAL_ROUND_CONSTANTS[i]);
     }
     KB::finalizeLazyState(state);
 
 #pragma unroll
     for (int k = 0; k < 16; k++) {
-        state[k] += EXTERNAL_ROUND_CONSTANTS[4 * 16 + k];
+        state[k].val = KB::kb_add32(state[k].val, EXTERNAL_ROUND_CONSTANTS[4 * 16 + k].val);
     }
     sbox_fast(state);
 #pragma unroll 1

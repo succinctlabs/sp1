@@ -78,7 +78,7 @@ __global__ void leafHashPacked(
 // Must be launched with blockDim.x == 256 and gridDim.x == (1 << stored_height) / 32
 // (requires stored_height >= 5, i.e., tree_height >= 10).
 template <typename Hasher_t, typename HashParams>
-__global__ void leafHashAndCompressBottom5(
+__global__ __launch_bounds__(256, 5) void leafHashAndCompressBottom5(
     Hasher_t hasher,
     const typename HashParams::F_t* __restrict__ input,
     typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
@@ -90,9 +90,8 @@ __global__ void leafHashAndCompressBottom5(
     constexpr int RATE = HashParams::RATE;
     constexpr size_t BOTTOM = 5;
 
-    // 16 KiB SMEM per block (256 threads): ping-pong buffers + 128 accumulated level-2 nodes.
+    // 12 KiB SMEM per block (256 threads): in-place s_buf[256] + 128 accumulated level-2 nodes.
     __shared__ FDW_t s_buf[256];
-    __shared__ FDW_t s_tmp[128];
     __shared__ FDW_t s_l2[128];
 
     const size_t matrixHeight = (size_t)1 << tree_height;
@@ -101,8 +100,6 @@ __global__ void leafHashAndCompressBottom5(
 
     const int tid = threadIdx.x;
     const size_t baseLeaf = static_cast<size_t>(blockIdx.x) * 1024;
-    const size_t fullEnd = (widths / RATE) * RATE;
-    const size_t rem = widths - fullEnd;
 
 #pragma unroll 1
     for (int chunk = 0; chunk < 4; chunk++) {
@@ -116,50 +113,62 @@ __global__ void leafHashAndCompressBottom5(
 
         const F_t* column = input + leafIdx;
 #pragma unroll 1
-        for (size_t j = 0; j < fullEnd; j += RATE) {
+        for (size_t j = 0; j < widths; j += RATE) {
+            const size_t n = (widths - j < (size_t)RATE) ? (widths - j) : (size_t)RATE;
+            if (n == (size_t)RATE) {
 #pragma unroll
-            for (int k = 0; k < RATE; k++) {
-                state[k] = column[k * matrixHeight];
-            }
-            column += RATE * matrixHeight;
-            hasher.permute(state, state);
-        }
-        if (rem != 0) {
+                for (int k = 0; k < RATE; k++) {
+                    state[k] =
+                        F_t(__ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight)));
+                }
+            } else {
 #pragma unroll
-            for (int k = 0; k < RATE; k++) {
-                if ((size_t)k < rem) {
-                    state[k] = column[k * matrixHeight];
+                for (int k = 0; k < RATE; k++) {
+                    if ((size_t)k < n) {
+                        state[k] = F_t(
+                            __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight)));
+                    }
                 }
             }
-            hasher.permute(state, state);
+            column += RATE * matrixHeight;
+            Hasher_t::permute_inline(state);
         }
 
         s_buf[tid] = *reinterpret_cast<FDW_t*>(state);
         __syncthreads();
 
         // Levels 0, 1, 2: 256 -> 128 (4 full warps) -> 64 (2 full warps) -> 32 (1 full warp).
+        // Each level reads both children into registers before syncing and writing in-place.
         FDW_t* l2_dst = s_l2 + chunk * 32;
 #pragma unroll 1
         for (int lvl = 0; lvl < 3; lvl++) {
             const int half = 128 >> lvl;
-            FDW_t* src = (lvl == 1) ? s_tmp : s_buf;
-            FDW_t* dst = (lvl == 0) ? s_tmp : ((lvl == 1) ? s_buf : l2_dst);
+            FDW_t out_val;
             if (tid < half) {
-                hasher.compress(src[2 * tid].v, src[2 * tid + 1].v, dst[tid].v);
+                Hasher_t::compress(s_buf[2 * tid].v, s_buf[2 * tid + 1].v, out_val.v);
+            }
+            __syncthreads();
+            if (tid < half) {
+                if (lvl == 2) {
+                    l2_dst[tid] = out_val;
+                } else {
+                    s_buf[tid] = out_val;
+                }
             }
             __syncthreads();
         }
     }
 
     // Level 3: 128 -> 64 (2 full warps) and Level 4: 64 -> 32 (1 full warp) directly to digests.
-    FDW_t* out_dst = reinterpret_cast<FDW_t*>(digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 32]);
+    FDW_t* out_dst =
+        reinterpret_cast<FDW_t*>(digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 32]);
 #pragma unroll 1
     for (int lvl = 0; lvl < 2; lvl++) {
         const int half = 64 >> lvl;
-        FDW_t* src = (lvl == 0) ? s_l2 : s_tmp;
-        FDW_t* dst = (lvl == 0) ? s_tmp : out_dst;
+        FDW_t* src = (lvl == 0) ? s_l2 : s_buf;
+        FDW_t* dst = (lvl == 0) ? s_buf : out_dst;
         if (tid < half) {
-            hasher.compress(src[2 * tid].v, src[2 * tid + 1].v, dst[tid].v);
+            Hasher_t::compress(src[2 * tid].v, src[2 * tid + 1].v, dst[tid].v);
         }
         if (lvl == 0) {
             __syncthreads();
