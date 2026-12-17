@@ -219,25 +219,36 @@ class StaticHasher : public Hasher<Params> {
             using KB = poseidon2_kb31_16::KoalaBear;
             using namespace poseidon2_kb31_16::constants;
             auto ext_round = [](F_t s[16], const F_t* rc) {
-                const uint32_t c0 = KB::kb_add32(
-                    KB::kb_add32(s[0].val, s[4].val), KB::kb_add32(s[8].val, s[12].val));
-                const uint32_t c1 = KB::kb_add32(
-                    KB::kb_add32(s[1].val, s[5].val), KB::kb_add32(s[9].val, s[13].val));
-                const uint32_t c2 = KB::kb_add32(
-                    KB::kb_add32(s[2].val, s[6].val), KB::kb_add32(s[10].val, s[14].val));
-                const uint32_t c3 = KB::kb_add32(
-                    KB::kb_add32(s[3].val, s[7].val), KB::kb_add32(s[11].val, s[15].val));
+                const uint32_t c0 = KB::sum4_mod(s[0].val, s[4].val, s[8].val, s[12].val);
+                const uint32_t c1 = KB::sum4_mod(s[1].val, s[5].val, s[9].val, s[13].val);
+                const uint32_t c2 = KB::sum4_mod(s[2].val, s[6].val, s[10].val, s[14].val);
+                const uint32_t c3 = KB::sum4_mod(s[3].val, s[7].val, s[11].val, s[15].val);
 #pragma unroll
                 for (int i = 0; i < 16; i += 4) {
-                    uint32_t x0 = KB::kb_add32(s[i + 0].val, c0);
-                    uint32_t x1 = KB::kb_add32(s[i + 1].val, c1);
-                    uint32_t x2 = KB::kb_add32(s[i + 2].val, c2);
-                    uint32_t x3 = KB::kb_add32(s[i + 3].val, c3);
-                    KB::m4_32(x0, x1, x2, x3);
-                    s[i + 0] = KB::sbox3(F_t(KB::kb_add32(x0, rc[i + 0].val)));
-                    s[i + 1] = KB::sbox3(F_t(KB::kb_add32(x1, rc[i + 1].val)));
-                    s[i + 2] = KB::sbox3(F_t(KB::kb_add32(x2, rc[i + 2].val)));
-                    s[i + 3] = KB::sbox3(F_t(KB::kb_add32(x3, rc[i + 3].val)));
+                    const uint32_t x0 = s[i + 0].val + c0; // < 2*MOD < 2^32
+                    const uint32_t x1 = s[i + 1].val + c1;
+                    const uint32_t x2 = s[i + 2].val + c2;
+                    const uint32_t x3 = s[i + 3].val + c3;
+                    const uint64_t t01 = static_cast<uint64_t>(x0) + static_cast<uint64_t>(x1);
+                    const uint64_t t23 = static_cast<uint64_t>(x2) + static_cast<uint64_t>(x3);
+                    const uint64_t t0123 = t01 + t23;
+                    const uint64_t t01123 = t0123 + static_cast<uint64_t>(x1);
+                    const uint64_t t01233 = t0123 + static_cast<uint64_t>(x3);
+                    // Each sum <= 15*MOD - 15 => reduce_lazy_lt_16mod <= 1.1181*MOD, exact for sbox3_u32.
+                    const uint32_t y0 = KB::reduce_lazy_lt_16mod(
+                        t01123 + t01 + static_cast<uint64_t>(rc[i + 0].val));
+                    const uint32_t y1 = KB::reduce_lazy_lt_16mod(
+                        t01123 + (static_cast<uint64_t>(x2) << 1) +
+                        static_cast<uint64_t>(rc[i + 1].val));
+                    const uint32_t y2 = KB::reduce_lazy_lt_16mod(
+                        t01233 + t23 + static_cast<uint64_t>(rc[i + 2].val));
+                    const uint32_t y3 = KB::reduce_lazy_lt_16mod(
+                        t01233 + (static_cast<uint64_t>(x0) << 1) +
+                        static_cast<uint64_t>(rc[i + 3].val));
+                    s[i + 0] = KB::sbox3_u32(y0);
+                    s[i + 1] = KB::sbox3_u32(y1);
+                    s[i + 2] = KB::sbox3_u32(y2);
+                    s[i + 3] = KB::sbox3_u32(y3);
                 }
             };
 #pragma unroll 1
@@ -250,12 +261,14 @@ class StaticHasher : public Hasher<Params> {
             for (int i = 0; i < ROUNDS_P; i++) {
                 KB::internalRoundLazy(state, INTERNAL_ROUND_CONSTANTS[i]);
             }
-            KB::finalizeLazyState(state);
 
+            // Skip finalizeLazyState: after internalRoundLazy, state[k] < MOD + 16264, so
+            // u = state[k] + rc[k] < 2*MOD + 16264 < 2^32, and min(u, u - MOD) < MOD + 16264
+            // < 1.00001*MOD, which is exact for sbox3_u32.
 #pragma unroll
             for (int k = 0; k < 16; k++) {
-                state[k] = KB::sbox3(
-                    F_t(KB::kb_add32(state[k].val, EXTERNAL_ROUND_CONSTANTS[4 * 16 + k].val)));
+                const uint32_t u = state[k].val + EXTERNAL_ROUND_CONSTANTS[4 * 16 + k].val;
+                state[k] = KB::sbox3_u32(min(u, u - kb31_t::MOD));
             }
 #pragma unroll 1
             for (int i = 5; i < 8; i++) {

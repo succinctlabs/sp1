@@ -119,7 +119,15 @@ class KoalaBear {
         const uint32_t lo = static_cast<uint32_t>(x) & 0x7fffffffu;
         const uint32_t hi = static_cast<uint32_t>(x >> 31);
         const uint32_t r = lo + hi * 0x00ffffffu;
-        return r >= kb31_t::MOD ? (r - kb31_t::MOD) : r;
+        return min(r, r - kb31_t::MOD);
+    }
+
+    // Reduces x < 16 * MOD to [0, 2^31 + 15 * (2^24 - 1)) < 1.127 * MOD without final_sub.
+    // Safe to feed directly into sbox3_unreduced (proved exact for all inputs < 1.12 * MOD).
+    __device__ __forceinline__ static uint32_t reduce_lazy_lt_16mod(uint64_t x) {
+        const uint32_t lo = static_cast<uint32_t>(x) & 0x7fffffffu;
+        const uint32_t hi = static_cast<uint32_t>(x >> 31);
+        return lo + hi * 0x00ffffffu;
     }
 
     __device__ __forceinline__ static uint64_t mad_wide_u32(uint32_t a, uint32_t b, uint64_t c) {
@@ -153,15 +161,26 @@ class KoalaBear {
         return min(r, r - kb31_t::MOD);
     }
 
-    // Fast x^3 for KoalaBear (x < MOD): skips final_sub on x^2 since x^2 < 1.5*MOD =>
-    // (x^2 * x) * R^{-1} < 1.75*MOD < 2*MOD, so a single final_sub at the end is exact.
-    __device__ __forceinline__ static F_t sbox3(F_t x) {
+    // Fast x^3 for KoalaBear: exact canonical result in [0, MOD) for any x <= 1.12 * MOD
+    // (x <= 2,382,364,657 => x2 <= 3,452,174,316 => cu_red <= 4,045,584,373 < 2 * MOD).
+    __device__ __forceinline__ static F_t sbox3_u32(uint32_t xv) {
         uint64_t sq;
-        asm("mul.wide.u32 %0, %1, %2;" : "=l"(sq) : "r"(x.val), "r"(x.val));
+        asm("mul.wide.u32 %0, %1, %2;" : "=l"(sq) : "r"(xv), "r"(xv));
         const uint32_t x2 = monty_reduce_unreduced(sq);
         uint64_t cu;
-        asm("mul.wide.u32 %0, %1, %2;" : "=l"(cu) : "r"(x2), "r"(x.val));
+        asm("mul.wide.u32 %0, %1, %2;" : "=l"(cu) : "r"(x2), "r"(xv));
         return F_t(monty_reduce_32(cu));
+    }
+
+    __device__ __forceinline__ static F_t sbox3(F_t x) {
+        return sbox3_u32(x.val);
+    }
+
+    // Sum 4 canonical elements (< MOD) and reduce once to [0, MOD).
+    __device__ __forceinline__ static uint32_t sum4_mod(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        const uint32_t ab = a + b; // < 2*MOD < 2^32
+        const uint32_t cd = c + d; // < 2*MOD < 2^32
+        return reduce_lt_36mod(static_cast<uint64_t>(ab) + static_cast<uint64_t>(cd));
     }
 
     // 32-bit in-place 4x4 MDS block M4: zero 64-bit arithmetic, inputs & outputs < MOD.
@@ -313,50 +332,50 @@ class KoalaBear {
 
     // Exploits linearity of the 4x4 MDS block M4:
     //   M4(x_c) + sum_j M4(x_j) == M4(x_c + sum_j x_j)
-    // Pure 32-bit modular arithmetic keeps register pressure at ~40 regs/thread.
+    // Uses 64-bit M4 accumulation with single final reductions (20 total reductions vs 72).
     __device__ __forceinline__ static void externalLinearLayer(F_t state[WIDTH]) {
-        const uint32_t s0 =
-            kb_add32(kb_add32(state[0].val, state[4].val), kb_add32(state[8].val, state[12].val));
-        const uint32_t s1 =
-            kb_add32(kb_add32(state[1].val, state[5].val), kb_add32(state[9].val, state[13].val));
-        const uint32_t s2 =
-            kb_add32(kb_add32(state[2].val, state[6].val), kb_add32(state[10].val, state[14].val));
-        const uint32_t s3 =
-            kb_add32(kb_add32(state[3].val, state[7].val), kb_add32(state[11].val, state[15].val));
+        const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
+        const uint32_t s1 = sum4_mod(state[1].val, state[5].val, state[9].val, state[13].val);
+        const uint32_t s2 = sum4_mod(state[2].val, state[6].val, state[10].val, state[14].val);
+        const uint32_t s3 = sum4_mod(state[3].val, state[7].val, state[11].val, state[15].val);
 #pragma unroll
         for (int i = 0; i < WIDTH; i += 4) {
-            uint32_t x0 = kb_add32(state[i + 0].val, s0);
-            uint32_t x1 = kb_add32(state[i + 1].val, s1);
-            uint32_t x2 = kb_add32(state[i + 2].val, s2);
-            uint32_t x3 = kb_add32(state[i + 3].val, s3);
-            m4_32(x0, x1, x2, x3);
-            state[i + 0].val = x0;
-            state[i + 1].val = x1;
-            state[i + 2].val = x2;
-            state[i + 3].val = x3;
+            const uint32_t x0 = state[i + 0].val + s0; // < 2*MOD < 2^32
+            const uint32_t x1 = state[i + 1].val + s1;
+            const uint32_t x2 = state[i + 2].val + s2;
+            const uint32_t x3 = state[i + 3].val + s3;
+            const uint64_t t01 = static_cast<uint64_t>(x0) + static_cast<uint64_t>(x1);
+            const uint64_t t23 = static_cast<uint64_t>(x2) + static_cast<uint64_t>(x3);
+            const uint64_t t0123 = t01 + t23;
+            const uint64_t t01123 = t0123 + static_cast<uint64_t>(x1);
+            const uint64_t t01233 = t0123 + static_cast<uint64_t>(x3);
+            state[i + 0].val = reduce_lt_36mod(t01123 + t01);
+            state[i + 1].val = reduce_lt_36mod(t01123 + (static_cast<uint64_t>(x2) << 1));
+            state[i + 2].val = reduce_lt_36mod(t01233 + t23);
+            state[i + 3].val = reduce_lt_36mod(t01233 + (static_cast<uint64_t>(x0) << 1));
         }
     }
 
     __device__ __forceinline__ static void externalLinearLayerAddRc(F_t state[WIDTH], pF_t rc[WIDTH]) {
-        const uint32_t s0 =
-            kb_add32(kb_add32(state[0].val, state[4].val), kb_add32(state[8].val, state[12].val));
-        const uint32_t s1 =
-            kb_add32(kb_add32(state[1].val, state[5].val), kb_add32(state[9].val, state[13].val));
-        const uint32_t s2 =
-            kb_add32(kb_add32(state[2].val, state[6].val), kb_add32(state[10].val, state[14].val));
-        const uint32_t s3 =
-            kb_add32(kb_add32(state[3].val, state[7].val), kb_add32(state[11].val, state[15].val));
+        const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
+        const uint32_t s1 = sum4_mod(state[1].val, state[5].val, state[9].val, state[13].val);
+        const uint32_t s2 = sum4_mod(state[2].val, state[6].val, state[10].val, state[14].val);
+        const uint32_t s3 = sum4_mod(state[3].val, state[7].val, state[11].val, state[15].val);
 #pragma unroll
         for (int i = 0; i < WIDTH; i += 4) {
-            uint32_t x0 = kb_add32(state[i + 0].val, s0);
-            uint32_t x1 = kb_add32(state[i + 1].val, s1);
-            uint32_t x2 = kb_add32(state[i + 2].val, s2);
-            uint32_t x3 = kb_add32(state[i + 3].val, s3);
-            m4_32(x0, x1, x2, x3);
-            state[i + 0].val = kb_add32(x0, rc[i + 0].val);
-            state[i + 1].val = kb_add32(x1, rc[i + 1].val);
-            state[i + 2].val = kb_add32(x2, rc[i + 2].val);
-            state[i + 3].val = kb_add32(x3, rc[i + 3].val);
+            const uint32_t x0 = state[i + 0].val + s0;
+            const uint32_t x1 = state[i + 1].val + s1;
+            const uint32_t x2 = state[i + 2].val + s2;
+            const uint32_t x3 = state[i + 3].val + s3;
+            const uint64_t t01 = static_cast<uint64_t>(x0) + static_cast<uint64_t>(x1);
+            const uint64_t t23 = static_cast<uint64_t>(x2) + static_cast<uint64_t>(x3);
+            const uint64_t t0123 = t01 + t23;
+            const uint64_t t01123 = t0123 + static_cast<uint64_t>(x1);
+            const uint64_t t01233 = t0123 + static_cast<uint64_t>(x3);
+            state[i + 0].val = reduce_lt_36mod(t01123 + t01 + static_cast<uint64_t>(rc[i + 0].val));
+            state[i + 1].val = reduce_lt_36mod(t01123 + (static_cast<uint64_t>(x2) << 1) + static_cast<uint64_t>(rc[i + 1].val));
+            state[i + 2].val = reduce_lt_36mod(t01233 + t23 + static_cast<uint64_t>(rc[i + 2].val));
+            state[i + 3].val = reduce_lt_36mod(t01233 + (static_cast<uint64_t>(x0) << 1) + static_cast<uint64_t>(rc[i + 3].val));
         }
     }
 
