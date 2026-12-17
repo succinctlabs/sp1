@@ -937,6 +937,149 @@ __global__ void evalDftQuerySubtreesGenericKernel(
     d_subtrees[(q * num_polys + p) * subtree_leaves + t] = acc;
 }
 
+// Warp-parallel direct evaluation of 32-leaf bit-reversed DFT subtrees (`bottom_levels == 5`)
+// for `num_queries` FRI queries from stacked polynomial coefficients `d_in[P, 1 << log_height]`.
+// Each warp handles one polynomial `p` and tiles `Q_TILE = 16` queries in registers using pure
+// warp-shuffle 32-point DIF NTTs with zero shared memory and zero `__syncthreads()`.
+// Output layout: d_subtrees[(q * num_polys + p) * 32 + j].
+// Launch with grid = (ceil(num_queries / 16), ceil(num_polys / 8)), block = 256.
+__launch_bounds__(256, 4)
+__global__ void evalDftQuerySubtrees32Kernel(
+    const kb31_t* __restrict__ d_in,
+    kb31_t* __restrict__ d_subtrees,
+    const size_t* __restrict__ d_indices,
+    size_t num_queries,
+    size_t num_polys,
+    uint32_t log_height,
+    uint32_t log_blowup) {
+    (void)log_blowup;
+    constexpr uint32_t Q_TILE = 16;
+    constexpr uint32_t WARPS_PER_BLOCK = 8;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const size_t q_base = static_cast<size_t>(blockIdx.x) * Q_TILE;
+    const size_t p = static_cast<size_t>(blockIdx.y) * WARPS_PER_BLOCK + warp;
+    if (q_base >= num_queries || p >= num_polys) return;
+
+    const uint32_t q_cnt = static_cast<uint32_t>(
+        (q_base + Q_TILE <= num_queries) ? Q_TILE : (num_queries - q_base));
+
+    uint32_t e24_r_lane = 0u;
+    kb31_t rS_lane = kb31_t::zero();
+    if (lane < q_cnt) {
+        const uint32_t base = static_cast<uint32_t>(d_indices[q_base + lane]) & ~31u;
+        // k0 * 2^(24 - L) == __brev(base) >> 8 for all 5 <= L <= 24.
+        e24_r_lane = __brev(base) >> 8;
+        rS_lane = lookup_fwd_twiddle_e24((e24_r_lane << 5) & 0xFFFFFFu);
+    }
+
+    uint32_t e24_r[Q_TILE];
+    kb31_t rS[Q_TILE];
+    kb31_t acc[Q_TILE];
+#pragma unroll
+    for (uint32_t qi = 0; qi < Q_TILE; ++qi) {
+        e24_r[qi] = __shfl_sync(0xffffffffu, e24_r_lane, qi);
+        rS[qi].val = __shfl_sync(0xffffffffu, rS_lane.val, qi);
+        acc[qi] = kb31_t::zero();
+    }
+
+    const size_t domain_size = static_cast<size_t>(1) << log_height;
+    const kb31_t* poly_in = d_in + p * domain_size;
+
+    if (log_height >= 5u) {
+        const uint32_t T = 1u << (log_height - 5u);
+        if (T >= 4u) {
+            for (int t = static_cast<int>(T) - 1; t >= 3; t -= 4) {
+                const kb31_t v0 = poly_in[(static_cast<size_t>(t) << 5) + lane];
+                const kb31_t v1 = poly_in[(static_cast<size_t>(t - 1) << 5) + lane];
+                const kb31_t v2 = poly_in[(static_cast<size_t>(t - 2) << 5) + lane];
+                const kb31_t v3 = poly_in[(static_cast<size_t>(t - 3) << 5) + lane];
+#pragma unroll
+                for (uint32_t qi = 0; qi < Q_TILE; ++qi) {
+                    kb31_t a = acc[qi];
+                    const kb31_t step = rS[qi];
+                    a *= step;
+                    a += v0;
+                    a *= step;
+                    a += v1;
+                    a *= step;
+                    a += v2;
+                    a *= step;
+                    a += v3;
+                    acc[qi] = a;
+                }
+            }
+        } else {
+            for (int t = static_cast<int>(T) - 1; t >= 0; --t) {
+                const kb31_t v = poly_in[(static_cast<size_t>(t) << 5) + lane];
+#pragma unroll
+                for (uint32_t qi = 0; qi < Q_TILE; ++qi) {
+                    acc[qi] *= rS[qi];
+                    acc[qi] += v;
+                }
+            }
+        }
+    } else {
+        const kb31_t v = (lane < domain_size) ? poly_in[lane] : kb31_t::zero();
+#pragma unroll
+        for (uint32_t qi = 0; qi < Q_TILE; ++qi) {
+            acc[qi] = v;
+        }
+    }
+
+    kb31_t tw16, tw8, tw4, tw2;
+    tw16.val = KB31_FWD_TWIDDLES.w256[(lane & 15u) << 3];
+    tw8.val = KB31_FWD_TWIDDLES.w256[(lane & 7u) << 4];
+    tw4.val = KB31_FWD_TWIDDLES.w256[(lane & 3u) << 5];
+    tw2.val = KB31_FWD_TWIDDLES.w256[(lane & 1u) << 6];
+
+    for (uint32_t qi = 0; qi < q_cnt; ++qi) {
+        const kb31_t rm = lookup_fwd_twiddle_e24((e24_r[qi] * lane) & 0xFFFFFFu);
+        kb31_t val = acc[qi];
+        val *= rm;
+
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 16);
+            kb31_t diff = peer - val;
+            diff *= tw16;
+            val = (lane & 16u) ? diff : (val + peer);
+        }
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 8);
+            kb31_t diff = peer - val;
+            diff *= tw8;
+            val = (lane & 8u) ? diff : (val + peer);
+        }
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 4);
+            kb31_t diff = peer - val;
+            diff *= tw4;
+            val = (lane & 4u) ? diff : (val + peer);
+        }
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 2);
+            kb31_t diff = peer - val;
+            diff *= tw2;
+            val = (lane & 2u) ? diff : (val + peer);
+        }
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 1);
+            val = (lane & 1u) ? (peer - val) : (val + peer);
+        }
+
+        d_subtrees[((q_base + qi) * num_polys + p) * 32u + lane] = val;
+    }
+}
+
+extern "C" void* eval_dft_query_subtrees_32_koala_bear_kernel() {
+    return (void*)evalDftQuerySubtrees32Kernel;
+}
+
 extern "C" void* eval_dft_query_subtrees_256_koala_bear_kernel() {
     return (void*)evalDftQuerySubtrees256Kernel;
 }

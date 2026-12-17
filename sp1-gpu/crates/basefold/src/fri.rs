@@ -24,6 +24,7 @@ use sp1_gpu_cudart::{
             basefold_fused_fri_tail_duplex_kernel, batch_and_flatten_koala_bear_base_ext_kernel,
             batch_koala_bear_base_ext_kernel, batch_koala_bear_base_ext_kernel_flattened,
             dot_even_ext_koala_bear_kernel, eval_dft_query_subtrees_256_koala_bear_kernel,
+            eval_dft_query_subtrees_32_koala_bear_kernel,
             eval_dft_query_subtrees_generic_koala_bear_kernel,
             flatten_to_base_koala_bear_base_ext_kernel, fold_leaves_final_koala_bear_kernel,
             fold_leaves_to_leaves_koala_bear_kernel, fold_mle_eq_and_dot_even_koala_bear_kernel,
@@ -291,7 +292,32 @@ fn eval_dft_query_subtrees(
     if num_queries == 0 || num_polys == 0 {
         return subtrees;
     }
-    if bottom_levels == 8 {
+    if bottom_levels == 5 {
+        const Q_TILE: usize = 16;
+        const WARPS_PER_BLOCK: usize = 8;
+        let grid = (num_queries.div_ceil(Q_TILE), num_polys.div_ceil(WARPS_PER_BLOCK), 1usize);
+        let block = 256usize;
+        let args = args!(
+            virtual_tensor.as_ptr(),
+            subtrees.as_mut_ptr(),
+            indices.as_ptr(),
+            num_queries,
+            num_polys,
+            log_height,
+            log_blowup
+        );
+        unsafe {
+            scope
+                .launch_kernel(
+                    eval_dft_query_subtrees_32_koala_bear_kernel(),
+                    grid,
+                    block,
+                    &args,
+                    0,
+                )
+                .unwrap();
+        }
+    } else if bottom_levels == 8 {
         const Q_TILE: usize = 12;
         let grid = (num_queries.div_ceil(Q_TILE), num_polys, 1usize);
         let block = 256usize;
@@ -749,32 +775,6 @@ where
         let query_indices: Vec<usize> = (0..fri_config.num_queries)
             .map(|_| challenger.sample_bits(log_len as usize + fri_config.log_blowup()))
             .collect();
-
-        // A commitment that did not keep its codeword encodes it again for the queries.
-        let messages = [
-            mles.preprocessed_virtual_tensor(self.log_height),
-            mles.main_virtual_tensor(self.log_height),
-        ];
-        assert_eq!(prover_data.len(), messages.len());
-        let codewords = prover_data
-            .iter()
-            .zip(messages)
-            .map(|(data, message)| {
-                data.codeword_mle.clone().unwrap_or_else(|| {
-                    let sizes = [
-                        message.sizes()[0],
-                        1 << (self.log_height as usize + self.config.log_blowup()),
-                    ];
-                    let mut codeword =
-                        Tensor::<Felt, TaskScope>::with_sizes_in(sizes, scope.clone());
-                    unsafe { codeword.assume_init() };
-                    let encoder = CudaDftKoalaBear::default();
-                    encode_batch(encoder, self.config.log_blowup as u32, message, &mut codeword)
-                        .unwrap();
-                    Arc::new(codeword)
-                })
-            })
-            .collect::<Vec<_>>();
 
         // Batch all component + FRI query openings and Merkle paths asynchronously with ONE
         // H2D upload of query_indices and ONE D2H sync at the end.

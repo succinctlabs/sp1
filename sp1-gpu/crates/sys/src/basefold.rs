@@ -12,6 +12,7 @@ extern "C" {
     pub fn batch_and_flatten_koala_bear_base_ext_kernel() -> KernelPtr;
     pub fn transpose_even_odd_koala_bear_base_ext_kernel() -> KernelPtr;
     pub fn flatten_to_base_koala_bear_base_ext_kernel() -> KernelPtr;
+    pub fn eval_dft_query_subtrees_32_koala_bear_kernel() -> KernelPtr;
     pub fn eval_dft_query_subtrees_256_koala_bear_kernel() -> KernelPtr;
     pub fn eval_dft_query_subtrees_generic_koala_bear_kernel() -> KernelPtr;
 }
