@@ -18,7 +18,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use slop_algebra::AbstractField;
 use sp1_gpu_air::ir::{BcOp, ChunkBytecode, LEAF_SOURCE_MAIN_LOCAL};
@@ -171,8 +171,8 @@ fn ptx_content_key(sm_arch: i32, ptx: &str) -> (i32, u64, u64, usize) {
 }
 
 type CubinCacheKey = (i32, u64, u64, usize);
-/// Single-flight entry: `None` while compiling, `Some(result)` once finished.
-type CubinCacheSlot = Arc<(Mutex<Option<Option<Vec<u8>>>>, Condvar)>;
+/// Single-flight entry: empty while compiling, and again after a panic.
+type CubinCacheSlot = Arc<OnceLock<Option<Vec<u8>>>>;
 
 fn cubin_cache() -> &'static Mutex<HashMap<CubinCacheKey, CubinCacheSlot>> {
     static CACHE: OnceLock<Mutex<HashMap<CubinCacheKey, CubinCacheSlot>>> = OnceLock::new();
@@ -188,25 +188,8 @@ fn compile_ptx_to_cubin(ptx: &str, sm_arch: i32) -> Option<Vec<u8>> {
         return None;
     }
     let key = ptx_content_key(sm_arch, ptx);
-    let (slot, is_owner) = {
-        let mut map = cubin_cache().lock().unwrap();
-        if let Some(existing) = map.get(&key) {
-            (existing.clone(), false)
-        } else {
-            let slot = Arc::new((Mutex::new(None), Condvar::new()));
-            map.insert(key, slot.clone());
-            (slot, true)
-        }
-    };
-    if !is_owner {
-        let mut guard = slot.0.lock().unwrap();
-        while guard.is_none() {
-            guard = slot.1.wait(guard).unwrap();
-        }
-        return guard.as_ref().unwrap().clone();
-    }
-
-    let result = (|| -> Option<Vec<u8>> {
+    let slot = cubin_cache().lock().unwrap().entry(key).or_default().clone();
+    slot.get_or_init(|| {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -237,14 +220,8 @@ fn compile_ptx_to_cubin(ptx: &str, sm_arch: i32) -> Option<Vec<u8>> {
             return None;
         }
         std::fs::read(&cubin_path).ok()
-    })();
-
-    {
-        let mut guard = slot.0.lock().unwrap();
-        *guard = Some(result.clone());
-        slot.1.notify_all();
-    }
-    result
+    })
+    .clone()
 }
 
 /// Pre-compile a batch of bucket specs to CUBINs in the in-process cache
@@ -1744,4 +1721,35 @@ L_EXT_EXIT:
 }}"#
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use serial_test::serial;
+
+    use super::*;
+
+    #[test]
+    #[serial]
+    fn every_caller_gets_the_panic_of_a_failed_strict_compilation() {
+        if find_ptxas().is_none() {
+            return;
+        }
+        std::env::set_var("SP1_GPU_ZEROCHECK_JIT_STRICT", "1");
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..2 {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let result = std::panic::catch_unwind(|| compile_ptx_to_cubin("not PTX", 89));
+                tx.send(result.is_err()).unwrap();
+            });
+        }
+        let limit = Duration::from_secs(30);
+        let panicked = [rx.recv_timeout(limit), rx.recv_timeout(limit)];
+        std::env::remove_var("SP1_GPU_ZEROCHECK_JIT_STRICT");
+        assert_eq!(panicked, [Ok(true), Ok(true)]);
+    }
 }
