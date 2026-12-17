@@ -486,11 +486,32 @@ fn eval_dft_query_subtrees(
     }
     subtrees
 }
-/// Target device scratch budget for chunked fused NTT + Merkle leaf-hashing (`d_chunk`).
-/// For `lg_ext = 23` (32 MiB/poly) this gives `chunk_cap = 48` (1.5 GiB `d_chunk` + 0.5 GiB
-/// `d_sponge` = 2.0 GiB total vs 6.44 GiB full codeword); for `lg_ext = 22` (16 MiB/poly) this
-/// gives `chunk_cap = 96` (single chunk, zero `d_sponge` for typical recursion shards).
+/// Target device scratch budget for chunked fused NTT + Merkle leaf-hashing (`d_chunk`) on 24 GiB
+/// GPUs (e.g. RTX 4090). For `lg_ext = 23` (32 MiB/poly) this gives `chunk_cap = 48` (1.5 GiB
+/// `d_chunk` + 0.5 GiB `d_sponge` = 2.0 GiB total vs 6.44 GiB full codeword).
 pub const FUSED_COMMIT_CHUNK_BUDGET_BYTES: usize = 1536 << 20;
+
+/// Returns the chunk budget for fused NTT + Merkle leaf hashing, dynamically scaling up on GPUs
+/// with >= 30 GiB VRAM (e.g. RTX 5090 32 GiB) so large core shards commit in a single chunk with
+/// zero `d_sponge` DRAM round-trip, while preserving the 1.5 GiB budget on 24 GiB GPUs.
+pub fn fused_commit_chunk_budget_bytes() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        if let Ok(val) = std::env::var("SP1_GPU_FUSED_COMMIT_BUDGET_MIB") {
+            if let Ok(mib) = val.parse::<usize>() {
+                if mib >= 256 {
+                    return mib << 20;
+                }
+            }
+        }
+        let total_vram = sp1_gpu_cudart::cuda_memory_info().map_or(0, |(_, total)| total);
+        if total_vram >= 30usize << 30 {
+            4096 << 20
+        } else {
+            FUSED_COMMIT_CHUNK_BUDGET_BYTES
+        }
+    })
+}
 
 /// Device scratch bytes required by the fused chunked commit path for `num_polys` polynomials
 /// of degree `1 << log_height` and blowup `1 << log_blowup`.
@@ -513,7 +534,8 @@ pub fn fused_commit_scratch_bytes(num_polys: usize, log_height: u32, log_blowup:
             && r1 <= 12
             && r1 - log_blowup <= 10
         {
-            let max_chunk_polys = ((FUSED_COMMIT_CHUNK_BUDGET_BYTES / poly_bytes) & !7usize).max(8);
+            let max_chunk_polys =
+                ((fused_commit_chunk_budget_bytes() / poly_bytes) & !7usize).max(8);
             if num_polys <= max_chunk_polys {
                 return num_polys * poly_bytes;
             }
@@ -587,7 +609,7 @@ where
                 let m = 1usize << height;
                 let poly_bytes = m * std::mem::size_of::<Felt>();
                 let max_chunk_polys =
-                    ((FUSED_COMMIT_CHUNK_BUDGET_BYTES / poly_bytes) & !7usize).max(8);
+                    ((fused_commit_chunk_budget_bytes() / poly_bytes) & !7usize).max(8);
                 let chunk_cap = poly_count.min(max_chunk_polys);
                 let needs_sponge = poly_count > chunk_cap;
 

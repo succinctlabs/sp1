@@ -194,7 +194,7 @@ pub(crate) const DEFAULT_NUM_CORE_WORKERS: usize = 4;
 pub(crate) const DEFAULT_CORE_BUFFER_SIZE: usize = 4;
 pub(crate) const DEFAULT_NUM_SETUP_WORKERS: usize = 2;
 pub(crate) const DEFAULT_SETUP_BUFFER_SIZE: usize = 2;
-pub(crate) const DEFAULT_NORMALIZE_PROGRAM_CACHE_SIZE: usize = 12;
+pub(crate) const DEFAULT_NORMALIZE_PROGRAM_CACHE_SIZE: usize = 32;
 pub(crate) const DEFAULT_MAX_COMPOSE_ARITY: usize = 4;
 
 // Default values for the recursion prover config.

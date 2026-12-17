@@ -39,7 +39,7 @@ use std::{
     sync::Arc,
 };
 use tokio::{
-    sync::{oneshot, Mutex, MutexGuard},
+    sync::{oneshot, Mutex},
     task::JoinSet,
 };
 use tracing::Instrument;
@@ -53,16 +53,56 @@ use crate::{
     SP1_CIRCUIT_VERSION,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MinimalExecutorKey {
+    pub(crate) elf_digest: [u8; 32],
+    pub(crate) minimal_trace_chunk_threshold: u64,
+    pub(crate) memory_limit: u64,
+    pub(crate) trace_chunk_slots: usize,
+}
+
+struct CachedMinimalExecutor {
+    key: MinimalExecutorKey,
+    program: Arc<sp1_core_executor::Program>,
+    runner: Option<MinimalExecutorRunner>,
+}
+
 #[derive(Clone)]
-pub struct MinimalExecutorCache(Arc<Mutex<Option<MinimalExecutorRunner>>>);
+pub struct MinimalExecutorCache(Arc<Mutex<Option<CachedMinimalExecutor>>>);
 
 impl MinimalExecutorCache {
     pub fn empty() -> Self {
         Self(Arc::new(Mutex::new(None)))
     }
 
-    pub async fn lock(&self) -> MutexGuard<'_, Option<MinimalExecutorRunner>> {
-        self.0.lock().await
+    pub(crate) async fn take_for(
+        &self,
+        key: MinimalExecutorKey,
+    ) -> (Option<Arc<sp1_core_executor::Program>>, Option<MinimalExecutorRunner>) {
+        let mut guard = self.0.lock().await;
+        if let Some(entry) = guard.as_mut() {
+            if entry.key == key {
+                return (Some(entry.program.clone()), entry.runner.take());
+            }
+            if entry.key.elf_digest == key.elf_digest {
+                let program = entry.program.clone();
+                entry.runner = None;
+                return (Some(program), None);
+            }
+            // Different ELF: drop stale runner immediately to avoid holding two runners in RAM.
+            *guard = None;
+        }
+        (None, None)
+    }
+
+    pub(crate) async fn put_runner(
+        &self,
+        key: MinimalExecutorKey,
+        program: Arc<sp1_core_executor::Program>,
+        runner: MinimalExecutorRunner,
+    ) {
+        let mut guard = self.0.lock().await;
+        *guard = Some(CachedMinimalExecutor { key, program, runner: Some(runner) });
     }
 }
 
@@ -98,8 +138,7 @@ where
         worker_client: W,
         verifier: SP1Verifier,
     ) -> Self {
-        let minimal_executor_cache =
-            if config.use_fixed_pk { Some(MinimalExecutorCache::empty()) } else { None };
+        let minimal_executor_cache = Some(MinimalExecutorCache::empty());
 
         Self {
             config,

@@ -420,6 +420,8 @@ impl MinimalExecutorRunner {
             child.kill().expect("running child cannot be killed");
         }
         self.output = None;
+        self.input.input.clear();
+        self.input.id = format!("sp1_{}", URL_SAFE.encode(uuid::Uuid::new_v4().as_bytes()));
 
         let (memory, consumer) = create(&self.input);
         self.memory = memory;

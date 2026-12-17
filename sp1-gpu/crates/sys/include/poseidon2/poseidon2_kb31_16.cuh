@@ -191,11 +191,9 @@ class KoalaBear {
         return sbox3_u32(x.val);
     }
 
-    // Sum 4 canonical elements (< MOD) and reduce once to [0, MOD) with zero 64-bit zero-extends.
+    // Sum 4 canonical elements (< MOD) and reduce to [0, MOD) using pure 32-bit arithmetic.
     __device__ __forceinline__ static uint32_t sum4_mod(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-        const uint32_t ab = a + b; // < 2*MOD < 2^32
-        const uint32_t cd = c + d; // < 2*MOD < 2^32
-        return reduce_lt_36mod(add_u32_to_u64(ab, cd));
+        return kb_add32(kb_add32(a, b), kb_add32(c, d));
     }
 
     // 32-bit in-place 4x4 MDS block M4: zero 64-bit arithmetic, inputs & outputs < MOD.

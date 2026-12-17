@@ -42,17 +42,57 @@ static __device__ __forceinline__ Values addValues(const Values& a, const Values
 }
 
 // The composition of two `fix_last_variable` folds on one quad (elements
-// baseIdx .. baseIdx+3), without materializing the intermediate layer.
-template <typename DenseData>
+// baseIdx .. baseIdx+3), folding each component independently to keep peak
+// live registers at ~12 instead of 64.
+static __device__ __forceinline__ ext_t
+twoRoundFoldExtPlane(const ext_t* plane, size_t baseIdx, ext_t alpha1, ext_t alpha2) {
+    const ext_t lo =
+        alpha1.interpolateLinear(ext_t::load(plane, baseIdx + 1u), ext_t::load(plane, baseIdx));
+    const ext_t hi = alpha1.interpolateLinear(
+        ext_t::load(plane, baseIdx + 3u),
+        ext_t::load(plane, baseIdx + 2u));
+    return alpha2.interpolateLinear(hi, lo);
+}
+
+static __device__ __forceinline__ ext_t
+twoRoundFoldFeltPlane(const felt_t* plane, size_t baseIdx, ext_t alpha1, ext_t alpha2) {
+    const ext_t lo =
+        alpha1.interpolateLinear(felt_t::load(plane, baseIdx + 1u), felt_t::load(plane, baseIdx));
+    const ext_t hi = alpha1.interpolateLinear(
+        felt_t::load(plane, baseIdx + 3u),
+        felt_t::load(plane, baseIdx + 2u));
+    return alpha2.interpolateLinear(hi, lo);
+}
+
 static __device__ __forceinline__ CircuitValues
-twoRoundFoldQuad(const DenseData& denseData, size_t baseIdx, ext_t alpha1, ext_t alpha2) {
-    auto v00 = loadLayerValues(denseData, baseIdx);
-    auto v01 = loadLayerValues(denseData, baseIdx + 1);
-    auto v10 = loadLayerValues(denseData, baseIdx + 2);
-    auto v11 = loadLayerValues(denseData, baseIdx + 3);
-    CircuitValues lo = decltype(v00)::fix_last_variable(v00, v01, alpha1);
-    CircuitValues hi = decltype(v10)::fix_last_variable(v10, v11, alpha1);
-    return CircuitValues::fix_last_variable(lo, hi, alpha2);
+twoRoundFoldQuad(const JaggedGkrLayer& denseData, size_t baseIdx, ext_t alpha1, ext_t alpha2) {
+    const size_t h2 = denseData.height << 1;
+    CircuitValues out;
+    out.numeratorZero = twoRoundFoldExtPlane(denseData.layer, baseIdx, alpha1, alpha2);
+    out.numeratorOne = twoRoundFoldExtPlane(denseData.layer + h2, baseIdx, alpha1, alpha2);
+    out.denominatorZero =
+        twoRoundFoldExtPlane(denseData.layer + (h2 << 1), baseIdx, alpha1, alpha2);
+    out.denominatorOne =
+        twoRoundFoldExtPlane(denseData.layer + h2 * 3u, baseIdx, alpha1, alpha2);
+    return out;
+}
+
+static __device__ __forceinline__ CircuitValues twoRoundFoldQuad(
+    const JaggedFirstGkrLayer& denseData,
+    size_t baseIdx,
+    ext_t alpha1,
+    ext_t alpha2) {
+    const size_t h2 = denseData.height << 1;
+    CircuitValues out;
+    out.numeratorZero =
+        twoRoundFoldFeltPlane(denseData.numeratorValues, baseIdx, alpha1, alpha2);
+    out.numeratorOne =
+        twoRoundFoldFeltPlane(denseData.numeratorValues + h2, baseIdx, alpha1, alpha2);
+    out.denominatorZero =
+        twoRoundFoldExtPlane(denseData.denominatorValues, baseIdx, alpha1, alpha2);
+    out.denominatorOne =
+        twoRoundFoldExtPlane(denseData.denominatorValues + h2, baseIdx, alpha1, alpha2);
+    return out;
 }
 
 // Pre-scaled GKR values: n0_d0 = lambda * n0 + d0, n1_l = lambda * n1.
@@ -298,12 +338,20 @@ reduceExtStride4(ext_t v) {
     return v;
 }
 
-// Evaluate all 8 two-round grid points across 4 lanes of a quad using only 2 warp shuffles
-// (sub = lane & 3 holds v00, v01, v10, v11). Every lane executes exactly 2 eval() calls:
-//   sub=0: accA -> u[0] (v00),        accB -> u[2] (v00+v01)
-//   sub=1: accA -> u[1] (v01),        accB -> u[6] (v01+v11)
-//   sub=2: accA -> u[3] (v10),        accB -> u[5] (v00+v10)
-//   sub=3: accA -> u[4] (v10+v11),    accB -> u[7] (v00+v01+v10+v11)
+static __device__ __forceinline__ ext_t
+shflXorExt(const ext_t& v, int mask) {
+    ext_t out;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        out.value[c].val = __shfl_xor_sync(0xffffffffu, v.value[c].val, mask);
+    }
+    return out;
+}
+
+// Evaluate all 8 two-round grid points across 4 lanes of a quad using warp shuffles
+// (sub = lane & 3 holds v00, v01, v10, v11). Evaluates accA immediately after the ^1
+// shuffle and computes accB one (n0_d0, d1) / (n1_l, d0) pair at a time so no 16-reg
+// `peer2` or `b` struct is ever live simultaneously (~80 -> ~36 peak regs).
 static __device__ __forceinline__ void accumulateTwoRoundQuadShuffle(
     const ScaledGkrVal& s,
     const ext_t& e_hi,
@@ -312,20 +360,39 @@ static __device__ __forceinline__ void accumulateTwoRoundQuadShuffle(
     ext_t& accA,
     ext_t& accB) {
     const ScaledGkrVal s_y = s + shflXorScaled(s, 1);
-    const ScaledGkrVal peer2 = shflXorScaled((sub == 1u) ? s_y : s, 2);
     if (valid) {
-        const ScaledGkrVal a = (sub == 3u) ? s_y : s;
-        const ScaledGkrVal b = (sub == 0u) ? s_y : ((sub == 3u) ? (s_y + peer2) : (s + peer2));
+        const ScaledGkrVal& a = (sub == 3u) ? s_y : s;
         accA += a.eval(e_hi);
-        accB += b.eval(e_hi);
+    }
+    auto combine_b_field = [&](const ext_t& f_s, const ext_t& f_sy) -> ext_t {
+        const ext_t send = (sub == 1u) ? f_sy : f_s;
+        const ext_t peer = shflXorExt(send, 2);
+        if (sub == 0u) {
+            return f_sy;
+        }
+        return ((sub == 3u) ? f_sy : f_s) + peer;
+    };
+    ext_t b_prod;
+    {
+        const ext_t b_n0_d0 = combine_b_field(s.n0_d0, s_y.n0_d0);
+        const ext_t b_d1 = combine_b_field(s.d1, s_y.d1);
+        b_prod = b_n0_d0 * b_d1;
+    }
+    {
+        const ext_t b_n1_l = combine_b_field(s.n1_l, s_y.n1_l);
+        const ext_t b_d0 = combine_b_field(s.d0, s_y.d0);
+        b_prod += b_n1_l * b_d0;
+    }
+    if (valid) {
+        accB += e_hi * b_prod;
     }
 }
 
 // 4-lane-per-quad warp-shuffle SMEM-factored eq_row two-round sum kernel:
 // 1 thread = 1 dense element (100% coalesced loads), 4 lanes form one quad, zero SMEM staging
-// (~10.5 KiB SMEM -> 2+ blocks/SM without register spills), 2 eval()/thread, 3 accumulators/thread, stride-4 warp reduce.
+// (~10.5 KiB SMEM -> 3 blocks/SM without register spills), 2 eval()/thread, 3 accumulators/thread, stride-4 warp reduce.
 template <typename DenseData>
-__global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
+__global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumLayerEqSmem(
     ext_t* __restrict__ result,
     const JaggedMle<DenseData> inputJaggedMle,
     EqRowPointArg row_pt,
@@ -453,7 +520,7 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
 // and runs the 2-shuffle 4-lane-per-quad two-round lookahead directly from registers.
 // `outputJaggedMle.colIndex` and `outputJaggedMle.startIndices` are precomputed read-only metadata.
 template <typename DenseData>
-__global__ __launch_bounds__(256, 2) void logupGkrTwoRoundFixAndTwoRoundSumLayerDevAlphaEqSmem(
+__global__ __launch_bounds__(256, 3) void logupGkrTwoRoundFixAndTwoRoundSumLayerDevAlphaEqSmem(
     ext_t* __restrict__ result,
     const JaggedMle<DenseData> inputJaggedMle,
     JaggedMle<JaggedGkrLayer> outputJaggedMle,

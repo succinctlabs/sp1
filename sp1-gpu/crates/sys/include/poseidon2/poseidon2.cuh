@@ -225,28 +225,15 @@ class StaticHasher : public Hasher<Params> {
                 const uint32_t c3 = KB::sum4_mod(s[3].val, s[7].val, s[11].val, s[15].val);
 #pragma unroll
                 for (int i = 0; i < 16; i += 4) {
-                    const uint32_t x0 = s[i + 0].val + c0; // < 2*MOD < 2^32
-                    const uint32_t x1 = s[i + 1].val + c1;
-                    const uint32_t x2 = s[i + 2].val + c2;
-                    const uint32_t x3 = s[i + 3].val + c3;
-                    const uint64_t t01 = KB::add_u32_to_u64(x0, x1);
-                    const uint64_t t23 = KB::add_u32_to_u64(x2, x3);
-                    const uint64_t t0123 = t01 + t23;
-                    const uint64_t t01123 = KB::mad_wide_imm<1>(x1, t0123);
-                    const uint64_t t01233 = KB::mad_wide_imm<1>(x3, t0123);
-                    // Each sum <= 15*MOD - 15 => reduce_lazy_lt_16mod <= 1.1181*MOD, exact for sbox3_u32.
-                    const uint32_t y0 =
-                        KB::reduce_lazy_lt_16mod(KB::mad_wide_imm<1>(rc[i + 0].val, t01123 + t01));
-                    const uint32_t y1 = KB::reduce_lazy_lt_16mod(
-                        KB::mad_wide_imm<1>(rc[i + 1].val, KB::mad_wide_imm<2>(x2, t01123)));
-                    const uint32_t y2 =
-                        KB::reduce_lazy_lt_16mod(KB::mad_wide_imm<1>(rc[i + 2].val, t01233 + t23));
-                    const uint32_t y3 = KB::reduce_lazy_lt_16mod(
-                        KB::mad_wide_imm<1>(rc[i + 3].val, KB::mad_wide_imm<2>(x0, t01233)));
-                    s[i + 0] = KB::sbox3_u32(y0);
-                    s[i + 1] = KB::sbox3_u32(y1);
-                    s[i + 2] = KB::sbox3_u32(y2);
-                    s[i + 3] = KB::sbox3_u32(y3);
+                    uint32_t x0 = KB::kb_add32(s[i + 0].val, c0);
+                    uint32_t x1 = KB::kb_add32(s[i + 1].val, c1);
+                    uint32_t x2 = KB::kb_add32(s[i + 2].val, c2);
+                    uint32_t x3 = KB::kb_add32(s[i + 3].val, c3);
+                    KB::m4_32(x0, x1, x2, x3);
+                    s[i + 0] = KB::sbox3_u32(KB::kb_add32(x0, rc[i + 0].val));
+                    s[i + 1] = KB::sbox3_u32(KB::kb_add32(x1, rc[i + 1].val));
+                    s[i + 2] = KB::sbox3_u32(KB::kb_add32(x2, rc[i + 2].val));
+                    s[i + 3] = KB::sbox3_u32(KB::kb_add32(x3, rc[i + 3].val));
                 }
             };
 #pragma unroll 1

@@ -100,7 +100,7 @@ impl GlobalMemoryHandler {
         artifact_client: A,
         worker_client: W,
         gate: super::ProveShardGate<A, W>,
-        minimal_executor_cache: Option<MinimalExecutorCache>,
+        minimal_executor_cache: Option<(MinimalExecutorCache, super::MinimalExecutorKey)>,
     ) -> Result<(), TaskError> {
         let (shard_data_tx, mut shard_data_rx) =
             mpsc::unbounded_channel::<(ShardRange, TraceData)>();
@@ -484,16 +484,12 @@ impl GlobalMemoryHandler {
             let maybe_minimal_executor = result
                 .map_err(|e| anyhow::anyhow!("global memory shards task panicked: {}", e))??;
             if let Some(mut minimal_executor) = maybe_minimal_executor {
-                if let Some(ref minimal_executor_cache) = minimal_executor_cache {
+                if let Some((ref cache, key)) = minimal_executor_cache {
                     minimal_executor.reset();
-                    let mut cache = minimal_executor_cache
-                        .lock()
+                    cache
+                        .put_runner(key, program.clone(), minimal_executor)
                         .instrument(tracing::debug_span!("wait for executor cache lock"))
                         .await;
-                    if cache.is_some() {
-                        tracing::warn!("Unexpected minimal executor cache is not empty");
-                    }
-                    *cache = Some(minimal_executor);
                 }
             }
         }

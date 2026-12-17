@@ -279,13 +279,33 @@ where
         let stdin = self.stdin.clone();
         let opts = self.opts.clone();
 
-        // Get the program from the elf. TODO: handle errors.
-        let program = Arc::new(Program::from(&elf_bytes).map_err(|e| {
-            TaskError::Execution(ExecutionError::Other(format!(
-                "failed to dissassemble program: {}",
-                e
-            )))
-        })?);
+        let elf_digest: [u8; 32] = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&elf_bytes).into()
+        };
+        let executor_key = super::MinimalExecutorKey {
+            elf_digest,
+            minimal_trace_chunk_threshold: opts.minimal_trace_chunk_threshold,
+            memory_limit: opts.memory_limit,
+            trace_chunk_slots: opts.trace_chunk_slots,
+        };
+        let (cached_program, cached_runner) = if let Some(cache) = &self.minimal_executor_cache {
+            cache.take_for(executor_key).await
+        } else {
+            (None, None)
+        };
+
+        // Get the program from the elf (reusing cached disassembly on repeated proofs).
+        let program = if let Some(program) = cached_program {
+            program
+        } else {
+            Arc::new(Program::from(&elf_bytes).map_err(|e| {
+                TaskError::Execution(ExecutionError::Other(format!(
+                    "failed to dissassemble program: {}",
+                    e
+                )))
+            })?)
+        };
 
         // Initialize the touched addresses map.
         let (all_touched_addresses, all_touched_pages, global_memory_handler) =
@@ -309,20 +329,9 @@ where
         let span = tracing::debug_span!("minimal executor");
 
         // Making the minimal executor blocks the rest of execution anyway, so we initialize it before spawning the rest of the tokio tasks.
-        let mut minimal_executor = if let Some(cache) = &self.minimal_executor_cache {
-            let mut optional_minimal_executor = cache.lock().await;
-            if let Some(minimal_executor) = optional_minimal_executor.take() {
-                tracing::info!("minimal executor cache hit");
-                minimal_executor
-            } else {
-                MinimalExecutorRunner::new(
-                    program.clone(),
-                    false,
-                    Some(opts.minimal_trace_chunk_threshold),
-                    opts.memory_limit,
-                    opts.trace_chunk_slots,
-                )
-            }
+        let mut minimal_executor = if let Some(minimal_executor) = cached_runner {
+            tracing::info!("minimal executor cache hit");
+            minimal_executor
         } else {
             MinimalExecutorRunner::new(
                 program.clone(),
@@ -480,7 +489,8 @@ where
                 let elf = self.elf.clone();
                 let common_input = self.common_input.clone();
                 let context = self.context.clone();
-                let minimal_executor_cache = self.minimal_executor_cache.clone();
+                let minimal_executor_cache =
+                    self.minimal_executor_cache.clone().map(|c| (c, executor_key));
 
                 async move {
                     global_memory_handler

@@ -8,12 +8,13 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use itertools::Itertools;
 use slop_air::{Air, BaseAir};
 use slop_algebra::{
-    interpolate_univariate_polynomial, AbstractField, ExtensionField, Field, UnivariatePolynomial,
+    interpolate_univariate_polynomial, AbstractExtensionField, AbstractField, ExtensionField,
+    Field, UnivariatePolynomial,
 };
 use slop_alloc::{Buffer, HasBackend};
 use slop_challenger::{FieldChallenger, VariableLengthChallenger};
@@ -438,6 +439,12 @@ pub(crate) struct ChunkDeviceBufs {
     pub max_reg: u16,
     pub n_instrs: u32,
     pub n_asserts: u32,
+    // Host offsets into MachineBytecode::host_flat_* for CPU small-round tail
+    pub leaves_off: u32,
+    pub consts_off: u32,
+    pub publics_off: u32,
+    pub instrs_off: u32,
+    pub asserts_off: u32,
     // ColumnTile-only (dummy-but-valid pointer + zero count for Sequential)
     pub terms: *const sp1_gpu_air::ir::ColumnTermEntry,
     pub n_terms: u32,
@@ -717,6 +724,13 @@ pub struct MachineBytecode {
     _flat_assert_regs: Buffer<u16, TaskScope>,
     _flat_assert_alphas: Buffer<u32, TaskScope>,
     _flat_terms: Buffer<sp1_gpu_air::ir::ColumnTermEntry, TaskScope>,
+    // Host mirrors of flat Sequential bytecode arrays for the small-round CPU tail.
+    pub(crate) host_flat_instrs: Vec<sp1_gpu_air::ir::DagInstr>,
+    pub(crate) host_flat_leaves: Vec<sp1_gpu_air::ir::LeafRef>,
+    pub(crate) host_flat_consts: Vec<Felt>,
+    pub(crate) host_flat_publics: Vec<u32>,
+    pub(crate) host_flat_assert_regs: Vec<u16>,
+    pub(crate) host_flat_assert_alphas: Vec<u32>,
     /// One entry per machine chip, in machine chip order.
     pub(crate) chips: Vec<CompiledChipDevice>,
     /// Chip name → index into `chips`, for per-shard subset selection.
@@ -900,6 +914,11 @@ pub(crate) fn upload_compiled_bytecode(
                 max_reg: o.max_reg,
                 n_instrs: o.instrs.1 as u32,
                 n_asserts: o.assert_regs.1 as u32,
+                leaves_off: o.leaves.0 as u32,
+                consts_off: o.consts.0 as u32,
+                publics_off: o.publics.0 as u32,
+                instrs_off: o.instrs.0 as u32,
+                asserts_off: o.assert_regs.0 as u32,
                 n_terms: o.terms.1 as u32,
             })
             .collect();
@@ -914,6 +933,13 @@ pub(crate) fn upload_compiled_bytecode(
         });
     }
 
+    flat_instrs.shrink_to_fit();
+    flat_leaves.shrink_to_fit();
+    flat_consts.shrink_to_fit();
+    flat_publics.shrink_to_fit();
+    flat_assert_regs.shrink_to_fit();
+    flat_assert_alphas.shrink_to_fit();
+
     MachineBytecode {
         _flat_instrs: flat_instrs_buf,
         _flat_leaves: flat_leaves_buf,
@@ -922,6 +948,12 @@ pub(crate) fn upload_compiled_bytecode(
         _flat_assert_regs: flat_assert_regs_buf,
         _flat_assert_alphas: flat_assert_alphas_buf,
         _flat_terms: flat_terms_buf,
+        host_flat_instrs: flat_instrs,
+        host_flat_leaves: flat_leaves,
+        host_flat_consts: flat_consts,
+        host_flat_publics: flat_publics,
+        host_flat_assert_regs: flat_assert_regs,
+        host_flat_assert_alphas: flat_assert_alphas,
         chips: device_chips,
         chip_index,
     }
@@ -957,6 +989,7 @@ pub(crate) struct ZeroCheckJaggedPoly<'b, K: Field> {
     /// Uploaded once at setup; consumed by the device chip-layouts kernel
     /// every round to compute `chip_layouts_dev`.
     pub chip_column_layouts_dev: Buffer<ChipColumnLayoutEntry, TaskScope>,
+    pub chip_column_layouts_host: Vec<ChipColumnLayoutEntry>,
     /// Device-resident `ChipLayoutC[chip_idx]` consumed directly by every
     /// per-chip kernel (sequential / column_tile / gkr_sweep / geq). Written
     /// by the device chip-layouts kernel each round from the device-side
@@ -982,6 +1015,7 @@ pub(crate) struct ZeroCheckJaggedPoly<'b, K: Field> {
     /// chips with at least one Sequential carrier and a non-zero `pad_adj`.
     /// Shard-static; `None` iff `n_geq_chips == 0`.
     pub geq_chip_indices_dev: Option<Buffer<u32, TaskScope>>,
+    pub geq_chip_indices_host: Vec<u32>,
     /// Number of chips in `geq_chip_indices_dev`. Drives the grid size of
     /// `zerocheck_geq_corrections`.
     pub n_geq_chips: usize,
@@ -1126,10 +1160,10 @@ pub(crate) fn initialize_zerocheck_poly<'b, A>(
     compiled_chips_dev: Vec<CompiledChipDevice>,
     machine_bytecode: Arc<MachineBytecode>,
     initial_heights: Vec<u32>,
-    public_values: Vec<Felt>,
-    powers_of_alpha: Vec<Ext>,
+    public_values: &[Felt],
+    powers_of_alpha: &[Ext],
     gkr_powers: Vec<Ext>,
-    powers_of_lambda: Vec<Ext>,
+    powers_of_lambda: &[Ext],
     zeta: Point<Ext>,
     claim: Ext,
 ) -> ZeroCheckJaggedPoly<'b, Felt>
@@ -1178,21 +1212,21 @@ where
         .iter()
         .map(|chip| {
             chip.zero_trace_eval.eval(
-                &public_values,
-                &powers_of_alpha,
+                public_values,
+                powers_of_alpha,
                 chip_alpha_offset[chip.chip_idx as usize],
             )
         })
         .collect();
 
     let public_values_device =
-        DeviceBuffer::from_host(&Buffer::from(public_values), scope).unwrap().into_inner();
+        DeviceBuffer::from_host_slice(public_values, scope).unwrap().into_inner();
     let powers_of_alpha_device =
-        DeviceBuffer::from_host(&Buffer::from(powers_of_alpha), scope).unwrap().into_inner();
+        DeviceBuffer::from_host_slice(powers_of_alpha, scope).unwrap().into_inner();
     let gkr_powers_device =
         DeviceBuffer::from_host(&Buffer::from(gkr_powers), scope).unwrap().into_inner();
     let powers_of_lambda_device =
-        DeviceBuffer::from_host(&Buffer::from(powers_of_lambda), scope).unwrap().into_inner();
+        DeviceBuffer::from_host_slice(powers_of_lambda, scope).unwrap().into_inner();
 
     let seq_tiers = build_seq_tiers(&compiled_chips_dev, &chip_alpha_offset, scope);
 
@@ -1277,12 +1311,14 @@ where
         powers_of_lambda: powers_of_lambda_device,
         layout_tracker,
         chip_column_layouts_dev,
+        chip_column_layouts_host,
         chip_layouts_dev,
         chip_alpha_offset,
         seq_tiers,
         chip_geq_state_dev,
         chip_pad_adj_dev,
         geq_chip_indices_dev,
+        geq_chip_indices_host,
         n_geq_chips,
         chip_gkr_info_dev,
         gkr_vec: None,
@@ -1761,13 +1797,22 @@ where
 
     // ---- Sequential chunks: module-level `blockIdx.y` JIT native SSA + interpreter fallback ----
     // `(chip_idx, func, n_groups, row_count, tile_rows, n_blocks)`
+    let jit_min_rows: u32 = {
+        static JIT_MIN_ROWS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *JIT_MIN_ROWS.get_or_init(|| {
+            std::env::var("SP1_GPU_ZC_JIT_MIN_ROWS")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(128)
+        })
+    };
     let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32, u32, u32)> = Vec::new();
     let mut chip_jit_handled = vec![false; poly.compiled.len()];
     if <TaskScope as EvalKernels<K>>::supports_jit_uni() {
         for chip in poly.compiled.iter() {
             let chip_idx = chip.chip_idx;
             let row_count = poly.layout_tracker.chip_height_elements(chip_idx as usize) / 2;
-            if row_count == 0 {
+            if row_count == 0 || row_count < jit_min_rows {
                 continue;
             }
             if let Some(modules) = chip.jit.as_ref().and_then(|j| j.get_groups()) {
@@ -2632,12 +2677,14 @@ where
         powers_of_lambda: input.powers_of_lambda,
         layout_tracker,
         chip_column_layouts_dev: input.chip_column_layouts_dev,
+        chip_column_layouts_host: input.chip_column_layouts_host,
         chip_layouts_dev,
         chip_alpha_offset: input.chip_alpha_offset,
         seq_tiers: input.seq_tiers,
         chip_geq_state_dev: input.chip_geq_state_dev,
         chip_pad_adj_dev: input.chip_pad_adj_dev,
         geq_chip_indices_dev: input.geq_chip_indices_dev,
+        geq_chip_indices_host: input.geq_chip_indices_host,
         n_geq_chips: input.n_geq_chips,
         chip_gkr_info_dev: input.chip_gkr_info_dev,
         gkr_vec: new_gkr_vec,
@@ -2772,12 +2819,14 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
         powers_of_lambda: input.powers_of_lambda,
         layout_tracker,
         chip_column_layouts_dev: input.chip_column_layouts_dev,
+        chip_column_layouts_host: input.chip_column_layouts_host,
         chip_layouts_dev,
         chip_alpha_offset: input.chip_alpha_offset,
         seq_tiers: input.seq_tiers,
         chip_geq_state_dev: input.chip_geq_state_dev,
         chip_pad_adj_dev: input.chip_pad_adj_dev,
         geq_chip_indices_dev: input.geq_chip_indices_dev,
+        geq_chip_indices_host: input.geq_chip_indices_host,
         n_geq_chips: input.n_geq_chips,
         chip_gkr_info_dev: input.chip_gkr_info_dev,
         gkr_vec: new_gkr_vec,
@@ -2789,6 +2838,395 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
         scan_flags,
         scan_values,
     }
+}
+
+/// Host-side `partial_lagrange` matching `partial_lagrange_fast` in `mle.cu` bit-for-bit
+/// (`point[0]` = MSB, `point[n - 1]` = LSB).
+fn host_partial_lagrange(point: &Point<Ext>) -> Vec<Ext> {
+    let n = point.dimension();
+    let mut out = vec![Ext::zero(); 1usize << n];
+    out[0] = Ext::one();
+    for step in 0..n {
+        let stride = 1usize << step;
+        let z = *point[n - 1 - step];
+        for t in 0..stride {
+            let v = out[t];
+            let vz = v * z;
+            out[t] = v - vz;
+            out[t + stride] = vz;
+        }
+    }
+    out
+}
+
+struct CpuTailEvalInputs<'a> {
+    public_values: &'a [Felt],
+    powers_of_alpha: &'a [Ext],
+    powers_of_lambda: &'a [Ext],
+}
+
+/// Finish the small-height tail rounds (`rounds_left <= cpu_tail_rounds`) of zerocheck
+/// entirely on the host CPU after a single D2H copy, eliminating thousands of tiny-grid
+/// per-chip GPU launches and per-round synchronous GPU round-trips.
+fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
+    poly: ZeroCheckJaggedPoly<'_, Ext>,
+    rounds_left: u32,
+    inputs: CpuTailEvalInputs<'_>,
+    challenger: &mut C,
+    univariate_polys: &mut Vec<UnivariatePolynomial<Ext>>,
+    jagged_point: &mut Point<Ext>,
+) -> (Vec<Ext>, Ext) {
+    let CpuTailEvalInputs { public_values, powers_of_alpha, powers_of_lambda } = inputs;
+    use sp1_gpu_air::ir::bytecode::{LEAF_SOURCE_MAIN_LOCAL, LEAF_SOURCE_PREPROCESSED_LOCAL};
+    use sp1_gpu_air::ir::BcOp;
+
+    // Single D2H transfer of the small remaining trace + metadata on the shard's stream.
+    let mut dense: Vec<Ext> = unsafe { poly.data.as_ref().dense_data.dense.copy_into_host_vec() };
+    let mut col_starts: Vec<u32> = unsafe { poly.data.as_ref().start_indices.copy_into_host_vec() };
+    let mut col_heights: Vec<u32> =
+        unsafe { poly.data.as_ref().column_heights.copy_into_host_vec() };
+    let mut chip_layouts: Vec<ChipLayoutC> = unsafe { poly.chip_layouts_dev.copy_into_host_vec() };
+    let mut geq_states: Vec<VirtualGeqStateC> = if poly.geq_chip_indices_host.is_empty() {
+        Vec::new()
+    } else {
+        unsafe { poly.chip_geq_state_dev.copy_into_host_vec() }
+    };
+    let mut gkr_vec: Option<Vec<Ext>> = poly.gkr_vec.as_ref().map(|(buf, n_elems)| {
+        let mut v = unsafe { buf.copy_into_host_vec() };
+        v.truncate(*n_elems as usize);
+        v
+    });
+
+    let compiled = poly.compiled;
+    let machine_bytecode = poly.machine_bytecode;
+    let mut eq_adjustment = poly.eq_adjustment;
+    let mut zeta = poly.zeta;
+    let mut claim = poly.claim;
+    let padded_row_adjustment = poly.padded_row_adjustment_host;
+    let chip_column_layouts = poly.chip_column_layouts_host;
+    let chip_alpha_offset = poly.chip_alpha_offset;
+    let geq_chip_indices = poly.geq_chip_indices_host;
+
+    // Drop all GPU buffers immediately so other shards can reuse VRAM while we run the CPU tail.
+    drop(poly.data);
+    drop(poly.public_values);
+    drop(poly.powers_of_alpha);
+    drop(poly.gkr_powers);
+    drop(poly.powers_of_lambda);
+    drop(poly.chip_column_layouts_dev);
+    drop(poly.chip_layouts_dev);
+    drop(poly.seq_tiers);
+    drop(poly.chip_geq_state_dev);
+    drop(poly.chip_pad_adj_dev);
+    drop(poly.geq_chip_indices_dev);
+    drop(poly.chip_gkr_info_dev);
+    drop(poly.gkr_vec);
+    drop(poly.gkr_scratch);
+    drop(poly.cached_seq_dispatch);
+    drop(poly.cached_shared_output);
+    drop(poly.cached_totals_buf);
+    drop(poly.scan_block_counter);
+    drop(poly.scan_flags);
+    drop(poly.scan_values);
+
+    let flat_instrs = &machine_bytecode.host_flat_instrs;
+    let flat_leaves = &machine_bytecode.host_flat_leaves;
+    let flat_consts = &machine_bytecode.host_flat_consts;
+    let flat_publics = &machine_bytecode.host_flat_publics;
+    let flat_assert_regs = &machine_bytecode.host_flat_assert_regs;
+    let flat_assert_alphas = &machine_bytecode.host_flat_assert_alphas;
+
+    let max_reg = compiled
+        .iter()
+        .flat_map(|c| c.chunks.iter())
+        .map(|ch| ch.max_reg as usize)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut regs: Vec<[Ext; 3]> = vec![[Ext::zero(); 3]; max_reg];
+    let mut next_dense: Vec<Ext> = Vec::with_capacity(dense.len());
+    let mut next_col_heights: Vec<u32> = vec![0u32; col_heights.len()];
+    let mut next_col_starts: Vec<u32> = vec![0u32; col_starts.len()];
+
+    let op_load_leaf = BcOp::LoadLeaf as u8;
+    let op_load_const = BcOp::LoadConst as u8;
+    let op_load_public = BcOp::LoadPublic as u8;
+    let op_add = BcOp::AddF as u8;
+    let op_sub = BcOp::SubF as u8;
+    let op_mul = BcOp::MulF as u8;
+    let op_neg = BcOp::NegF as u8;
+    let op_mul_const = BcOp::MulConst as u8;
+
+    let eval_xs =
+        [Ext::from_canonical_u32(0), Ext::from_canonical_u32(2), Ext::from_canonical_u32(4)];
+
+    for _ in 0..rounds_left {
+        let (rest, last) = zeta.split_at(zeta.dimension() - 1);
+        let last = *last[0];
+        let rest_point_dim = rest.dimension() as u32;
+        let row_limit = 1u32 << rest_point_dim;
+        let pl = host_partial_lagrange(&rest);
+
+        let mut totals = [Ext::zero(); 3];
+
+        // 1. Evaluate all chips' Sequential chunks across rows for e ∈ {0, 2, 4} in one pass.
+        for chip in &compiled {
+            let chip_idx = chip.chip_idx as usize;
+            let lay = chip_layouts[chip_idx];
+            let row_count = (lay.height / 2).min(row_limit) as usize;
+            if row_count == 0 {
+                continue;
+            }
+            let h = lay.height as usize;
+            let main_ptr = lay.main_ptr as usize;
+            let prep_ptr = lay.preprocessed_ptr as usize;
+            let alpha_off = chip_alpha_offset[chip_idx] as usize;
+            let mut chip_sum = [Ext::zero(); 3];
+
+            for chunk in &chip.chunks {
+                if !matches!(chunk.kind, ChunkKind::Sequential) {
+                    continue;
+                }
+                let instrs = &flat_instrs[chunk.instrs_off as usize
+                    ..chunk.instrs_off as usize + chunk.n_instrs as usize];
+                let leaves = &flat_leaves[chunk.leaves_off as usize..];
+                let consts = &flat_consts[chunk.consts_off as usize..];
+                let publics = &flat_publics[chunk.publics_off as usize..];
+                let assert_regs = &flat_assert_regs[chunk.asserts_off as usize
+                    ..chunk.asserts_off as usize + chunk.n_asserts as usize];
+                let assert_alphas = &flat_assert_alphas[chunk.asserts_off as usize
+                    ..chunk.asserts_off as usize + chunk.n_asserts as usize];
+
+                for row_idx in 0..row_count {
+                    let row2 = row_idx << 1;
+                    for instr in instrs {
+                        let op = instr.opcode;
+                        let out = instr.out as usize;
+                        if op == op_load_leaf {
+                            let leaf = leaves[instr.a as usize];
+                            let base = if leaf.source == LEAF_SOURCE_MAIN_LOCAL {
+                                main_ptr
+                            } else {
+                                debug_assert_eq!(leaf.source, LEAF_SOURCE_PREPROCESSED_LOCAL);
+                                prep_ptr
+                            };
+                            let idx = base + (leaf.col as usize) * h + row2;
+                            let z = dense[idx];
+                            let o = dense[idx + 1];
+                            let diff = o - z;
+                            let d2 = diff + diff;
+                            let e2 = z + d2;
+                            let e4 = e2 + d2;
+                            regs[out] = [z, e2, e4];
+                        } else if op == op_add {
+                            let a = regs[instr.a as usize];
+                            let b = regs[instr.b as usize];
+                            regs[out] = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+                        } else if op == op_sub {
+                            let a = regs[instr.a as usize];
+                            let b = regs[instr.b as usize];
+                            regs[out] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                        } else if op == op_mul {
+                            let a = regs[instr.a as usize];
+                            let b = regs[instr.b as usize];
+                            regs[out] = [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
+                        } else if op == op_mul_const {
+                            let a = regs[instr.a as usize];
+                            let c = consts[instr.b as usize];
+                            regs[out] = [a[0] * c, a[1] * c, a[2] * c];
+                        } else if op == op_load_const {
+                            let c = Ext::from_base(consts[instr.a as usize]);
+                            regs[out] = [c, c, c];
+                        } else if op == op_neg {
+                            let a = regs[instr.a as usize];
+                            regs[out] = [-a[0], -a[1], -a[2]];
+                        } else if op == op_load_public {
+                            let p =
+                                Ext::from_base(public_values[publics[instr.a as usize] as usize]);
+                            regs[out] = [p, p, p];
+                        } else {
+                            unreachable!("unsupported BcOp {op}");
+                        }
+                    }
+
+                    let mut acc0 = Ext::zero();
+                    let mut acc1 = Ext::zero();
+                    let mut acc2 = Ext::zero();
+                    for k in 0..assert_regs.len() {
+                        let alpha = powers_of_alpha[alpha_off + assert_alphas[k] as usize];
+                        let r = regs[assert_regs[k] as usize];
+                        acc0 += alpha * r[0];
+                        acc1 += alpha * r[1];
+                        acc2 += alpha * r[2];
+                    }
+                    let eq = pl[row_idx];
+                    chip_sum[0] += acc0 * eq;
+                    chip_sum[1] += acc1 * eq;
+                    chip_sum[2] += acc2 * eq;
+                }
+            }
+
+            let lambda = powers_of_lambda[chip_idx];
+            totals[0] += chip_sum[0] * lambda;
+            totals[1] += chip_sum[1] * lambda;
+            totals[2] += chip_sum[2] * lambda;
+        }
+
+        // 2. Per-chip geq corrections (mirrors `zerocheck_geq_corrections`).
+        for &chip_idx_u32 in &geq_chip_indices {
+            let chip_idx = chip_idx_u32 as usize;
+            let s = geq_states[chip_idx];
+            let in_limit = (chip_layouts[chip_idx].height / 2).min(row_limit);
+            let mut az = Ext::zero();
+            let mut ao = Ext::zero();
+            let geq_plus_eq = s.geq_coefficient + s.eq_coefficient;
+            for row_idx in 0..in_limit {
+                let lagr = pl[row_idx as usize];
+                let z_idx = row_idx << 1;
+                let o_idx = z_idx | 1;
+                if z_idx > s.threshold {
+                    az += lagr * s.geq_coefficient;
+                } else if z_idx == s.threshold {
+                    az += lagr * geq_plus_eq;
+                }
+                if o_idx > s.threshold {
+                    ao += lagr * s.geq_coefficient;
+                } else if o_idx == s.threshold {
+                    ao += lagr * geq_plus_eq;
+                }
+            }
+            let diff = ao - az;
+            let d2 = diff + diff;
+            let s0 = az;
+            let s1 = az + d2;
+            let s2 = s1 + d2;
+            let coeff = powers_of_lambda[chip_idx] * padded_row_adjustment[chip_idx];
+            totals[0] -= coeff * s0;
+            totals[1] -= coeff * s1;
+            totals[2] -= coeff * s2;
+        }
+
+        // 3. 1D GKR evaluation (mirrors `zerocheck_gkr_1d_eval`).
+        if let Some(ref gkr) = gkr_vec {
+            let n_elems = gkr.len();
+            let n_pairs = n_elems.div_ceil(2).min(row_limit as usize);
+            let mut sum0 = Ext::zero();
+            let mut sum1 = Ext::zero();
+            for i in 0..n_pairs {
+                let eq = pl[i];
+                let v0 = gkr[i << 1];
+                let v1 = if (i << 1) + 1 < n_elems { gkr[(i << 1) + 1] } else { Ext::zero() };
+                sum0 += v0 * eq;
+                sum1 += v1 * eq;
+            }
+            let diff = sum1 - sum0;
+            let d2 = diff + diff;
+            totals[0] += sum0;
+            totals[1] += sum0 + d2;
+            totals[2] += sum0 + d2 + d2;
+        }
+
+        // 4. Interpolate round univariate polynomial and update challenger.
+        let mut xs = Vec::with_capacity(5);
+        xs.extend_from_slice(&eval_xs);
+        let mut ys = Vec::with_capacity(5);
+        for (&x, &t) in eval_xs.iter().zip(totals.iter()) {
+            let last_var_eq = (Ext::one() - x) * (Ext::one() - last) + x * last;
+            ys.push(t * last_var_eq * eq_adjustment);
+        }
+        xs.push(Ext::from_canonical_u32(1));
+        ys.push(claim - ys[0]);
+        xs.push((last - Ext::one()) / (last + last - Ext::one()));
+        ys.push(Ext::zero());
+
+        let result = interpolate_univariate_polynomial(&xs, &ys);
+        let (point, next_claim) = challenger_update(&result, challenger);
+        claim = next_claim;
+        univariate_polys.push(result);
+        jagged_point.add_dimension(point);
+
+        // 5. Fold dense jagged trace, metadata, chip_layouts, gkr_vec, geq_states, eq_adjustment.
+        let n_cols = col_heights.len();
+        let mut acc_pair = 0u32;
+        for c in 0..n_cols {
+            next_col_starts[c] = acc_pair;
+            let nh = col_heights[c].div_ceil(4) * 2;
+            next_col_heights[c] = nh;
+            acc_pair += nh;
+        }
+        next_col_starts[n_cols] = acc_pair;
+
+        let new_dense_len = (acc_pair as usize) * 2;
+        next_dense.clear();
+        next_dense.resize(new_dense_len, Ext::zero());
+        for c in 0..n_cols {
+            let h_pair = col_heights[c] as usize;
+            if h_pair == 0 {
+                continue;
+            }
+            let in_base = (col_starts[c] as usize) * 2;
+            let out_base = (next_col_starts[c] as usize) * 2;
+            for r in 0..h_pair {
+                let v0 = dense[in_base + (r << 1)];
+                let v1 = dense[in_base + (r << 1) + 1];
+                next_dense[out_base + r] = point * (v1 - v0) + v0;
+            }
+        }
+        std::mem::swap(&mut dense, &mut next_dense);
+        std::mem::swap(&mut col_heights, &mut next_col_heights);
+        std::mem::swap(&mut col_starts, &mut next_col_starts);
+
+        for (chip_idx, e) in chip_column_layouts.iter().enumerate() {
+            let prep_ptr =
+                if e.prep_width > 0 { (col_starts[e.prep_col_idx as usize] as u64) * 2 } else { 0 };
+            let main_ptr =
+                if e.main_width > 0 { (col_starts[e.main_col_idx as usize] as u64) * 2 } else { 0 };
+            let height_pair = if e.main_width > 0 {
+                col_heights[e.main_col_idx as usize]
+            } else if e.prep_width > 0 {
+                col_heights[e.prep_col_idx as usize]
+            } else {
+                0
+            };
+            chip_layouts[chip_idx] = ChipLayoutC {
+                main_ptr,
+                preprocessed_ptr: prep_ptr,
+                height: height_pair * 2,
+                _pad: 0,
+            };
+        }
+
+        if let Some(ref mut gkr) = gkr_vec {
+            let n_out = gkr.len().div_ceil(2);
+            if n_out == 0 {
+                gkr_vec = None;
+            } else {
+                for i in 0..n_out {
+                    let v0 = gkr[i << 1];
+                    let v1 = if (i << 1) + 1 < gkr.len() { gkr[(i << 1) + 1] } else { Ext::zero() };
+                    gkr[i] = point * (v1 - v0) + v0;
+                }
+                gkr.truncate(n_out);
+            }
+        }
+
+        for s in geq_states.iter_mut() {
+            let new_eq = if (s.threshold & 1) == 0 {
+                (Ext::one() - point) * s.eq_coefficient
+            } else {
+                point * (s.eq_coefficient + s.geq_coefficient) - s.geq_coefficient
+            };
+            s.threshold >>= 1;
+            s.eq_coefficient = new_eq;
+            s.num_vars -= 1;
+        }
+
+        let eq = (Ext::one() - last) * (Ext::one() - point) + last * point;
+        eq_adjustment *= eq;
+        zeta = rest;
+    }
+
+    (dense, claim)
 }
 
 // ============================================================================
@@ -2923,10 +3361,10 @@ where
         compiled_dev,
         machine_bytecode.clone(),
         initial_heights.clone(),
-        public_values,
-        powers_of_challenge,
+        &public_values,
+        &powers_of_challenge,
         gkr_powers,
-        powers_of_lambda,
+        &powers_of_lambda,
         gkr_point.clone(),
         claim,
     );
@@ -2959,7 +3397,7 @@ where
     let mut total_eval = std::time::Duration::ZERO;
     let mut total_chal = std::time::Duration::ZERO;
 
-    let (mut next_poly, mut next_claim, remaining_rounds) = if use_fused_first_rounds {
+    let (next_poly, mut next_claim, remaining_rounds) = if use_fused_first_rounds {
         // Fused first two rounds: one bivariate pass over the base-field
         // trace yields both round messages; the second requires no kernel
         // launch at all.
@@ -3045,9 +3483,54 @@ where
         (next_poly, next_claim, max_log_row_count - 1)
     };
 
+    let cpu_tail_rounds: u32 = {
+        static CPU_TAIL_ROUNDS: OnceLock<u32> = OnceLock::new();
+        *CPU_TAIL_ROUNDS.get_or_init(|| {
+            std::env::var("SP1_GPU_ZC_CPU_TAIL_ROUNDS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(7)
+        })
+    };
+
+    let mut next_poly_opt = Some(next_poly);
+    let mut final_jagged_data_opt: Option<Vec<Ext>> = None;
+
     for round in 0..remaining_rounds {
+        let rounds_left = remaining_rounds - round;
+        if !has_column_tile && cpu_tail_rounds > 0 && rounds_left <= cpu_tail_rounds {
+            let t = std::time::Instant::now();
+            let poly = next_poly_opt.take().unwrap();
+            let (dense_host, tail_claim) = run_zerocheck_cpu_tail(
+                poly,
+                rounds_left,
+                CpuTailEvalInputs {
+                    public_values: &public_values,
+                    powers_of_alpha: &powers_of_challenge,
+                    powers_of_lambda: &powers_of_lambda,
+                },
+                challenger,
+                &mut univariate_polys,
+                &mut jagged_point,
+            );
+            next_claim = tail_claim;
+            final_jagged_data_opt = Some(dense_host);
+            if debug_timing {
+                total_eval += t.elapsed();
+            }
+            if round_timing {
+                tracing::info!(
+                    "zerocheck cpu tail ({} rounds from round {}): {:?}",
+                    rounds_left,
+                    max_log_row_count - remaining_rounds + round,
+                    t.elapsed()
+                );
+            }
+            break;
+        }
+        let mut poly = next_poly_opt.take().unwrap();
         let t = std::time::Instant::now();
-        let result = evaluate_zerocheck(&mut next_poly);
+        let result = evaluate_zerocheck(&mut poly);
         if debug_timing {
             total_eval += t.elapsed();
         }
@@ -3067,18 +3550,19 @@ where
         univariate_polys.push(result);
         jagged_point.add_dimension(point);
         let t = std::time::Instant::now();
-        next_poly = zerocheck_fix_last_variable(next_poly, point, next_claim);
+        let folded = zerocheck_fix_last_variable(poly, point, next_claim);
         if debug_timing {
             total_fold += t.elapsed();
         }
         if round_timing {
-            next_poly.data.backend().synchronize_blocking().unwrap();
+            folded.data.backend().synchronize_blocking().unwrap();
             tracing::info!(
                 "zerocheck fold {}: drain={:?}",
                 max_log_row_count - remaining_rounds + round,
                 t.elapsed()
             );
         }
+        next_poly_opt = Some(folded);
     }
     if debug_timing {
         tracing::info!(
@@ -3094,8 +3578,13 @@ where
     // fully written `next_poly.data.dense`; `copy_into_host_vec` issues the
     // host download on the scope's stream, which serialises after the last
     // device write.
-    let final_jagged_data =
-        unsafe { next_poly.data.as_ref().dense_data.dense.copy_into_host_vec() };
+    let final_jagged_data = match final_jagged_data_opt {
+        Some(v) => v,
+        None => {
+            let poly = next_poly_opt.take().unwrap();
+            unsafe { poly.data.as_ref().dense_data.dense.copy_into_host_vec() }
+        }
+    };
 
     let mut idx = 0;
     let mut individual_column_evals = vec![Ext::zero(); data_input_heights.len()];

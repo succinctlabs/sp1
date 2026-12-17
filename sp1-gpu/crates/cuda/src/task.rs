@@ -38,6 +38,8 @@ use super::{
 
 const DEFAULT_NUM_TASKS: usize = 64;
 const H2D_STAGING_HALF_BYTES: usize = 64 * 1024;
+const LARGE_H2D_STAGING_HALF_BYTES: usize = 2 * 1024 * 1024;
+const NUM_LARGE_H2D_RINGS: usize = 4;
 
 static GLOBAL_TASK_POOL: OnceLock<Arc<TaskPool>> = OnceLock::new();
 
@@ -654,6 +656,81 @@ impl H2dStagingRing {
     }
 }
 
+struct LargeH2dStagingRing {
+    buf: PinnedBuffer<u8>,
+    half_events: [CudaEvent; 2],
+    half_in_use: [bool; 2],
+    cur_half: usize,
+}
+
+impl LargeH2dStagingRing {
+    fn new() -> Result<Self, CudaError> {
+        Ok(Self {
+            buf: PinnedBuffer::with_capacity(2 * LARGE_H2D_STAGING_HALF_BYTES),
+            half_events: [CudaEvent::create()?, CudaEvent::create()?],
+            half_in_use: [false, false],
+            cur_half: 0,
+        })
+    }
+
+    #[inline]
+    unsafe fn stage_and_copy_chunked(
+        &mut self,
+        stream: &CudaStream,
+        src: *const u8,
+        dst: *mut u8,
+        size: usize,
+    ) -> Result<(), CopyError> {
+        let mut off = 0usize;
+        while off < size {
+            let chunk = (size - off).min(LARGE_H2D_STAGING_HALF_BYTES);
+            let h = self.cur_half;
+            if self.half_in_use[h] {
+                self.half_events[h].synchronize().map_err(|_| CopyError)?;
+                self.half_in_use[h] = false;
+            }
+            let staged = self.buf.as_mut_ptr().add(h * LARGE_H2D_STAGING_HALF_BYTES);
+            ptr::copy_nonoverlapping(src.add(off), staged, chunk);
+            stream.copy_nonoverlapping(staged, dst.add(off), chunk, CopyDirection::HostToDevice)?;
+            stream.record_unchecked(&self.half_events[h]).map_err(|_| CopyError)?;
+            self.half_in_use[h] = true;
+            self.cur_half ^= 1;
+            off += chunk;
+        }
+        Ok(())
+    }
+}
+
+static LARGE_H2D_POOL: OnceLock<[Mutex<LargeH2dStagingRing>; NUM_LARGE_H2D_RINGS]> =
+    OnceLock::new();
+static LARGE_H2D_RR: AtomicUsize = AtomicUsize::new(0);
+
+fn large_h2d_pool() -> &'static [Mutex<LargeH2dStagingRing>; NUM_LARGE_H2D_RINGS] {
+    LARGE_H2D_POOL.get_or_init(|| {
+        std::array::from_fn(|_| {
+            Mutex::new(LargeH2dStagingRing::new().expect("failed to init large H2D staging ring"))
+        })
+    })
+}
+
+#[inline]
+unsafe fn stage_and_copy_large_h2d(
+    stream: &CudaStream,
+    src: *const u8,
+    dst: *mut u8,
+    size: usize,
+) -> Result<(), CopyError> {
+    let pool = large_h2d_pool();
+    let start = LARGE_H2D_RR.fetch_add(1, Ordering::Relaxed) % NUM_LARGE_H2D_RINGS;
+    for i in 0..NUM_LARGE_H2D_RINGS {
+        if let Ok(mut ring) = pool[(start + i) % NUM_LARGE_H2D_RINGS].try_lock() {
+            return ring.stage_and_copy_chunked(stream, src, dst, size);
+        }
+    }
+    let mut ring = pool[start].lock().unwrap_or_else(|e| e.into_inner());
+    ring.stage_and_copy_chunked(stream, src, dst, size)
+}
+
 #[derive(Debug)]
 pub struct Task {
     pub(crate) owner_id: usize,
@@ -721,9 +798,12 @@ impl DeviceMemory for TaskScope {
         if size == 0 {
             return Ok(());
         }
-        if direction == CopyDirection::HostToDevice && size <= H2D_STAGING_HALF_BYTES {
-            let mut ring = self.h2d_staging.lock().unwrap_or_else(|e| e.into_inner());
-            return ring.stage_and_copy(&self.stream, src, dst, size);
+        if direction == CopyDirection::HostToDevice {
+            if size <= H2D_STAGING_HALF_BYTES {
+                let mut ring = self.h2d_staging.lock().unwrap_or_else(|e| e.into_inner());
+                return ring.stage_and_copy(&self.stream, src, dst, size);
+            }
+            return stage_and_copy_large_h2d(&self.stream, src, dst, size);
         }
         self.stream.copy_nonoverlapping(src, dst, size, direction)?;
         // Buffer and Tensor expose their host data immediately after this call. A

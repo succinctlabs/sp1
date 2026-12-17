@@ -314,6 +314,15 @@ pub trait ArtifactClient: Send + Sync + Clone + 'static {
         self.download_with_type(artifact, ArtifactType::UnspecifiedArtifactType)
     }
 
+    /// Consume a single-use artifact, moving it out without cloning when stored in-memory.
+    /// Remote/durable artifact stores fall back to [`download`](Self::download).
+    fn take_or_download<T: DeserializeOwned + Send + Sync + 'static>(
+        &self,
+        artifact: &impl ArtifactId,
+    ) -> impl Future<Output = Result<T>> + Send {
+        self.download(artifact)
+    }
+
     fn download_program(
         &self,
         artifact: &impl ArtifactId,
@@ -559,6 +568,43 @@ impl ArtifactClient for InMemoryArtifactClient {
             }
             StoredArtifact::Bytes(bytes) => {
                 // Keep the stored bytes alive while decoding, without copying them or holding the lock.
+                Ok(tokio::task::spawn_blocking(move || bincode::deserialize(bytes.as_slice()))
+                    .await??)
+            }
+        }
+    }
+
+    async fn take_or_download<T: DeserializeOwned + Send + Sync + 'static>(
+        &self,
+        artifact: &impl ArtifactId,
+    ) -> Result<T> {
+        let entry = {
+            let mut artifacts = self.artifacts.write().await;
+            artifacts.remove(artifact.id()).ok_or_else(|| anyhow!("artifact not found"))?
+        };
+        self.index.untrack(artifact.id());
+        match entry {
+            StoredArtifact::Typed(typed) => {
+                if typed.value.is::<T>() {
+                    match Arc::downcast::<T>(typed.value) {
+                        Ok(arc_t) => match Arc::try_unwrap(arc_t) {
+                            Ok(val) => return Ok(val),
+                            Err(arc_t) => {
+                                let cloned = (typed.clone_fn)(arc_t.as_ref());
+                                return Ok(*cloned
+                                    .downcast::<T>()
+                                    .expect("typed artifact downcast failed"));
+                            }
+                        },
+                        Err(_) => unreachable!("is::<T>() already verified"),
+                    }
+                }
+                let bytes =
+                    tokio::task::spawn_blocking(move || (typed.serialize_fn)(typed.value.as_ref()))
+                        .await??;
+                Ok(tokio::task::spawn_blocking(move || bincode::deserialize(&bytes)).await??)
+            }
+            StoredArtifact::Bytes(bytes) => {
                 Ok(tokio::task::spawn_blocking(move || bincode::deserialize(bytes.as_slice()))
                     .await??)
             }

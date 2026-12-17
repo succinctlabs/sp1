@@ -373,7 +373,7 @@ where
         let (elf, common_input, record) = tokio::try_join!(
             self.artifact_client.download_program(&input.elf),
             self.artifact_client.download::<CommonProverInput>(&input.common_input),
-            self.artifact_client.download::<TraceData>(&input.record),
+            self.artifact_client.take_or_download::<TraceData>(&input.record),
         )?;
 
         if let Some((dir, _)) = self.record_write_dir_and_frequency.as_ref() {

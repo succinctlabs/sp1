@@ -137,19 +137,22 @@ struct JaggedGkrLayer {
     __forceinline__ __device__ void
     circuitTransition(JaggedGkrLayer& other, size_t restrictedIdx, size_t zeroIdx, size_t oneIdx)
         const {
-
-        CircuitValues values;
-
-        CircuitValues valuesZero = CircuitValues::load(layer, zeroIdx, height);
-        CircuitValues valuesOne = CircuitValues::load(layer, oneIdx, height);
-        values.numeratorZero = valuesZero.numeratorZero * valuesZero.denominatorOne +
-                               valuesZero.numeratorOne * valuesZero.denominatorZero;
-        values.denominatorZero = valuesZero.denominatorZero * valuesZero.denominatorOne;
-        values.numeratorOne = valuesOne.numeratorZero * valuesOne.denominatorOne +
-                              valuesOne.numeratorOne * valuesOne.denominatorZero;
-        values.denominatorOne = valuesOne.denominatorZero * valuesOne.denominatorOne;
-
-        values.store(other.layer, restrictedIdx, other.height);
+        {
+            CircuitValues valuesZero = CircuitValues::load(layer, zeroIdx, height);
+            ext_t n0 = valuesZero.numeratorZero * valuesZero.denominatorOne +
+                       valuesZero.numeratorOne * valuesZero.denominatorZero;
+            ext_t d0 = valuesZero.denominatorZero * valuesZero.denominatorOne;
+            ext_t::store(other.layer, restrictedIdx, n0);
+            ext_t::store(other.layer, 4 * other.height + restrictedIdx, d0);
+        }
+        {
+            CircuitValues valuesOne = CircuitValues::load(layer, oneIdx, height);
+            ext_t n1 = valuesOne.numeratorZero * valuesOne.denominatorOne +
+                       valuesOne.numeratorOne * valuesOne.denominatorZero;
+            ext_t d1 = valuesOne.denominatorZero * valuesOne.denominatorOne;
+            ext_t::store(other.layer, 2 * other.height + restrictedIdx, n1);
+            ext_t::store(other.layer, 6 * other.height + restrictedIdx, d1);
+        }
     }
 };
 
