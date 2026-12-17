@@ -180,8 +180,23 @@ class KoalaBear {
         x2 = kb_add32(t01233, t23);
     }
 
+    // Compile-time immediate (v << K) + sum64 using PTX "n" immediates so ptxas folds it into a
+    // single IMAD.WIDE.U32 instead of loading INTERNAL_DIAG_SHIFTS from __constant__ memory.
+    template <int K>
+    __device__ __forceinline__ static uint64_t
+    shl_add64(uint32_t v, uint32_t sum_lo, uint32_t sum_hi) {
+        uint32_t vlo, vhi, rlo, rhi;
+        asm("shl.b32 %0, %4, %6;\n\t"
+            "shr.u32 %1, %4, %7;\n\t"
+            "add.cc.u32 %2, %0, %5;\n\t"
+            "addc.u32   %3, %1, %8;\n\t"
+            : "=r"(vlo), "=r"(vhi), "=r"(rlo), "=r"(rhi)
+            : "r"(v), "r"(sum_lo), "n"(K), "n"(32 - K), "r"(sum_hi));
+        return (static_cast<uint64_t>(rhi) << 32) | rlo;
+    }
+
     // Internal linear layer keeping lanes 1..15 in [0, MOD + 16264] without final_sub across
-    // all 20 internal rounds. Uses a 32-bit carry-chain sum and constant-memory shift table
+    // all 20 internal rounds. Uses a 32-bit carry-chain sum and compile-time immediate shifts
     // so ptxas emits single-instruction IMAD.WIDE.U32 and stays at ~40 regs/thread.
     __device__ __forceinline__ static void internalRoundLazy(F_t state[WIDTH], F_t rc) {
         uint32_t lo = state[1].val;
@@ -201,7 +216,6 @@ class KoalaBear {
             "addc.u32   %1, %4, 0;\n\t"
             : "=r"(sum_lo), "=r"(sum_hi)
             : "r"(lo), "r"(v0), "r"(hi));
-        const uint64_t sum64 = (static_cast<uint64_t>(sum_hi) << 32) | sum_lo;
 
         const uint32_t neg_v0 = kb31_t::MOD - v0;
         uint32_t s0_lo, s0_hi;
@@ -219,11 +233,20 @@ class KoalaBear {
             : "r"(sum_lo), "r"(state[1].val), "r"(sum_hi));
         state[1].val = monty_reduce_unreduced((static_cast<uint64_t>(s1_hi) << 32) | s1_lo);
 
-#pragma unroll
-        for (int i = 2; i < WIDTH; i++) {
-            const uint64_t si = mad_wide_u32(state[i].val, constants::INTERNAL_DIAG_SHIFTS[i - 1], sum64);
-            state[i].val = monty_reduce_unreduced(si);
-        }
+        state[2].val = monty_reduce_unreduced(shl_add64<1>(state[2].val, sum_lo, sum_hi));
+        state[3].val = monty_reduce_unreduced(shl_add64<2>(state[3].val, sum_lo, sum_hi));
+        state[4].val = monty_reduce_unreduced(shl_add64<3>(state[4].val, sum_lo, sum_hi));
+        state[5].val = monty_reduce_unreduced(shl_add64<4>(state[5].val, sum_lo, sum_hi));
+        state[6].val = monty_reduce_unreduced(shl_add64<5>(state[6].val, sum_lo, sum_hi));
+        state[7].val = monty_reduce_unreduced(shl_add64<6>(state[7].val, sum_lo, sum_hi));
+        state[8].val = monty_reduce_unreduced(shl_add64<7>(state[8].val, sum_lo, sum_hi));
+        state[9].val = monty_reduce_unreduced(shl_add64<8>(state[9].val, sum_lo, sum_hi));
+        state[10].val = monty_reduce_unreduced(shl_add64<9>(state[10].val, sum_lo, sum_hi));
+        state[11].val = monty_reduce_unreduced(shl_add64<10>(state[11].val, sum_lo, sum_hi));
+        state[12].val = monty_reduce_unreduced(shl_add64<11>(state[12].val, sum_lo, sum_hi));
+        state[13].val = monty_reduce_unreduced(shl_add64<12>(state[13].val, sum_lo, sum_hi));
+        state[14].val = monty_reduce_unreduced(shl_add64<13>(state[14].val, sum_lo, sum_hi));
+        state[15].val = monty_reduce_unreduced(shl_add64<15>(state[15].val, sum_lo, sum_hi));
     }
 
     __device__ static void internalLinearLayerLazy(F_t state[WIDTH]) {
@@ -243,7 +266,6 @@ class KoalaBear {
             "addc.u32   %1, %4, 0;\n\t"
             : "=r"(sum_lo), "=r"(sum_hi)
             : "r"(lo), "r"(v0), "r"(hi));
-        const uint64_t sum64 = (static_cast<uint64_t>(sum_hi) << 32) | sum_lo;
 
         const uint32_t neg_v0 = kb31_t::MOD - v0;
         uint32_t s0_lo, s0_hi;
@@ -260,11 +282,20 @@ class KoalaBear {
             : "r"(sum_lo), "r"(state[1].val), "r"(sum_hi));
         state[1].val = monty_reduce_unreduced((static_cast<uint64_t>(s1_hi) << 32) | s1_lo);
 
-#pragma unroll
-        for (int i = 2; i < WIDTH; i++) {
-            const uint64_t si = mad_wide_u32(state[i].val, constants::INTERNAL_DIAG_SHIFTS[i - 1], sum64);
-            state[i].val = monty_reduce_unreduced(si);
-        }
+        state[2].val = monty_reduce_unreduced(shl_add64<1>(state[2].val, sum_lo, sum_hi));
+        state[3].val = monty_reduce_unreduced(shl_add64<2>(state[3].val, sum_lo, sum_hi));
+        state[4].val = monty_reduce_unreduced(shl_add64<3>(state[4].val, sum_lo, sum_hi));
+        state[5].val = monty_reduce_unreduced(shl_add64<4>(state[5].val, sum_lo, sum_hi));
+        state[6].val = monty_reduce_unreduced(shl_add64<5>(state[6].val, sum_lo, sum_hi));
+        state[7].val = monty_reduce_unreduced(shl_add64<6>(state[7].val, sum_lo, sum_hi));
+        state[8].val = monty_reduce_unreduced(shl_add64<7>(state[8].val, sum_lo, sum_hi));
+        state[9].val = monty_reduce_unreduced(shl_add64<8>(state[9].val, sum_lo, sum_hi));
+        state[10].val = monty_reduce_unreduced(shl_add64<9>(state[10].val, sum_lo, sum_hi));
+        state[11].val = monty_reduce_unreduced(shl_add64<10>(state[11].val, sum_lo, sum_hi));
+        state[12].val = monty_reduce_unreduced(shl_add64<11>(state[12].val, sum_lo, sum_hi));
+        state[13].val = monty_reduce_unreduced(shl_add64<12>(state[13].val, sum_lo, sum_hi));
+        state[14].val = monty_reduce_unreduced(shl_add64<13>(state[14].val, sum_lo, sum_hi));
+        state[15].val = monty_reduce_unreduced(shl_add64<15>(state[15].val, sum_lo, sum_hi));
     }
 
     __device__ __forceinline__ static void finalizeLazyState(F_t state[WIDTH]) {
