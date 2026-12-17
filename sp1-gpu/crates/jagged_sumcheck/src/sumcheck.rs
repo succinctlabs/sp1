@@ -1,8 +1,11 @@
+use std::any::Any;
+
+use sp1_gpu_challenger::KoalaBearDuplexChallenger;
 use sp1_gpu_cudart::{
     args,
     sys::kernels::{
-        jagged_four_round_fix_and_sum, jagged_two_round_fix_and_sum,
-        jagged_two_round_sum_after_two, jagged_two_round_sum_as_poly,
+        jagged_fold_eq_z_row_2, jagged_four_round_fix_and_sum, jagged_sumcheck_fused_tail_duplex,
+        jagged_two_round_fix_and_sum, jagged_two_round_sum_after_two, jagged_two_round_sum_as_poly,
         mle_fix_last_variable_koala_bear_ext_ext_zero_padding, padded_hadamard_fix_and_sum,
     },
     DeviceBuffer, DeviceMle, DeviceTensor, TaskScope,
@@ -13,7 +16,7 @@ use slop_algebra::{
     interpolate_univariate_polynomial, AbstractExtensionField, AbstractField, Field,
     UnivariatePolynomial,
 };
-use slop_alloc::{Backend, HasBackend};
+use slop_alloc::{Backend, Buffer, HasBackend};
 use slop_challenger::FieldChallenger;
 use slop_multilinear::Mle;
 use slop_sumcheck::PartialSumcheckProof;
@@ -132,10 +135,88 @@ fn two_round_sum_as_poly<'a>(poly: &JaggedFirstRoundPoly<'a>) -> [Ext; 8] {
     result
 }
 
+const JAGGED_FUSED_MAX_ROUNDS: usize = 24;
+const JAGGED_FUSED_MAX_LEN: usize = 16384;
+const JAGGED_FUSED_HALF_STRIDE: usize = 8192;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PackedDuplexState {
+    sponge_state: [Felt; 16],
+    input_buffer: [Felt; 8],
+    output_buffer: [Felt; 8],
+    in_len: u32,
+    out_len: u32,
+}
+
+impl PackedDuplexState {
+    fn from_challenger(ch: &KoalaBearDuplexChallenger) -> Self {
+        let mut input_buffer = [Felt::zero(); 8];
+        let in_len = ch.input_buffer.len();
+        debug_assert!(in_len <= 8);
+        input_buffer[..in_len].copy_from_slice(&ch.input_buffer);
+        let mut output_buffer = [Felt::zero(); 8];
+        let out_len = ch.output_buffer.len();
+        debug_assert!(out_len <= 8);
+        output_buffer[..out_len].copy_from_slice(&ch.output_buffer);
+        Self {
+            sponge_state: ch.sponge_state,
+            input_buffer,
+            output_buffer,
+            in_len: in_len as u32,
+            out_len: out_len as u32,
+        }
+    }
+
+    fn write_back(&self, ch: &mut KoalaBearDuplexChallenger) {
+        ch.sponge_state = self.sponge_state;
+        ch.input_buffer.clear();
+        ch.input_buffer.extend_from_slice(&self.input_buffer[..self.in_len as usize]);
+        ch.output_buffer.clear();
+        ch.output_buffer.extend_from_slice(&self.output_buffer[..self.out_len as usize]);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JaggedFusedTailOutputC {
+    polys: [Ext; JAGGED_FUSED_MAX_ROUNDS * 3],
+    alphas: [Ext; JAGGED_FUSED_MAX_ROUNDS],
+    p_eval: Ext,
+    q_eval: Ext,
+    final_claim: Ext,
+    snapshot_len: u32,
+    _pad: u32,
+    challenger: PackedDuplexState,
+}
+
+fn fold_eq_z_row_2(
+    eq_in: *const Ext,
+    in_len: usize,
+    alpha_1: Ext,
+    alpha_2: Ext,
+    backend: &TaskScope,
+) -> Option<Buffer<Ext, TaskScope>> {
+    if in_len < 4 || !in_len.is_multiple_of(4) {
+        return None;
+    }
+    let out_len = in_len >> 2;
+    let mut out = Buffer::<Ext, TaskScope>::with_capacity_in(out_len, backend.clone());
+    const BLOCK_SIZE: usize = 256;
+    let grid_dim = out_len.div_ceil(BLOCK_SIZE).clamp(1, 256);
+    unsafe {
+        out.assume_init();
+        let args = args!(eq_in, out.as_mut_ptr(), alpha_1, alpha_2, out_len);
+        backend.launch_kernel(jagged_fold_eq_z_row_2(), grid_dim, BLOCK_SIZE, &args, 0).unwrap();
+    }
+    Some(out)
+}
+
 fn two_round_sum_after_two<'a>(
     poly: &JaggedFirstRoundPoly<'a>,
     alpha_1: Ext,
     alpha_2: Ext,
+    eq_z_row_2: Option<&Buffer<Ext, TaskScope>>,
 ) -> [Ext; 8] {
     let backend = poly.base.backend();
     let height = poly.height;
@@ -146,10 +227,11 @@ fn two_round_sum_after_two<'a>(
     let grid_size_x = num_blocks_16.div_ceil(BLOCK_SIZE * 4).clamp(1, 256);
     let mut evaluations =
         Tensor::<Ext, TaskScope>::with_sizes_in([8, grid_size_x], backend.clone());
+    let eq_z_row_2_ptr = eq_z_row_2.map_or(std::ptr::null(), |b| b.as_ptr());
 
     unsafe {
         evaluations.assume_init();
-        let args = args!(evaluations.as_mut_ptr(), poly.as_ptr(), alpha_1, alpha_2);
+        let args = args!(evaluations.as_mut_ptr(), poly.as_ptr(), alpha_1, alpha_2, eq_z_row_2_ptr);
         backend
             .launch_kernel(jagged_two_round_sum_after_two(), grid_size_x, BLOCK_SIZE, &args, 0)
             .unwrap();
@@ -164,12 +246,14 @@ fn two_round_sum_after_two<'a>(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fix_four_and_sum_fifth_round<'a>(
     poly: JaggedFirstRoundPoly<'a>,
     alpha_1: Ext,
     alpha_2: Ext,
     alpha_3: Ext,
     alpha_4: Ext,
+    eq_z_row_4: Option<&Buffer<Ext, TaskScope>>,
     claim: Ext,
 ) -> (UnivariatePolynomial<Ext>, Mle<Ext, TaskScope>, Mle<Ext, TaskScope>) {
     let backend = poly.base.backend();
@@ -188,6 +272,7 @@ fn fix_four_and_sum_fifth_round<'a>(
     let grid_size_x = total_iters.div_ceil(BLOCK_SIZE * 4).clamp(1, 256);
     let mut evaluations =
         Tensor::<Ext, TaskScope>::with_sizes_in([2, grid_size_x], backend.clone());
+    let eq_z_row_4_ptr = eq_z_row_4.map_or(std::ptr::null(), |b| b.as_ptr());
 
     unsafe {
         output_p.assume_init();
@@ -201,7 +286,8 @@ fn fix_four_and_sum_fifth_round<'a>(
             alpha_1,
             alpha_2,
             alpha_3,
-            alpha_4
+            alpha_4,
+            eq_z_row_4_ptr
         );
         backend
             .launch_kernel(jagged_four_round_fix_and_sum(), grid_size_x, BLOCK_SIZE, &args, 0)
@@ -438,7 +524,7 @@ pub fn jagged_sumcheck<C>(
     log_stacking_height: usize,
 ) -> (PartialSumcheckProof<Ext>, Vec<Ext>, DeviceBuffer<Ext>)
 where
-    C: FieldChallenger<Felt>,
+    C: FieldChallenger<Felt> + 'static,
 {
     let num_variables = poly.total_number_of_variables;
     let task = poly.base.backend().clone();
@@ -464,47 +550,142 @@ where
         &mut point,
     );
 
-    let (start_round, mut p, mut q, mut alpha) = if num_variables >= 5
-        && log_stacking_height >= 5
-        && poly.height.is_multiple_of(16)
-    {
-        // Pass 2: rounds 3 & 4 directly from base trace without writing H/4 to DRAM.
-        let grid_34 = two_round_sum_after_two(&poly, alpha_1, alpha_2);
-        let (alpha_3, alpha_4, claim_after_4) = derive_two_rounds_from_grid(
-            grid_34,
-            claim_after_2,
-            challenger,
-            &mut univariate_poly_msgs,
-            &mut point,
-        );
+    let (start_round, mut p, mut q, mut alpha) =
+        if num_variables >= 5 && log_stacking_height >= 5 && poly.height.is_multiple_of(16) {
+            // Pre-fold `eq_z_row` by (alpha_1, alpha_2) once (~0.02 ms) so Pass 2 avoids 12 ext
+            // muls per 16 elements across the entire dense trace.
+            let eq_row_len = poly.eq_z_row.guts().sizes()[1];
+            let eq_z_row_2 =
+                fold_eq_z_row_2(poly.eq_z_row.guts().as_ptr(), eq_row_len, alpha_1, alpha_2, &task);
 
-        // Pass 3: fold all 4 challenges directly into (p, q) at 1/16th of dense size and
-        // produce round 5's univariate polynomial in registers.
-        let (uni_poly, p, q) =
-            fix_four_and_sum_fifth_round(poly, alpha_1, alpha_2, alpha_3, alpha_4, claim_after_4);
-        let alpha_5 = process_univariate_polynomial(
-            uni_poly,
-            challenger,
-            &mut univariate_poly_msgs,
-            &mut point,
-        );
-        (5usize, p, q, alpha_5)
-    } else {
-        let (uni_poly, p, q) = fix_two_and_sum_first_rounds(poly, alpha_1, alpha_2, claim_after_2);
-        let alpha_3 = process_univariate_polynomial(
-            uni_poly,
-            challenger,
-            &mut univariate_poly_msgs,
-            &mut point,
-        );
-        (3usize, p, q, alpha_3)
-    };
+            // Pass 2: rounds 3 & 4 directly from base trace without writing H/4 to DRAM.
+            let grid_34 = two_round_sum_after_two(&poly, alpha_1, alpha_2, eq_z_row_2.as_ref());
+            let (alpha_3, alpha_4, claim_after_4) = derive_two_rounds_from_grid(
+                grid_34,
+                claim_after_2,
+                challenger,
+                &mut univariate_poly_msgs,
+                &mut point,
+            );
 
-    let mut stacked_evals =
-        DeviceBuffer::with_capacity_in(1 << (num_variables as usize - log_stacking_height), task);
+            // Pre-fold `eq_z_row_2` by (alpha_3, alpha_4) once (~0.005 ms) so Pass 3 replaces
+            // 16 eq_z_row loads + 16 ext muls per 16 elements with 1 load + 0 muls.
+            let eq_z_row_4 = eq_z_row_2
+                .as_ref()
+                .and_then(|b2| fold_eq_z_row_2(b2.as_ptr(), b2.len(), alpha_3, alpha_4, &task));
+
+            // Pass 3: fold all 4 challenges directly into (p, q) at 1/16th of dense size and
+            // produce round 5's univariate polynomial in registers.
+            let (uni_poly, p, q) = fix_four_and_sum_fifth_round(
+                poly,
+                alpha_1,
+                alpha_2,
+                alpha_3,
+                alpha_4,
+                eq_z_row_4.as_ref(),
+                claim_after_4,
+            );
+            let alpha_5 = process_univariate_polynomial(
+                uni_poly,
+                challenger,
+                &mut univariate_poly_msgs,
+                &mut point,
+            );
+            (5usize, p, q, alpha_5)
+        } else {
+            let (uni_poly, p, q) =
+                fix_two_and_sum_first_rounds(poly, alpha_1, alpha_2, claim_after_2);
+            let alpha_3 = process_univariate_polynomial(
+                uni_poly,
+                challenger,
+                &mut univariate_poly_msgs,
+                &mut point,
+            );
+            (3usize, p, q, alpha_3)
+        };
+
+    let mut stacked_evals = DeviceBuffer::with_capacity_in(
+        1 << (num_variables as usize - log_stacking_height),
+        task.clone(),
+    );
+    let mut fused_done: Option<(Ext, Ext, Ext)> = None;
     for sc_round in start_round..num_variables as usize {
         // Get the round claims from the last round's univariate poly messages.
         let round_claim = univariate_poly_msgs.last().unwrap().eval_at_point(alpha);
+
+        let cur_len = p.guts().sizes()[1];
+        let rem_rounds = num_variables as usize - sc_round;
+        if cur_len <= JAGGED_FUSED_MAX_LEN && rem_rounds <= JAGGED_FUSED_MAX_ROUNDS {
+            if let Some(duplex) =
+                (challenger as &mut dyn Any).downcast_mut::<KoalaBearDuplexChallenger>()
+            {
+                let snapshot_round: i32 = if log_stacking_height >= sc_round {
+                    (log_stacking_height - sc_round) as i32
+                } else {
+                    -1
+                };
+                let stacked_ptr = if snapshot_round >= 0 {
+                    stacked_evals.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                };
+                let mut scratch = Buffer::<Ext, TaskScope>::with_capacity_in(
+                    4 * JAGGED_FUSED_HALF_STRIDE,
+                    task.clone(),
+                );
+                let mut out_bytes = Buffer::<u8, TaskScope>::with_capacity_in(
+                    std::mem::size_of::<JaggedFusedTailOutputC>(),
+                    task.clone(),
+                );
+                let packed_ch = PackedDuplexState::from_challenger(duplex);
+                unsafe {
+                    scratch.assume_init();
+                    out_bytes.assume_init();
+                    let out_ptr = out_bytes.as_mut_ptr() as *mut JaggedFusedTailOutputC;
+                    let args = args!(
+                        p.guts().as_ptr(),
+                        q.guts().as_ptr(),
+                        cur_len as u32,
+                        rem_rounds as u32,
+                        snapshot_round,
+                        stacked_ptr,
+                        alpha,
+                        round_claim,
+                        packed_ch,
+                        scratch.as_mut_ptr(),
+                        out_ptr
+                    );
+                    task.launch_kernel(
+                        jagged_sumcheck_fused_tail_duplex(),
+                        1usize,
+                        256usize,
+                        &args,
+                        0,
+                    )
+                    .unwrap();
+                }
+                let host_bytes = unsafe { out_bytes.copy_into_host_vec() };
+                let out: JaggedFusedTailOutputC = unsafe {
+                    std::ptr::read_unaligned(host_bytes.as_ptr() as *const JaggedFusedTailOutputC)
+                };
+                if snapshot_round >= 0 {
+                    unsafe {
+                        stacked_evals.set_len(out.snapshot_len as usize);
+                    }
+                }
+                for r in 0..rem_rounds {
+                    univariate_poly_msgs.push(UnivariatePolynomial::new(vec![
+                        out.polys[r * 3],
+                        out.polys[r * 3 + 1],
+                        out.polys[r * 3 + 2],
+                    ]));
+                    point.insert(0, out.alphas[r]);
+                }
+                out.challenger.write_back(duplex);
+                fused_done = Some((out.p_eval, out.q_eval, out.final_claim));
+                break;
+            }
+        }
 
         let uni_poly;
         (p, q, uni_poly) = padded_hadamard_fix_and_sum_round(p, q, alpha, round_claim);
@@ -519,6 +700,15 @@ where
             &mut univariate_poly_msgs,
             &mut point,
         );
+    }
+
+    if let Some((p_eval, q_eval, final_claim)) = fused_done {
+        let proof = PartialSumcheckProof {
+            univariate_polys: univariate_poly_msgs,
+            claimed_sum: claim,
+            point_and_eval: (point.into(), final_claim),
+        };
+        return (proof, vec![p_eval, q_eval], stacked_evals);
     }
 
     let (p, q) =

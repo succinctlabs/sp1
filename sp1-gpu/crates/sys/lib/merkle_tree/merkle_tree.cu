@@ -2,6 +2,7 @@
 #include "poseidon2/poseidon2_kb31_16.cuh"
 #include "poseidon2/poseidon2.cuh"
 #include "poseidon2/poseidon2_bn254_3.cuh"
+#include "poseidon2/duplex_challenger_warp16.cuh"
 
 template <typename Hasher_t, typename HashParams, typename HasherState_t>
 __global__ void leafHash(
@@ -490,10 +491,164 @@ extern "C" void* compute_paths_merkle_tree_bn254_kernel() {
         computePaths<poseidon2::Bn254Hasher, poseidon2_bn254_3::Bn254, poseidon2::Bn254HasherState>;
 }
 
+// Half-warp-parallel bottom-5 path recomputation for KoalaBear16.
+// Launched with blockDim.x == 512 (32 half-warps = 1 half-warp per leaf of the 32-leaf subtree)
+// when bottom_levels == 5. Stages 32 columns x 32 leaves via 100% coalesced 128-byte loads into
+// shared memory, runs 32 half-warp-16 Poseidon2 permutations concurrently, and reduces the 5
+// bottom levels in half-warp-16 with zero single-thread bottlenecks.
+__global__ void recomputeBottomPathsKoalaBear16Warp16(
+    poseidon2::KoalaBearHasher hasher,
+    const kb31_t* __restrict__ input,
+    kb31_t (*paths)[poseidon2_kb31_16::KoalaBear::DIGEST_WIDTH],
+    const size_t* __restrict__ indices,
+    size_t index_shift,
+    size_t numIndices,
+    size_t widths,
+    size_t tree_height,
+    size_t bottom_levels) {
+    using FDW_t = poseidon2::FDW_t<poseidon2_kb31_16::KoalaBear>;
+    extern __shared__ unsigned char smemRaw[];
+    FDW_t* nodes = reinterpret_cast<FDW_t*>(smemRaw);
+
+    if (bottom_levels == 5 && blockDim.x == 512) {
+        // 32 columns x 33 padded leaves = 4224 bytes, bank-conflict free for both coalesced writes
+        // and per-leaf reads.
+        __shared__ kb31_t s_tile[32][33];
+
+        const size_t matrixHeight = (size_t)1 << tree_height;
+        const uint32_t tid = threadIdx.x;
+        const uint32_t lane32 = tid & 31u;
+        const uint32_t lane16 = tid & 15u;
+        const uint32_t hw = tid >> 4; // 0..31: one half-warp per leaf!
+
+        for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {
+            const size_t leafIdx = indices[q] >> index_shift;
+            const size_t base = (leafIdx >> 5) << 5;
+            const size_t local = leafIdx - base;
+
+            kb31_t state_lane = kb31_t::zero();
+            const size_t fullCols = (widths / 8) * 8;
+            for (size_t j_blk = 0; j_blk < widths; j_blk += 32) {
+                const size_t blk_cols = (widths - j_blk < 32) ? (widths - j_blk) : 32;
+                // Coalesced load: 512 threads load 32 cols x 32 leaves (2 loads/thread, 100% coalesced).
+                const uint32_t leaf_l = tid & 31u;
+                const uint32_t col0 = tid >> 5; // 0..15
+                if (col0 < blk_cols) {
+                    s_tile[col0][leaf_l] = input[(j_blk + col0) * matrixHeight + (base + leaf_l)];
+                }
+                const uint32_t col1 = col0 + 16u;
+                if (col1 < blk_cols) {
+                    s_tile[col1][leaf_l] = input[(j_blk + col1) * matrixHeight + (base + leaf_l)];
+                }
+                __syncthreads();
+
+                for (size_t c = 0; c < blk_cols; c += 8) {
+                    const size_t rem = blk_cols - c;
+                    if (rem >= 8) {
+                        if (lane16 < 8u) {
+                            state_lane = s_tile[c + lane16][hw];
+                        }
+                        state_lane = sp1_duplex::poseidon2_permute_halfwarp16(state_lane, lane32);
+                    } else {
+                        if (lane16 < rem) {
+                            state_lane = s_tile[c + lane16][hw];
+                        }
+                        state_lane = sp1_duplex::poseidon2_permute_halfwarp16(state_lane, lane32);
+                    }
+                }
+                __syncthreads();
+            }
+            (void)fullCols;
+            if (lane16 < 8u) {
+                nodes[hw].v[lane16] = state_lane;
+            }
+            __syncthreads();
+
+            size_t levelBase = 0;
+            size_t levelLen = 32;
+            for (size_t k = 0; k < 5; k++) {
+                if (tid < 8u) {
+                    const size_t sib = levelBase + ((local >> k) ^ 1);
+                    paths[q * tree_height + k][tid] = nodes[sib].v[tid];
+                }
+                if (k == 4) {
+                    break;
+                }
+                const size_t nextBase = levelBase + levelLen;
+                const size_t pairs = levelLen >> 1;
+                if (hw < pairs) {
+                    const size_t child = levelBase + (hw << 1);
+                    kb31_t v = (lane16 < 8u) ? nodes[child].v[lane16]
+                                             : nodes[child + 1].v[lane16 - 8u];
+                    v = sp1_duplex::poseidon2_permute_halfwarp16(v, lane32);
+                    if (lane16 < 8u) {
+                        nodes[nextBase + hw].v[lane16] = v;
+                    }
+                }
+                __syncthreads();
+                levelBase = nextBase;
+                levelLen = pairs;
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    // Generic fallback for non-5 bottom_levels.
+    const size_t matrixHeight = (size_t)1 << tree_height;
+    const size_t subtreeLeaves = (size_t)1 << bottom_levels;
+    for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {
+        const size_t leafIdx = indices[q] >> index_shift;
+        const size_t base = (leafIdx >> bottom_levels) << bottom_levels;
+        const size_t local = leafIdx - base;
+        for (size_t t = threadIdx.x; t < subtreeLeaves; t += blockDim.x) {
+            __align__(16) kb31_t state[16];
+#pragma unroll
+            for (int i = 0; i < 16; i++) state[i].set_to_zero();
+            const kb31_t* col = input + (base + t);
+            size_t j = 0;
+            for (; j + 8 <= widths; j += 8) {
+#pragma unroll
+                for (int k = 0; k < 8; k++) state[k] = col[k * matrixHeight];
+                col += 8 * matrixHeight;
+                hasher.permute(state, state);
+            }
+            const size_t rem = widths - j;
+            if (rem != 0) {
+#pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    if ((size_t)k < rem) state[k] = col[k * matrixHeight];
+                }
+                hasher.permute(state, state);
+            }
+            nodes[t] = *reinterpret_cast<FDW_t*>(state);
+        }
+        __syncthreads();
+        size_t levelBase = 0;
+        size_t levelLen = subtreeLeaves;
+        for (size_t k = 0; k < bottom_levels; k++) {
+            if (threadIdx.x == 0) {
+                FDW_t* sibling = &nodes[levelBase + ((local >> k) ^ 1)];
+                *reinterpret_cast<FDW_t*>(paths[q * tree_height + k]) = *sibling;
+            }
+            if (k + 1 == bottom_levels) break;
+            size_t nextBase = levelBase + levelLen;
+            for (size_t t = threadIdx.x; t < (levelLen >> 1); t += blockDim.x) {
+                hasher.compress(
+                    nodes[levelBase + 2 * t].v,
+                    nodes[levelBase + 2 * t + 1].v,
+                    nodes[nextBase + t].v);
+            }
+            __syncthreads();
+            levelBase = nextBase;
+            levelLen >>= 1;
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" void* recompute_bottom_paths_merkle_tree_koala_bear_16_kernel() {
-    return (void*)recomputeBottomPathsPacked<
-        poseidon2::KoalaBearHasher,
-        poseidon2_kb31_16::KoalaBear>;
+    return (void*)recomputeBottomPathsKoalaBear16Warp16;
 }
 
 extern "C" void* recompute_bottom_paths_merkle_tree_bn254_kernel() {

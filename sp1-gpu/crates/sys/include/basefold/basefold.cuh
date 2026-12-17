@@ -10,3 +10,4 @@ extern "C" void* fold_leaves_to_leaves_koala_bear_kernel();
 extern "C" void* fold_leaves_final_koala_bear_kernel();
 extern "C" void* dot_even_ext_koala_bear_kernel();
 extern "C" void* fold_mle_eq_and_dot_even_koala_bear_kernel();
+extern "C" void* basefold_fused_fri_tail_duplex_kernel();
