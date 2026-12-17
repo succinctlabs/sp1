@@ -518,47 +518,59 @@ impl ZeroTraceEval {
                         raw_ops.push(ZeroTraceOp::Public(bc.publics[instr.a as usize]));
                         Val::Node(id)
                     }
-                    x if x == BcOp::AddF as u8 => match (regs[instr.a as usize], regs[instr.b as usize]) {
-                        (Val::Const(a), Val::Const(b)) => Val::Const(a + b),
-                        (Val::Const(c), other) | (other, Val::Const(c)) if c == Felt::zero() => other,
-                        (va, vb) => {
-                            let ia = to_node(va, &mut raw_ops);
-                            let ib = to_node(vb, &mut raw_ops);
-                            let id = raw_ops.len();
-                            raw_ops.push(ZeroTraceOp::Add(ia, ib));
-                            Val::Node(id)
+                    x if x == BcOp::AddF as u8 => {
+                        match (regs[instr.a as usize], regs[instr.b as usize]) {
+                            (Val::Const(a), Val::Const(b)) => Val::Const(a + b),
+                            (Val::Const(c), other) | (other, Val::Const(c))
+                                if c == Felt::zero() =>
+                            {
+                                other
+                            }
+                            (va, vb) => {
+                                let ia = to_node(va, &mut raw_ops);
+                                let ib = to_node(vb, &mut raw_ops);
+                                let id = raw_ops.len();
+                                raw_ops.push(ZeroTraceOp::Add(ia, ib));
+                                Val::Node(id)
+                            }
                         }
-                    },
-                    x if x == BcOp::SubF as u8 => match (regs[instr.a as usize], regs[instr.b as usize]) {
-                        (Val::Const(a), Val::Const(b)) => Val::Const(a - b),
-                        (va, Val::Const(c)) if c == Felt::zero() => va,
-                        (Val::Const(c), Val::Node(ib)) if c == Felt::zero() => {
-                            let id = raw_ops.len();
-                            raw_ops.push(ZeroTraceOp::Neg(ib));
-                            Val::Node(id)
+                    }
+                    x if x == BcOp::SubF as u8 => {
+                        match (regs[instr.a as usize], regs[instr.b as usize]) {
+                            (Val::Const(a), Val::Const(b)) => Val::Const(a - b),
+                            (va, Val::Const(c)) if c == Felt::zero() => va,
+                            (Val::Const(c), Val::Node(ib)) if c == Felt::zero() => {
+                                let id = raw_ops.len();
+                                raw_ops.push(ZeroTraceOp::Neg(ib));
+                                Val::Node(id)
+                            }
+                            (va, vb) => {
+                                let ia = to_node(va, &mut raw_ops);
+                                let ib = to_node(vb, &mut raw_ops);
+                                let id = raw_ops.len();
+                                raw_ops.push(ZeroTraceOp::Sub(ia, ib));
+                                Val::Node(id)
+                            }
                         }
-                        (va, vb) => {
-                            let ia = to_node(va, &mut raw_ops);
-                            let ib = to_node(vb, &mut raw_ops);
-                            let id = raw_ops.len();
-                            raw_ops.push(ZeroTraceOp::Sub(ia, ib));
-                            Val::Node(id)
+                    }
+                    x if x == BcOp::MulF as u8 => {
+                        match (regs[instr.a as usize], regs[instr.b as usize]) {
+                            (Val::Const(a), Val::Const(b)) => Val::Const(a * b),
+                            (Val::Const(c), _) | (_, Val::Const(c)) if c == Felt::zero() => {
+                                Val::Const(Felt::zero())
+                            }
+                            (Val::Const(c), other) | (other, Val::Const(c)) if c == Felt::one() => {
+                                other
+                            }
+                            (va, vb) => {
+                                let ia = to_node(va, &mut raw_ops);
+                                let ib = to_node(vb, &mut raw_ops);
+                                let id = raw_ops.len();
+                                raw_ops.push(ZeroTraceOp::Mul(ia, ib));
+                                Val::Node(id)
+                            }
                         }
-                    },
-                    x if x == BcOp::MulF as u8 => match (regs[instr.a as usize], regs[instr.b as usize]) {
-                        (Val::Const(a), Val::Const(b)) => Val::Const(a * b),
-                        (Val::Const(c), _) | (_, Val::Const(c)) if c == Felt::zero() => {
-                            Val::Const(Felt::zero())
-                        }
-                        (Val::Const(c), other) | (other, Val::Const(c)) if c == Felt::one() => other,
-                        (va, vb) => {
-                            let ia = to_node(va, &mut raw_ops);
-                            let ib = to_node(vb, &mut raw_ops);
-                            let id = raw_ops.len();
-                            raw_ops.push(ZeroTraceOp::Mul(ia, ib));
-                            Val::Node(id)
-                        }
-                    },
+                    }
                     x if x == BcOp::MulConst as u8 => {
                         let c = bc.consts[instr.b as usize];
                         match regs[instr.a as usize] {
@@ -645,8 +657,7 @@ impl ZeroTraceEval {
                 other => other,
             });
         }
-        let dyn_asserts =
-            raw_dyn_asserts.into_iter().map(|(id, a)| (remap[id], a)).collect();
+        let dyn_asserts = raw_dyn_asserts.into_iter().map(|(id, a)| (remap[id], a)).collect();
 
         Self { const_asserts, ops, dyn_asserts }
     }

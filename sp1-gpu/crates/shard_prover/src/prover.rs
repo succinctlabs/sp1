@@ -543,18 +543,35 @@ where
                 prover_permits,
                 |shape| {
                     // A cell takes four bytes, its column index two, its codeword the blowup.
-                    let codeword =
-                        size_of::<Felt>() << self.inner.basefold_prover.config.log_blowup();
+                    let log_height = self.inner.basefold_prover.log_height;
+                    let log_blowup = self.inner.basefold_prover.config.log_blowup() as u32;
+                    let codeword = size_of::<Felt>() << log_blowup;
                     let cells = shape.preprocessed + shape.main;
                     let setup = if shape.generates_preprocessed { shape.preprocessed } else { 0 };
+                    let (main_commit_bytes, setup_commit_bytes) = if self.inner.drop_ldes {
+                        let main_polys = shape.main.div_ceil(1usize << log_height);
+                        let setup_polys = setup.div_ceil(1usize << log_height);
+                        (
+                            sp1_gpu_basefold::fused_commit_scratch_bytes(
+                                main_polys, log_height, log_blowup,
+                            ),
+                            sp1_gpu_basefold::fused_commit_scratch_bytes(
+                                setup_polys,
+                                log_height,
+                                log_blowup,
+                            ),
+                        )
+                    } else {
+                        (codeword * shape.main, codeword * setup)
+                    };
                     let parts =
-                        ShardWorkspace::new(codeword * shape.main, cells, shape.interaction_rows);
+                        ShardWorkspace::new(main_commit_bytes, cells, shape.interaction_rows);
                     // A large shard decides at LogUp what it keeps, and takes permits then.
                     let small = shape.interaction_rows < ShardWorkspace::LARGE;
                     if self.inner.drop_ldes {
-                        6 * cells + (codeword * setup).max(parts.peak(false, small))
+                        6 * cells + setup_commit_bytes.max(parts.peak(false, small))
                     } else {
-                        6 * cells + codeword * setup + parts.peak(small, small)
+                        6 * cells + setup_commit_bytes + parts.peak(small, small)
                     }
                 },
                 true,
@@ -977,8 +994,12 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                         .as_ref()
                         .map_or(0, |codeword| codeword.total_len() * size_of::<Felt>());
                     let reserved_codeword_bytes = if self.drop_ldes {
-                        (traces.dense().main_size() * size_of::<Felt>())
-                            << self.basefold_prover.config.log_blowup()
+                        let log_height = self.basefold_prover.log_height;
+                        let log_blowup = self.basefold_prover.config.log_blowup() as u32;
+                        let main_polys = traces.dense().main_size().div_ceil(1usize << log_height);
+                        sp1_gpu_basefold::fused_commit_scratch_bytes(
+                            main_polys, log_height, log_blowup,
+                        )
                     } else {
                         codeword_bytes
                     };

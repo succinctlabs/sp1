@@ -101,6 +101,15 @@ pub trait CudaTcsProver<GC: IopCtx>: Send + Sync + 'static {
         tensor: &Tensor<GC::F, TaskScope>,
     ) -> Result<(GC::Digest, MerkleTreeProverData<GC::Digest>), ProverError>;
 
+    /// Compress the remaining stored levels (`stored_height - 1` down to `0`) of a truncated
+    /// Merkle tree whose `stored_height` layer has already been populated, and compute the
+    /// length/width-bound commitment.
+    fn finalize_bottom5_tree(
+        &self,
+        tree: MerkleTree<GC::Digest, TaskScope>,
+        total_width: usize,
+    ) -> Result<(GC::Digest, MerkleTreeProverData<GC::Digest>), ProverError>;
+
     /// `leaf_tensor` must hold the values the tree was committed from. Truncated trees rehash
     /// the queried leaves' subtrees from it to reproduce the bottom path siblings.
     fn prove_openings_at_indices(
@@ -339,6 +348,53 @@ where
         };
 
         let total_width = tensor.sizes()[0];
+        let hash = hasher.hash_iter([
+            GC::F::from_canonical_usize(height),
+            GC::F::from_canonical_usize(total_width),
+        ]);
+        let compressed_root = compressor.compress([root, hash]);
+        Ok((compressed_root, (tree, root, height, total_width)))
+    }
+
+    fn finalize_bottom5_tree(
+        &self,
+        mut tree: MerkleTree<GC::Digest, TaskScope>,
+        total_width: usize,
+    ) -> Result<(GC::Digest, MerkleTreeProverData<GC::Digest>), ProverError> {
+        let scope = tree.backend().clone();
+        let hasher_device = &self.hasher_device;
+        let height = tree.height;
+        let stored_height = tree.stored_height;
+
+        let fused_top = stored_height.min(10);
+        for k in (fused_top..stored_height).rev() {
+            let block_dim: Dim3 = (512u32, 1, 1).into();
+            let grid_dim: Dim3 = ((1u32 << k).div_ceil(block_dim.x), 1, 1).into();
+            let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), k);
+            unsafe {
+                scope.launch_kernel(K::compress_layer_kernel(), grid_dim, block_dim, &args, 0)?;
+            }
+        }
+        if fused_top > 0 {
+            let start_layer = fused_top - 1;
+            let block_dim: Dim3 = (1u32 << start_layer, 1, 1).into();
+            let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), start_layer);
+            unsafe {
+                scope.launch_kernel(
+                    K::compress_top_levels_kernel(),
+                    (1u32, 1, 1),
+                    block_dim,
+                    &args,
+                    0,
+                )?;
+            }
+        }
+
+        let (hasher, compressor) = GC::default_hasher_and_compressor();
+        let root = unsafe {
+            let digests = tree.digests.owned_unchecked();
+            digests[0].copy_into_host(&scope)
+        };
         let hash = hasher.hash_iter([
             GC::F::from_canonical_usize(height),
             GC::F::from_canonical_usize(total_width),

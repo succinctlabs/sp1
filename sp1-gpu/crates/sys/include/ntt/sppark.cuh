@@ -44,6 +44,9 @@ cudaError_t nvidia_ntt_batch_coset(
 #include "runtime/exception.cuh"
 
 #if defined(FEATURE_KOALA_BEAR) && !defined(NVIDIA_NTT)
+#include "poseidon2/poseidon2_kb31_16.cuh"
+#include "poseidon2/poseidon2.cuh"
+
 namespace kb31_fast_ntt {
 
 constexpr uint32_t MOD_C = 0x7f000001u;
@@ -197,7 +200,8 @@ __device__ __forceinline__ void warp_dif_5_stages_pair(fr_t& v0, fr_t& v1, uint3
 // segments to d_out.
 // Must be launched with blockDim.x == 256, gridDim.x == (1 << R2) / 8, gridDim.y == poly_count,
 // shared_mem == P_nz * 9 * sizeof(fr_t).
-template <uint32_t COUNT, bool SELECTIVE = false>
+// MODE: 0 = full [poly][u_idx][Q], 1 = selective [poly][slot][Q], 2 = chunked [u_idx][p_loc][Q].
+template <uint32_t COUNT, int MODE = 0>
 __global__ void zeroPaddedCosetNttPass1(
     fr_t* __restrict__ d_out,
     const fr_t* __restrict__ d_in,
@@ -208,13 +212,15 @@ __global__ void zeroPaddedCosetNttPass1(
     bool perform_shift,
     fr_t shift_arg,
     const int32_t* __restrict__ d_u_to_slot = nullptr,
-    uint32_t num_slots = 0u) {
+    uint32_t num_slots = 0u,
+    uint32_t poly_start = 0u) {
     constexpr uint32_t TILE_Q = 8u;
     constexpr uint32_t STRIDE_Q = 9u; // padded by 1 -> coprime to 32 -> zero bank conflicts
 
     extern __shared__ fr_t s_work[]; // [P_nz * STRIDE_Q]
 
     const uint32_t poly = blockIdx.y;
+    const uint32_t chunk_polys = gridDim.y;
     // Coalesced global-memory coordinates (stride 1 along q within each 8-thread group).
     const uint32_t g_q_loc = threadIdx.x & (TILE_Q - 1u);
     const uint32_t g_p_tid = threadIdx.x >> 3; // 0..31
@@ -232,10 +238,10 @@ __global__ void zeroPaddedCosetNttPass1(
     const size_t N = static_cast<size_t>(1) << (lg_ext - lg_blowup);
     const size_t M = static_cast<size_t>(1) << lg_ext;
 
-    const fr_t* in_poly = d_in + static_cast<size_t>(poly) * N;
-    fr_t* out_poly = SELECTIVE
+    const fr_t* in_poly = d_in + static_cast<size_t>(poly_start + poly) * N;
+    fr_t* out_poly = (MODE == 1)
                          ? (d_out + static_cast<size_t>(poly) * static_cast<size_t>(num_slots) * Q)
-                         : (d_out + static_cast<size_t>(poly) * M);
+                         : ((MODE == 0) ? (d_out + static_cast<size_t>(poly) * M) : d_out);
 
     // Coalesced global load + optional coset shift -> transpose into s_work.
     fr_t shift_q;
@@ -442,12 +448,15 @@ __global__ void zeroPaddedCosetNttPass1(
             const uint32_t p = g_p_tid + (idx << 5);
             if (p < P_nz) {
                 const uint32_t u_idx = (s << R1_nz) + p;
-                if constexpr (SELECTIVE) {
+                if constexpr (MODE == 1) {
                     const int32_t slot = __ldg(d_u_to_slot + u_idx);
                     if (slot >= 0) {
                         out_poly[static_cast<size_t>(slot) * Q + q_g] =
                             s_work[p * STRIDE_Q + g_q_loc];
                     }
+                } else if constexpr (MODE == 2) {
+                    out_poly[(static_cast<size_t>(u_idx) * chunk_polys + poly) * Q + q_g] =
+                        s_work[p * STRIDE_Q + g_q_loc];
                 } else {
                     out_poly[static_cast<size_t>(u_idx) * Q + q_g] =
                         s_work[p * STRIDE_Q + g_q_loc];
@@ -587,31 +596,273 @@ __global__ void gatherDftQuerySubtreesKernel(
     }
 }
 
-template __global__ void zeroPaddedCosetNttPass1<1u, false>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<2u, false>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<4u, false>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<8u, false>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<16u, false>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<32u, false>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+// Fused Pass-2 DIF NTT + Poseidon2-KoalaBear16 leaf hashing + bottom-5 Merkle compression.
+// Processes 1024 leaves per block (1 leaf/thread, 100% thread utilization across 8-way batched
+// 1024-pt DIF NTT in 32 KiB SMEM, zero bank conflicts, coalesced uint4 loads, and zero Pass-2
+// DRAM write/re-read).
+// For R2_VAL == 10 (Q = 1024): gridDim.x = P = M / 1024, blockIdx.x = row_idx.
+// For R2_VAL == 11 (Q = 2048): gridDim.x = 2*P = M / 1024, row_idx = blockIdx.x >> 1,
+// sub = blockIdx.x & 1 (splits Stage 0 of 2048-pt DIF NTT cleanly into two 1024-pt blocks
+// with ~100% L2 cache reuse across the adjacent pair).
+template <uint32_t R2_VAL>
+__global__ __launch_bounds__(1024, 1) void fusedNttPass2LeafHashBottom5(
+    const fr_t* __restrict__ d_chunk,
+    uint4* __restrict__ d_sponge4,
+    kb31_t (*digests)[poseidon2_kb31_16::constants::DIGEST_WIDTH],
+    uint32_t chunk_polys,
+    uint32_t tree_height,
+    bool is_first_chunk,
+    bool is_last_chunk) {
+    static_assert(R2_VAL == 10u || R2_VAL == 11u, "R2_VAL must be 10 or 11");
+    static_assert(sizeof(fr_t) == sizeof(kb31_t) && sizeof(fr_t) == 4, "32-bit KoalaBear");
 
-template __global__ void zeroPaddedCosetNttPass1<1u, true>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<2u, true>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<4u, true>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<8u, true>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<16u, true>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
-template __global__ void zeroPaddedCosetNttPass1<32u, true>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+    using HashParams = poseidon2_kb31_16::KoalaBear;
+    using Hasher_t = poseidon2::StaticHasher<HashParams>;
+    using FDW_t = poseidon2::FDW_t<HashParams>;
+
+    // 32 KiB 16-byte-aligned shared memory, aliased as fr_t[8][1024] during NTT and FDW_t[1024]
+    // during bottom-5 Merkle compression.
+    __shared__ uint4 s_raw[2048];
+    fr_t (*s_ntt)[1024] = reinterpret_cast<fr_t (*)[1024]>(s_raw);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t grp4 = tid >> 8;     // 0..3
+    const uint32_t ltid = tid & 255u;   // 0..255
+    const uint32_t warp = tid >> 5;     // 0..31
+    const uint32_t lane = tid & 31u;    // 0..31
+
+    constexpr uint32_t Q = 1u << R2_VAL;
+    const uint32_t row_idx = (R2_VAL == 11u) ? (blockIdx.x >> 1) : blockIdx.x;
+    const uint32_t sub = (R2_VAL == 11u) ? (blockIdx.x & 1u) : 0u;
+    const fr_t* row_base = d_chunk + static_cast<size_t>(row_idx) * chunk_polys * Q;
+
+    __align__(16) kb31_t state[16];
+    if (is_first_chunk) {
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            state[i].set_to_zero();
+        }
+    } else {
+        const uint4* sp_in = d_sponge4 + static_cast<size_t>(blockIdx.x) * 4u * 1024u + tid;
+        uint4* st4 = reinterpret_cast<uint4*>(state);
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+            st4[s] = __ldg(sp_in + static_cast<size_t>(s) * 1024u);
+        }
+    }
+
+    const fr_t J = root4096_pos(1024u);
+    const fr_t w32 = root4096_pos(lane << 6);
+
+#pragma unroll 1
+    for (uint32_t j = 0; j < chunk_polys; j += 8u) {
+        if (j > 0u) {
+            __syncthreads();
+        }
+        const uint32_t n = (chunk_polys - j < 8u) ? (chunk_polys - j) : 8u;
+
+        // Step 1: Coalesced uint4 load of up to 8 polynomials (+ Stage 0 for R2_VAL == 11).
+#pragma unroll
+        for (uint32_t pass = 0; pass < 2u; pass++) {
+            const uint32_t g = (pass << 2) + grp4;
+            if (g < n) {
+                const uint4* src4 = reinterpret_cast<const uint4*>(
+                    row_base + static_cast<size_t>(j + g) * Q);
+                uint4* dst4 = reinterpret_cast<uint4*>(s_ntt[g]);
+                if constexpr (R2_VAL == 10u) {
+                    dst4[ltid] = __ldg(src4 + ltid);
+                } else {
+                    const uint4 a4 = __ldg(src4 + ltid);
+                    const uint4 b4 = __ldg(src4 + 256u + ltid);
+                    const fr_t* a = reinterpret_cast<const fr_t*>(&a4);
+                    const fr_t* b = reinterpret_cast<const fr_t*>(&b4);
+                    __align__(16) fr_t out[4];
+                    const uint32_t idx0 = ltid << 2;
+                    if (sub == 0u) {
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            out[c] = a[c] + b[c];
+                        }
+                    } else {
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            out[c] = (a[c] - b[c]) * root4096_pos((idx0 + c) << 1);
+                        }
+                    }
+                    dst4[ltid] = *reinterpret_cast<const uint4*>(out);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Step 2: 1024-pt DIF NTT Stages 0+1 (Radix-4, quarter = 256).
+        {
+            const fr_t w1 = root4096_pos(ltid << 2);
+            const fr_t w2 = root4096_pos(ltid << 3);
+#pragma unroll
+            for (uint32_t pass = 0; pass < 2u; pass++) {
+                const uint32_t g = (pass << 2) + grp4;
+                if (g < n) {
+                    fr_t* s = s_ntt[g];
+                    const fr_t x0 = s[ltid];
+                    const fr_t x1 = s[ltid + 256u];
+                    const fr_t x2 = s[ltid + 512u];
+                    const fr_t x3 = s[ltid + 768u];
+                    const fr_t t0 = x0 + x2;
+                    const fr_t t1 = x1 + x3;
+                    const fr_t d0 = x0 - x2;
+                    const fr_t d1 = (x1 - x3) * J;
+                    s[ltid] = t0 + t1;
+                    s[ltid + 256u] = (t0 - t1) * w2;
+                    s[ltid + 512u] = (d0 + d1) * w1;
+                    s[ltid + 768u] = ((d0 - d1) * w1) * w2;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Step 3: 1024-pt DIF NTT Stages 2+3 (Radix-4, quarter = 64).
+        {
+            const uint32_t blk = ltid >> 6;
+            const uint32_t j_bf = ltid & 63u;
+            const uint32_t i0 = (blk << 8) + j_bf;
+            const fr_t w1 = root4096_pos(j_bf << 4);
+            const fr_t w2 = root4096_pos(j_bf << 5);
+#pragma unroll
+            for (uint32_t pass = 0; pass < 2u; pass++) {
+                const uint32_t g = (pass << 2) + grp4;
+                if (g < n) {
+                    fr_t* s = s_ntt[g];
+                    const fr_t x0 = s[i0];
+                    const fr_t x1 = s[i0 + 64u];
+                    const fr_t x2 = s[i0 + 128u];
+                    const fr_t x3 = s[i0 + 192u];
+                    const fr_t t0 = x0 + x2;
+                    const fr_t t1 = x1 + x3;
+                    const fr_t d0 = x0 - x2;
+                    const fr_t d1 = (x1 - x3) * J;
+                    s[i0] = t0 + t1;
+                    s[i0 + 64u] = (t0 - t1) * w2;
+                    s[i0 + 128u] = (d0 + d1) * w1;
+                    s[i0 + 192u] = ((d0 - d1) * w1) * w2;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Step 4: Stage 4 (half = 32) + Stages 5..9 (warp-shuffle) across all n polynomials.
+        for (uint32_t c_idx = warp; c_idx < (n << 4); c_idx += 32u) {
+            const uint32_t g = c_idx >> 4;
+            const uint32_t base = (c_idx & 15u) << 6;
+            fr_t* s = s_ntt[g];
+            const fr_t v0 = s[base + lane];
+            const fr_t v1 = s[base + 32u + lane];
+            fr_t u = v0 + v1;
+            fr_t w = (v0 - v1) * w32;
+            warp_dif_5_stages_pair(u, w, lane);
+            s[base + lane] = u;
+            s[base + 32u + lane] = w;
+        }
+        __syncthreads();
+
+        // Step 5: Absorb into Poseidon2 sponge state and permute.
+        if (n == 8u) {
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                state[k].val = s_ntt[k][tid].val;
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                if (static_cast<uint32_t>(k) < n) {
+                    state[k].val = s_ntt[k][tid].val;
+                }
+            }
+        }
+        Hasher_t::permute_inline(state);
+    }
+
+    if (!is_last_chunk) {
+        uint4* sp_out = d_sponge4 + static_cast<size_t>(blockIdx.x) * 4u * 1024u + tid;
+        const uint4* st4 = reinterpret_cast<const uint4*>(state);
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+            sp_out[static_cast<size_t>(s) * 1024u] = st4[s];
+        }
+    } else {
+        // Reuse 32 KiB SMEM for bottom-5 Merkle compression: 1024 leaves -> 32 stored digests.
+        __syncthreads();
+        FDW_t* s_dig = reinterpret_cast<FDW_t*>(s_raw);
+        s_dig[tid] = *reinterpret_cast<const FDW_t*>(state);
+        __syncthreads();
+
+#pragma unroll 1
+        for (int lvl = 0; lvl < 4; lvl++) {
+            const uint32_t half = 512u >> lvl;
+            FDW_t out_val;
+            if (tid < half) {
+                Hasher_t::compress(s_dig[2u * tid].v, s_dig[2u * tid + 1u].v, out_val.v);
+            }
+            __syncthreads();
+            if (tid < half) {
+                s_dig[tid] = out_val;
+            }
+            __syncthreads();
+        }
+
+        if (tid < 32u) {
+            const size_t storedHeight = static_cast<size_t>(tree_height - 5u);
+            const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1u;
+            FDW_t* out_dst = reinterpret_cast<FDW_t*>(
+                digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 32u]);
+            Hasher_t::compress(s_dig[2u * tid].v, s_dig[2u * tid + 1u].v, out_dst[tid].v);
+        }
+    }
+}
+
+template __global__ void zeroPaddedCosetNttPass1<1u, 0>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<2u, 0>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<4u, 0>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<8u, 0>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<16u, 0>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<32u, 0>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+
+template __global__ void zeroPaddedCosetNttPass1<1u, 1>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<2u, 1>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<4u, 1>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<8u, 1>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<16u, 1>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<32u, 1>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+
+template __global__ void zeroPaddedCosetNttPass1<1u, 2>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<2u, 2>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<4u, 2>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<8u, 2>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<16u, 2>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<32u, 2>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
+
+template __global__ void fusedNttPass2LeafHashBottom5<10u>(
+    const fr_t* __restrict__, uint4* __restrict__, kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH], uint32_t, uint32_t, bool, bool);
+template __global__ void fusedNttPass2LeafHashBottom5<11u>(
+    const fr_t* __restrict__, uint4* __restrict__, kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH], uint32_t, uint32_t, bool, bool);
 
 } // namespace kb31_fast_ntt
 #endif
@@ -1071,27 +1322,27 @@ extern "C" rustCudaError_t batch_dft_query_subtrees(
     dummy_shift.val = 0u;
     switch (count) {
     case 1u:
-        kb31_fast_ntt::zeroPaddedCosetNttPass1<1u, true><<<grid1, block1, smem1, stream>>>(
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<1u, 1><<<grid1, block1, smem1, stream>>>(
             d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
         break;
     case 2u:
-        kb31_fast_ntt::zeroPaddedCosetNttPass1<2u, true><<<grid1, block1, smem1, stream>>>(
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<2u, 1><<<grid1, block1, smem1, stream>>>(
             d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
         break;
     case 4u:
-        kb31_fast_ntt::zeroPaddedCosetNttPass1<4u, true><<<grid1, block1, smem1, stream>>>(
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<4u, 1><<<grid1, block1, smem1, stream>>>(
             d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
         break;
     case 8u:
-        kb31_fast_ntt::zeroPaddedCosetNttPass1<8u, true><<<grid1, block1, smem1, stream>>>(
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<8u, 1><<<grid1, block1, smem1, stream>>>(
             d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
         break;
     case 16u:
-        kb31_fast_ntt::zeroPaddedCosetNttPass1<16u, true><<<grid1, block1, smem1, stream>>>(
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<16u, 1><<<grid1, block1, smem1, stream>>>(
             d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
         break;
     default:
-        kb31_fast_ntt::zeroPaddedCosetNttPass1<32u, true><<<grid1, block1, smem1, stream>>>(
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<32u, 1><<<grid1, block1, smem1, stream>>>(
             d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
         break;
     }
@@ -1150,7 +1401,104 @@ extern "C" rustCudaError_t batch_dft_query_subtrees(
     (void)num_queries;
     (void)bottom_levels;
     (void)stream;
-    return static_cast<rustCudaError_t>(cudaErrorNotSupported);
+    CUDA_OK(cudaErrorNotSupported);
+    return CUDA_SUCCESS_CSL;
+#endif
+}
+
+extern "C" rustCudaError_t batch_dft_and_merkle_bottom5(
+    fr_t* d_digests,
+    fr_t* d_chunk,
+    fr_t* d_sponge,
+    const fr_t* d_in,
+    uint32_t lg_domain_size,
+    uint32_t lg_blowup,
+    uint32_t R1,
+    uint32_t R2,
+    uint32_t poly_count,
+    uint32_t chunk_cap,
+    const cudaStream_t stream) {
+    if (poly_count == 0u || chunk_cap == 0u) {
+        return CUDA_SUCCESS_CSL;
+    }
+#if defined(FEATURE_KOALA_BEAR) && !defined(NVIDIA_NTT)
+    if (R2 != 10u && R2 != 11u) {
+        CUDA_OK(cudaErrorNotSupported);
+    }
+    const uint32_t lg_ext = lg_domain_size + lg_blowup;
+    const uint32_t P_nz = 1u << (R1 - lg_blowup);
+    const uint32_t Q = 1u << R2;
+    const size_t smem1 = static_cast<size_t>(P_nz) * 9u * sizeof(fr_t);
+    const uint32_t count = (P_nz + 31u) >> 5;
+    const uint32_t num_blocks2 = 1u << (lg_ext - 10u);
+    fr_t dummy_shift;
+    dummy_shift.val = 0u;
+
+    auto* digests = reinterpret_cast<kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH]>(d_digests);
+    uint4* d_sponge4 = reinterpret_cast<uint4*>(d_sponge);
+
+    for (uint32_t poly_start = 0u; poly_start < poly_count; poly_start += chunk_cap) {
+        const uint32_t rem = poly_count - poly_start;
+        const uint32_t chunk_polys = (rem < chunk_cap) ? rem : chunk_cap;
+        const bool is_first = (poly_start == 0u);
+        const bool is_last = (poly_start + chunk_polys >= poly_count);
+
+        dim3 grid1(Q / 8u, chunk_polys, 1u);
+        dim3 block1(256u, 1u, 1u);
+        switch (count) {
+        case 1u:
+            kb31_fast_ntt::zeroPaddedCosetNttPass1<1u, 2><<<grid1, block1, smem1, stream>>>(
+                d_chunk, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, nullptr, 0u, poly_start);
+            break;
+        case 2u:
+            kb31_fast_ntt::zeroPaddedCosetNttPass1<2u, 2><<<grid1, block1, smem1, stream>>>(
+                d_chunk, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, nullptr, 0u, poly_start);
+            break;
+        case 4u:
+            kb31_fast_ntt::zeroPaddedCosetNttPass1<4u, 2><<<grid1, block1, smem1, stream>>>(
+                d_chunk, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, nullptr, 0u, poly_start);
+            break;
+        case 8u:
+            kb31_fast_ntt::zeroPaddedCosetNttPass1<8u, 2><<<grid1, block1, smem1, stream>>>(
+                d_chunk, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, nullptr, 0u, poly_start);
+            break;
+        case 16u:
+            kb31_fast_ntt::zeroPaddedCosetNttPass1<16u, 2><<<grid1, block1, smem1, stream>>>(
+                d_chunk, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, nullptr, 0u, poly_start);
+            break;
+        default:
+            kb31_fast_ntt::zeroPaddedCosetNttPass1<32u, 2><<<grid1, block1, smem1, stream>>>(
+                d_chunk, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, nullptr, 0u, poly_start);
+            break;
+        }
+        CUDA_OK(cudaGetLastError());
+
+        dim3 grid2(num_blocks2, 1u, 1u);
+        dim3 block2(1024u, 1u, 1u);
+        if (R2 == 10u) {
+            kb31_fast_ntt::fusedNttPass2LeafHashBottom5<10u><<<grid2, block2, 0, stream>>>(
+                d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last);
+        } else {
+            kb31_fast_ntt::fusedNttPass2LeafHashBottom5<11u><<<grid2, block2, 0, stream>>>(
+                d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last);
+        }
+        CUDA_OK(cudaGetLastError());
+    }
+    return CUDA_SUCCESS_CSL;
+#else
+    (void)d_digests;
+    (void)d_chunk;
+    (void)d_sponge;
+    (void)d_in;
+    (void)lg_domain_size;
+    (void)lg_blowup;
+    (void)R1;
+    (void)R2;
+    (void)poly_count;
+    (void)chunk_cap;
+    (void)stream;
+    CUDA_OK(cudaErrorNotSupported);
+    return CUDA_SUCCESS_CSL;
 #endif
 }
 

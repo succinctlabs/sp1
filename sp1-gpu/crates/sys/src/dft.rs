@@ -84,6 +84,20 @@ extern "C" {
         bottom_levels: u32,
         stream: CudaStreamHandle,
     ) -> CudaRustError;
+
+    pub fn batch_dft_and_merkle_bottom5(
+        d_digests: *mut SP1Field,
+        d_chunk: *mut SP1Field,
+        d_sponge: *mut SP1Field,
+        d_in: *const SP1Field,
+        lg_domain_size: u32,
+        lg_blowup: u32,
+        r1: u32,
+        r2: u32,
+        poly_count: u32,
+        chunk_cap: u32,
+        stream: CudaStreamHandle,
+    ) -> CudaRustError;
 }
 
 #[cfg(test)]

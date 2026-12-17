@@ -50,7 +50,7 @@ pub fn local_gpu_opts() -> SP1CoreOpts {
 
     opts.global_dependencies_opt = true;
     opts.recompute_gkr_trace = false;
-    opts.drop_ldes = gpu_memory_gb <= 30;
+    opts.drop_ldes = true;
 
     opts
 }

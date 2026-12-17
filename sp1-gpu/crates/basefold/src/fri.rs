@@ -36,7 +36,7 @@ use sp1_gpu_cudart::{
 };
 use sp1_gpu_merkle_tree::{
     CudaTcsProver, MerkleTree, Poseidon2SP1Field16CudaProver, SingleLayerMerkleTreeProverError,
-    MIN_TRUNCATED_HEIGHT,
+    MERKLE_TRUNCATED_LEVELS, MIN_TRUNCATED_HEIGHT,
 };
 use sp1_gpu_utils::{Ext, Felt, JaggedTraceMle, TraceDenseData};
 
@@ -334,7 +334,8 @@ fn eval_dft_query_subtrees(
                     query_offs_host.push(off);
                 }
 
-                let mut d_u_to_slot = Buffer::<i32, TaskScope>::with_capacity_in(p_rows, scope.clone());
+                let mut d_u_to_slot =
+                    Buffer::<i32, TaskScope>::with_capacity_in(p_rows, scope.clone());
                 d_u_to_slot.extend_from_host_slice(&u_to_slot_host).unwrap();
                 let mut d_query_slots =
                     Buffer::<u32, TaskScope>::with_capacity_in(num_queries, scope.clone());
@@ -451,6 +452,44 @@ fn eval_dft_query_subtrees(
     }
     subtrees
 }
+/// Target device scratch budget for chunked fused NTT + Merkle leaf-hashing (`d_chunk`).
+/// For `lg_ext = 23` (32 MiB/poly) this gives `chunk_cap = 48` (1.5 GiB `d_chunk` + 0.5 GiB
+/// `d_sponge` = 2.0 GiB total vs 6.44 GiB full codeword); for `lg_ext = 22` (16 MiB/poly) this
+/// gives `chunk_cap = 96` (single chunk, zero `d_sponge` for typical recursion shards).
+pub const FUSED_COMMIT_CHUNK_BUDGET_BYTES: usize = 1536 << 20;
+
+/// Device scratch bytes required by the fused chunked commit path for `num_polys` polynomials
+/// of degree `1 << log_height` and blowup `1 << log_blowup`.
+pub fn fused_commit_scratch_bytes(num_polys: usize, log_height: u32, log_blowup: u32) -> usize {
+    if num_polys == 0 {
+        return 0;
+    }
+    let lg_ext = log_height + log_blowup;
+    let m = 1usize << lg_ext;
+    let poly_bytes = m * std::mem::size_of::<Felt>();
+    #[cfg(not(feature = "nvidia-ntt"))]
+    {
+        let r1_max = 12u32.min(10 + log_blowup);
+        let r2 = 10u32.max(lg_ext.saturating_sub(r1_max));
+        let r1 = lg_ext.saturating_sub(r2);
+        if (lg_ext as usize) >= MIN_TRUNCATED_HEIGHT
+            && MERKLE_TRUNCATED_LEVELS == 5
+            && (r2 == 10 || r2 == 11)
+            && r1 >= log_blowup
+            && r1 <= 12
+            && r1 - log_blowup <= 10
+        {
+            let max_chunk_polys = ((FUSED_COMMIT_CHUNK_BUDGET_BYTES / poly_bytes) & !7usize).max(8);
+            if num_polys <= max_chunk_polys {
+                return num_polys * poly_bytes;
+            }
+            let sponge_bytes = m * 16 * std::mem::size_of::<Felt>();
+            return max_chunk_polys * poly_bytes + sponge_bytes;
+        }
+    }
+    num_polys * poly_bytes
+}
+
 pub struct FriCudaProver<GC, P, F> {
     pub tcs_prover: P,
     pub config: FriConfig<F>,
@@ -482,7 +521,6 @@ where
         (<GC as IopCtx>::Digest, CudaStackedPcsProverData<GC>),
         SingleLayerMerkleTreeProverError,
     > {
-        let encoder = CudaDftKoalaBear::default();
         let scope = jagged_trace_mle.dense().dense.backend().clone();
 
         let virtual_tensor = if use_preprocessed {
@@ -490,15 +528,92 @@ where
         } else {
             jagged_trace_mle.main_virtual_tensor(self.log_height)
         };
-        let sizes =
-            [virtual_tensor.sizes()[0], 1 << (self.log_height as usize + self.config.log_blowup())];
+        let poly_count = virtual_tensor.sizes()[0];
+        let log_blowup = self.config.log_blowup as u32;
+        let lg_ext = self.log_height + log_blowup;
+
+        // Fused chunked NTT Pass 2 + Poseidon2 leaf hashing + bottom-5 Merkle compression:
+        // eliminates full codeword allocation, Pass 2 DRAM write/re-read, and power-of-2
+        // stride bank camping during leaf hashing.
+        #[cfg(not(feature = "nvidia-ntt"))]
+        if drop_traces
+            && poly_count > 0
+            && MERKLE_TRUNCATED_LEVELS == 5
+            && (lg_ext as usize) >= MIN_TRUNCATED_HEIGHT
+            && TypeId::of::<GC>() == TypeId::of::<SP1GlobalContext>()
+            && TypeId::of::<P>() == TypeId::of::<Poseidon2SP1Field16CudaProver>()
+            && TypeId::of::<GC::Digest>() == TypeId::of::<[Felt; 8]>()
+        {
+            let r1_max = 12u32.min(10 + log_blowup);
+            let r2 = 10u32.max(lg_ext.saturating_sub(r1_max));
+            let r1 = lg_ext.saturating_sub(r2);
+            if (r2 == 10 || r2 == 11) && r1 >= log_blowup && r1 <= 12 && r1 - log_blowup <= 10 {
+                let height = lg_ext as usize;
+                let stored_height = height - MERKLE_TRUNCATED_LEVELS;
+                let m = 1usize << height;
+                let poly_bytes = m * std::mem::size_of::<Felt>();
+                let max_chunk_polys =
+                    ((FUSED_COMMIT_CHUNK_BUDGET_BYTES / poly_bytes) & !7usize).max(8);
+                let chunk_cap = poly_count.min(max_chunk_polys);
+                let needs_sponge = poly_count > chunk_cap;
+
+                let mut tree = MerkleTree::<GC::Digest, _>::uninit_truncated(
+                    height,
+                    stored_height,
+                    scope.clone(),
+                );
+                let mut d_chunk =
+                    Buffer::<Felt, TaskScope>::with_capacity_in(chunk_cap * m, scope.clone());
+                let mut d_sponge = if needs_sponge {
+                    Some(Buffer::<Felt, TaskScope>::with_capacity_in(m * 16, scope.clone()))
+                } else {
+                    None
+                };
+
+                unsafe {
+                    tree.assume_init();
+                    d_chunk.assume_init();
+                    if let Some(sp) = d_sponge.as_mut() {
+                        sp.assume_init();
+                    }
+                    let d_sponge_ptr =
+                        d_sponge.as_mut().map_or(std::ptr::null_mut(), |sp| sp.as_mut_ptr());
+                    sp1_gpu_cudart::CudaError::result_from_ffi(
+                        sp1_gpu_cudart::sys::dft::batch_dft_and_merkle_bottom5(
+                            tree.digests.as_mut_ptr() as *mut Felt,
+                            d_chunk.as_mut_ptr(),
+                            d_sponge_ptr,
+                            virtual_tensor.as_ptr(),
+                            self.log_height,
+                            log_blowup,
+                            r1,
+                            r2,
+                            poly_count as u32,
+                            chunk_cap as u32,
+                            scope.handle(),
+                        ),
+                    )?;
+                }
+                drop(d_chunk);
+                drop(d_sponge);
+
+                let (commitment, tcs_data) =
+                    self.tcs_prover.finalize_bottom5_tree(tree, poly_count)?;
+                let prover_data =
+                    CudaStackedPcsProverData { merkle_tree_tcs_data: tcs_data, codeword_mle: None };
+                return Ok((commitment, prover_data));
+            }
+        }
+
+        let encoder = CudaDftKoalaBear::default();
+        let sizes = [poly_count, 1 << (lg_ext as usize)];
 
         let mut dst = Tensor::<GC::F, TaskScope>::with_sizes_in(sizes, scope);
         unsafe {
             dst.assume_init();
         }
 
-        encode_batch(encoder, self.config.log_blowup as u32, virtual_tensor, &mut dst).unwrap();
+        encode_batch(encoder, log_blowup, virtual_tensor, &mut dst).unwrap();
 
         // Commit to the tensors.
         let (commitment, tcs_data) = self.tcs_prover.commit_tensors(&dst)?;
@@ -1414,6 +1529,106 @@ mod tests {
                     &mut SP1GlobalContext::default_challenger(),
                 )
                 .unwrap();
+        })
+        .unwrap();
+    }
+
+    #[cfg(not(feature = "nvidia-ntt"))]
+    #[test]
+    fn test_fused_dft_and_merkle_bottom5_matches_unfused() {
+        use rand::{rngs::StdRng, SeedableRng};
+        use sp1_gpu_cudart::run_sync_in_place;
+
+        run_sync_in_place(|scope| {
+            let tcs_prover = Poseidon2SP1Field16CudaProver::new(&scope);
+            let encoder = CudaDftKoalaBear::default();
+            let mut rng = StdRng::seed_from_u64(0x501f_u5ed);
+
+            // (lg_domain, lg_blowup, poly_count, chunk_cap)
+            let cases = [
+                (12u32, 2u32, 13usize, 13usize), // R2=10, R1_nz=2, single-chunk, non-mult-8
+                (12u32, 2u32, 29usize, 8usize),  // R2=10, R1_nz=2, multi-chunk + sponge, non-mult-8
+                (15u32, 2u32, 24usize, 8usize),  // R2=10, R1_nz=5, multi-chunk + sponge, mult-8
+                (20u32, 2u32, 16usize, 16usize), // R2=10, R1_nz=10, single-chunk (recursion height)
+                (21u32, 2u32, 19usize, 8usize), // R2=11, R1_nz=10, multi-chunk + sponge (core height)
+            ];
+
+            for (lg_domain, lg_blowup, poly_count, chunk_cap) in cases {
+                let n = 1usize << lg_domain;
+                let lg_ext = lg_domain + lg_blowup;
+                let m = 1usize << lg_ext;
+                let host_in = Tensor::<Felt>::rand(&mut rng, [poly_count, n]);
+                let d_in = DeviceTensor::from_host(&host_in, &scope).unwrap().into_inner();
+
+                // Reference: encode_batch + commit_tensors
+                let mut dst = Tensor::<Felt, _>::with_sizes_in([poly_count, m], scope.clone());
+                unsafe {
+                    dst.assume_init();
+                }
+                encode_batch(encoder, lg_blowup, d_in.as_view(), &mut dst).unwrap();
+                let (ref_commit, ref_data) = tcs_prover.commit_tensors(&dst).unwrap();
+                drop(dst);
+
+                // Fused chunked NTT Pass 2 + Merkle bottom-5
+                let r1_max = 12u32.min(10 + lg_blowup);
+                let r2 = 10u32.max(lg_ext.saturating_sub(r1_max));
+                let r1 = lg_ext - r2;
+                let height = lg_ext as usize;
+                let stored_height = height - MERKLE_TRUNCATED_LEVELS;
+                let mut tree = MerkleTree::<[Felt; 8], _>::uninit_truncated(
+                    height,
+                    stored_height,
+                    scope.clone(),
+                );
+                let mut d_chunk =
+                    Buffer::<Felt, TaskScope>::with_capacity_in(chunk_cap * m, scope.clone());
+                let mut d_sponge = if poly_count > chunk_cap {
+                    Some(Buffer::<Felt, TaskScope>::with_capacity_in(m * 16, scope.clone()))
+                } else {
+                    None
+                };
+                unsafe {
+                    tree.assume_init();
+                    d_chunk.assume_init();
+                    if let Some(sp) = d_sponge.as_mut() {
+                        sp.assume_init();
+                    }
+                    let d_sponge_ptr =
+                        d_sponge.as_mut().map_or(std::ptr::null_mut(), |sp| sp.as_mut_ptr());
+                    sp1_gpu_cudart::CudaError::result_from_ffi(
+                        sp1_gpu_cudart::sys::dft::batch_dft_and_merkle_bottom5(
+                            tree.digests.as_mut_ptr() as *mut Felt,
+                            d_chunk.as_mut_ptr(),
+                            d_sponge_ptr,
+                            d_in.as_ptr(),
+                            lg_domain,
+                            lg_blowup,
+                            r1,
+                            r2,
+                            poly_count as u32,
+                            chunk_cap as u32,
+                            scope.handle(),
+                        ),
+                    )
+                    .unwrap();
+                }
+                let (fused_commit, fused_data) =
+                    tcs_prover.finalize_bottom5_tree(tree, poly_count).unwrap();
+
+                assert_eq!(
+                    fused_commit, ref_commit,
+                    "commitment mismatch for lg_domain={lg_domain}, lg_blowup={lg_blowup}, \
+                     poly_count={poly_count}, chunk_cap={chunk_cap}"
+                );
+                assert_eq!(fused_data.1, ref_data.1, "raw root mismatch");
+                let ref_digests = DeviceBuffer::from_raw(ref_data.0.digests).to_host().unwrap();
+                let fused_digests = DeviceBuffer::from_raw(fused_data.0.digests).to_host().unwrap();
+                assert_eq!(
+                    fused_digests.as_slice(),
+                    ref_digests.as_slice(),
+                    "tree digests mismatch for lg_domain={lg_domain}, poly_count={poly_count}"
+                );
+            }
         })
         .unwrap();
     }
