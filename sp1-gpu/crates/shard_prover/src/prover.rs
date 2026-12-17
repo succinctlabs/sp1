@@ -94,13 +94,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
             let chip_set: BTreeSet<_> = machine.chips().iter().cloned().collect();
             let backend = backend.clone();
             let mut upload = UploadThread(Some(std::thread::spawn(move || {
-                let mb = Arc::new(upload_machine_bytecode(
-                    &chip_set,
-                    ChunkBudget::recommended(),
-                    &backend,
-                ));
-                mb.warm_jit_in_background();
-                mb
+                Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
             })));
             LazyLock::new(Box::new(move || upload.0.take().unwrap().join().unwrap()) as Box<_>)
         };
