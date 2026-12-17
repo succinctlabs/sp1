@@ -41,54 +41,113 @@ pub use sumcheck::{
 
 pub use execution::{extract_outputs, gkr_transition};
 
-fn prove_materialized_round<C: FieldChallenger<Felt>>(
-    layer: GkrLayer,
+use crate::sumcheck::{
+    active_round_sumcheck_with_context, first_round_sumcheck_with_context,
+    try_prove_fused_fresh_layer, ActiveCircuitLayer, ActiveRoundPoly, CachedDepthMeta,
+    FusedTailWorkspace,
+};
+
+/// Single-threaded evaluation of two equal-length multilinear polynomials at `point`
+/// (avoids Rayon thread-pool contention from `Mle::eval_at` on small <= 4096-element outputs).
+fn eval_mle_host_pair(a: &[Ext], b: &[Ext], point: &Point<Ext>) -> (Ext, Ext) {
+    let n = 1usize << point.dimension();
+    debug_assert_eq!(a.len(), n);
+    debug_assert_eq!(b.len(), n);
+    let mut eq = Vec::with_capacity(n);
+    eq.push(Ext::one());
+    let mut next = Vec::with_capacity(n);
+    for &z in point.iter() {
+        let one_minus_z = Ext::one() - z;
+        next.clear();
+        for &v in &eq {
+            next.push(v * one_minus_z);
+            next.push(v * z);
+        }
+        std::mem::swap(&mut eq, &mut next);
+    }
+    let mut acc_a = Ext::zero();
+    let mut acc_b = Ext::zero();
+    for ((&va, &vb), &e) in a.iter().zip(b.iter()).zip(eq.iter()) {
+        acc_a += va * e;
+        acc_b += vb * e;
+    }
+    (acc_a, acc_b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_active_materialized_round<'a, C: FieldChallenger<Felt> + 'static>(
+    layer: ActiveCircuitLayer<'a>,
     eval_point: &Point<Ext>,
     numerator_eval: Ext,
     denominator_eval: Ext,
     challenger: &mut C,
     heights: &[Option<usize>],
+    cached_meta: &'a [Option<CachedDepthMeta>],
+    mut fused_ws: Option<&mut FusedTailWorkspace>,
 ) -> LogupGkrRoundProof<Ext> {
     let lambda = challenger.sample_ext_element::<Ext>();
     let claim = numerator_eval * lambda + denominator_eval;
+    let backend = layer.dense_data.layer.backend().clone();
+
+    if let Some(ws) = fused_ws.as_deref_mut() {
+        if let Some((sumcheck_proof, openings)) = try_prove_fused_fresh_layer(
+            &backend,
+            &layer.dense_data,
+            layer.num_row_variables,
+            layer.num_interaction_variables,
+            eval_point,
+            lambda,
+            claim,
+            cached_meta,
+            challenger,
+            ws,
+        ) {
+            let [numerator_0, numerator_1, denominator_0, denominator_1] =
+                openings.try_into().unwrap();
+            return LogupGkrRoundProof {
+                numerator_0,
+                numerator_1,
+                denominator_0,
+                denominator_1,
+                sumcheck_proof,
+            };
+        }
+    }
+
     let (interaction_point, row_point) =
         eval_point.split_at(layer.num_interaction_variables as usize);
 
-    let backend = layer.jagged_mle.backend().clone();
     let interaction_point =
         DevicePoint::from_host(&interaction_point, &backend).unwrap().into_inner();
     let row_point = DevicePoint::from_host(&row_point, &backend).unwrap().into_inner();
     let eq_interaction = DevicePoint::new(interaction_point).partial_lagrange();
     let eq_row = DevicePoint::new(row_point).partial_lagrange();
-    let sumcheck_poly = LogupRoundPolynomial {
-        layer: PolynomialLayer::CircuitLayer(layer),
-        eq_row,
-        eq_interaction,
-        lambda,
-        eq_adjustment: Ext::one(),
-        padding_adjustment: Ext::one(),
-        point: eval_point.clone(),
-    };
+    let sumcheck_poly =
+        ActiveRoundPoly::new_circuit(layer, eq_row, eq_interaction, lambda, eval_point.clone());
 
-    // Produce the sumcheck proof.
-    let (sumcheck_proof, openings) = sumcheck::materialized_round_sumcheck_with_heights(
+    let (sumcheck_proof, openings) = active_round_sumcheck_with_context(
         sumcheck_poly,
         challenger,
         claim,
         heights,
+        cached_meta,
+        fused_ws,
     );
     let [numerator_0, numerator_1, denominator_0, denominator_1] = openings.try_into().unwrap();
 
     LogupGkrRoundProof { numerator_0, numerator_1, denominator_0, denominator_1, sumcheck_proof }
 }
 
-fn prove_first_round<C: FieldChallenger<Felt>>(
+#[allow(clippy::too_many_arguments)]
+fn prove_first_round<C: FieldChallenger<Felt> + 'static>(
     layer: FirstGkrLayer,
     eval_point: &Point<Ext>,
     numerator_eval: Ext,
     denominator_eval: Ext,
     challenger: &mut C,
     heights: &[Option<usize>],
+    cached_meta: &[Option<CachedDepthMeta>],
+    fused_ws: Option<&mut FusedTailWorkspace>,
 ) -> LogupGkrRoundProof<Ext> {
     let lambda = challenger.sample_ext_element::<Ext>();
     let claim = numerator_eval * lambda + denominator_eval;
@@ -105,47 +164,69 @@ fn prove_first_round<C: FieldChallenger<Felt>>(
     let sumcheck_poly =
         FirstLayerPolynomial { layer, eq_row, eq_interaction, lambda, point: eval_point.clone() };
 
-    // Produce the sumcheck proof.
-    let (sumcheck_proof, openings) =
-        sumcheck::first_round_sumcheck_with_heights(sumcheck_poly, challenger, claim, heights);
+    let (sumcheck_proof, openings) = first_round_sumcheck_with_context(
+        sumcheck_poly,
+        challenger,
+        claim,
+        heights,
+        cached_meta,
+        fused_ws,
+    );
     let [numerator_0, numerator_1, denominator_0, denominator_1] = openings.try_into().unwrap();
     LogupGkrRoundProof { numerator_0, numerator_1, denominator_0, denominator_1, sumcheck_proof }
 }
 
-pub fn prove_round<'a, C: FieldChallenger<Felt>>(
+pub fn prove_round<'a, C: FieldChallenger<Felt> + 'static>(
     circuit: GkrCircuitLayer<'a>,
     eval_point: &Point<Ext>,
     numerator_eval: Ext,
     denominator_eval: Ext,
     challenger: &mut C,
-) -> LogupGkrRoundProof<Ext> {
-    prove_round_with_heights(circuit, eval_point, numerator_eval, denominator_eval, challenger, &[])
-}
-
-fn prove_round_with_heights<'a, C: FieldChallenger<Felt>>(
-    circuit: GkrCircuitLayer<'a>,
-    eval_point: &Point<Ext>,
-    numerator_eval: Ext,
-    denominator_eval: Ext,
-    challenger: &mut C,
-    heights: &[Option<usize>],
 ) -> LogupGkrRoundProof<Ext> {
     match circuit {
-        GkrCircuitLayer::Materialized(layer) => prove_materialized_round(
-            layer,
-            eval_point,
-            numerator_eval,
-            denominator_eval,
-            challenger,
-            heights,
-        ),
+        GkrCircuitLayer::Materialized(layer) => {
+            let lambda = challenger.sample_ext_element::<Ext>();
+            let claim = numerator_eval * lambda + denominator_eval;
+            let (interaction_point, row_point) =
+                eval_point.split_at(layer.num_interaction_variables as usize);
+
+            let backend = layer.jagged_mle.backend().clone();
+            let interaction_point =
+                DevicePoint::from_host(&interaction_point, &backend).unwrap().into_inner();
+            let row_point = DevicePoint::from_host(&row_point, &backend).unwrap().into_inner();
+            let eq_interaction = DevicePoint::new(interaction_point).partial_lagrange();
+            let eq_row = DevicePoint::new(row_point).partial_lagrange();
+            let sumcheck_poly = LogupRoundPolynomial {
+                layer: PolynomialLayer::CircuitLayer(layer),
+                eq_row,
+                eq_interaction,
+                lambda,
+                eq_adjustment: Ext::one(),
+                padding_adjustment: Ext::one(),
+                point: eval_point.clone(),
+            };
+
+            let (sumcheck_proof, openings) =
+                materialized_round_sumcheck(sumcheck_poly, challenger, claim);
+            let [numerator_0, numerator_1, denominator_0, denominator_1] =
+                openings.try_into().unwrap();
+            LogupGkrRoundProof {
+                numerator_0,
+                numerator_1,
+                denominator_0,
+                denominator_1,
+                sumcheck_proof,
+            }
+        }
         GkrCircuitLayer::FirstLayer(layer) => prove_first_round(
             layer,
             eval_point,
             numerator_eval,
             denominator_eval,
             challenger,
-            heights,
+            &[],
+            &[],
+            None,
         ),
         GkrCircuitLayer::FirstLayerVirtual(_) => unreachable!(),
     }
@@ -153,7 +234,7 @@ fn prove_round_with_heights<'a, C: FieldChallenger<Felt>>(
 
 /// Proves the GKR circuit, layer by layer.
 #[instrument(skip_all, level = "debug")]
-pub fn prove_gkr_circuit<'a, C: FieldChallenger<Felt>>(
+pub fn prove_gkr_circuit<'a, C: FieldChallenger<Felt> + 'static>(
     numerator_value: Ext,
     denominator_value: Ext,
     eval_point: Point<Ext>,
@@ -161,8 +242,7 @@ pub fn prove_gkr_circuit<'a, C: FieldChallenger<Felt>>(
     challenger: &mut C,
     recompute_first_layer: bool,
 ) -> (Point<Ext>, Vec<LogupGkrRoundProof<Ext>>) {
-    // Generation and restriction apply the same height recurrence to each column.
-    // Reuse the measured sizes; metadata itself is still computed on the GPU.
+    let backend = circuit.backend().clone();
     let mut heights = Vec::new();
     for layer in &circuit.materialized_layers {
         if let GkrCircuitLayer::Materialized(layer) = layer {
@@ -171,21 +251,60 @@ pub fn prove_gkr_circuit<'a, C: FieldChallenger<Felt>>(
             heights[depth] = Some(layer.jagged_mle.dense_data.height);
         }
     }
+    let mut cached_meta: Vec<Option<CachedDepthMeta>> = (0..heights.len()).map(|_| None).collect();
+    let mut fused_ws = FusedTailWorkspace::new(&backend);
+
     let mut round_proofs = Vec::new();
-    // Follow the GKR protocol layer by layer.
     let mut numerator_eval = numerator_value;
     let mut denominator_eval = denominator_value;
     let mut eval_point = eval_point;
     while let Some(layer) = circuit.next(recompute_first_layer) {
-        // Generate the round proof.
-        let round_proof = prove_round_with_heights(
-            layer,
-            &eval_point,
-            numerator_eval,
-            denominator_eval,
-            challenger,
-            &heights,
-        );
+        let round_proof = match layer {
+            GkrCircuitLayer::Materialized(layer) => {
+                let depth = layer.num_row_variables as usize;
+                let num_row_variables = layer.num_row_variables;
+                let num_interaction_variables = layer.num_interaction_variables;
+                let sp1_gpu_utils::JaggedMle {
+                    col_index,
+                    start_indices,
+                    column_heights,
+                    dense_data,
+                } = layer.jagged_mle;
+                if cached_meta.len() <= depth {
+                    cached_meta.resize_with(depth + 1, || None);
+                }
+                let height = dense_data.height;
+                cached_meta[depth] =
+                    Some(CachedDepthMeta { col_index, start_indices, column_heights, height });
+                let active_layer = ActiveCircuitLayer::from_cached(
+                    dense_data,
+                    cached_meta[depth].as_ref().unwrap(),
+                    num_row_variables,
+                    num_interaction_variables,
+                );
+                prove_active_materialized_round(
+                    active_layer,
+                    &eval_point,
+                    numerator_eval,
+                    denominator_eval,
+                    challenger,
+                    &heights,
+                    &cached_meta,
+                    Some(&mut fused_ws),
+                )
+            }
+            GkrCircuitLayer::FirstLayer(layer) => prove_first_round(
+                layer,
+                &eval_point,
+                numerator_eval,
+                denominator_eval,
+                challenger,
+                &heights,
+                &cached_meta,
+                Some(&mut fused_ws),
+            ),
+            GkrCircuitLayer::FirstLayerVirtual(_) => unreachable!(),
+        };
 
         // Observe the prover message.
         challenger.observe_ext_element::<Ext>(round_proof.numerator_0);
@@ -275,12 +394,13 @@ where
     assert_eq!(initial_number_of_variables, num_interaction_variables + 1);
     let first_eval_point = challenger.sample_point::<Ext>(initial_number_of_variables);
 
-    // Follow the GKR protocol layer by layer.
-    let first_point =
-        DevicePoint::from_host(&first_eval_point, numerator.backend()).unwrap().into_inner();
-    let first_point_eq = DevicePoint::new(first_point).partial_lagrange();
-    let first_numerator_eval = numerator.eval_at_eq(&first_point_eq).to_host_vec().unwrap()[0];
-    let first_denominator_eval = denominator.eval_at_eq(&first_point_eq).to_host_vec().unwrap()[0];
+    // Evaluate the tiny circuit outputs (<= 2^12 elements) directly on host in a single-threaded
+    // pass (avoiding Rayon thread-pool contention from `Mle::eval_at` and GPU syncs).
+    let (first_numerator_eval, first_denominator_eval) = eval_mle_host_pair(
+        output_host.numerator.guts().as_buffer().as_slice(),
+        output_host.denominator.guts().as_buffer().as_slice(),
+        &first_eval_point,
+    );
 
     let (eval_point, round_proofs) = prove_gkr_circuit(
         first_numerator_eval,
