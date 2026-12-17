@@ -134,7 +134,10 @@ __global__ __launch_bounds__(256, 4) void leafHashAndCompressBottom5(
             Hasher_t::permute_inline(state);
         }
 
-        s_buf[tid] = *reinterpret_cast<FDW_t*>(state);
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            s_buf[tid].v[k] = state[k];
+        }
         __syncthreads();
 
         // Levels 0, 1, 2: 256 -> 128 (4 full warps) -> 64 (2 full warps) -> 32 (1 full warp).

@@ -334,8 +334,42 @@ fn eval_dft_query_subtrees(
                     query_offs_host.push(off);
                 }
 
+                // Append compact metadata for zeroPaddedCosetNttPass1_512<P_NZ, 1>:
+                //   [p_rows .. p_rows + 16):               c64_mask[s] for s in 0..16
+                //   [p_rows + 16 .. p_rows + 33):          s_off[0..=16] prefix sums
+                //   [p_rows + 33 .. p_rows + 33 + slots):  packed (p << 16) | slot
+                if log_blowup <= 4 {
+                    let r1_nz = r1 - log_blowup;
+                    let p_nz_mask = (1usize << r1_nz) - 1;
+                    let mut c64_mask = [0u32; 16];
+                    let mut per_s: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
+                    for (u, &slot) in u_to_slot_host.iter().enumerate() {
+                        if slot >= 0 {
+                            let s = u >> r1_nz;
+                            let p = u & p_nz_mask;
+                            c64_mask[s] |= 1u32 << (p >> 6);
+                            per_s[s].push(((p as u32) << 16) | (slot as u32));
+                        }
+                    }
+                    u_to_slot_host.reserve(16 + 17 + num_slots as usize);
+                    for m in c64_mask {
+                        u_to_slot_host.push(m as i32);
+                    }
+                    let mut off = 0u32;
+                    u_to_slot_host.push(0);
+                    for v in &per_s {
+                        off += v.len() as u32;
+                        u_to_slot_host.push(off as i32);
+                    }
+                    for v in &per_s {
+                        for &packed in v {
+                            u_to_slot_host.push(packed as i32);
+                        }
+                    }
+                }
+
                 let mut d_u_to_slot =
-                    Buffer::<i32, TaskScope>::with_capacity_in(p_rows, scope.clone());
+                    Buffer::<i32, TaskScope>::with_capacity_in(u_to_slot_host.len(), scope.clone());
                 d_u_to_slot.extend_from_host_slice(&u_to_slot_host).unwrap();
                 let mut d_query_slots =
                     Buffer::<u32, TaskScope>::with_capacity_in(num_queries, scope.clone());

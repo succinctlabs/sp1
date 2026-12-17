@@ -652,6 +652,24 @@ impl<T: MinimalTrace> SplicedMinimalTrace<T> {
     pub fn set_last_mem_reads_idx(&mut self, mem_reads_idx: usize) {
         self.last_mem_reads_idx = mem_reads_idx;
     }
+
+    /// Materialize this spliced minimal trace directly into an owned [`sp1_jit::TraceChunk`]
+    /// via a single contiguous slice copy, avoiding bincode serialization/deserialization when
+    /// handing off to an in-memory artifact store.
+    pub fn to_trace_chunk(&self) -> sp1_jit::TraceChunk {
+        let len = self.last_mem_reads_idx - self.memory_reads_idx;
+        let reads = self.mem_reads();
+        assert!(len <= reads.len(), "splice exceeds the underlying memory reads");
+        // SAFETY: The trace owns these initialized, aligned reads for the duration of the copy.
+        let mem_reads = unsafe { std::slice::from_raw_parts(reads.head_raw(), len) };
+        sp1_jit::TraceChunk {
+            start_registers: self.start_registers,
+            pc_start: self.start_pc,
+            clk_start: self.start_clk,
+            clk_end: self.last_clk,
+            mem_reads: std::sync::Arc::from(mem_reads),
+        }
+    }
 }
 
 impl<T: MinimalTrace> MinimalTrace for SplicedMinimalTrace<T> {

@@ -54,7 +54,7 @@ impl<C: SP1ProverComponents> SP1LocalNodeBuilder<C> {
         let max_inflight_shards = std::env::var("SP1_LOCAL_MAX_INFLIGHT_SHARDS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(16);
+            .unwrap_or(10);
         let artifact_client = InMemoryArtifactClient::with_index_and_shard_permits(
             artifact_index.clone(),
             max_inflight_shards,

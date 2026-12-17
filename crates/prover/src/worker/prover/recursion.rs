@@ -380,7 +380,7 @@ impl<A: ArtifactClient, C: SP1ProverComponents>
         let proof = self.prove_shard(keys, record, metrics.clone()).await?;
         // Upload the proof
 
-        self.artifact_client.upload(&output, proof.clone()).await?;
+        self.artifact_client.upload_owned(&output, proof).await?;
         let metadata = metrics.to_metadata();
 
         // Delete the proofs to cleanup.

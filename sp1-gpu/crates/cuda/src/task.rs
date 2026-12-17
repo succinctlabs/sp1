@@ -205,9 +205,8 @@ impl TaskPoolBuilder {
         for (i, _) in (0..num_tasks).enumerate() {
             let stream = CudaStream::create().map_err(TaskPoolBuildError::StreamCreationFailed)?;
             let end_event = CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?;
-            let h2d_staging = Mutex::new(
-                H2dStagingRing::new().map_err(TaskPoolBuildError::EventCreationFailed)?,
-            );
+            let h2d_staging =
+                Mutex::new(H2dStagingRing::new().map_err(TaskPoolBuildError::EventCreationFailed)?);
             tasks.push(Task { owner_id: id, id: i, stream, end_event, h2d_staging });
         }
         let inner = Arc::new(WorkerQueue::new(tasks));

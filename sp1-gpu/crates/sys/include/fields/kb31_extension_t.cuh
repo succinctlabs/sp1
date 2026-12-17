@@ -111,13 +111,11 @@ class kb31_extension_t {
     static __device__ __forceinline__ uint32_t monty_reduce_lt_4mod2(uint64_t a) {
         uint32_t l, h, q, r;
         unpack(l, h, a);
-        if (h >= MOD) {
-            h -= MOD;
-        }
+        h = min(h, h - MOD);
         mul_lo(q, l, M);
         mad_lo_cc(l, q, MOD, l);
         madc_hi(r, q, MOD, h);
-        return r >= MOD ? (r - MOD) : r;
+        return min(r, r - MOD);
     }
 
     __device__ __forceinline__ kb31_extension_t& operator*=(const kb31_extension_t b) {

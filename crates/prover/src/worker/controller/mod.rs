@@ -336,7 +336,7 @@ where
             nonce: proof_nonce,
         };
         let common_input_artifact = self.artifact_client.create_artifact()?;
-        self.artifact_client.upload(&common_input_artifact.clone(), common_input.clone()).await?;
+        self.artifact_client.upload_owned(&common_input_artifact, common_input.clone()).await?;
 
         // Submit the executor as a CoreExecute task
         let execution_output_artifact = self.artifact_client.create_artifact()?;

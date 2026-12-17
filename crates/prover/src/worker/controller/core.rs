@@ -165,7 +165,7 @@ impl CoreExecuteTaskRequest {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum TraceData {
     /// A core record to be proven.
     Core(#[serde(with = "trace_bytes")] Vec<u8>),
@@ -173,6 +173,10 @@ pub enum TraceData {
     Precompile(Vec<PrecompileArtifactSlice>, SyscallCode),
     /// Memory data.
     Memory(Box<GlobalMemoryShard>),
+    /// In-memory-only fast path carrying a materialized [`sp1_jit::TraceChunk`] directly
+    /// without bincode round-tripping. Never emitted on remote/serialized transports.
+    #[serde(skip)]
+    CoreChunk(sp1_jit::TraceChunk),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -634,7 +638,7 @@ pub(super) async fn create_core_proving_task<A: ArtifactClient, W: WorkerClient>
     // Make a deferred marker task. This is used for the worker to send
     // its deferred record back to the controller.
     let deferred_message = match &trace_data {
-        TraceData::Core(_) => {
+        TraceData::Core(_) | TraceData::CoreChunk(_) => {
             let marker_task_id = worker_client
                 .submit_task(
                     TaskType::MarkerDeferredRecord,
@@ -656,7 +660,7 @@ pub(super) async fn create_core_proving_task<A: ArtifactClient, W: WorkerClient>
         TraceData::Memory(_) | TraceData::Precompile(_, _) => None,
     };
 
-    artifact_client.upload(&record_artifact, trace_data).await?;
+    artifact_client.upload_owned(&record_artifact, trace_data).await?;
 
     // Allocate an artifact for the proof
     let proof_artifact = artifact_client.create_artifact()?;

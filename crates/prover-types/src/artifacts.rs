@@ -258,6 +258,31 @@ pub trait ArtifactClient: Send + Sync + Clone + 'static {
             .into())
     }
 
+    /// Returns `true` when this store keeps artifacts in process memory rather than serializing
+    /// over a network/disk transport.
+    fn is_in_memory(&self) -> bool {
+        false
+    }
+
+    /// Upload an owned, cloneable value. In-memory stores retain the typed value directly without
+    /// bincode round-tripping; remote stores fall back to [`upload_with_type`](Self::upload_with_type).
+    fn upload_owned_with_type<T: Serialize + Clone + Send + Sync + 'static>(
+        &self,
+        artifact: &impl ArtifactId,
+        artifact_type: ArtifactType,
+        item: T,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.upload_with_type(artifact, artifact_type, item)
+    }
+
+    fn upload_owned<T: Serialize + Clone + Send + Sync + 'static>(
+        &self,
+        artifact: &impl ArtifactId,
+        item: T,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.upload_owned_with_type(artifact, ArtifactType::UnspecifiedArtifactType, item)
+    }
+
     fn upload<T: Serialize + Send + Sync>(
         &self,
         artifact: &impl ArtifactId,
@@ -279,7 +304,7 @@ pub trait ArtifactClient: Send + Sync + Clone + 'static {
         artifact: &impl ArtifactId,
         item: Vec<u8>,
     ) -> impl Future<Output = Result<()>> + Send {
-        self.upload_with_type(artifact, ArtifactType::Program, item)
+        self.upload_owned_with_type(artifact, ArtifactType::Program, item)
     }
 
     fn download<T: DeserializeOwned + Send + Sync + 'static>(
@@ -388,8 +413,21 @@ impl ProofArtifacts {
 }
 
 #[derive(Clone)]
+struct TypedArtifact {
+    value: Arc<dyn std::any::Any + Send + Sync>,
+    clone_fn: fn(&dyn std::any::Any) -> Box<dyn std::any::Any + Send + Sync>,
+    serialize_fn: fn(&dyn std::any::Any) -> Result<Vec<u8>>,
+}
+
+#[derive(Clone)]
+enum StoredArtifact {
+    Bytes(Arc<Vec<u8>>),
+    Typed(TypedArtifact),
+}
+
+#[derive(Clone)]
 pub struct InMemoryArtifactClient {
-    artifacts: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
+    artifacts: Arc<RwLock<HashMap<String, StoredArtifact>>>,
     refs: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     index: ProofArtifacts,
     shard_permits: Option<Arc<tokio::sync::Semaphore>>,
@@ -428,9 +466,21 @@ impl InMemoryArtifactClient {
         }
     }
 
-    async fn shared_bytes(&self, artifact: &impl ArtifactId) -> Result<Arc<Vec<u8>>> {
+    async fn stored_entry(&self, artifact: &impl ArtifactId) -> Result<StoredArtifact> {
         let artifacts = self.artifacts.read().await;
         artifacts.get(artifact.id()).cloned().ok_or_else(|| anyhow!("artifact not found"))
+    }
+
+    async fn shared_bytes(&self, artifact: &impl ArtifactId) -> Result<Arc<Vec<u8>>> {
+        match self.stored_entry(artifact).await? {
+            StoredArtifact::Bytes(bytes) => Ok(bytes),
+            StoredArtifact::Typed(typed) => {
+                let bytes =
+                    tokio::task::spawn_blocking(move || (typed.serialize_fn)(typed.value.as_ref()))
+                        .await??;
+                Ok(Arc::new(bytes))
+            }
+        }
     }
 }
 
@@ -441,6 +491,36 @@ impl Default for InMemoryArtifactClient {
 }
 
 impl ArtifactClient for InMemoryArtifactClient {
+    fn is_in_memory(&self) -> bool {
+        true
+    }
+
+    async fn upload_owned_with_type<T: Serialize + Clone + Send + Sync + 'static>(
+        &self,
+        artifact: &impl ArtifactId,
+        _artifact_type: ArtifactType,
+        item: T,
+    ) -> Result<()> {
+        fn clone_typed<T: Clone + Send + Sync + 'static>(
+            any: &dyn std::any::Any,
+        ) -> Box<dyn std::any::Any + Send + Sync> {
+            let val = any.downcast_ref::<T>().expect("typed artifact type mismatch");
+            Box::new(val.clone())
+        }
+        fn serialize_typed<T: Serialize + 'static>(any: &dyn std::any::Any) -> Result<Vec<u8>> {
+            let val = any.downcast_ref::<T>().expect("typed artifact type mismatch");
+            Ok(bincode::serialize(val)?)
+        }
+        let typed = TypedArtifact {
+            value: Arc::new(item),
+            clone_fn: clone_typed::<T>,
+            serialize_fn: serialize_typed::<T>,
+        };
+        let mut artifacts = self.artifacts.write().await;
+        artifacts.insert(artifact.id().to_string(), StoredArtifact::Typed(typed));
+        Ok(())
+    }
+
     async fn upload_raw(
         &self,
         artifact: &impl ArtifactId,
@@ -448,7 +528,7 @@ impl ArtifactClient for InMemoryArtifactClient {
         data: Vec<u8>,
     ) -> Result<()> {
         let mut artifacts = self.artifacts.write().await;
-        artifacts.insert(artifact.id().to_string(), Arc::new(data));
+        artifacts.insert(artifact.id().to_string(), StoredArtifact::Bytes(Arc::new(data)));
         Ok(())
     }
 
@@ -465,9 +545,24 @@ impl ArtifactClient for InMemoryArtifactClient {
         artifact: &impl ArtifactId,
         _artifact_type: ArtifactType,
     ) -> Result<T> {
-        // Keep the stored bytes alive while decoding, without copying them or holding the lock.
-        let bytes = self.shared_bytes(artifact).await?;
-        Ok(tokio::task::spawn_blocking(move || bincode::deserialize(bytes.as_slice())).await??)
+        match self.stored_entry(artifact).await? {
+            StoredArtifact::Typed(typed) => {
+                if typed.value.is::<T>() {
+                    let cloned = (typed.clone_fn)(typed.value.as_ref());
+                    let val = *cloned.downcast::<T>().expect("typed artifact downcast failed");
+                    return Ok(val);
+                }
+                let bytes =
+                    tokio::task::spawn_blocking(move || (typed.serialize_fn)(typed.value.as_ref()))
+                        .await??;
+                Ok(tokio::task::spawn_blocking(move || bincode::deserialize(&bytes)).await??)
+            }
+            StoredArtifact::Bytes(bytes) => {
+                // Keep the stored bytes alive while decoding, without copying them or holding the lock.
+                Ok(tokio::task::spawn_blocking(move || bincode::deserialize(bytes.as_slice()))
+                    .await??)
+            }
+        }
     }
 
     async fn exists(

@@ -344,11 +344,22 @@ where
 {
     async fn call(&self, input: SendSpliceTask) -> Result<(), TaskError> {
         let SendSpliceTask { chunk, range } = input;
-        let chunk_bytes = await_blocking(|| bincode::serialize(&chunk))
-            .await
-            .map_err(|e| TaskError::Fatal(anyhow::anyhow!("chunk serialization panicked: {e}")))?
-            .map_err(|e| TaskError::Fatal(anyhow::anyhow!("chunk serialization failed: {e}")))?;
-        let data = TraceData::Core(chunk_bytes);
+        let data = if self.artifact_client.is_in_memory() {
+            let trace_chunk = await_blocking(move || chunk.to_trace_chunk())
+                .await
+                .map_err(|e| TaskError::Fatal(anyhow::anyhow!("chunk copy panicked: {e}")))?;
+            TraceData::CoreChunk(trace_chunk)
+        } else {
+            let chunk_bytes = await_blocking(|| bincode::serialize(&chunk))
+                .await
+                .map_err(|e| {
+                    TaskError::Fatal(anyhow::anyhow!("chunk serialization panicked: {e}"))
+                })?
+                .map_err(|e| {
+                    TaskError::Fatal(anyhow::anyhow!("chunk serialization failed: {e}"))
+                })?;
+            TraceData::Core(chunk_bytes)
+        };
 
         let SpawnProveOutput { deferred_message, proof_data } = create_core_proving_task(
             self.elf_artifact.clone(),

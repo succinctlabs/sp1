@@ -13,16 +13,42 @@ use sp1_recursion_machine::RecursionAir;
 
 use crate::{CudaTracegenAir, F};
 
-fn collect_instructions<T>(
+fn collect_instructions<T: Send>(
     program: &sp1_recursion_executor::RecursionProgram<F>,
     count: usize,
-    select: impl Fn(&sp1_recursion_executor::Instruction<F>) -> Option<T>,
+    select: impl Fn(&sp1_recursion_executor::Instruction<F>) -> Option<T> + Sync,
 ) -> Vec<T> {
-    let mut result = Vec::with_capacity(count);
-    if count > 0 {
-        program.inner.for_each_basic_block(&mut |block| {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut blocks: Vec<&[sp1_recursion_executor::AnalyzedInstruction<F>]> = Vec::new();
+    let mut total_instrs = 0usize;
+    program.inner.for_each_basic_block(&mut |block| {
+        if !block.is_empty() {
+            total_instrs += block.len();
+            blocks.push(block);
+        }
+    });
+    if total_instrs < 8192 {
+        let mut result = Vec::with_capacity(count);
+        for block in blocks {
             result.extend(block.iter().filter_map(|instruction| select(instruction.inner())));
-        });
+        }
+        return result;
+    }
+
+    use rayon::prelude::*;
+    const CHUNK_LEN: usize = 4096;
+    let chunks: Vec<&[sp1_recursion_executor::AnalyzedInstruction<F>]> =
+        blocks.into_iter().flat_map(|b| b.chunks(CHUNK_LEN)).collect();
+    let parts: Vec<Vec<T>> = chunks
+        .into_par_iter()
+        .map(|chunk| chunk.iter().filter_map(|instruction| select(instruction.inner())).collect())
+        .collect();
+    let total_out: usize = parts.iter().map(Vec::len).sum();
+    let mut result = Vec::with_capacity(total_out.max(count));
+    for part in parts {
+        result.extend(part);
     }
     result
 }

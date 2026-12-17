@@ -190,7 +190,7 @@ impl SP1LocalNode {
                 .await?;
             self.inner
                 .artifact_client
-                .upload_with_type(&stdin_artifact, ArtifactType::Stdin, stdin)
+                .upload_owned_with_type(&stdin_artifact, ArtifactType::Stdin, stdin)
                 .await?;
 
             let mode_artifact = Artifact((mode as i32).to_string());

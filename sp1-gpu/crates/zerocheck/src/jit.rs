@@ -41,16 +41,15 @@ const MAX_CHUNKS_PER_GROUP: usize = 4;
 /// prevents `ptxas` stack spills and quadratic compile times on wide chips like KeccakPermute).
 const MAX_GROUP_LIVE_NODES: usize = 250;
 /// Maximum number of fused kernel groups dispatched via `blockIdx.y` in a single NVRTC module.
-/// Kept at 1 because `switch(blockIdx.y)` merges stack frames across groups and `__noinline__`
-/// helpers force CUDA ABI caller-saved spills and REG=255.
-const MAX_GROUPS_PER_MODULE: usize = 1;
-/// Maximum live SSA nodes compiled in one NVRTC translation unit (keeps cold compile time and
-/// peak host compiler RAM tightly bounded).
-const MAX_MODULE_LIVE_NODES: usize = 600;
+/// Each multi-group callee is marked `__noinline__`, so `ptxas` compiles every group independently
+/// with linear compile time and zero cross-group register inflation while cutting kernel launches.
+const MAX_GROUPS_PER_MODULE: usize = 8;
+/// Maximum live SSA nodes compiled in one NVRTC translation unit.
+const MAX_MODULE_LIVE_NODES: usize = 1600;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v10";
+const CACHE_VERSION: &str = "zc_jit_v15";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -415,12 +414,19 @@ pub(crate) unsafe fn launch_jit_uni(
         (&mut a.rest_point_dim as *mut u32).cast(),
         (&mut a.partials as *mut *mut Ext).cast(),
     ];
+    let block_x = if n_blocks == 1 && a.row_count <= 32 {
+        32
+    } else if n_blocks == 1 && a.row_count <= 64 {
+        64
+    } else {
+        JIT_BLOCK_SIZE
+    };
     let rc = (api.cu_launch_kernel)(
         func,
         n_blocks,
         n_groups,
         3,
-        JIT_BLOCK_SIZE,
+        block_x,
         1,
         1,
         0,
@@ -473,8 +479,8 @@ pub(crate) unsafe fn launch_jit_biv(
 // Lazy Per-Chip Compilation + Disk Cache Orchestrator
 // ============================================================================
 
-/// Bounds concurrent NVRTC compilations across threads/machines so cold compile is fast
-/// while keeping peak compiler host RAM well under 1 GiB.
+/// Bounds concurrent NVRTC compilations across threads/machines so cold compile stays fast
+/// while keeping peak compiler host RAM strictly within the 16 GiB budget.
 const MAX_CONCURRENT_NVRTC: usize = 1;
 
 struct NvrtcSemaphore {
@@ -591,12 +597,12 @@ impl LazyChipJit {
             let mut max_uni_regs = 0i32;
             let mut max_biv_regs = 0i32;
             for (_, ssa, _) in &chunk_ssas[range.clone()] {
-                let (_, pu) = schedule_ssa_chunk(ssa, true);
-                let (_, pb) = schedule_ssa_chunk(ssa, false);
+                let (_, pu) = plan_ssa_chunk(ssa, true);
+                let (_, pb) = plan_ssa_chunk(ssa, false);
                 max_uni_regs = max_uni_regs.max(pu);
                 max_biv_regs = max_biv_regs.max(pb);
             }
-            let uni_min_blocks = if max_uni_regs <= 52 { 4 } else { 2 };
+            let uni_min_blocks = if max_uni_regs <= 72 { 4 } else { 2 };
             let biv_min_blocks = if max_biv_regs <= 28 {
                 8
             } else if max_biv_regs <= 88 {
@@ -709,6 +715,15 @@ impl LazyChipJit {
             }
         });
         drop(results_mutex);
+        #[cfg(target_os = "linux")]
+        if compiled_any.load(std::sync::atomic::Ordering::Relaxed) {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> c_int;
+            }
+            unsafe {
+                let _ = malloc_trim(0);
+            }
+        }
 
         let mut modules: Vec<JitModule> = Vec::with_capacity(num_mods);
         let mut groups: Vec<JitChunkKernels> = Vec::with_capacity(num_mods);
@@ -1272,13 +1287,13 @@ __device__ __forceinline__ uint32_t kb_neg(uint32_t a) {
 
 __device__ __forceinline__ uint32_t kb_mul(uint32_t a, uint32_t b) {
     uint32_t tl, th;
-    asm volatile(
+    asm(
         "mul.lo.u32 %0, %2, %3;\n\t"
         "mul.hi.u32 %1, %2, %3;\n\t"
         : "=r"(tl), "=r"(th)
         : "r"(a), "r"(b));
     uint32_t red = tl * KB_M;
-    asm volatile(
+    asm(
         "mad.lo.cc.u32 %0, %2, %3, %0;\n\t"
         "madc.hi.u32 %1, %2, %3, %1;\n\t"
         : "+r"(tl), "+r"(th)
@@ -1294,7 +1309,7 @@ __device__ __forceinline__ uint32_t kb_monty_reduce_small(uint64_t x) {
     uint32_t lo = (uint32_t)x;
     uint32_t hi = (uint32_t)(x >> 32);
     uint32_t red = lo * KB_M;
-    asm volatile(
+    asm(
         "mad.lo.cc.u32 %0, %2, %3, %0;\n\t"
         "madc.hi.u32 %1, %2, %3, %1;\n\t"
         : "+r"(lo), "+r"(hi)
@@ -1309,10 +1324,20 @@ __device__ __forceinline__ Ext4 ext_zero() {
 }
 
 __device__ __forceinline__ Ext4 load_ext(const Ext4* __restrict__ ptr, uint64_t idx) {
-    uint4 u = __ldg(reinterpret_cast<const uint4*>(ptr + idx));
+    uint32_t x, y, z, w;
+    asm volatile(
+        "ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
+        : "l"(ptr + idx));
     Ext4 r;
-    r.v[0] = u.x; r.v[1] = u.y; r.v[2] = u.z; r.v[3] = u.w;
+    r.v[0] = x; r.v[1] = y; r.v[2] = z; r.v[3] = w;
     return r;
+}
+
+__device__ __forceinline__ uint32_t load_u32_nc(const uint32_t* __restrict__ ptr) {
+    uint32_t x;
+    asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(x) : "l"(ptr));
+    return x;
 }
 
 __device__ __forceinline__ void store_ext(Ext4* __restrict__ ptr, uint64_t idx, Ext4 val) {
@@ -1376,7 +1401,7 @@ __device__ __forceinline__ Ext4 ext_mul_kb(Ext4 a, uint32_t b) {
     return r;
 }
 
-__device__ __forceinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
+__device__ __noinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
     Ext4 r;
     uint64_t t;
     t = (uint64_t)a.v[3] * b.v[1] + (uint64_t)a.v[2] * b.v[2] + (uint64_t)a.v[1] * b.v[3];
@@ -1400,7 +1425,7 @@ __device__ __forceinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
     return r;
 }
 
-__device__ __forceinline__ Acc64 ext_mul_acc64_ptr(
+__device__ __noinline__ Acc64 ext_mul_acc64_ptr(
     Acc64 acc,
     const Ext4* __restrict__ alpha_ptr,
     Ext4 b
@@ -1441,32 +1466,36 @@ __device__ __forceinline__ Acc64 ext_mul_kb_acc64_ptr(
     return acc;
 }
 
-// Linear interpolation of an Ext4 pair at x in {0, 2, 4} for block-uniform e = blockIdx.z:
-//   e=0: x=0 -> z (skips loading o completely)
-//   e=1: x=2 -> 2*o - z
-//   e=2: x=4 -> 4*o - 3*z
-__device__ __forceinline__ Ext4 interp_pair_ext_fast(
-    const Ext4* __restrict__ p,
-    int e
-) {
-    Ext4 z = load_ext(p, 0ULL);
-    if (e == 0) {
-        return z;
-    }
-    Ext4 o = load_ext(p, 1ULL);
-    Ext4 o2 = ext_add(o, o);
-    if (e == 1) {
-        return ext_sub(o2, z);
-    }
-    Ext4 o4 = ext_add(o2, o2);
-    Ext4 z2 = ext_add(z, z);
-    Ext4 z3 = ext_add(z2, z);
-    return ext_sub(o4, z3);
+// Branchless linear interpolation of a KoalaBear pair at x = e_mul in {0, 2, 4}:
+//   returns (z + e_mul * (o - z)) mod P in [0, P).
+// Eliminates per-leaf branches so PTXAS optimizes the entire chunk as a single basic block.
+__device__ __forceinline__ uint32_t interp_kb_lin(uint32_t z, uint32_t o, uint32_t e_mul) {
+    uint32_t diff = (o - z) + KB_MOD;
+    uint64_t t = (uint64_t)z + (uint64_t)e_mul * (uint64_t)diff;
+    uint32_t q = (uint32_t)(t >> 31);
+    uint32_t u = ((uint32_t)t & 0x7fffffffu) + q * 0x00ffffffu;
+    return min(u, u - KB_MOD);
 }
 
-// Bilinear interpolation of a KoalaBear quadruple on the 12 non-boolean nodes of
-// {0, 1, 2, 4}^2 using block-uniform integer weights (w00, w01, w10, w11) and non-negativity
-// bias. Skips zero-weight loads (2 of 4 loads eliminated on 8 of the 12 nodes).
+// Branchless linear interpolation of an Ext4 pair at x = e_mul in {0, 2, 4} (e_mul = blockIdx.z << 1).
+// p[0] and p[1] occupy a single 32-byte L1 sector so loading both incurs zero extra DRAM sectors.
+__device__ __forceinline__ Ext4 interp_pair_ext_fast(
+    const Ext4* __restrict__ p,
+    uint32_t e_mul
+) {
+    Ext4 z = load_ext(p, 0ULL);
+    Ext4 o = load_ext(p, 1ULL);
+    Ext4 r;
+    r.v[0] = interp_kb_lin(z.v[0], o.v[0], e_mul);
+    r.v[1] = interp_kb_lin(z.v[1], o.v[1], e_mul);
+    r.v[2] = interp_kb_lin(z.v[2], o.v[2], e_mul);
+    r.v[3] = interp_kb_lin(z.v[3], o.v[3], e_mul);
+    return r;
+}
+
+// Branchless bilinear interpolation of a KoalaBear quadruple on the 12 non-boolean nodes of
+// {0, 1, 2, 4}^2. All 4 elements reside in a single 16-byte span within one 32-byte L1 sector,
+// and unconditional loads eliminate 4 CFG branches per leaf for straight-line PTXAS scheduling.
 __device__ __forceinline__ uint32_t interp_quad_kb_fast(
     const uint32_t* __restrict__ p,
     uint32_t hi_off,
@@ -1476,21 +1505,18 @@ __device__ __forceinline__ uint32_t interp_quad_kb_fast(
     int w11,
     int64_t w_bias
 ) {
-    int64_t s = w_bias;
-    if (w00 != 0) s += (int64_t)w00 * (int64_t)__ldg(p);
-    if (w01 != 0) s += (int64_t)w01 * (int64_t)__ldg(p + 1u);
-    if (w10 != 0) s += (int64_t)w10 * (int64_t)__ldg(p + hi_off);
-    if (w11 != 0) s += (int64_t)w11 * (int64_t)__ldg(p + hi_off + 1u);
+    int64_t s = w_bias
+        + (int64_t)w00 * (int64_t)load_u32_nc(p)
+        + (int64_t)w01 * (int64_t)load_u32_nc(p + 1u)
+        + (int64_t)w10 * (int64_t)load_u32_nc(p + hi_off)
+        + (int64_t)w11 * (int64_t)load_u32_nc(p + hi_off + 1u);
     uint32_t q = (uint32_t)((uint64_t)s >> 31);
     uint32_t u = ((uint32_t)s & 0x7fffffffu) + q * 0x00ffffffu;
     return min(u, u - KB_MOD);
 }
 
 __device__ __forceinline__ Ext4 block_reduce_ext(Ext4 val) {
-    __shared__ Ext4 smem[8];
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t warp = threadIdx.x >> 5;
-    const uint32_t n_warps = blockDim.x >> 5;
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         Ext4 o;
@@ -1500,6 +1526,12 @@ __device__ __forceinline__ Ext4 block_reduce_ext(Ext4 val) {
         o.v[3] = __shfl_down_sync(0xffffffffu, val.v[3], offset);
         val = ext_add(val, o);
     }
+    if (blockDim.x <= 32u) {
+        return val;
+    }
+    __shared__ Ext4 smem[8];
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t n_warps = blockDim.x >> 5;
     if (lane == 0u) {
         smem[warp] = val;
     }
@@ -1520,16 +1552,33 @@ __device__ __forceinline__ Ext4 block_reduce_ext(Ext4 val) {
 }
 "#;
 
-/// Schedule live non-Const, non-Public SSA nodes in topological order to minimize peak live
-/// register pressure. Leaves are emitted lazily right before their first consumer so they do
-/// not sit live across unrelated subtrees. Returns `(order, peak_live_regs)`.
-fn schedule_ssa_chunk(ssa: &SsaChunk, ext_mode: bool) -> (Vec<SsaId>, i32) {
+#[derive(Clone, Copy)]
+enum ValRef {
+    Const(u32),
+    Public(u32),
+    Compute(SsaId),
+    Leaf(SsaId, u32),
+}
+
+enum EmitStep {
+    LoadLeaf { id: SsaId, ver: u32, emit_asserts: bool },
+    Compute { id: SsaId, op_a: ValRef, op_b: Option<ValRef> },
+}
+
+/// Schedule compute SSA nodes to minimize live register pressure and plan Leaf loads with
+/// Belady's OPT cache replacement so live leaf registers never blow the SM register budget
+/// (reloading evicted leaves from L1 instead of spilling to local memory).
+/// Returns `(steps, peak_live_regs)`.
+fn plan_ssa_chunk(ssa: &SsaChunk, ext_mode: bool) -> (Vec<EmitStep>, i32) {
     let n = ssa.nodes.len();
-    let is_tracked = |id: SsaId| -> bool {
-        ssa.live[id] && !matches!(ssa.nodes[id], SsaNode::Const(_) | SsaNode::Public(_))
+    let is_compute = |id: SsaId| -> bool {
+        ssa.live[id]
+            && matches!(
+                ssa.nodes[id],
+                SsaNode::Add(_, _) | SsaNode::Sub(_, _) | SsaNode::Mul(_, _) | SsaNode::Neg(_)
+            )
     };
-    let is_compute =
-        |id: SsaId| -> bool { is_tracked(id) && !matches!(ssa.nodes[id], SsaNode::Leaf(_)) };
+    let is_leaf = |id: SsaId| -> bool { ssa.live[id] && matches!(ssa.nodes[id], SsaNode::Leaf(_)) };
     let weight = |id: SsaId| -> i32 {
         if !ext_mode || ssa.is_base_in_ext[id] {
             1
@@ -1537,119 +1586,296 @@ fn schedule_ssa_chunk(ssa: &SsaChunk, ext_mode: bool) -> (Vec<SsaId>, i32) {
             4
         }
     };
-    let unique_deps = |id: SsaId| -> [Option<SsaId>; 2] {
+    let leaf_weight: i32 = if ext_mode { 4 } else { 1 };
+    let raw_deps = |id: SsaId| -> (SsaId, Option<SsaId>) {
         match ssa.nodes[id] {
-            SsaNode::Add(a, b) | SsaNode::Sub(a, b) | SsaNode::Mul(a, b) => {
-                let da = is_tracked(a).then_some(a);
-                let db = (b != a && is_tracked(b)).then_some(b);
-                [da, db]
-            }
-            SsaNode::Neg(a) => [is_tracked(a).then_some(a), None],
-            SsaNode::Const(_) | SsaNode::Leaf(_) | SsaNode::Public(_) => [None, None],
+            SsaNode::Add(a, b) | SsaNode::Sub(a, b) | SsaNode::Mul(a, b) => (a, Some(b)),
+            SsaNode::Neg(a) => (a, None),
+            SsaNode::Const(_) | SsaNode::Leaf(_) | SsaNode::Public(_) => unreachable!(),
         }
     };
+    let unique_compute_deps = |id: SsaId| -> [Option<SsaId>; 2] {
+        let (a, b_opt) = raw_deps(id);
+        let da = is_compute(a).then_some(a);
+        let db = b_opt.filter(|&b| b != a && is_compute(b));
+        [da, db]
+    };
+    let unique_leaf_deps = |id: SsaId| -> [Option<SsaId>; 2] {
+        let (a, b_opt) = raw_deps(id);
+        let da = is_leaf(a).then_some(a);
+        let db = b_opt.filter(|&b| b != a && is_leaf(b));
+        [da, db]
+    };
 
-    let mut consumers: Vec<Vec<SsaId>> = vec![Vec::new(); n];
-    let mut rem_uses: Vec<usize> = vec![0; n];
-    let mut rem_nonleaf_deps: Vec<usize> = vec![0; n];
-    let mut ready: Vec<SsaId> = Vec::new();
-    let mut tracked_count = 0usize;
+    // Phase 1: Sethi-Ullman root-clustered DFS scheduling.
+    // Evaluates one assertion sink's unemitted sub-DAG completely (heavy child first) before
+    // starting another sink, and clusters sinks that share already-live compute subexpressions
+    // back-to-back so peak live compute registers stay minimal.
+    let mut rem_compute_uses_init: Vec<usize> = vec![0; n];
+    let mut need: Vec<i32> = vec![0; n];
+    let mut compute_count = 0usize;
 
     for id in 0..n {
-        if !is_tracked(id) {
-            continue;
-        }
-        tracked_count += 1;
         if !is_compute(id) {
             continue;
         }
-        for op in unique_deps(id).into_iter().flatten() {
-            consumers[op].push(id);
-            rem_uses[op] += 1;
-            if is_compute(op) {
-                rem_nonleaf_deps[id] += 1;
+        compute_count += 1;
+        let deps = unique_compute_deps(id);
+        for dep in deps.into_iter().flatten() {
+            rem_compute_uses_init[dep] += 1;
+        }
+        need[id] = match deps {
+            [None, None] => weight(id),
+            [Some(a), None] | [None, Some(a)] => need[a].max(weight(id)),
+            [Some(a), Some(b)] => {
+                let (hi, lo, extra) = if need[a] >= need[b] {
+                    (need[a], need[b], weight(a))
+                } else {
+                    (need[b], need[a], weight(b))
+                };
+                hi.max(lo + extra).max(weight(id))
             }
-        }
-        if rem_nonleaf_deps[id] == 0 {
-            ready.push(id);
-        }
+        };
     }
 
-    let mut emitted = vec![false; n];
-    let mut order: Vec<SsaId> = Vec::with_capacity(tracked_count);
-    let mut cur_regs: i32 = 0;
-    let mut peak_regs: i32 = 0;
+    let mut remaining_sinks: Vec<SsaId> =
+        (0..n).filter(|&id| is_compute(id) && rem_compute_uses_init[id] == 0).collect();
 
-    while !ready.is_empty() {
+    let mut emitted: Vec<bool> = vec![false; n];
+    let mut rem_uses: Vec<usize> = rem_compute_uses_init.clone();
+    let hot_cap: usize = if ext_mode { 6 } else { 16 };
+    let mut hot_leaves: Vec<SsaId> = Vec::with_capacity(hot_cap + 2);
+    let mut compute_order: Vec<SsaId> = Vec::with_capacity(compute_count);
+
+    // Scratch arrays reused across candidate sink evaluations to avoid allocations.
+    let mut visit_stamp: Vec<u32> = vec![0; n];
+    let mut cur_stamp: u32 = 0;
+    let mut internal_uses: Vec<usize> = vec![0; n];
+    let mut touched_live: Vec<usize> = vec![0; n];
+    let mut sub_nodes: Vec<SsaId> = Vec::new();
+    let mut touched_live_list: Vec<SsaId> = Vec::new();
+    let mut sub_leaves: Vec<SsaId> = Vec::new();
+    let mut dfs_stack: Vec<SsaId> = Vec::new();
+
+    fn emit_dfs<F>(
+        id: SsaId,
+        emitted: &mut [bool],
+        rem_uses: &mut [usize],
+        need: &[i32],
+        compute_order: &mut Vec<SsaId>,
+        unique_compute_deps: &F,
+    ) where
+        F: Fn(SsaId) -> [Option<SsaId>; 2],
+    {
+        if emitted[id] {
+            return;
+        }
+        let deps = unique_compute_deps(id);
+        match deps {
+            [Some(a), Some(b)] => {
+                let (first, second) = if need[a] >= need[b] { (a, b) } else { (b, a) };
+                emit_dfs(first, emitted, rem_uses, need, compute_order, unique_compute_deps);
+                emit_dfs(second, emitted, rem_uses, need, compute_order, unique_compute_deps);
+            }
+            [Some(a), None] | [None, Some(a)] => {
+                emit_dfs(a, emitted, rem_uses, need, compute_order, unique_compute_deps);
+            }
+            [None, None] => {}
+        }
+        emitted[id] = true;
+        for dep in deps.into_iter().flatten() {
+            rem_uses[dep] -= 1;
+        }
+        compute_order.push(id);
+    }
+
+    while !remaining_sinks.is_empty() {
         let mut best_pos = 0usize;
-        let mut best_key = (i32::MAX, true, usize::MAX);
-        for (pos, &u) in ready.iter().enumerate() {
-            let mut net_delta = if rem_uses[u] > 0 { weight(u) } else { 0 };
-            for op in unique_deps(u).into_iter().flatten() {
-                if emitted[op] {
-                    if rem_uses[op] == 1 {
-                        net_delta -= weight(op);
+        let mut best_key = (i32::MAX, i32::MAX, i32::MAX, usize::MAX, usize::MAX);
+
+        for (pos, &sink) in remaining_sinks.iter().enumerate() {
+            cur_stamp = cur_stamp.wrapping_add(1);
+            if cur_stamp == 0 {
+                visit_stamp.fill(0);
+                cur_stamp = 1;
+            }
+            sub_nodes.clear();
+            touched_live_list.clear();
+            sub_leaves.clear();
+            dfs_stack.clear();
+
+            if !emitted[sink] {
+                visit_stamp[sink] = cur_stamp;
+                dfs_stack.push(sink);
+            }
+            while let Some(u) = dfs_stack.pop() {
+                sub_nodes.push(u);
+                for dep in unique_compute_deps(u).into_iter().flatten() {
+                    if emitted[dep] {
+                        if touched_live[dep] == 0 {
+                            touched_live_list.push(dep);
+                        }
+                        touched_live[dep] += 1;
+                    } else {
+                        internal_uses[dep] += 1;
+                        if visit_stamp[dep] != cur_stamp {
+                            visit_stamp[dep] = cur_stamp;
+                            dfs_stack.push(dep);
+                        }
                     }
-                } else if rem_uses[op] > 1 {
-                    // Lazy Leaf load that will remain live for subsequent consumers.
-                    net_delta += weight(op);
+                }
+                for lid in unique_leaf_deps(u).into_iter().flatten() {
+                    if visit_stamp[lid] != cur_stamp {
+                        visit_stamp[lid] = cur_stamp;
+                        sub_leaves.push(lid);
+                    }
                 }
             }
-            let key = (net_delta, ssa.asserts_at[u].is_empty(), u);
+
+            let mut freed_regs: i32 = 0;
+            for &dep in &touched_live_list {
+                if touched_live[dep] == rem_uses[dep] {
+                    freed_regs += weight(dep);
+                }
+                touched_live[dep] = 0;
+            }
+            let shared_live_hits = touched_live_list.len() as i32;
+
+            let mut newly_live_shared_regs: i32 = 0;
+            for &u in &sub_nodes {
+                if internal_uses[u] < rem_uses[u] {
+                    newly_live_shared_regs += weight(u);
+                }
+                internal_uses[u] = 0;
+            }
+
+            let leaf_misses = sub_leaves.iter().filter(|lid| !hot_leaves.contains(lid)).count();
+            let key = (
+                newly_live_shared_regs - freed_regs,
+                -shared_live_hits,
+                need[sink],
+                leaf_misses,
+                sink,
+            );
             if key < best_key {
                 best_key = key;
                 best_pos = pos;
             }
         }
 
-        let u = ready.swap_remove(best_pos);
-        for op in unique_deps(u).into_iter().flatten() {
-            if !emitted[op] {
-                debug_assert!(matches!(ssa.nodes[op], SsaNode::Leaf(_)));
-                emitted[op] = true;
-                order.push(op);
-                cur_regs += weight(op);
-                if cur_regs > peak_regs {
-                    peak_regs = cur_regs;
+        let sink = remaining_sinks.swap_remove(best_pos);
+        let prev_len = compute_order.len();
+        emit_dfs(
+            sink,
+            &mut emitted,
+            &mut rem_uses,
+            &need,
+            &mut compute_order,
+            &unique_compute_deps,
+        );
+        for &u in &compute_order[prev_len..] {
+            for lid in unique_leaf_deps(u).into_iter().flatten() {
+                if let Some(p) = hot_leaves.iter().position(|&x| x == lid) {
+                    hot_leaves.remove(p);
+                }
+                hot_leaves.push(lid);
+                if hot_leaves.len() > hot_cap {
+                    hot_leaves.remove(0);
                 }
             }
         }
-        emitted[u] = true;
-        order.push(u);
-        cur_regs += weight(u);
-        if cur_regs > peak_regs {
-            peak_regs = cur_regs;
-        }
-        if rem_uses[u] == 0 {
-            cur_regs -= weight(u);
-        }
+    }
+    debug_assert_eq!(compute_order.len(), compute_count);
 
-        for op in unique_deps(u).into_iter().flatten() {
-            rem_uses[op] -= 1;
-            if rem_uses[op] == 0 {
-                cur_regs -= weight(op);
+    // Phase 2: Record future use positions of every live Leaf for Belady's OPT replacement.
+    let mut leaf_uses: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (pos, &u) in compute_order.iter().enumerate() {
+        for lid in unique_leaf_deps(u).into_iter().flatten() {
+            leaf_uses[lid].push(pos);
+        }
+    }
+    let next_use_after = |lid: SsaId, pos: usize| -> usize {
+        let uses = &leaf_uses[lid];
+        let idx = uses.partition_point(|&p| p <= pos);
+        uses.get(idx).copied().unwrap_or(usize::MAX)
+    };
+
+    // Phase 3: Emit Leaf loads + Compute steps under a tight live-register cap.
+    let mut steps: Vec<EmitStep> = Vec::with_capacity(compute_count + n / 2);
+    let mut rem_live_uses = rem_compute_uses_init;
+    let mut live_compute_regs: i32 = 0;
+    let mut peak_regs: i32 = 0;
+    let mut cached_leaves: Vec<(SsaId, u32)> = Vec::new();
+    let mut leaf_ver: Vec<u32> = vec![0; n];
+
+    for (pos, &u) in compute_order.iter().enumerate() {
+        let (raw_a, raw_b_opt) = raw_deps(u);
+        let mut resolve = |op: SsaId, protected: Option<SsaId>| -> ValRef {
+            match ssa.nodes[op] {
+                SsaNode::Const(c) => ValRef::Const(c),
+                SsaNode::Public(pv) => ValRef::Public(pv),
+                SsaNode::Leaf(_) => {
+                    if let Some(&(_, ver)) = cached_leaves.iter().find(|&&(lid, _)| lid == op) {
+                        return ValRef::Leaf(op, ver);
+                    }
+                    let leaf_cap: usize = if ext_mode {
+                        ((40 - live_compute_regs).max(8) / 4) as usize
+                    } else {
+                        (48 - live_compute_regs).max(4) as usize
+                    };
+                    while cached_leaves.len() >= leaf_cap {
+                        let evict_idx = cached_leaves
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, &(lid, _))| lid != op && Some(lid) != protected)
+                            .max_by_key(|(_, &(lid, _))| next_use_after(lid, pos))
+                            .map(|(idx, _)| idx);
+                        if let Some(idx) = evict_idx {
+                            cached_leaves.remove(idx);
+                        } else {
+                            break;
+                        }
+                    }
+                    leaf_ver[op] += 1;
+                    let ver = leaf_ver[op];
+                    steps.push(EmitStep::LoadLeaf { id: op, ver, emit_asserts: ver == 1 });
+                    cached_leaves.push((op, ver));
+                    peak_regs =
+                        peak_regs.max(live_compute_regs + cached_leaves.len() as i32 * leaf_weight);
+                    ValRef::Leaf(op, ver)
+                }
+                _ => ValRef::Compute(op),
+            }
+        };
+
+        let op_a = resolve(raw_a, raw_b_opt);
+        let op_b = raw_b_opt.map(|b| resolve(b, Some(raw_a)));
+        steps.push(EmitStep::Compute { id: u, op_a, op_b });
+
+        live_compute_regs += weight(u);
+        peak_regs = peak_regs.max(live_compute_regs + cached_leaves.len() as i32 * leaf_weight);
+        if rem_live_uses[u] == 0 {
+            live_compute_regs -= weight(u);
+        }
+        for dep in unique_compute_deps(u).into_iter().flatten() {
+            rem_live_uses[dep] -= 1;
+            if rem_live_uses[dep] == 0 {
+                live_compute_regs -= weight(dep);
             }
         }
-        for &c in &consumers[u] {
-            rem_nonleaf_deps[c] -= 1;
-            if rem_nonleaf_deps[c] == 0 {
-                ready.push(c);
-            }
-        }
+        // Release any cached leaf that has no further uses after `pos`.
+        cached_leaves.retain(|&(lid, _)| next_use_after(lid, pos) != usize::MAX);
     }
 
     // Emit any remaining live Leaves that had direct assertions and no compute consumers.
     for id in 0..n {
-        if is_tracked(id) && !emitted[id] {
-            debug_assert!(matches!(ssa.nodes[id], SsaNode::Leaf(_)));
-            emitted[id] = true;
-            order.push(id);
-            peak_regs = peak_regs.max(cur_regs + weight(id));
+        if is_leaf(id) && leaf_ver[id] == 0 {
+            steps.push(EmitStep::LoadLeaf { id, ver: 1, emit_asserts: true });
+            peak_regs = peak_regs.max(live_compute_regs + leaf_weight);
         }
     }
 
-    debug_assert_eq!(order.len(), tracked_count);
-    (order, peak_regs)
+    (steps, peak_regs)
 }
 
 fn generate_module_cuda_source(
@@ -1686,11 +1912,12 @@ fn emit_hoisted_publics_group(out: &mut String, ssas: &[&SsaChunk], indent: &str
     }
 }
 
-fn kb_expr(ssa: &SsaChunk, id: SsaId) -> String {
-    match ssa.nodes[id] {
-        SsaNode::Const(c) => format!("0x{c:08x}u"),
-        SsaNode::Public(pv_idx) => format!("pub_{pv_idx}"),
-        _ => format!("v{id}"),
+fn val_ref_expr(v: ValRef) -> String {
+    match v {
+        ValRef::Const(c) => format!("0x{c:08x}u"),
+        ValRef::Public(pv_idx) => format!("pub_{pv_idx}"),
+        ValRef::Compute(id) => format!("v{id}"),
+        ValRef::Leaf(id, ver) => format!("l{id}_{ver}"),
     }
 }
 
@@ -1753,20 +1980,22 @@ fn emit_uni_ext_group_fn(
     group_idx: usize,
     bcs: &[&ChunkBytecode],
     ssas: &[&SsaChunk],
+    noinline: bool,
 ) {
-    let schedules: Vec<(Vec<SsaId>, i32)> =
-        ssas.iter().map(|ssa| schedule_ssa_chunk(ssa, true)).collect();
+    let plans: Vec<(Vec<EmitStep>, i32)> =
+        ssas.iter().map(|ssa| plan_ssa_chunk(ssa, true)).collect();
+    let qual = if noinline { "__noinline__" } else { "__forceinline__" };
     let _ = writeln!(
         out,
         r#"
-__device__ __forceinline__ Ext4 zc_uni_group_{group_idx}(
+__device__ {qual} Ext4 zc_uni_group_{group_idx}(
     const Ext4* __restrict__ main_row,
     const Ext4* __restrict__ prep_row,
     const uint32_t* __restrict__ public_values,
     const Ext4* __restrict__ powers_of_alpha,
     uint64_t h64,
     uint32_t chip_alpha_offset,
-    int e
+    uint32_t e_mul
 ) {{"#
     );
     emit_hoisted_publics_group(out, ssas, "    ");
@@ -1775,7 +2004,7 @@ __device__ __forceinline__ Ext4 zc_uni_group_{group_idx}(
     let inner = "        ";
     let mut batched = 0usize;
 
-    for ((&bc, &ssa), (order, _)) in bcs.iter().zip(ssas.iter()).zip(schedules.iter()) {
+    for ((&bc, &ssa), (steps, _)) in bcs.iter().zip(ssas.iter()).zip(plans.iter()) {
         let _ = writeln!(out, "    {{");
         for &(c, alpha_idx) in &ssa.const_asserts {
             emit_ext_assert_accum(
@@ -1788,20 +2017,22 @@ __device__ __forceinline__ Ext4 zc_uni_group_{group_idx}(
             );
         }
         for (id, &node) in ssa.nodes.iter().enumerate() {
-            if ssa.live[id] && matches!(node, SsaNode::Public(_)) {
-                let expr = kb_expr(ssa, id);
-                for &alpha_idx in &ssa.asserts_at[id] {
-                    emit_ext_assert_accum(out, &expr, true, alpha_idx, &mut batched, inner);
+            if ssa.live[id] {
+                if let SsaNode::Public(pv_idx) = node {
+                    let expr = format!("pub_{pv_idx}");
+                    for &alpha_idx in &ssa.asserts_at[id] {
+                        emit_ext_assert_accum(out, &expr, true, alpha_idx, &mut batched, inner);
+                    }
                 }
             }
         }
 
-        for &id in order {
-            let node = ssa.nodes[id];
-            let is_base = ssa.is_base_in_ext[id];
-            match node {
-                SsaNode::Const(_) | SsaNode::Public(_) => {}
-                SsaNode::Leaf(leaf_idx) => {
+        for step in steps {
+            match *step {
+                EmitStep::LoadLeaf { id, ver, emit_asserts } => {
+                    let SsaNode::Leaf(leaf_idx) = ssa.nodes[id] else {
+                        unreachable!();
+                    };
                     let leaf = bc.leaves[leaf_idx as usize];
                     let row_ptr = if leaf.source == LEAF_SOURCE_MAIN_LOCAL {
                         "main_row"
@@ -1811,76 +2042,123 @@ __device__ __forceinline__ Ext4 zc_uni_group_{group_idx}(
                     };
                     let _ = writeln!(
                         out,
-                        "{inner}Ext4 v{id} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, e);",
+                        "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, e_mul);",
                         leaf.col
                     );
-                }
-                SsaNode::Add(a, b) => {
-                    let ea = kb_expr(ssa, a);
-                    let eb = kb_expr(ssa, b);
-                    match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
-                        (true, true) => {
-                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_add({ea}, {eb});");
-                        }
-                        (false, true) => {
-                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_add_kb({ea}, {eb});");
-                        }
-                        (true, false) => {
-                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_add_kb({eb}, {ea});");
-                        }
-                        (false, false) => {
-                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_add({ea}, {eb});");
+                    if emit_asserts {
+                        let expr = format!("l{id}_{ver}");
+                        for &alpha_idx in &ssa.asserts_at[id] {
+                            emit_ext_assert_accum(
+                                out,
+                                &expr,
+                                false,
+                                alpha_idx,
+                                &mut batched,
+                                inner,
+                            );
                         }
                     }
                 }
-                SsaNode::Sub(a, b) => {
-                    let ea = kb_expr(ssa, a);
-                    let eb = kb_expr(ssa, b);
-                    match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
-                        (true, true) => {
-                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_sub({ea}, {eb});");
+                EmitStep::Compute { id, op_a, op_b } => {
+                    let node = ssa.nodes[id];
+                    let is_base = ssa.is_base_in_ext[id];
+                    let ea = val_ref_expr(op_a);
+                    match node {
+                        SsaNode::Add(a, b) => {
+                            let eb = val_ref_expr(op_b.unwrap());
+                            match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
+                                (true, true) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}uint32_t v{id} = kb_add({ea}, {eb});"
+                                    );
+                                }
+                                (false, true) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}Ext4 v{id} = ext_add_kb({ea}, {eb});"
+                                    );
+                                }
+                                (true, false) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}Ext4 v{id} = ext_add_kb({eb}, {ea});"
+                                    );
+                                }
+                                (false, false) => {
+                                    let _ =
+                                        writeln!(out, "{inner}Ext4 v{id} = ext_add({ea}, {eb});");
+                                }
+                            }
                         }
-                        (false, true) => {
-                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_sub_kb({ea}, {eb});");
+                        SsaNode::Sub(a, b) => {
+                            let eb = val_ref_expr(op_b.unwrap());
+                            match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
+                                (true, true) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}uint32_t v{id} = kb_sub({ea}, {eb});"
+                                    );
+                                }
+                                (false, true) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}Ext4 v{id} = ext_sub_kb({ea}, {eb});"
+                                    );
+                                }
+                                (true, false) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}Ext4 v{id} = kb_sub_ext({ea}, {eb});"
+                                    );
+                                }
+                                (false, false) => {
+                                    let _ =
+                                        writeln!(out, "{inner}Ext4 v{id} = ext_sub({ea}, {eb});");
+                                }
+                            }
                         }
-                        (true, false) => {
-                            let _ = writeln!(out, "{inner}Ext4 v{id} = kb_sub_ext({ea}, {eb});");
+                        SsaNode::Mul(a, b) => {
+                            let eb = val_ref_expr(op_b.unwrap());
+                            match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
+                                (true, true) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}uint32_t v{id} = kb_mul({ea}, {eb});"
+                                    );
+                                }
+                                (false, true) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}Ext4 v{id} = ext_mul_kb({ea}, {eb});"
+                                    );
+                                }
+                                (true, false) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}Ext4 v{id} = ext_mul_kb({eb}, {ea});"
+                                    );
+                                }
+                                (false, false) => {
+                                    let _ =
+                                        writeln!(out, "{inner}Ext4 v{id} = ext_mul({ea}, {eb});");
+                                }
+                            }
                         }
-                        (false, false) => {
-                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_sub({ea}, {eb});");
+                        SsaNode::Neg(_) => {
+                            if is_base {
+                                let _ = writeln!(out, "{inner}uint32_t v{id} = kb_neg({ea});");
+                            } else {
+                                let _ = writeln!(out, "{inner}Ext4 v{id} = ext_neg({ea});");
+                            }
                         }
+                        SsaNode::Const(_) | SsaNode::Leaf(_) | SsaNode::Public(_) => unreachable!(),
+                    }
+                    let expr = format!("v{id}");
+                    for &alpha_idx in &ssa.asserts_at[id] {
+                        emit_ext_assert_accum(out, &expr, is_base, alpha_idx, &mut batched, inner);
                     }
                 }
-                SsaNode::Mul(a, b) => {
-                    let ea = kb_expr(ssa, a);
-                    let eb = kb_expr(ssa, b);
-                    match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
-                        (true, true) => {
-                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_mul({ea}, {eb});");
-                        }
-                        (false, true) => {
-                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_mul_kb({ea}, {eb});");
-                        }
-                        (true, false) => {
-                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_mul_kb({eb}, {ea});");
-                        }
-                        (false, false) => {
-                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_mul({ea}, {eb});");
-                        }
-                    }
-                }
-                SsaNode::Neg(a) => {
-                    let ea = kb_expr(ssa, a);
-                    if is_base {
-                        let _ = writeln!(out, "{inner}uint32_t v{id} = kb_neg({ea});");
-                    } else {
-                        let _ = writeln!(out, "{inner}Ext4 v{id} = ext_neg({ea});");
-                    }
-                }
-            }
-            for &alpha_idx in &ssa.asserts_at[id] {
-                let expr = kb_expr(ssa, id);
-                emit_ext_assert_accum(out, &expr, is_base, alpha_idx, &mut batched, inner);
             }
         }
         let _ = writeln!(out, "    }}");
@@ -1910,10 +2188,11 @@ fn emit_uni_ext_module_kernel(
     mod_groups: &[&[(ChunkBytecode, SsaChunk, usize)]],
     min_blocks_per_sm: u32,
 ) {
+    let noinline = mod_groups.len() > 1;
     for (local_g, group) in mod_groups.iter().enumerate() {
         let bcs: Vec<&ChunkBytecode> = group.iter().map(|(bc, _, _)| bc).collect();
         let ssas: Vec<&SsaChunk> = group.iter().map(|(_, ssa, _)| ssa).collect();
-        emit_uni_ext_group_fn(out, local_g, &bcs, &ssas);
+        emit_uni_ext_group_fn(out, local_g, &bcs, &ssas, noinline);
     }
 
     let _ = writeln!(
@@ -1941,7 +2220,7 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
     if (active) {{
         const ChipLayout lay = chip_layouts[chip_idx];
         const uint64_t h64 = (uint64_t)lay.height;
-        const int e = (int)blockIdx.z;
+        const uint32_t e_mul = blockIdx.z << 1;
         const Ext4* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1);
         const Ext4* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1);
         Ext4 acc = ext_zero();"#
@@ -1950,14 +2229,14 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
     if mod_groups.len() == 1 {
         let _ = writeln!(
             out,
-            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, e);"
+            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, e_mul);"
         );
     } else {
         let _ = writeln!(out, "        switch (blockIdx.y) {{");
         for local_g in 0..mod_groups.len() {
             let _ = writeln!(
                 out,
-                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, e); break;"
+                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, e_mul); break;"
             );
         }
         let _ = writeln!(out, "        default: break;\n        }}");
@@ -1983,13 +2262,15 @@ fn emit_biv_kb_group_fn(
     group_idx: usize,
     bcs: &[&ChunkBytecode],
     ssas: &[&SsaChunk],
+    noinline: bool,
 ) {
-    let schedules: Vec<(Vec<SsaId>, i32)> =
-        ssas.iter().map(|ssa| schedule_ssa_chunk(ssa, false)).collect();
+    let plans: Vec<(Vec<EmitStep>, i32)> =
+        ssas.iter().map(|ssa| plan_ssa_chunk(ssa, false)).collect();
+    let qual = if noinline { "__noinline__" } else { "__forceinline__" };
     let _ = writeln!(
         out,
         r#"
-__device__ __forceinline__ Ext4 zc_biv_group_{group_idx}(
+__device__ {qual} Ext4 zc_biv_group_{group_idx}(
     const uint32_t* __restrict__ main_row,
     const uint32_t* __restrict__ prep_row,
     const uint32_t* __restrict__ public_values,
@@ -2009,25 +2290,28 @@ __device__ __forceinline__ Ext4 zc_biv_group_{group_idx}(
 
     let inner = "        ";
     let mut batched = 0usize;
-    for ((&bc, &ssa), (order, _)) in bcs.iter().zip(ssas.iter()).zip(schedules.iter()) {
+    for ((&bc, &ssa), (steps, _)) in bcs.iter().zip(ssas.iter()).zip(plans.iter()) {
         let _ = writeln!(out, "    {{");
         for &(c, alpha_idx) in &ssa.const_asserts {
             emit_kb_assert_accum(out, &format!("0x{c:08x}u"), alpha_idx, &mut batched, inner);
         }
         for (id, &node) in ssa.nodes.iter().enumerate() {
-            if ssa.live[id] && matches!(node, SsaNode::Public(_)) {
-                let expr = kb_expr(ssa, id);
-                for &alpha_idx in &ssa.asserts_at[id] {
-                    emit_kb_assert_accum(out, &expr, alpha_idx, &mut batched, inner);
+            if ssa.live[id] {
+                if let SsaNode::Public(pv_idx) = node {
+                    let expr = format!("pub_{pv_idx}");
+                    for &alpha_idx in &ssa.asserts_at[id] {
+                        emit_kb_assert_accum(out, &expr, alpha_idx, &mut batched, inner);
+                    }
                 }
             }
         }
 
-        for &id in order {
-            let node = ssa.nodes[id];
-            match node {
-                SsaNode::Const(_) | SsaNode::Public(_) => {}
-                SsaNode::Leaf(leaf_idx) => {
+        for step in steps {
+            match *step {
+                EmitStep::LoadLeaf { id, ver, emit_asserts } => {
+                    let SsaNode::Leaf(leaf_idx) = ssa.nodes[id] else {
+                        unreachable!();
+                    };
                     let leaf = bc.leaves[leaf_idx as usize];
                     let row_ptr = if leaf.source == LEAF_SOURCE_MAIN_LOCAL {
                         "main_row"
@@ -2037,33 +2321,41 @@ __device__ __forceinline__ Ext4 zc_biv_group_{group_idx}(
                     };
                     let _ = writeln!(
                         out,
-                        "{inner}uint32_t v{id} = interp_quad_kb_fast({row_ptr} + {}ULL * h64, hi_off, w00, w01, w10, w11, w_bias);",
+                        "{inner}uint32_t l{id}_{ver} = interp_quad_kb_fast({row_ptr} + {}ULL * h64, hi_off, w00, w01, w10, w11, w_bias);",
                         leaf.col
                     );
+                    if emit_asserts {
+                        let expr = format!("l{id}_{ver}");
+                        for &alpha_idx in &ssa.asserts_at[id] {
+                            emit_kb_assert_accum(out, &expr, alpha_idx, &mut batched, inner);
+                        }
+                    }
                 }
-                SsaNode::Add(a, b) => {
-                    let ea = kb_expr(ssa, a);
-                    let eb = kb_expr(ssa, b);
-                    let _ = writeln!(out, "{inner}uint32_t v{id} = kb_add({ea}, {eb});");
+                EmitStep::Compute { id, op_a, op_b } => {
+                    let ea = val_ref_expr(op_a);
+                    match ssa.nodes[id] {
+                        SsaNode::Add(_, _) => {
+                            let eb = val_ref_expr(op_b.unwrap());
+                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_add({ea}, {eb});");
+                        }
+                        SsaNode::Sub(_, _) => {
+                            let eb = val_ref_expr(op_b.unwrap());
+                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_sub({ea}, {eb});");
+                        }
+                        SsaNode::Mul(_, _) => {
+                            let eb = val_ref_expr(op_b.unwrap());
+                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_mul({ea}, {eb});");
+                        }
+                        SsaNode::Neg(_) => {
+                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_neg({ea});");
+                        }
+                        SsaNode::Const(_) | SsaNode::Leaf(_) | SsaNode::Public(_) => unreachable!(),
+                    }
+                    let expr = format!("v{id}");
+                    for &alpha_idx in &ssa.asserts_at[id] {
+                        emit_kb_assert_accum(out, &expr, alpha_idx, &mut batched, inner);
+                    }
                 }
-                SsaNode::Sub(a, b) => {
-                    let ea = kb_expr(ssa, a);
-                    let eb = kb_expr(ssa, b);
-                    let _ = writeln!(out, "{inner}uint32_t v{id} = kb_sub({ea}, {eb});");
-                }
-                SsaNode::Mul(a, b) => {
-                    let ea = kb_expr(ssa, a);
-                    let eb = kb_expr(ssa, b);
-                    let _ = writeln!(out, "{inner}uint32_t v{id} = kb_mul({ea}, {eb});");
-                }
-                SsaNode::Neg(a) => {
-                    let ea = kb_expr(ssa, a);
-                    let _ = writeln!(out, "{inner}uint32_t v{id} = kb_neg({ea});");
-                }
-            }
-            for &alpha_idx in &ssa.asserts_at[id] {
-                let expr = kb_expr(ssa, id);
-                emit_kb_assert_accum(out, &expr, alpha_idx, &mut batched, inner);
             }
         }
         let _ = writeln!(out, "    }}");
@@ -2093,10 +2385,11 @@ fn emit_biv_kb_module_kernel(
     mod_groups: &[&[(ChunkBytecode, SsaChunk, usize)]],
     min_blocks_per_sm: u32,
 ) {
+    let noinline = mod_groups.len() > 1;
     for (local_g, group) in mod_groups.iter().enumerate() {
         let bcs: Vec<&ChunkBytecode> = group.iter().map(|(bc, _, _)| bc).collect();
         let ssas: Vec<&SsaChunk> = group.iter().map(|(_, ssa, _)| ssa).collect();
-        emit_biv_kb_group_fn(out, local_g, &bcs, &ssas);
+        emit_biv_kb_group_fn(out, local_g, &bcs, &ssas, noinline);
     }
 
     let _ = writeln!(

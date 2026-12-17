@@ -188,13 +188,8 @@ class kb31_t {
     friend inline kb31_t operator>>(kb31_t a, uint32_t r) { return a >>= r; }
 
     inline kb31_t& operator-=(const kb31_t b) {
-        asm("{");
-        asm(".reg.pred %brw;");
-        asm("setp.lt.u32 %brw, %0, %1;" ::"r"(val), "r"(b.val));
-        asm("sub.u32 %0, %0, %1;" : "+r"(val) : "r"(b.val));
-        asm("@%brw add.u32 %0, %0, %1;" : "+r"(val) : "r"(MOD));
-        asm("}");
-
+        const uint32_t d = val - b.val;
+        val = min(d, d + MOD);
         return *this;
     }
 
@@ -248,7 +243,7 @@ class kb31_t {
     }
 
   private:
-    static inline void final_sub(uint32_t& val) { val = val >= MOD ? val - MOD : val; }
+    static inline void final_sub(uint32_t& val) { val = min(val, val - MOD); }
 
     // Montgomery multiplication
 

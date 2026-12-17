@@ -302,12 +302,17 @@ class StaticHasher : public Hasher<Params> {
         F_t right[Params::DIGEST_WIDTH],
         F_t out[Params::DIGEST_WIDTH]) {
         if constexpr (Params::WIDTH == 16 && Params::ROUNDS_F == 8 && Params::D == 3) {
-            __align__(16) F_t state[Params::WIDTH];
-            FDW_t<Params>* stateWidth = reinterpret_cast<FDW_t<Params>*>(state);
-            stateWidth[0] = *reinterpret_cast<FDW_t<Params>*>(left);
-            stateWidth[1] = *reinterpret_cast<FDW_t<Params>*>(right);
+            F_t state[Params::WIDTH];
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                state[i] = left[i];
+                state[8 + i] = right[i];
+            }
             permute_inline(state);
-            *reinterpret_cast<FDW_t<Params>*>(out) = stateWidth[0];
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                out[i] = state[i];
+            }
         } else {
             Hasher_t::compress(left, right, out, roundConstants);
         }

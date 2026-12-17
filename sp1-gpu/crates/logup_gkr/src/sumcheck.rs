@@ -689,7 +689,8 @@ pub(crate) fn can_use_fused_fresh_layer(
     let d = num_row_vars as usize;
     let k = num_int_vars as usize;
     let max_pairs = if d > 2 { fused_handoff_max_pairs() } else { LOGUP_FUSED_MAX_PAIRS };
-    if d == 0 || d > LOGUP_FUSED_MAX_ROW_VARS || k > LOGUP_FUSED_MAX_INT_VARS || height > max_pairs {
+    if d == 0 || d > LOGUP_FUSED_MAX_ROW_VARS || k > LOGUP_FUSED_MAX_INT_VARS || height > max_pairs
+    {
         return false;
     }
     (1..=d).all(|depth| cached_meta.get(depth).is_some_and(Option::is_some))

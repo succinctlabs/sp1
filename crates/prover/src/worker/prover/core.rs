@@ -412,6 +412,35 @@ where
                                 chunk.clk_start,
                                 chunk.clk_end
                             );
+                            let record = tracing::debug_span!("allocating record").in_scope(|| {
+                                ExecutionRecord::new_preallocated(
+                                    program.clone(),
+                                    common_input.nonce,
+                                    opts.global_dependencies_opt,
+                                    opts.shard_size >> 3,
+                                )
+                            });
+                            let (_, mut record, _) = trace_chunk::<SP1Field>(
+                                program.clone(),
+                                opts.clone(),
+                                chunk,
+                                common_input.nonce,
+                                record,
+                            )
+                            .map_err(|e| {
+                                TaskError::Fatal(anyhow::anyhow!("failed to trace chunk: {}", e))
+                            })?;
+
+                            let deferred_record = record.defer(&opts.retained_events_presets);
+
+                            (record, Some(deferred_record), false)
+                        }
+                        TraceData::CoreChunk(chunk) => {
+                            tracing::debug!(
+                                "tracing chunk at clk range: {}..{}",
+                                chunk.clk_start,
+                                chunk.clk_end
+                            );
                             // Here, we reserve 1/8 of the shard size for common events. In other words,
                             // we assume that no event will take up more than 1/8 of the shard's events.
                             let record = tracing::debug_span!("allocating record").in_scope(|| {
@@ -613,7 +642,7 @@ where
                         DeferredEvents::defer_record(deferred_record, &artifact_client, split_opts)
                             .await?;
 
-                    artifact_client.upload(&output_artifact, &deferred_data).await?;
+                    artifact_client.upload_owned(&output_artifact, deferred_data).await?;
                     worker_client
                         .complete_task(
                             input.proof_id,
@@ -762,7 +791,7 @@ where
                 .map_err(|e| TaskError::Fatal(e.into()))??;
         } else {
             // Upload the proof
-            self.artifact_client.upload(&output, proof).await?;
+            self.artifact_client.upload_owned(&output, proof).await?;
         }
 
         // Remove task reference for precompile artifacts only at successful completion

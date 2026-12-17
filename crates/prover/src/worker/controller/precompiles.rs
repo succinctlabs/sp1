@@ -67,8 +67,9 @@ impl DeferredEvents {
             .map(|((code, chunk), artifact)| {
                 let client = client.clone();
                 async move {
-                    client.upload(&artifact, &chunk).await.unwrap();
-                    (code, artifact, chunk.len())
+                    let len = chunk.len();
+                    client.upload_owned(&artifact, chunk).await.unwrap();
+                    (code, artifact, len)
                 }
             })
             .collect::<Vec<_>>();
