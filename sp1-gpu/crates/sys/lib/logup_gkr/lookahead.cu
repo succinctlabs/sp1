@@ -251,9 +251,34 @@ __global__ __launch_bounds__(256, 1) void logupGkrTwoRoundSumLayer(
     }
 }
 
+static __device__ __forceinline__ void
+storeScaledSmem(uint32_t s[16][256], uint32_t tid, const ScaledGkrVal& v) {
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        s[c + 0][tid] = v.n0_d0.value[c].val;
+        s[c + 4][tid] = v.n1_l.value[c].val;
+        s[c + 8][tid] = v.d0.value[c].val;
+        s[c + 12][tid] = v.d1.value[c].val;
+    }
+}
+
+static __device__ __forceinline__ ScaledGkrVal
+loadScaledSmem(const uint32_t s[16][256], uint32_t tid) {
+    ScaledGkrVal v;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        v.n0_d0.value[c].val = s[c + 0][tid];
+        v.n1_l.value[c].val = s[c + 4][tid];
+        v.d0.value[c].val = s[c + 8][tid];
+        v.d1.value[c].val = s[c + 12][tid];
+    }
+    return v;
+}
+
 // SMEM-factored eq_row two-round sum kernel: factors out `(1 - z_x, z_x) x (1 - z_y, z_y)`
 // and computes `eq(row_point[0..d-2])[r]` from 9 KiB SMEM tables (zero global eq_row reads,
-// 9 accumulators instead of 10, REG <= 128 -> 2x SM occupancy).
+// 9 accumulators instead of 10, conflict-free SMEM staging keeps <= 2 ScaledGkrVal live ->
+// zero register spills at 2 blocks/SM).
 template <typename DenseData>
 __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
     ext_t* __restrict__ result,
@@ -269,6 +294,8 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
     __shared__ ext_t s_eq_lo[256];
     __shared__ ext_t s_eq_mid[256];
     __shared__ ext_t s_eq_hi[64];
+    __shared__ uint32_t s_v01[16][256];
+    __shared__ uint32_t s_v00[16][256];
     __shared__ ext_t s_red[9][8];
     __shared__ ext_t s_tot[9];
 
@@ -350,28 +377,34 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
 
             ScaledGkrVal v00 =
                 ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
-            ScaledGkrVal v01 =
-                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1u, lambda);
-            acc[0] += v00.eval(e_hi);
-            acc[1] += v01.eval(e_hi);
-            acc[2] += (v00 + v01).eval(e_hi);
+            {
+                ScaledGkrVal v01 =
+                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1u, lambda);
+                acc[0] += v00.eval(e_hi);
+                acc[1] += v01.eval(e_hi);
+                acc[2] += (v00 + v01).eval(e_hi);
+                storeScaledSmem(s_v01, tid, v01);
+            }
 
             ScaledGkrVal v10 =
                 ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2u, lambda);
             acc[3] += v10.eval(e_hi);
             v00 += v10;
             acc[5] += v00.eval(e_hi);
+            storeScaledSmem(s_v00, tid, v00);
 
             ScaledGkrVal v11 =
                 ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3u, lambda);
-            v01 += v11;
-            acc[6] += v01.eval(e_hi);
-
             v10 += v11;
             acc[4] += v10.eval(e_hi);
 
-            v00 += v01;
-            acc[7] += v00.eval(e_hi);
+            ScaledGkrVal v01_r = loadScaledSmem(s_v01, tid);
+            v01_r += v11;
+            acc[6] += v01_r.eval(e_hi);
+
+            ScaledGkrVal v00_r = loadScaledSmem(s_v00, tid);
+            v00_r += v01_r;
+            acc[7] += v00_r.eval(e_hi);
         }
     }
 
@@ -484,10 +517,12 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
         size_t colIdx = colFirst;
         size_t quadRow = 0;
         size_t realQuads = 0;
+        size_t uniformStartIdx = 0;
         CircuitValues myVal = CircuitValues::paddingValues();
 
         if (uniformTile) {
             const size_t startIdx = inputJaggedMle.startIndices[colFirst];
+            uniformStartIdx = startIdx;
             const size_t interactionHeight = inputJaggedMle.startIndices[colFirst + 1u] - startIdx;
             if (interactionHeight & 1u) {
                 __trap();
@@ -560,7 +595,10 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
             }
         }
 
-        if (lane == 0u) {
+        // On uniform tiles with (startIdx & 2) == 0, quadRow & 1 == lane & 1, so lane 31 is odd
+        // and never reads s_warp_head — eliminating the per-tile __syncthreads() barrier.
+        const bool needWarpHead = !uniformTile || ((uniformStartIdx & 2u) != 0u);
+        if (needWarpHead && lane == 0u) {
             s_warp_head[buf][warp] = myVal;
         }
         CircuitValues shflNext;
@@ -575,7 +613,9 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
             shflNext.denominatorOne.value[k].val =
                 __shfl_down_sync(0xffffffffu, myVal.denominatorOne.value[k].val, 1);
         }
-        __syncthreads();
+        if (needWarpHead) {
+            __syncthreads();
+        }
 
         if (valid && ((quadRow & 1u) == 0u)) {
             CircuitValues valuesOne;
@@ -618,7 +658,9 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
             }
         }
 
-        buf ^= 1u;
+        if (needWarpHead) {
+            buf ^= 1u;
+        }
     }
 
     flush_acc(curCol);

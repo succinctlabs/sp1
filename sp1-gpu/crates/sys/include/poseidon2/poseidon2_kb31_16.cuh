@@ -115,19 +115,34 @@ class KoalaBear {
     static constexpr pF_t* MAT_INTERNAL_DIAG_M1 = constants::MAT_INTERNAL_DIAG_M1;
     static constexpr pF_t MONTY_INVERSE = constants::MONTY_INVERSE;
 
+    // Reduces x < 16 * MOD to [0, 2^31 + 15 * (2^24 - 1)) < 1.127 * MOD without final_sub.
+    // Safe to feed directly into sbox3_u32 (proved exact for all inputs <= 1.12 * MOD).
+    __device__ __forceinline__ static uint32_t reduce_lazy_lt_16mod(uint64_t x) {
+        const uint32_t lo = static_cast<uint32_t>(x);
+        const uint32_t hi = static_cast<uint32_t>(x >> 32);
+        const uint32_t q = __funnelshift_r(lo, hi, 31);
+        return (lo & 0x7fffffffu) + q * 0x00ffffffu;
+    }
+
     __device__ __forceinline__ static uint32_t reduce_lt_36mod(uint64_t x) {
-        const uint32_t lo = static_cast<uint32_t>(x) & 0x7fffffffu;
-        const uint32_t hi = static_cast<uint32_t>(x >> 31);
-        const uint32_t r = lo + hi * 0x00ffffffu;
+        const uint32_t r = reduce_lazy_lt_16mod(x);
         return min(r, r - kb31_t::MOD);
     }
 
-    // Reduces x < 16 * MOD to [0, 2^31 + 15 * (2^24 - 1)) < 1.127 * MOD without final_sub.
-    // Safe to feed directly into sbox3_unreduced (proved exact for all inputs < 1.12 * MOD).
-    __device__ __forceinline__ static uint32_t reduce_lazy_lt_16mod(uint64_t x) {
-        const uint32_t lo = static_cast<uint32_t>(x) & 0x7fffffffu;
-        const uint32_t hi = static_cast<uint32_t>(x >> 31);
-        return lo + hi * 0x00ffffffu;
+    __device__ __forceinline__ static uint64_t add_u32_to_u64(uint32_t a, uint32_t b) {
+        uint32_t lo, hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, 0, 0;\n\t"
+            : "=r"(lo), "=r"(hi)
+            : "r"(a), "r"(b));
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    }
+
+    template <uint32_t K>
+    __device__ __forceinline__ static uint64_t mad_wide_imm(uint32_t a, uint64_t c) {
+        uint64_t d;
+        asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(d) : "r"(a), "n"(K), "l"(c));
+        return d;
     }
 
     __device__ __forceinline__ static uint64_t mad_wide_u32(uint32_t a, uint32_t b, uint64_t c) {
@@ -176,11 +191,11 @@ class KoalaBear {
         return sbox3_u32(x.val);
     }
 
-    // Sum 4 canonical elements (< MOD) and reduce once to [0, MOD).
+    // Sum 4 canonical elements (< MOD) and reduce once to [0, MOD) with zero 64-bit zero-extends.
     __device__ __forceinline__ static uint32_t sum4_mod(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
         const uint32_t ab = a + b; // < 2*MOD < 2^32
         const uint32_t cd = c + d; // < 2*MOD < 2^32
-        return reduce_lt_36mod(static_cast<uint64_t>(ab) + static_cast<uint64_t>(cd));
+        return reduce_lt_36mod(add_u32_to_u64(ab, cd));
     }
 
     // 32-bit in-place 4x4 MDS block M4: zero 64-bit arithmetic, inputs & outputs < MOD.
@@ -367,15 +382,15 @@ class KoalaBear {
             const uint32_t x1 = state[i + 1].val + s1;
             const uint32_t x2 = state[i + 2].val + s2;
             const uint32_t x3 = state[i + 3].val + s3;
-            const uint64_t t01 = static_cast<uint64_t>(x0) + static_cast<uint64_t>(x1);
-            const uint64_t t23 = static_cast<uint64_t>(x2) + static_cast<uint64_t>(x3);
+            const uint64_t t01 = add_u32_to_u64(x0, x1);
+            const uint64_t t23 = add_u32_to_u64(x2, x3);
             const uint64_t t0123 = t01 + t23;
-            const uint64_t t01123 = t0123 + static_cast<uint64_t>(x1);
-            const uint64_t t01233 = t0123 + static_cast<uint64_t>(x3);
+            const uint64_t t01123 = mad_wide_imm<1>(x1, t0123);
+            const uint64_t t01233 = mad_wide_imm<1>(x3, t0123);
             state[i + 0].val = reduce_lt_36mod(t01123 + t01);
-            state[i + 1].val = reduce_lt_36mod(t01123 + (static_cast<uint64_t>(x2) << 1));
+            state[i + 1].val = reduce_lt_36mod(mad_wide_imm<2>(x2, t01123));
             state[i + 2].val = reduce_lt_36mod(t01233 + t23);
-            state[i + 3].val = reduce_lt_36mod(t01233 + (static_cast<uint64_t>(x0) << 1));
+            state[i + 3].val = reduce_lt_36mod(mad_wide_imm<2>(x0, t01233));
         }
     }
 
@@ -390,15 +405,17 @@ class KoalaBear {
             const uint32_t x1 = state[i + 1].val + s1;
             const uint32_t x2 = state[i + 2].val + s2;
             const uint32_t x3 = state[i + 3].val + s3;
-            const uint64_t t01 = static_cast<uint64_t>(x0) + static_cast<uint64_t>(x1);
-            const uint64_t t23 = static_cast<uint64_t>(x2) + static_cast<uint64_t>(x3);
+            const uint64_t t01 = add_u32_to_u64(x0, x1);
+            const uint64_t t23 = add_u32_to_u64(x2, x3);
             const uint64_t t0123 = t01 + t23;
-            const uint64_t t01123 = t0123 + static_cast<uint64_t>(x1);
-            const uint64_t t01233 = t0123 + static_cast<uint64_t>(x3);
-            state[i + 0].val = reduce_lt_36mod(t01123 + t01 + static_cast<uint64_t>(rc[i + 0].val));
-            state[i + 1].val = reduce_lt_36mod(t01123 + (static_cast<uint64_t>(x2) << 1) + static_cast<uint64_t>(rc[i + 1].val));
-            state[i + 2].val = reduce_lt_36mod(t01233 + t23 + static_cast<uint64_t>(rc[i + 2].val));
-            state[i + 3].val = reduce_lt_36mod(t01233 + (static_cast<uint64_t>(x0) << 1) + static_cast<uint64_t>(rc[i + 3].val));
+            const uint64_t t01123 = mad_wide_imm<1>(x1, t0123);
+            const uint64_t t01233 = mad_wide_imm<1>(x3, t0123);
+            state[i + 0].val = reduce_lt_36mod(mad_wide_imm<1>(rc[i + 0].val, t01123 + t01));
+            state[i + 1].val =
+                reduce_lt_36mod(mad_wide_imm<1>(rc[i + 1].val, mad_wide_imm<2>(x2, t01123)));
+            state[i + 2].val = reduce_lt_36mod(mad_wide_imm<1>(rc[i + 2].val, t01233 + t23));
+            state[i + 3].val =
+                reduce_lt_36mod(mad_wide_imm<1>(rc[i + 3].val, mad_wide_imm<2>(x0, t01233)));
         }
     }
 

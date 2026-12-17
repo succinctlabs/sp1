@@ -40,8 +40,9 @@ __device__ __forceinline__ void duplex_observe_poly4_and_sample_warp16(
         sponge_lane, reinterpret_cast<sp1_duplex::PackedDuplexState&>(s_ch), s_vals, s_alpha, lane);
 }
 
-__device__ __forceinline__ void interpolate_gkr_device(
+__device__ __forceinline__ void interpolate_gkr_with_inv_device(
     const ext_t& z,
+    const ext_t& inv_za,
     const ext_t& y0,
     const ext_t& y1,
     const ext_t& yh,
@@ -55,9 +56,8 @@ __device__ __forceinline__ void interpolate_gkr_device(
     if (z != zero && z != one && two_z != one) {
         const ext_t a = one - z;
         const ext_t b = two_z - one;
-        const ext_t inv = (z * a).reciprocal();
-        const ext_t inv_a = z * inv;
-        const ext_t inv_z = a * inv;
+        const ext_t inv_a = z * inv_za;
+        const ext_t inv_z = a * inv_za;
         const ext_t q0 = y0 * inv_a;
         const ext_t q1 = y1 * inv_z;
         const ext_t qh = yh + yh;
@@ -76,6 +76,22 @@ __device__ __forceinline__ void interpolate_gkr_device(
         c1 = y1 - y0 - c2;
         c3 = zero;
     }
+}
+
+__device__ __forceinline__ void interpolate_gkr_device(
+    const ext_t& z,
+    const ext_t& y0,
+    const ext_t& y1,
+    const ext_t& yh,
+    ext_t& c0,
+    ext_t& c1,
+    ext_t& c2,
+    ext_t& c3) {
+    const ext_t zero = ext_t::zero();
+    const ext_t one = ext_t::one();
+    const ext_t two_z = z + z;
+    const ext_t inv = (z != zero && z != one && two_z != one) ? (z * (one - z)).reciprocal() : zero;
+    interpolate_gkr_with_inv_device(z, inv, y0, y1, yh, c0, c1, c2, c3);
 }
 
 __device__ __forceinline__ ext_t*
@@ -299,6 +315,18 @@ __device__ __forceinline__ void run_fused_tail_body(
         fold_final(s_alpha);
         return;
     }
+
+    // Precompute (z * (1 - z))^{-1} for every coordinate in parallel across warp 0 so the
+    // sequential tid == 0 interpolation inside the round loop does zero ext_t::reciprocal() calls.
+    __shared__ ext_t s_inv_za[LOGUP_FUSED_MAX_TOTAL_VARS];
+    if (tid < cur_point_len) {
+        const ext_t z = s_point.coords[tid];
+        const ext_t two_z = z + z;
+        s_inv_za[tid] = (z != ext_t::zero() && z != one && two_z != one)
+            ? (z * (one - z)).reciprocal()
+            : ext_t::zero();
+    }
+    __syncthreads();
 
     // Fused fold + next-round sum (single call site inside the main round loop to avoid
     // duplicating 200+ lines of inlined PTX and blowing the register budget).
@@ -600,7 +628,8 @@ __device__ __forceinline__ void run_fused_tail_body(
             const ext_t e1 = s_claim - ez;
 
             ext_t c0, c1, c2, c3;
-            interpolate_gkr_device(z_last, ez, e1, eh, c0, c1, c2, c3);
+            interpolate_gkr_with_inv_device(
+                z_last, s_inv_za[cur_point_len - 1u], ez, e1, eh, c0, c1, c2, c3);
 
             s_poly[0] = c0;
             s_poly[1] = c1;

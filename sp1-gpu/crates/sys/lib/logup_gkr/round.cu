@@ -327,10 +327,12 @@ static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
         const bool valid = (p < pLimit);
         size_t colIdx = colFirst;
         size_t rowIdx = 0;
+        size_t uniformStartIdx = 0;
         CircuitValues myVal = CircuitValues::paddingValues();
 
         if (uniformTile) {
             const size_t startIdx = inputJaggedMle.startIndices[colFirst];
+            uniformStartIdx = startIdx;
             const size_t interactionHeight = inputJaggedMle.startIndices[colFirst + 1u] - startIdx;
             const size_t outStartElems =
                 static_cast<size_t>(outputJaggedMle.startIndices[colFirst]) << 1;
@@ -384,7 +386,10 @@ static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
             }
         }
 
-        if (lane == 0u) {
+        // On uniform tiles with even startIdx, rowIdx & 1 == lane & 1, so lane 31 is odd and
+        // never reads s_warp_head — eliminating the per-tile __syncthreads() barrier.
+        const bool needWarpHead = !uniformTile || ((uniformStartIdx & 1u) != 0u);
+        if (needWarpHead && lane == 0u) {
             s_warp_head[buf][warp] = myVal;
         }
         CircuitValues shflNext;
@@ -399,7 +404,9 @@ static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
             shflNext.denominatorOne.value[k].val =
                 __shfl_down_sync(0xffffffffu, myVal.denominatorOne.value[k].val, 1);
         }
-        __syncthreads();
+        if (needWarpHead) {
+            __syncthreads();
+        }
 
         if (valid && ((rowIdx & 1u) == 0u)) {
             CircuitValues valuesOne;
@@ -445,7 +452,9 @@ static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
             }
         }
 
-        buf ^= 1u;
+        if (needWarpHead) {
+            buf ^= 1u;
+        }
     }
 
     flush_acc(curCol);
