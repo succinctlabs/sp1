@@ -121,6 +121,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
                 last_setup: Default::default(),
                 program_setups: Default::default(),
                 seen_programs: Default::default(),
+                setup_cache_copy_lock: Mutex::new(()),
                 max_program_setups,
                 recompute_first_layer,
                 drop_ldes,
@@ -210,13 +211,45 @@ pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents
     /// Bounded LRU cache of preprocessed setups keyed by `Arc<Program>` pointer (used for
     /// normalize shards where `vk` is `None` and programs come from `SP1NormalizeCache`).
     pub program_setups: std::sync::Mutex<Vec<CachedProgramSetup<GC, PC>>>,
-    /// Tracks `Arc<Program>` pointers already seen so only recurring normalize shapes take
-    /// an exclusive permit to populate `program_setups`.
+    /// Tracks `Arc<Program>` pointers already seen so only recurring normalize shapes populate
+    /// `program_setups`.
     pub seen_programs: std::sync::Mutex<std::collections::HashSet<usize>>,
+    /// Serializes short D2D copies onto `backend` when persisting a cached setup from a pooled
+    /// stream so concurrent shards never need an exclusive GPU drain.
+    pub setup_cache_copy_lock: Mutex<()>,
     pub max_program_setups: usize,
     pub recompute_first_layer: bool,
     pub drop_ldes: bool,
     pub _marker: PhantomData<GC>,
+}
+
+fn clone_preprocessed_data_in<GC: IopCtx<F = Felt, EF = Ext>>(
+    data: &JaggedProverData<GC, CudaStackedPcsProverData<GC>>,
+    backend: &TaskScope,
+) -> JaggedProverData<GC, CudaStackedPcsProverData<GC>> {
+    let (tree, root, height, leaf_len) = &data.pcs_prover_data.merkle_tree_tcs_data;
+    let mut digests = Buffer::with_capacity_in(tree.digests.len(), backend.clone());
+    digests.extend_from_device_slice(&tree.digests).unwrap();
+    let cloned_tree = sp1_gpu_merkle_tree::MerkleTree {
+        digests,
+        height: tree.height,
+        stored_height: tree.stored_height,
+    };
+    let cloned_codeword = data.pcs_prover_data.codeword_mle.as_ref().map(|t| {
+        let mut storage = Buffer::with_capacity_in(t.storage.len(), backend.clone());
+        storage.extend_from_device_slice(&t.storage).unwrap();
+        Arc::new(slop_tensor::Tensor { storage, dimensions: t.dimensions.clone() })
+    });
+    JaggedProverData {
+        pcs_prover_data: CudaStackedPcsProverData {
+            merkle_tree_tcs_data: (cloned_tree, *root, *height, *leaf_len),
+            codeword_mle: cloned_codeword,
+        },
+        row_counts: data.row_counts.clone(),
+        column_counts: data.column_counts.clone(),
+        padding_column_count: data.padding_column_count,
+        original_commitment: data.original_commitment,
+    }
 }
 
 impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
@@ -348,9 +381,6 @@ where
                 keep,
                 cache_program,
             };
-            // A setup that is kept outlives a stream of the pool, so its shard proves alone on
-            // the prover's own stream.
-            let prover_permits = if keep { prover_permits.exclusive() } else { prover_permits };
             return self.prove_record(setup, record, prover_permits).await;
         };
         self.prove_record(ShardSetup::Shared(setup), record, prover_permits).await
@@ -607,14 +637,35 @@ where
                     .await
                     .unwrap();
                     if keep {
-                        let prefix = copy_program_prefix(
-                            &pk.preprocessed_traces,
-                            pk.preprocessed_traces.dense().preprocessed_offset,
-                            &scope,
-                        );
-                        // Shards on other streams read the setup once it is kept.
-                        scope.synchronize().await.unwrap();
-                        let saved = (vk.clone(), Arc::new(prefix), pk.preprocessed_data.clone());
+                        let (prefix, saved_preprocessed_data) = if private {
+                            // Ensure preprocessed traces and Merkle tree written on this pooled
+                            // stream are complete before copying them onto the permanent backend
+                            // stream that outlives the pooled stream.
+                            scope.synchronize().await.unwrap();
+                            let _copy_guard = self.inner.setup_cache_copy_lock.lock().await;
+                            let prefix = copy_program_prefix(
+                                &pk.preprocessed_traces,
+                                pk.preprocessed_traces.dense().preprocessed_offset,
+                                &self.inner.backend,
+                            );
+                            let saved_data = clone_preprocessed_data_in(
+                                pk.preprocessed_data.as_ref(),
+                                &self.inner.backend,
+                            );
+                            // Shards on other streams read the setup once it is kept.
+                            self.inner.backend.synchronize().await.unwrap();
+                            (prefix, Arc::new(saved_data))
+                        } else {
+                            let prefix = copy_program_prefix(
+                                &pk.preprocessed_traces,
+                                pk.preprocessed_traces.dense().preprocessed_offset,
+                                &scope,
+                            );
+                            // Shards on other streams read the setup once it is kept.
+                            scope.synchronize().await.unwrap();
+                            (prefix, pk.preprocessed_data.clone())
+                        };
+                        let saved = (vk.clone(), Arc::new(prefix), saved_preprocessed_data);
                         if cache_program {
                             let program_ptr = Arc::as_ptr(&program) as usize;
                             let mut cache = self.inner.program_setups.lock().unwrap();
