@@ -43,6 +43,7 @@ pub use execution::{extract_outputs, gkr_transition};
 
 use crate::sumcheck::{
     active_round_sumcheck_with_context, first_round_sumcheck_with_context,
+    try_prove_async_circuit_layer_duplex, try_prove_async_first_layer_duplex,
     try_prove_fused_fresh_layer, ActiveCircuitLayer, ActiveRoundPoly, CachedDepthMeta,
     FusedTailWorkspace,
 };
@@ -119,8 +120,32 @@ fn prove_active_materialized_round<'a, C: FieldChallenger<Felt> + 'static>(
 
     let interaction_point =
         DevicePoint::from_host(&interaction_point, &backend).unwrap().into_inner();
-    let row_point = DevicePoint::from_host(&row_point, &backend).unwrap().into_inner();
     let eq_interaction = DevicePoint::new(interaction_point).partial_lagrange();
+
+    if let Some(ws) = fused_ws.as_deref_mut() {
+        if let Some((sumcheck_proof, openings)) = try_prove_async_circuit_layer_duplex(
+            &layer,
+            &eq_interaction,
+            lambda,
+            claim,
+            eval_point,
+            cached_meta,
+            challenger,
+            ws,
+        ) {
+            let [numerator_0, numerator_1, denominator_0, denominator_1] =
+                openings.try_into().unwrap();
+            return LogupGkrRoundProof {
+                numerator_0,
+                numerator_1,
+                denominator_0,
+                denominator_1,
+                sumcheck_proof,
+            };
+        }
+    }
+
+    let row_point = DevicePoint::from_host(&row_point, &backend).unwrap().into_inner();
     let eq_row = DevicePoint::new(row_point).partial_lagrange();
     let sumcheck_poly =
         ActiveRoundPoly::new_circuit(layer, eq_row, eq_interaction, lambda, eval_point.clone());
@@ -147,7 +172,7 @@ fn prove_first_round<C: FieldChallenger<Felt> + 'static>(
     challenger: &mut C,
     heights: &[Option<usize>],
     cached_meta: &[Option<CachedDepthMeta>],
-    fused_ws: Option<&mut FusedTailWorkspace>,
+    mut fused_ws: Option<&mut FusedTailWorkspace>,
 ) -> LogupGkrRoundProof<Ext> {
     let lambda = challenger.sample_ext_element::<Ext>();
     let claim = numerator_eval * lambda + denominator_eval;
@@ -157,8 +182,32 @@ fn prove_first_round<C: FieldChallenger<Felt> + 'static>(
     let backend = layer.jagged_mle.backend();
     let interaction_point =
         DevicePoint::from_host(&interaction_point, backend).unwrap().into_inner();
-    let row_point = DevicePoint::from_host(&row_point, backend).unwrap().into_inner();
     let eq_interaction = DevicePoint::new(interaction_point).partial_lagrange();
+
+    if let Some(ws) = fused_ws.as_deref_mut() {
+        if let Some((sumcheck_proof, openings)) = try_prove_async_first_layer_duplex(
+            &layer,
+            &eq_interaction,
+            lambda,
+            claim,
+            eval_point,
+            cached_meta,
+            challenger,
+            ws,
+        ) {
+            let [numerator_0, numerator_1, denominator_0, denominator_1] =
+                openings.try_into().unwrap();
+            return LogupGkrRoundProof {
+                numerator_0,
+                numerator_1,
+                denominator_0,
+                denominator_1,
+                sumcheck_proof,
+            };
+        }
+    }
+
+    let row_point = DevicePoint::from_host(&row_point, backend).unwrap().into_inner();
     let eq_row = DevicePoint::new(row_point).partial_lagrange();
 
     let sumcheck_poly =

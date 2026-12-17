@@ -131,8 +131,8 @@ fn generate_first_layer_with_counts<'a>(
         let real_height = input_data.main_poly_height(name).unwrap();
 
         const BLOCK_SIZE: usize = 256;
-        const ROW_STRIDE: usize = 4;
-        const INTERACTION_STRIDE: usize = 2;
+        const ROW_STRIDE: usize = 1;
+        const INTERACTION_STRIDE: usize = 1;
         // To fit the padding requirement, each trace must have even height.
         assert_eq!(real_height % 2, 0);
         let is_padding = real_height == 0;
@@ -343,8 +343,8 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
             let num_quads = if is_padding { 1 } else { real_height >> 2 };
 
             const BLOCK_SIZE: usize = 256;
-            const QUAD_STRIDE: usize = 4;
-            const INTERACTION_STRIDE: usize = 2;
+            const QUAD_STRIDE: usize = 1;
+            const INTERACTION_STRIDE: usize = 1;
             let grid_size = (
                 num_quads.div_ceil(BLOCK_SIZE * QUAD_STRIDE),
                 num_interactions.div_ceil(INTERACTION_STRIDE),

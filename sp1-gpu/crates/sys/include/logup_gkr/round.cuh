@@ -8,6 +8,7 @@ extern "C" void* logup_gkr_fix_last_variable_last_circuit_layer();
 extern "C" void* logup_gkr_sum_as_poly_interactions_layer();
 extern "C" void* logup_gkr_fix_last_variable_interactions_layer();
 extern "C" void* logup_gkr_fix_and_sum_circuit_layer_dev_alpha();
+extern "C" void* logup_gkr_fix_and_sum_circuit_layer_dev_alpha_eq_smem();
 
 #include <stdint.h>
 #include <stdio.h>

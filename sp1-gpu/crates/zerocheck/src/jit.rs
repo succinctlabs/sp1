@@ -475,7 +475,7 @@ pub(crate) unsafe fn launch_jit_biv(
 
 /// Bounds concurrent NVRTC compilations across threads/machines so cold compile is fast
 /// while keeping peak compiler host RAM well under 1 GiB.
-const MAX_CONCURRENT_NVRTC: usize = 2;
+const MAX_CONCURRENT_NVRTC: usize = 1;
 
 struct NvrtcSemaphore {
     active: Mutex<usize>,

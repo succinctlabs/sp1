@@ -783,8 +783,8 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailFromState(
         s_eq_int_b);
 }
 
-// Single-warp (32 threads) device-side stepper for the 10-slot two-round lookahead grid.
-// Replaces the first two D2H syncs + host interpolations + challenger observe/samples.
+// Single-warp (32 threads) device-side stepper for the 9-slot SMEM-factored two-round
+// lookahead grid. Replaces the first two D2H syncs + host interpolations + challenger ops.
 __global__ void logupGkrStepTwoRoundDuplex(
     AsyncGkrState* __restrict__ state,
     AsyncGkrHeader init_header,
@@ -797,24 +797,78 @@ __global__ void logupGkrStepTwoRoundDuplex(
     auto block = cg::this_thread_block();
     auto tile = cg::tiled_partition<32>(block);
 
-    ext_t g[10];
+    ext_t u[9];
 #pragma unroll
-    for (uint32_t k = 0; k < 10; k++) {
+    for (uint32_t k = 0; k < 9; k++) {
         ext_t acc = ext_t::zero();
         const ext_t* row = grid_partials + static_cast<size_t>(k) * grid_dim;
         for (uint32_t i = tid; i < grid_dim; i += 32u) {
             acc += ext_t::load(row, i);
         }
-        g[k] = cg::reduce(tile, acc, cg::plus<ext_t>());
+        u[k] = cg::reduce(tile, acc, cg::plus<ext_t>());
     }
+
+    // Compute (z_y * (1 - z_y))^{-1} on lane 0 and (z_x * (1 - z_x))^{-1} on lane 1 in parallel
+    // (reused across all 3 z_y interpolations instead of computing 3 identical reciprocals).
+    const ext_t zero = ext_t::zero();
+    const ext_t one = ext_t::one();
+    const ext_t z_mine = (tid == 0u) ? z_y : z_x;
+    const ext_t a_mine = one - z_mine;
+    const ext_t two_z_mine = z_mine + z_mine;
+    const bool factored_mine = (z_mine != zero && z_mine != one && two_z_mine != one);
+    ext_t inv_mine = zero;
+    if (tid < 2u && factored_mine) {
+        inv_mine = (z_mine * a_mine).reciprocal();
+    }
+    ext_t inv_zx;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        inv_zx.value[c].val = __shfl_sync(0xffffffffu, inv_mine.value[c].val, 1);
+    }
+
+    auto interp_with_inv = [&](const ext_t& z,
+                               const ext_t& inv_za,
+                               const ext_t& y0,
+                               const ext_t& y1,
+                               const ext_t& yh,
+                               ext_t& c0,
+                               ext_t& c1,
+                               ext_t& c2,
+                               ext_t& c3) {
+        const ext_t two_z = z + z;
+        if (z != zero && z != one && two_z != one) {
+            const ext_t a = one - z;
+            const ext_t b = two_z - one;
+            const ext_t inv_a = z * inv_za;
+            const ext_t inv_z = a * inv_za;
+            const ext_t q0 = y0 * inv_a;
+            const ext_t q1 = y1 * inv_z;
+            const ext_t qh = yh + yh;
+            const ext_t t = q0 + q1 - (qh + qh);
+            const ext_t q2 = t + t;
+            const ext_t q_lin = q1 - q0 - q2;
+            c0 = a * q0;
+            c1 = a * q_lin + b * q0;
+            c2 = a * q2 + b * q_lin;
+            c3 = b * q2;
+        } else {
+            const ext_t t = y0 + y1 - (yh + yh);
+            c0 = y0;
+            c2 = t + t;
+            c1 = y1 - y0 - c2;
+            c3 = zero;
+        }
+    };
 
     __shared__ PackedDuplexState s_ch;
     __shared__ ext_t s_poly[4];
     __shared__ ext_t s_alpha;
     ext_t eq_adj, pad_adj, claim, claim_2;
+    ext_t g0, g1, g2, g3, g4, g5, g6, g7;
     const ext_t inv_eight = ext_t(kb31_t::from_canonical_u32(1864368129u));
     const ext_t four = ext_t(kb31_t::from_canonical_u32(4u));
-    const ext_t one = ext_t::one();
+    const ext_t omzy = one - z_y;
+    const ext_t omzx = one - z_x;
 
     if (tid == 0u) {
         s_ch = init_header.challenger;
@@ -823,13 +877,22 @@ __global__ void logupGkrStepTwoRoundDuplex(
         claim = init_header.claim;
         state->eq_adjustment = eq_adj;
 
-        const ext_t eq_corr = pad_adj - (g[8] + g[9]);
-        const ext_t ez = (g[0] + g[3] + eq_corr * (one - z_y)) * eq_adj;
-        const ext_t eh = (g[2] + g[4] + eq_corr * four) * inv_eight * eq_adj;
+        g0 = u[0] * (omzx * omzy);
+        g1 = u[1] * (omzx * z_y);
+        g2 = u[2] * omzx;
+        g3 = u[3] * (z_x * omzy);
+        g4 = u[4] * z_x;
+        g5 = u[5] * omzy;
+        g6 = u[6] * z_y;
+        g7 = u[7];
+
+        const ext_t eq_corr = pad_adj - u[8];
+        const ext_t ez = (g0 + g3 + eq_corr * omzy) * eq_adj;
+        const ext_t eh = (g2 + g4 + eq_corr * four) * inv_eight * eq_adj;
         const ext_t e1 = claim - ez;
 
         ext_t c0, c1, c2, c3;
-        interpolate_gkr_device(z_y, ez, e1, eh, c0, c1, c2, c3);
+        interp_with_inv(z_y, inv_mine, ez, e1, eh, c0, c1, c2, c3);
         s_poly[0] = c0;
         s_poly[1] = c1;
         s_poly[2] = c2;
@@ -854,20 +917,21 @@ __global__ void logupGkrStepTwoRoundDuplex(
         claim_2 = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha_1);
 
         ext_t c0, c1, c2, c3;
-        interpolate_gkr_device(z_y, g[0], g[1], g[2] * inv_eight, c0, c1, c2, c3);
+        interp_with_inv(z_y, inv_mine, g0, g1, g2 * inv_eight, c0, c1, c2, c3);
         const ext_t folded_ez = eval_cubic_device(c0, c1, c2, c3, alpha_1);
 
-        interpolate_gkr_device(z_y, g[5], g[6], g[7] * inv_eight, c0, c1, c2, c3);
+        interp_with_inv(z_y, inv_mine, g5, g6, g7 * inv_eight, c0, c1, c2, c3);
         const ext_t folded_eh = eval_cubic_device(c0, c1, c2, c3, alpha_1);
 
-        pad_adj_1 = pad_adj * (z_y * alpha_1 + (one - z_y) * (one - alpha_1));
-        const ext_t eq_sum = g[8] + alpha_1 * (g[9] - g[8]);
+        const ext_t eq_y_a1 = z_y * alpha_1 + omzy * (one - alpha_1);
+        pad_adj_1 = pad_adj * eq_y_a1;
+        const ext_t eq_sum = u[8] * eq_y_a1;
         const ext_t eq_corr2 = pad_adj_1 - eq_sum;
-        const ext_t ez2 = (folded_ez + eq_corr2 * (one - z_x)) * eq_adj;
+        const ext_t ez2 = (folded_ez + eq_corr2 * omzx) * eq_adj;
         const ext_t eh2 = (folded_eh + eq_corr2 * four) * inv_eight * eq_adj;
         const ext_t e1_2 = claim_2 - ez2;
 
-        interpolate_gkr_device(z_x, ez2, e1_2, eh2, c0, c1, c2, c3);
+        interp_with_inv(z_x, inv_zx, ez2, e1_2, eh2, c0, c1, c2, c3);
         s_poly[0] = c0;
         s_poly[1] = c1;
         s_poly[2] = c2;
@@ -889,12 +953,12 @@ __global__ void logupGkrStepTwoRoundDuplex(
         state->prev_alpha = alpha_1;
         state->cur_alpha = alpha_2;
         state->claim = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha_2);
-        state->padding_adjustment = pad_adj_1 * (z_x * alpha_2 + (one - z_x) * (one - alpha_2));
+        state->padding_adjustment = pad_adj_1 * (z_x * alpha_2 + omzx * (one - alpha_2));
         state->challenger = s_ch;
     }
 }
 
-// Single-warp (32 threads) device-side stepper for a 3-slot univariate round.
+// Single-warp (32 threads) device-side stepper for a 3-slot unscaled EqSmem univariate round.
 __global__ void logupGkrStepUnivarDuplex(
     AsyncGkrState* __restrict__ state,
     const ext_t* __restrict__ univar_partials,
@@ -916,9 +980,9 @@ __global__ void logupGkrStepUnivarDuplex(
         s1 += ext_t::load(univar_partials, grid_dim + i);
         s2 += ext_t::load(univar_partials, 2u * grid_dim + i);
     }
-    const ext_t blkZero = cg::reduce(tile, s0, cg::plus<ext_t>());
-    const ext_t blkHalf = cg::reduce(tile, s1, cg::plus<ext_t>());
-    const ext_t blkEq = cg::reduce(tile, s2, cg::plus<ext_t>());
+    const ext_t uZero = cg::reduce(tile, s0, cg::plus<ext_t>());
+    const ext_t uHalf = cg::reduce(tile, s1, cg::plus<ext_t>());
+    const ext_t uEq = cg::reduce(tile, s2, cg::plus<ext_t>());
 
     __shared__ PackedDuplexState s_ch;
     __shared__ ext_t s_poly[4];
@@ -937,8 +1001,11 @@ __global__ void logupGkrStepUnivarDuplex(
             state->padding_adjustment = pad_adj;
         }
         const ext_t eq_adj = state->eq_adjustment;
+        const ext_t blkZero = uZero * pad_adj;
+        const ext_t blkHalf = uHalf * pad_adj;
+        const ext_t blkEq = uEq * pad_adj;
         const ext_t eq_corr = pad_adj - blkEq;
-        const ext_t ez = (blkZero + eq_corr * (one - z_cur)) * eq_adj;
+        const ext_t ez = (blkZero + eq_corr) * (one - z_cur) * eq_adj;
         const ext_t eh = (blkHalf + eq_corr * four) * inv_eight * eq_adj;
         const ext_t e1 = state->claim - ez;
 

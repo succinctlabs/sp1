@@ -1,5 +1,6 @@
 #include "sum_and_reduce/reduce.cuh"
 #include "tracegen/jagged_tracegen/jagged.cuh"
+#include "logup_gkr/eq_smem.cuh"
 #include "logup_gkr/round.cuh"
 #include "config.cuh"
 
@@ -227,12 +228,17 @@ __global__ void fixLastVariableInteractionsLayer(
 
 // Invoke this one during normal circuit layers — 1-pair-per-thread coalesced fold + store
 // with warp-shuffle neighbor exchange and block-contiguous uniform-tile eqInteraction factoring.
+template <bool UseEqSmem>
 static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
     ext_t* __restrict__ univariate_result,
     const JaggedMle<JaggedGkrLayer>& inputJaggedMle,
     JaggedMle<JaggedGkrLayer>& outputJaggedMle,
     ext_t alpha,
     const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ s_eq_lo,
+    const ext_t* __restrict__ s_eq_mid,
+    const ext_t* __restrict__ s_eq_hi,
+    uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
@@ -408,25 +414,35 @@ static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
                 valuesOne = CircuitValues::fix_last_variable(n0, n1, alpha);
             }
 
-            ext_t eqValueZero = ext_t::load(eqRow, rowIdx);
-            ext_t eqValueOne = ext_t::load(eqRow, rowIdx + 1u);
-            if (!uniformTile) {
-                const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
-                eqValueZero = eqValueZero * eqInt;
-                eqValueOne = eqValueOne * eqInt;
-            }
-            const ext_t eqValueHalf = eqValueZero + eqValueOne;
-
-            eqSum += eqValueHalf;
-
             CircuitValues valuesHalf;
             valuesHalf.numeratorZero = myVal.numeratorZero + valuesOne.numeratorZero;
             valuesHalf.numeratorOne = myVal.numeratorOne + valuesOne.numeratorOne;
             valuesHalf.denominatorZero = myVal.denominatorZero + valuesOne.denominatorZero;
             valuesHalf.denominatorOne = myVal.denominatorOne + valuesOne.denominatorOne;
 
-            evalZero += myVal.sumAsPoly(lambda, eqValueZero);
-            evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
+            if constexpr (UseEqSmem) {
+                ext_t eqValueHalf =
+                    eval_eq_smem(static_cast<uint32_t>(rowIdx >> 1), eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
+                if (!uniformTile) {
+                    eqValueHalf = eqValueHalf * ext_t::load(eqInteraction, colIdx);
+                }
+                eqSum += eqValueHalf;
+                evalZero += myVal.sumAsPoly(lambda, eqValueHalf);
+                evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
+            } else {
+                ext_t eqValueZero = ext_t::load(eqRow, rowIdx);
+                ext_t eqValueOne = ext_t::load(eqRow, rowIdx + 1u);
+                if (!uniformTile) {
+                    const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
+                    eqValueZero = eqValueZero * eqInt;
+                    eqValueOne = eqValueOne * eqInt;
+                }
+                const ext_t eqValueHalf = eqValueZero + eqValueOne;
+
+                eqSum += eqValueHalf;
+                evalZero += myVal.sumAsPoly(lambda, eqValueZero);
+                evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
+            }
         }
 
         buf ^= 1u;
@@ -447,12 +463,16 @@ __global__ void fixAndSumCircuitLayer(
     const ext_t* __restrict__ eqRow,
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
-    fixAndSumCircuitLayerBody(
+    fixAndSumCircuitLayerBody<false>(
         univariate_result,
         inputJaggedMle,
         outputJaggedMle,
         alpha,
         eqRow,
+        nullptr,
+        nullptr,
+        nullptr,
+        0u,
         eqInteraction,
         lambda);
 }
@@ -466,12 +486,45 @@ __global__ void fixAndSumCircuitLayerDevAlpha(
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
     const ext_t alpha = ext_t::load(alpha_ptr, 0);
-    fixAndSumCircuitLayerBody(
+    fixAndSumCircuitLayerBody<false>(
         univariate_result,
         inputJaggedMle,
         outputJaggedMle,
         alpha,
         eqRow,
+        nullptr,
+        nullptr,
+        nullptr,
+        0u,
+        eqInteraction,
+        lambda);
+}
+
+__global__ void fixAndSumCircuitLayerDevAlphaEqSmem(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<JaggedGkrLayer> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const ext_t* __restrict__ alpha_ptr,
+    EqRowPointArg row_pt,
+    uint32_t eq_m,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+    __shared__ ext_t s_eq_lo[256];
+    __shared__ ext_t s_eq_mid[256];
+    __shared__ ext_t s_eq_hi[64];
+    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, threadIdx.x);
+
+    const ext_t alpha = ext_t::load(alpha_ptr, 0);
+    fixAndSumCircuitLayerBody<true>(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha,
+        nullptr,
+        s_eq_lo,
+        s_eq_mid,
+        s_eq_hi,
+        eq_m,
         eqInteraction,
         lambda);
 }
@@ -641,6 +694,10 @@ extern "C" void* logup_gkr_fix_and_sum_circuit_layer() { return (void*)fixAndSum
 
 extern "C" void* logup_gkr_fix_and_sum_circuit_layer_dev_alpha() {
     return (void*)fixAndSumCircuitLayerDevAlpha;
+}
+
+extern "C" void* logup_gkr_fix_and_sum_circuit_layer_dev_alpha_eq_smem() {
+    return (void*)fixAndSumCircuitLayerDevAlphaEqSmem;
 }
 
 extern "C" void* logup_gkr_fix_and_sum_last_circuit_layer() {

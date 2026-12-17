@@ -6,7 +6,7 @@
 #include "tracegen/jagged_tracegen/jagged.cuh"
 #include "config.cuh"
 
-__global__ void logUpCircuitTransition(
+__global__ __launch_bounds__(256, 4) void logUpCircuitTransition(
     const JaggedMle<JaggedGkrLayer> inputJaggedMle,
     JaggedMle<JaggedGkrLayer> outputJaggedMle) {
 

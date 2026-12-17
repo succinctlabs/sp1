@@ -126,11 +126,14 @@ ext_linear_warp16(uint32_t sv, uint32_t lane, uint32_t add_rc) {
 }
 
 // 16-lane warp-parallel KoalaBear16 Poseidon2 permutation (lanes 0..15 of warp 0).
-// Force-inlined so single-block callers (LogUp GKR fused tail, steppers, jagged eval)
-// avoid CUDA ABI stack frames and 144B/thread local-memory spills.
+// External rounds run across 16 lanes in parallel; the 20 internal rounds (whose sbox is
+// lane-0-only) run register-resident on lane 0 via `internalRoundLazy`, eliminating 80
+// serial warp shuffles per permutation.
 __device__ __forceinline__ kb31_t poseidon2_permute_warp16(kb31_t s, uint32_t lane) {
     using KB = poseidon2_kb31_16::KoalaBear;
     using namespace poseidon2_kb31_16::constants;
+
+    __shared__ kb31_t s_p2_internal[16];
 
     s.val = ext_linear_warp16(s.val, lane, EXTERNAL_ROUND_CONSTANTS[lane].val);
     s = KB::sbox3(s);
@@ -141,32 +144,26 @@ __device__ __forceinline__ kb31_t poseidon2_permute_warp16(kb31_t s, uint32_t la
     }
     s.val = ext_linear_warp16(s.val, lane, 0u);
 
-    const uint32_t mul_sh = (lane == 0u) ? 0u : ((lane < 15u) ? (1u << (lane - 1u)) : (1u << 15));
+    s_p2_internal[lane] = s;
+    __syncwarp(0xffffu);
+    if (lane == 0u) {
+        kb31_t st[16];
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            st[k] = s_p2_internal[k];
+        }
 #pragma unroll 1
-    for (int r = 0; r < ROUNDS_P; r++) {
-        if (lane == 0u) {
-            s.val = KB::kb_add32(s.val, INTERNAL_ROUND_CONSTANTS[r].val);
-            s = KB::sbox3(s);
+        for (int r = 0; r < ROUNDS_P; r++) {
+            KB::internalRoundLazy(st, INTERNAL_ROUND_CONSTANTS[r]);
         }
-        // 32-bit 4-shuffle sum mod P: each lane starts < MOD + 16264, so after 4 steps
-        // max operand is < MOD + 130080 and 2*(MOD + 130080) < UINT32_MAX (no overflow).
-        uint32_t sum32 = KB::kb_add32(s.val, __shfl_xor_sync(0xffffu, s.val, 1));
-        sum32 = KB::kb_add32(sum32, __shfl_xor_sync(0xffffu, sum32, 2));
-        sum32 = KB::kb_add32(sum32, __shfl_xor_sync(0xffffu, sum32, 4));
-        sum32 = KB::kb_add32(sum32, __shfl_xor_sync(0xffffu, sum32, 8));
-        sum32 = min(sum32, sum32 - kb31_t::MOD);
-        if (lane == 0u) {
-            const uint64_t s0 =
-                static_cast<uint64_t>(sum32) + static_cast<uint64_t>(2u * kb31_t::MOD - (s.val << 1));
-            s.val = KB::monty_reduce_32(s0);
-        } else {
-            const uint64_t si = KB::mad_wide_u32(s.val, mul_sh, static_cast<uint64_t>(sum32));
-            s.val = KB::monty_reduce_unreduced(si);
+        KB::finalizeLazyState(st);
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            s_p2_internal[k] = st[k];
         }
     }
-    if (lane != 0u) {
-        s.val = min(s.val, s.val - kb31_t::MOD);
-    }
+    __syncwarp(0xffffu);
+    s = s_p2_internal[lane];
 
     s.val = KB::kb_add32(s.val, EXTERNAL_ROUND_CONSTANTS[4 * 16 + lane].val);
     s = KB::sbox3(s);

@@ -6,6 +6,7 @@
 // multiples of 4 at the leaf and `h.div_ceil(4) * 2` keeps them even all the way down),
 // so a quad never straddles a column.
 
+#include "logup_gkr/eq_smem.cuh"
 #include "logup_gkr/first_layer.cuh"
 #include "logup_gkr/lookahead.cuh"
 #include "logup_gkr/round.cuh"
@@ -250,12 +251,143 @@ __global__ __launch_bounds__(256, 1) void logupGkrTwoRoundSumLayer(
     }
 }
 
+// SMEM-factored eq_row two-round sum kernel: factors out `(1 - z_x, z_x) x (1 - z_y, z_y)`
+// and computes `eq(row_point[0..d-2])[r]` from 9 KiB SMEM tables (zero global eq_row reads,
+// 9 accumulators instead of 10, REG <= 128 -> 2x SM occupancy).
+template <typename DenseData>
+__global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
+    ext_t* __restrict__ result,
+    const JaggedMle<DenseData> inputJaggedMle,
+    EqRowPointArg row_pt,
+    uint32_t eq_m,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+
+    constexpr size_t EMPTY_COL = ~static_cast<size_t>(0);
+    constexpr size_t MIXED_COL = EMPTY_COL - 1u;
+
+    __shared__ ext_t s_eq_lo[256];
+    __shared__ ext_t s_eq_mid[256];
+    __shared__ ext_t s_eq_hi[64];
+    __shared__ ext_t s_red[9][8];
+    __shared__ ext_t s_tot[9];
+
+    const uint32_t tid = threadIdx.x;
+    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+
+    auto block = cg::this_thread_block();
+    auto tile = cg::tiled_partition<32>(block);
+    const uint32_t lane = tile.thread_rank();
+    const uint32_t warp = tile.meta_group_rank();
+
+    if (tid < 9u) {
+        s_tot[tid] = ext_t::zero();
+    }
+
+    ext_t acc[9];
+#pragma unroll
+    for (int k = 0; k < 9; k++) {
+        acc[k] = ext_t::zero();
+    }
+
+    auto flush_acc = [&](size_t col) {
+        if (col == EMPTY_COL) {
+            return;
+        }
+#pragma unroll
+        for (int k = 0; k < 9; k++) {
+            const ext_t wsum = cg::reduce(tile, acc[k], cg::plus<ext_t>());
+            if (lane == 0u) {
+                s_red[k][warp] = wsum;
+            }
+            acc[k] = ext_t::zero();
+        }
+        __syncthreads();
+        if (tid < 9u) {
+            const ext_t scale =
+                (col == MIXED_COL) ? ext_t::one() : ext_t::load(eqInteraction, col);
+            ext_t bsum = s_red[tid][0];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                bsum += s_red[tid][w];
+            }
+            s_tot[tid] += bsum * scale;
+        }
+        __syncthreads();
+    };
+
+    const size_t numQuads = inputJaggedMle.denseData.height >> 1;
+    const size_t totalTiles = (numQuads + 255u) >> 8;
+    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
+    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
+
+    size_t curCol = EMPTY_COL;
+
+    for (size_t t = tileStart; t < tileEnd; t++) {
+        const size_t base = t << 8;
+        const size_t qLimit = (base + 256u < numQuads) ? (base + 256u) : numQuads;
+        const size_t colFirst = inputJaggedMle.colIndex[base << 1];
+        const size_t colLast = inputJaggedMle.colIndex[(qLimit - 1u) << 1];
+        const bool uniformTile = (colFirst == colLast);
+        const size_t targetCol = uniformTile ? colFirst : MIXED_COL;
+        if (curCol != targetCol) {
+            flush_acc(curCol);
+            curCol = targetCol;
+        }
+
+        const size_t q = base + tid;
+        if (q < qLimit) {
+            const size_t pairIdx = q << 1;
+            const size_t colIdx = uniformTile ? colFirst : inputJaggedMle.colIndex[pairIdx];
+            const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+            const uint32_t r = static_cast<uint32_t>((pairIdx - startIdx) >> 1);
+
+            ext_t e_hi = eval_eq_smem(r, eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
+            if (!uniformTile) {
+                e_hi = e_hi * ext_t::load(eqInteraction, colIdx);
+            }
+            acc[8] += e_hi;
+
+            ScaledGkrVal v00 =
+                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
+            ScaledGkrVal v01 =
+                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1u, lambda);
+            acc[0] += v00.eval(e_hi);
+            acc[1] += v01.eval(e_hi);
+            acc[2] += (v00 + v01).eval(e_hi);
+
+            ScaledGkrVal v10 =
+                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2u, lambda);
+            acc[3] += v10.eval(e_hi);
+            v00 += v10;
+            acc[5] += v00.eval(e_hi);
+
+            ScaledGkrVal v11 =
+                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3u, lambda);
+            v01 += v11;
+            acc[6] += v01.eval(e_hi);
+
+            v10 += v11;
+            acc[4] += v10.eval(e_hi);
+
+            v00 += v01;
+            acc[7] += v00.eval(e_hi);
+        }
+    }
+
+    flush_acc(curCol);
+
+    if (tid < 9u) {
+        ext_t::store(result, tid * gridDim.x + blockIdx.x, s_tot[tid]);
+    }
+}
+
 // Folds the first two challenges in one pass with 100% active warp threads: every thread
 // folds one quad and stores coalesced to `outputJaggedMle`, exchanges its folded value via
 // warp shuffles (and a 1 KiB ping-pong SMEM buffer only for warp-boundary lane 31) with a
 // single __syncthreads() per tile. Uses block-contiguous tiling to elide per-thread colIndex
 // loads and factor `eqInteraction` out of the inner loop on uniform tiles.
-template <typename DenseData>
+template <typename DenseData, bool UseEqSmem>
 static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
     ext_t* __restrict__ univariate_result,
     const JaggedMle<DenseData>& inputJaggedMle,
@@ -263,6 +395,10 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
     ext_t alpha1,
     ext_t alpha2,
     const ext_t* __restrict__ eqRow,
+    const ext_t* __restrict__ s_eq_lo,
+    const ext_t* __restrict__ s_eq_mid,
+    const ext_t* __restrict__ s_eq_hi,
+    uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
@@ -456,20 +592,30 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
                 valuesOne = CircuitValues::paddingValues();
             }
 
-            ext_t eqValueZero = ext_t::load(eqRow, quadRow);
-            ext_t eqValueOne = ext_t::load(eqRow, quadRow + 1u);
-            if (!uniformTile) {
-                const ext_t eqInteractionValue = ext_t::load(eqInteraction, colIdx);
-                eqValueZero = eqValueZero * eqInteractionValue;
-                eqValueOne = eqValueOne * eqInteractionValue;
-            }
-            const ext_t eqValueHalf = eqValueZero + eqValueOne;
-
-            eqSum += eqValueHalf;
-
             CircuitValues valuesHalf = addValues(myVal, valuesOne);
-            evalZero += myVal.sumAsPoly(lambda, eqValueZero);
-            evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
+            if constexpr (UseEqSmem) {
+                ext_t eqValueHalf =
+                    eval_eq_smem(static_cast<uint32_t>(quadRow >> 1), eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
+                if (!uniformTile) {
+                    eqValueHalf = eqValueHalf * ext_t::load(eqInteraction, colIdx);
+                }
+                eqSum += eqValueHalf;
+                evalZero += myVal.sumAsPoly(lambda, eqValueHalf);
+                evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
+            } else {
+                ext_t eqValueZero = ext_t::load(eqRow, quadRow);
+                ext_t eqValueOne = ext_t::load(eqRow, quadRow + 1u);
+                if (!uniformTile) {
+                    const ext_t eqInteractionValue = ext_t::load(eqInteraction, colIdx);
+                    eqValueZero = eqValueZero * eqInteractionValue;
+                    eqValueOne = eqValueOne * eqInteractionValue;
+                }
+                const ext_t eqValueHalf = eqValueZero + eqValueOne;
+
+                eqSum += eqValueHalf;
+                evalZero += myVal.sumAsPoly(lambda, eqValueZero);
+                evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
+            }
         }
 
         buf ^= 1u;
@@ -492,13 +638,17 @@ __global__ void logupGkrTwoRoundFixAndSumLayer(
     const ext_t* __restrict__ eqRow,
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
-    twoRoundFixAndSumLayerBody(
+    twoRoundFixAndSumLayerBody<DenseData, false>(
         univariate_result,
         inputJaggedMle,
         outputJaggedMle,
         alpha1,
         alpha2,
         eqRow,
+        nullptr,
+        nullptr,
+        nullptr,
+        0u,
         eqInteraction,
         lambda);
 }
@@ -515,13 +665,50 @@ __global__ void logupGkrTwoRoundFixAndSumLayerDevAlpha(
     const ext_t lambda) {
     const ext_t alpha1 = ext_t::load(alpha1_ptr, 0);
     const ext_t alpha2 = ext_t::load(alpha2_ptr, 0);
-    twoRoundFixAndSumLayerBody(
+    twoRoundFixAndSumLayerBody<DenseData, false>(
         univariate_result,
         inputJaggedMle,
         outputJaggedMle,
         alpha1,
         alpha2,
         eqRow,
+        nullptr,
+        nullptr,
+        nullptr,
+        0u,
+        eqInteraction,
+        lambda);
+}
+
+template <typename DenseData>
+__global__ void logupGkrTwoRoundFixAndSumLayerDevAlphaEqSmem(
+    ext_t* __restrict__ univariate_result,
+    const JaggedMle<DenseData> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const ext_t* __restrict__ alpha1_ptr,
+    const ext_t* __restrict__ alpha2_ptr,
+    EqRowPointArg row_pt,
+    uint32_t eq_m,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+    __shared__ ext_t s_eq_lo[256];
+    __shared__ ext_t s_eq_mid[256];
+    __shared__ ext_t s_eq_hi[64];
+    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, threadIdx.x);
+
+    const ext_t alpha1 = ext_t::load(alpha1_ptr, 0);
+    const ext_t alpha2 = ext_t::load(alpha2_ptr, 0);
+    twoRoundFixAndSumLayerBody<DenseData, true>(
+        univariate_result,
+        inputJaggedMle,
+        outputJaggedMle,
+        alpha1,
+        alpha2,
+        nullptr,
+        s_eq_lo,
+        s_eq_mid,
+        s_eq_hi,
+        eq_m,
         eqInteraction,
         lambda);
 }
@@ -548,4 +735,20 @@ extern "C" void* logup_gkr_two_round_fix_and_sum_circuit_layer_dev_alpha() {
 
 extern "C" void* logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha() {
     return (void*)logupGkrTwoRoundFixAndSumLayerDevAlpha<JaggedFirstGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_sum_circuit_layer_eq_smem() {
+    return (void*)logupGkrTwoRoundSumLayerEqSmem<JaggedGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_sum_first_layer_eq_smem() {
+    return (void*)logupGkrTwoRoundSumLayerEqSmem<JaggedFirstGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem() {
+    return (void*)logupGkrTwoRoundFixAndSumLayerDevAlphaEqSmem<JaggedGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha_eq_smem() {
+    return (void*)logupGkrTwoRoundFixAndSumLayerDevAlphaEqSmem<JaggedFirstGkrLayer>;
 }

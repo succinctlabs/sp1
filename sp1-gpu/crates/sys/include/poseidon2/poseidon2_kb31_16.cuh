@@ -218,17 +218,40 @@ class KoalaBear {
     // all 20 internal rounds. Uses a 32-bit carry-chain sum and compile-time immediate shifts
     // so ptxas emits single-instruction IMAD.WIDE.U32 and stays at ~40 regs/thread.
     __device__ __forceinline__ static void internalRoundLazy(F_t state[WIDTH], F_t rc) {
-        uint32_t lo = state[1].val;
-        uint32_t hi = 0u;
-#pragma unroll
-        for (int i = 2; i < WIDTH; i++) {
-            asm("add.cc.u32 %0, %0, %2;\n\t"
-                "addc.u32   %1, %1, 0;\n\t"
-                : "+r"(lo), "+r"(hi)
-                : "r"(state[i].val));
-        }
+        // Each state[i] <= MOD + 16264 < 2^31, so pairwise sums fit in uint32_t without carry.
+        const uint32_t p0 = state[1].val + state[2].val;
+        const uint32_t p1 = state[3].val + state[4].val;
+        const uint32_t p2 = state[5].val + state[6].val;
+        const uint32_t p3 = state[7].val + state[8].val;
+        const uint32_t p4 = state[9].val + state[10].val;
+        const uint32_t p5 = state[11].val + state[12].val;
+        const uint32_t p6 = state[13].val + state[14].val;
+        const uint32_t p7 = state[15].val;
 
         const uint32_t v0 = sbox3(F_t(kb_add32(state[0].val, rc.val))).val;
+
+        uint32_t lo_a = p0, hi_a = 0u;
+        uint32_t lo_b = p4, hi_b = 0u;
+        asm("add.cc.u32 %0, %0, %4;\n\t"
+            "addc.u32   %1, %1, 0;\n\t"
+            "add.cc.u32 %2, %2, %5;\n\t"
+            "addc.u32   %3, %3, 0;\n\t"
+            "add.cc.u32 %0, %0, %6;\n\t"
+            "addc.u32   %1, %1, 0;\n\t"
+            "add.cc.u32 %2, %2, %7;\n\t"
+            "addc.u32   %3, %3, 0;\n\t"
+            "add.cc.u32 %0, %0, %8;\n\t"
+            "addc.u32   %1, %1, 0;\n\t"
+            "add.cc.u32 %2, %2, %9;\n\t"
+            "addc.u32   %3, %3, 0;\n\t"
+            : "+r"(lo_a), "+r"(hi_a), "+r"(lo_b), "+r"(hi_b)
+            : "r"(p1), "r"(p5), "r"(p2), "r"(p6), "r"(p3), "r"(p7));
+
+        uint32_t lo, hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, %5;\n\t"
+            : "=r"(lo), "=r"(hi)
+            : "r"(lo_a), "r"(lo_b), "r"(hi_a), "r"(hi_b));
 
         uint32_t sum_lo, sum_hi;
         asm("add.cc.u32 %0, %2, %3;\n\t"

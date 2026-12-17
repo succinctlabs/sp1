@@ -1,6 +1,7 @@
 //! Gkr is composed of rounds. Each round corresponds to a layer. Each round is a sumcheck.
 //! For the first layer, the numerator is a base field element and the denominator over extension field elements, so it requires some special treatment.
 use std::any::Any;
+use std::sync::OnceLock;
 
 use itertools::Itertools;
 use slop_algebra::{
@@ -18,11 +19,9 @@ use sp1_gpu_cudart::{
     args,
     sys::{
         kernels::{
-            logup_gkr_eq_row_fold1_dev_alpha as eq_row_fold1_dev_alpha_kernel,
-            logup_gkr_eq_row_fold2_dev_alpha as eq_row_fold2_dev_alpha_kernel,
             logup_gkr_first_sum_as_poly_circuit_layer as first_sum_as_poly_layer_circuit_layer_kernel,
             logup_gkr_fix_and_sum_circuit_layer as fix_and_sum_circuit_layer_kernel,
-            logup_gkr_fix_and_sum_circuit_layer_dev_alpha as fix_and_sum_circuit_layer_dev_alpha_kernel,
+            logup_gkr_fix_and_sum_circuit_layer_dev_alpha_eq_smem as fix_and_sum_circuit_layer_dev_alpha_eq_smem_kernel,
             logup_gkr_fix_and_sum_first_layer as fix_and_sum_first_layer_kernel,
             logup_gkr_fix_and_sum_interactions_layer as fix_and_sum_interactions_layer_kernel,
             logup_gkr_fix_and_sum_last_circuit_layer as fix_and_sum_last_circuit_layer_kernel,
@@ -35,11 +34,13 @@ use sp1_gpu_cudart::{
             logup_gkr_sum_as_poly_circuit_layer as sum_as_poly_circuit_layer_kernel,
             logup_gkr_sum_as_poly_first_layer as sum_as_poly_first_layer_kernel,
             logup_gkr_two_round_fix_and_sum_circuit_layer as two_round_fix_and_sum_circuit_layer_kernel,
-            logup_gkr_two_round_fix_and_sum_circuit_layer_dev_alpha as two_round_fix_and_sum_circuit_layer_dev_alpha_kernel,
+            logup_gkr_two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem as two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem_kernel,
             logup_gkr_two_round_fix_and_sum_first_layer as two_round_fix_and_sum_first_layer_kernel,
-            logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha as two_round_fix_and_sum_first_layer_dev_alpha_kernel,
+            logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha_eq_smem as two_round_fix_and_sum_first_layer_dev_alpha_eq_smem_kernel,
             logup_gkr_two_round_sum_circuit_layer as two_round_sum_circuit_layer_kernel,
+            logup_gkr_two_round_sum_circuit_layer_eq_smem as two_round_sum_circuit_layer_eq_smem_kernel,
             logup_gkr_two_round_sum_first_layer as two_round_sum_first_layer_kernel,
+            logup_gkr_two_round_sum_first_layer_eq_smem as two_round_sum_first_layer_eq_smem_kernel,
         },
         runtime::KernelPtr,
     },
@@ -64,12 +65,30 @@ pub(crate) const LOGUP_FUSED_MAX_ROW_VARS: usize = 16;
 pub(crate) const LOGUP_FUSED_MAX_INT_VARS: usize = 12;
 pub(crate) const LOGUP_FUSED_MAX_TOTAL_VARS: usize = 28;
 pub(crate) const LOGUP_FUSED_MAX_PAIRS: usize = 2560;
+pub(crate) const LOGUP_EQ_MAX_ROW_VARS: usize = 24;
 pub(crate) const LOGUP_ASYNC_MAX_TOTAL_VARS: usize = 36;
 pub(crate) const LOGUP_FUSED_WORKSPACE_EXTS: usize =
     2 * (LOGUP_FUSED_MAX_PAIRS * 8) + 2 * (1 << LOGUP_FUSED_MAX_INT_VARS);
 const MAX_GKR_REDUCE_BLOCKS_10: usize = 340;
 const MAX_GKR_REDUCE_BLOCKS_3: usize = 510;
 const ASYNC_PARTIALS_EXTS: usize = 10 * MAX_GKR_REDUCE_BLOCKS_10;
+
+fn fused_handoff_max_pairs() -> usize {
+    static MAX_PAIRS: OnceLock<usize> = OnceLock::new();
+    *MAX_PAIRS.get_or_init(|| {
+        std::env::var("SP1_LOGUP_FUSED_MAX_PAIRS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(1, LOGUP_FUSED_MAX_PAIRS))
+            .unwrap_or(LOGUP_FUSED_MAX_PAIRS)
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EqRowPointArgC {
+    coords: [Ext; LOGUP_EQ_MAX_ROW_VARS],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -170,6 +189,7 @@ struct AsyncGkrStateC {
     alphas: [Ext; LOGUP_ASYNC_MAX_TOTAL_VARS],
 }
 
+const _: () = assert!(std::mem::size_of::<EqRowPointArgC>() == 384);
 const _: () = assert!(std::mem::size_of::<PackedDuplexState>() == 136);
 const _: () = assert!(std::mem::size_of::<FusedDepthMetaC>() == 344);
 const _: () = assert!(std::mem::size_of::<AsyncGkrHeaderC>() == 192);
@@ -191,8 +211,6 @@ pub(crate) struct FusedTailWorkspace {
     pub partials: Buffer<Ext, TaskScope>,
     pub ping_a: Buffer<Ext, TaskScope>,
     pub ping_b: Buffer<Ext, TaskScope>,
-    pub eq_a: Buffer<Ext, TaskScope>,
-    pub eq_b: Buffer<Ext, TaskScope>,
 }
 
 impl FusedTailWorkspace {
@@ -211,15 +229,13 @@ impl FusedTailWorkspace {
             Buffer::<Ext, TaskScope>::with_capacity_in(ASYNC_PARTIALS_EXTS, backend.clone());
         let ping_a = Buffer::<Ext, TaskScope>::with_capacity_in(0, backend.clone());
         let ping_b = Buffer::<Ext, TaskScope>::with_capacity_in(0, backend.clone());
-        let eq_a = Buffer::<Ext, TaskScope>::with_capacity_in(0, backend.clone());
-        let eq_b = Buffer::<Ext, TaskScope>::with_capacity_in(0, backend.clone());
         unsafe {
             scratch.assume_init();
             output_bytes.assume_init();
             async_state.assume_init();
             partials.assume_init();
         }
-        Self { scratch, output_bytes, async_state, partials, ping_a, ping_b, eq_a, eq_b }
+        Self { scratch, output_bytes, async_state, partials, ping_a, ping_b }
     }
 }
 
@@ -243,14 +259,14 @@ fn can_handoff_fused_tail_async(
     if cur_d == 1 {
         (cur_height >> 1) <= (1 << LOGUP_FUSED_MAX_INT_VARS)
     } else {
-        cached_meta[cur_d - 1].as_ref().is_some_and(|m| m.height <= LOGUP_FUSED_MAX_PAIRS)
+        cached_meta[cur_d - 1].as_ref().is_some_and(|m| m.height <= fused_handoff_max_pairs())
     }
 }
 
 /// Zero-sync device-challenger async GKR sumcheck for any circuit or first layer with `d > 2`.
-/// Queues the entire layer (two-round lookahead, two-round fold, middle circuit folds, and
-/// single-block fused tail) back-to-back on the GPU stream with preallocated ping-pong buffers,
-/// synchronizing only once at the end to read back all round polynomials, challenges, and openings.
+/// Uses SMEM-factored `eq_row` tables (zero global `eq_row` allocation/reads) and queues the
+/// entire layer (two-round lookahead, two-round fold, middle circuit folds, and single-block
+/// fused tail) back-to-back on the GPU stream, synchronizing only once at the end.
 #[allow(clippy::too_many_arguments)]
 fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt> + 'static>(
     backend: &TaskScope,
@@ -258,15 +274,14 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
     in_height: usize,
     num_row_vars: u32,
     num_int_vars: u32,
-    eq_row_in: *const Ext,
     eq_int: *const Ext,
     lambda: Ext,
     claim: Ext,
     eq_adjustment: Ext,
     padding_adjustment: Ext,
     eval_point: &Point<Ext>,
-    two_round_sum_kernel: unsafe extern "C" fn() -> KernelPtr,
-    two_round_fix_and_sum_dev_kernel: unsafe extern "C" fn() -> KernelPtr,
+    two_round_sum_eq_smem_kernel: unsafe extern "C" fn() -> KernelPtr,
+    two_round_fix_and_sum_dev_eq_smem_kernel: unsafe extern "C" fn() -> KernelPtr,
     cached_meta: &[Option<CachedDepthMeta>],
     challenger: &mut C,
     ws: &mut FusedTailWorkspace,
@@ -275,8 +290,10 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
     let k = num_int_vars as usize;
     let total_vars = d + k;
     if d <= 2
+        || d > LOGUP_EQ_MAX_ROW_VARS
         || k > LOGUP_FUSED_MAX_INT_VARS
         || total_vars > LOGUP_ASYNC_MAX_TOTAL_VARS
+        || padding_adjustment != Ext::one()
         || !(1..=(d - 2)).all(|depth| cached_meta.get(depth).is_some_and(Option::is_some))
     {
         return None;
@@ -288,6 +305,11 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
     let cur_alpha_ptr = unsafe { std::ptr::addr_of!((*state_ptr).cur_alpha) };
     let prev_alpha_ptr = unsafe { std::ptr::addr_of!((*state_ptr).prev_alpha) };
 
+    let mut row_pt_arg = EqRowPointArgC { coords: [Ext::zero(); LOGUP_EQ_MAX_ROW_VARS] };
+    for (dst, &src) in row_pt_arg.coords[..d].iter_mut().zip(eval_point.iter().skip(k).take(d)) {
+        *dst = src;
+    }
+
     let header = AsyncGkrHeaderC {
         challenger: PackedDuplexState::from_challenger(duplex),
         _pad: [0, 0],
@@ -296,15 +318,16 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
         padding_adjustment,
     };
 
-    // 1. Two-round lookahead on input layer (rounds 0 & 1).
+    // 1. Two-round lookahead on input layer (rounds 0 & 1) with SMEM-factored eq_row.
     let num_quads = in_height >> 1;
     let grid_dim_10 = num_quads.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_10);
     let z_y = eval_point[total_vars - 1];
     let z_x = eval_point[total_vars - 2];
     unsafe {
-        let sum_args = args!(ws.partials.as_mut_ptr(), raw_in, eq_row_in, eq_int, lambda);
+        let sum_args =
+            args!(ws.partials.as_mut_ptr(), raw_in, row_pt_arg, (d - 2) as u32, eq_int, lambda);
         backend
-            .launch_kernel(two_round_sum_kernel(), grid_dim_10, BLOCK_SIZE, &sum_args, 0)
+            .launch_kernel(two_round_sum_eq_smem_kernel(), grid_dim_10, BLOCK_SIZE, &sum_args, 0)
             .unwrap();
 
         let step_args =
@@ -314,23 +337,14 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
             .unwrap();
     }
 
-    // 2. Two-round fold into `ping_a` + round 2 sum.
+    // 2. Two-round fold into `ping_a` + round 2 sum (SMEM-factored eq_row, no global eq_row fold).
     let mut cur_d = d - 2;
     let mut cur_height = cached_meta[cur_d].as_ref().unwrap().height;
-    let eq_len_d2 = 1usize << cur_d;
-    ensure_ext_buf(&mut ws.eq_a, eq_len_d2, backend);
     ensure_ext_buf(&mut ws.ping_a, cur_height * 8, backend);
 
     let grid_dim_3 = num_quads.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
     let z_2 = eval_point[total_vars - 3];
     unsafe {
-        let eq_grid = eq_len_d2.div_ceil(BLOCK_SIZE).max(1);
-        let eq_args =
-            args!(eq_row_in, ws.eq_a.as_mut_ptr(), eq_len_d2 as u32, prev_alpha_ptr, cur_alpha_ptr);
-        backend
-            .launch_kernel(eq_row_fold2_dev_alpha_kernel(), eq_grid, BLOCK_SIZE, &eq_args, 0)
-            .unwrap();
-
         let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
             col_index: std::ptr::null_mut(),
             start_indices: cached_meta[cur_d].as_ref().unwrap().start_indices.as_ptr() as *mut u32,
@@ -342,13 +356,14 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
             output_raw,
             prev_alpha_ptr,
             cur_alpha_ptr,
-            ws.eq_a.as_ptr(),
+            row_pt_arg,
+            (cur_d - 1) as u32,
             eq_int,
             lambda
         );
         backend
             .launch_kernel(
-                two_round_fix_and_sum_dev_kernel(),
+                two_round_fix_and_sum_dev_eq_smem_kernel(),
                 (grid_dim_3, 1, 1),
                 BLOCK_SIZE,
                 &fix_args,
@@ -367,20 +382,17 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
     while cur_d >= 2 && !can_handoff_fused_tail_async(cur_d, k, cur_height, cached_meta) {
         let next_d = cur_d - 1;
         let next_height = cached_meta[next_d].as_ref().unwrap().height;
-        let next_eq_len = 1usize << next_d;
 
         if ping_is_a {
-            ensure_ext_buf(&mut ws.eq_b, next_eq_len, backend);
             ensure_ext_buf(&mut ws.ping_b, next_height * 8, backend);
         } else {
-            ensure_ext_buf(&mut ws.eq_a, next_eq_len, backend);
             ensure_ext_buf(&mut ws.ping_a, next_height * 8, backend);
         }
 
-        let (cur_layer_ptr, nxt_layer_ptr, cur_eq_ptr, nxt_eq_ptr) = if ping_is_a {
-            (ws.ping_a.as_ptr(), ws.ping_b.as_mut_ptr(), ws.eq_a.as_ptr(), ws.eq_b.as_mut_ptr())
+        let (cur_layer_ptr, nxt_layer_ptr) = if ping_is_a {
+            (ws.ping_a.as_ptr(), ws.ping_b.as_mut_ptr())
         } else {
-            (ws.ping_b.as_ptr(), ws.ping_a.as_mut_ptr(), ws.eq_b.as_ptr(), ws.eq_a.as_mut_ptr())
+            (ws.ping_b.as_ptr(), ws.ping_a.as_mut_ptr())
         };
 
         let cur_meta = cached_meta[cur_d].as_ref().unwrap();
@@ -391,12 +403,6 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
         let z_cur = eval_point[cur_d + k - 2];
 
         unsafe {
-            let eq_grid = next_eq_len.div_ceil(BLOCK_SIZE).max(1);
-            let eq_args = args!(cur_eq_ptr, nxt_eq_ptr, next_eq_len as u32, cur_alpha_ptr);
-            backend
-                .launch_kernel(eq_row_fold1_dev_alpha_kernel(), eq_grid, BLOCK_SIZE, &eq_args, 0)
-                .unwrap();
-
             let input_raw = JaggedMleRaw::<JaggedGkrLayer, TaskScope> {
                 col_index: cur_meta.col_index.as_ptr(),
                 start_indices: cur_meta.start_indices.as_ptr(),
@@ -412,13 +418,14 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                 input_raw,
                 output_raw,
                 cur_alpha_ptr,
-                nxt_eq_ptr,
+                row_pt_arg,
+                (next_d - 1) as u32,
                 eq_int,
                 lambda
             );
             backend
                 .launch_kernel(
-                    fix_and_sum_circuit_layer_dev_alpha_kernel(),
+                    fix_and_sum_circuit_layer_dev_alpha_eq_smem_kernel(),
                     (grid_dim, 1, 1),
                     BLOCK_SIZE,
                     &fix_args,
@@ -465,11 +472,8 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
         meta_c.heights[depth] = m.height as u32;
     }
 
-    let (cur_layer_ptr, cur_eq_ptr) = if ping_is_a {
-        (ws.ping_a.as_ptr(), ws.eq_a.as_ptr())
-    } else {
-        (ws.ping_b.as_ptr(), ws.eq_b.as_ptr())
-    };
+    let cur_layer_ptr = if ping_is_a { ws.ping_a.as_ptr() } else { ws.ping_b.as_ptr() };
+    let cur_eq_ptr: *const Ext = std::ptr::null();
 
     unsafe {
         let tail_args = args!(
@@ -517,6 +521,68 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
         },
         out.evals.to_vec(),
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_prove_async_circuit_layer_duplex<C: FieldChallenger<Felt> + 'static>(
+    layer: &ActiveCircuitLayer<'_>,
+    eq_interaction: &DeviceMle<Ext>,
+    lambda: Ext,
+    claim: Ext,
+    eval_point: &Point<Ext>,
+    cached_meta: &[Option<CachedDepthMeta>],
+    challenger: &mut C,
+    ws: &mut FusedTailWorkspace,
+) -> Option<(PartialSumcheckProof<Ext>, Vec<Ext>)> {
+    try_prove_async_layer_duplex(
+        layer.backend(),
+        layer.as_raw(),
+        layer.dense_data.height,
+        layer.num_row_variables,
+        layer.num_interaction_variables,
+        eq_interaction.guts().as_ptr(),
+        lambda,
+        claim,
+        Ext::one(),
+        Ext::one(),
+        eval_point,
+        two_round_sum_circuit_layer_eq_smem_kernel,
+        two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem_kernel,
+        cached_meta,
+        challenger,
+        ws,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_prove_async_first_layer_duplex<C: FieldChallenger<Felt> + 'static>(
+    layer: &crate::utils::FirstGkrLayer,
+    eq_interaction: &DeviceMle<Ext>,
+    lambda: Ext,
+    claim: Ext,
+    eval_point: &Point<Ext>,
+    cached_meta: &[Option<CachedDepthMeta>],
+    challenger: &mut C,
+    ws: &mut FusedTailWorkspace,
+) -> Option<(PartialSumcheckProof<Ext>, Vec<Ext>)> {
+    try_prove_async_layer_duplex(
+        layer.jagged_mle.backend(),
+        layer.jagged_mle.as_raw(),
+        layer.jagged_mle.dense_data.height,
+        layer.num_row_variables,
+        layer.num_interaction_variables,
+        eq_interaction.guts().as_ptr(),
+        lambda,
+        claim,
+        Ext::one(),
+        Ext::one(),
+        eval_point,
+        two_round_sum_first_layer_eq_smem_kernel,
+        two_round_fix_and_sum_first_layer_dev_alpha_eq_smem_kernel,
+        cached_meta,
+        challenger,
+        ws,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -622,11 +688,8 @@ pub(crate) fn can_use_fused_fresh_layer(
 ) -> bool {
     let d = num_row_vars as usize;
     let k = num_int_vars as usize;
-    if d == 0
-        || d > LOGUP_FUSED_MAX_ROW_VARS
-        || k > LOGUP_FUSED_MAX_INT_VARS
-        || height > LOGUP_FUSED_MAX_PAIRS
-    {
+    let max_pairs = if d > 2 { fused_handoff_max_pairs() } else { LOGUP_FUSED_MAX_PAIRS };
+    if d == 0 || d > LOGUP_FUSED_MAX_ROW_VARS || k > LOGUP_FUSED_MAX_INT_VARS || height > max_pairs {
         return false;
     }
     (1..=d).all(|depth| cached_meta.get(depth).is_some_and(Option::is_some))
@@ -1764,7 +1827,7 @@ fn try_handoff_fused_tail<C: FieldChallenger<Felt> + 'static>(
                 if !(1..d).all(|depth| cached_meta.get(depth).is_some_and(Option::is_some)) {
                     return None;
                 }
-                if cached_meta[d - 1].as_ref().unwrap().height > LOGUP_FUSED_MAX_PAIRS {
+                if cached_meta[d - 1].as_ref().unwrap().height > fused_handoff_max_pairs() {
                     return None;
                 }
             }
@@ -1929,15 +1992,14 @@ where
             poly.layer.jagged_mle.dense_data.height,
             poly.layer.num_row_variables,
             poly.layer.num_interaction_variables,
-            poly.eq_row.guts().as_ptr(),
             poly.eq_interaction.guts().as_ptr(),
             poly.lambda,
             claim,
             Ext::one(),
             Ext::one(),
             &poly.point,
-            two_round_sum_first_layer_kernel,
-            two_round_fix_and_sum_first_layer_dev_alpha_kernel,
+            two_round_sum_first_layer_eq_smem_kernel,
+            two_round_fix_and_sum_first_layer_dev_alpha_eq_smem_kernel,
             cached_meta,
             challenger,
             ws,
@@ -2061,15 +2123,14 @@ pub(crate) fn active_round_sumcheck_with_context<'a, C: FieldChallenger<Felt> + 
             circuit.dense_data.height,
             circuit.num_row_variables,
             circuit.num_interaction_variables,
-            poly.eq_row.guts().as_ptr(),
             poly.eq_interaction.guts().as_ptr(),
             poly.lambda,
             claim,
             poly.eq_adjustment,
             poly.padding_adjustment,
             &poly.point,
-            two_round_sum_circuit_layer_kernel,
-            two_round_fix_and_sum_circuit_layer_dev_alpha_kernel,
+            two_round_sum_circuit_layer_eq_smem_kernel,
+            two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem_kernel,
             cached_meta,
             challenger,
             ws,
