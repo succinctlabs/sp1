@@ -48,3 +48,15 @@ extern "C" void* zerocheck_gkr_sweep_ext_kernel();
 // four boolean grid corners (raw rows `4·quad + c`, no interpolation).
 // Round 0 only — base-field trace. Output stride 4.
 extern "C" void* zerocheck_gkr_corner_sweep_kb_kernel();
+
+// Linear 1D GKR pre-collapse kernels:
+// 1. Build the lambda-weighted, chip-summed 1D GKR vector `G_0[4*q + c]`
+//    directly from the round-0 base-field trace (with 4-way batched 64-bit
+//    accumulation), optionally fusing the 4 corner partial reductions.
+// 2. Fold `G_0` by two challenges `(alpha_1, alpha_2)` into `G_2`.
+// 3. Evaluate `sum0, sum1` from `G_r` and emit the 3 univariate eval partials.
+// 4. Fold `G_r` by one challenge `alpha` into `G_{r+1}`.
+extern "C" void* zerocheck_gkr_build_and_corners_kb_kernel();
+extern "C" void* zerocheck_gkr_1d_fold_two_kernel();
+extern "C" void* zerocheck_gkr_1d_eval_kernel();
+extern "C" void* zerocheck_gkr_1d_fold_one_kernel();

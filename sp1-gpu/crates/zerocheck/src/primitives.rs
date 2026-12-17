@@ -172,8 +172,9 @@ where
 
     let new_data =
         Buffer::<Ext, TaskScope>::with_capacity_in(new_total_length as usize, backend.clone());
-    let new_cols =
-        Buffer::<u32, TaskScope>::with_capacity_in(new_total_length as usize / 2, backend.clone());
+    // Folded zerocheck traces are indexed via `start_indices` and `chip_layouts_dev`;
+    // `col_index` is never read after the fold.
+    let new_cols = Buffer::<u32, TaskScope>::with_capacity_in(0, backend.clone());
 
     // For the next trace data, we drop the element-unit padding (the
     // post-fold layout has no slack to track), but the *column* structure
@@ -195,30 +196,37 @@ where
         JaggedTraceMle::new(next_trace_data, new_cols, output_start_idx, output_heights_dev);
 
     const BLOCK_SIZE: usize = 256;
-    const CHUNK_SIZE: usize = 1 << 16;
-    let grid_size_x = (input_length as usize).div_ceil(CHUNK_SIZE).max(256);
-    let grid_size = (grid_size_x, 1, 1);
-    let block_dim_fold = BLOCK_SIZE;
+    const CHUNK_SIZE: usize = 2048;
+    let grid_size_x = (input_length as usize).div_ceil(CHUNK_SIZE);
 
     // SAFETY: `next_jagged_mle` is freshly allocated with capacity sized to
     // `total_length`; the kernel below writes every element before any later
     // reader (no host read until the next round consumes it). The `args!`
     // tuple matches `fix_last_variable_jagged_<felt|ext>`'s C signature in
-    // `sys/include/zerocheck/jagged_mle.cuh`. Both jagged-MLE raw views borrow
+    // `sys/lib/zerocheck/jagged_mle.cu`. Both jagged-MLE raw views borrow
     // from buffers held for the launch's lifetime by the enclosing scope.
     unsafe {
         next_jagged_mle.dense_data.dense.assume_init();
-        next_jagged_mle.col_index.assume_init();
-        let args = args!(jagged_mle.as_raw(), next_jagged_mle.as_mut_raw(), input_length, value);
-        backend
-            .launch_kernel(
-                <TaskScope as JaggedFixLastVariableKernel<F>>::jagged_fix_last_variable_kernel(),
-                grid_size,
-                block_dim_fold,
-                &args,
-                0,
-            )
-            .unwrap();
+        if grid_size_x > 0 {
+            let num_cols = n_columns as u32;
+            let args = args!(
+                jagged_mle.as_raw(),
+                next_jagged_mle.as_mut_raw(),
+                input_length,
+                num_cols,
+                value
+            );
+            backend
+                .launch_kernel(
+                    <TaskScope as JaggedFixLastVariableKernel<F>>::jagged_fix_last_variable_kernel(
+                    ),
+                    (grid_size_x, 1, 1),
+                    BLOCK_SIZE,
+                    &args,
+                    0,
+                )
+                .unwrap();
+        }
     }
 
     next_jagged_mle
@@ -285,8 +293,9 @@ pub(crate) fn evaluate_jagged_fix_last_two_variables(
 
     let new_data =
         Buffer::<Ext, TaskScope>::with_capacity_in(new_total_length as usize, backend.clone());
-    let new_cols =
-        Buffer::<u32, TaskScope>::with_capacity_in(new_total_length as usize / 2, backend.clone());
+    // Folded zerocheck traces are indexed via `start_indices` and `chip_layouts_dev`;
+    // `col_index` is never read after the fold.
+    let new_cols = Buffer::<u32, TaskScope>::with_capacity_in(0, backend.clone());
 
     let next_trace_data = TraceDenseData {
         dense: new_data,
@@ -304,31 +313,37 @@ pub(crate) fn evaluate_jagged_fix_last_two_variables(
         JaggedTraceMle::new(next_trace_data, new_cols, output_start_idx, output_heights_dev);
 
     const BLOCK_SIZE: usize = 256;
-    const CHUNK_SIZE: usize = 1 << 16;
+    const CHUNK_SIZE: usize = 2048;
     let n_quads = input_length / 2;
-    let grid_size_x = (n_quads as usize).div_ceil(CHUNK_SIZE).max(256);
-    let grid_size = (grid_size_x, 1, 1);
-    let block_dim_fold = BLOCK_SIZE;
+    let grid_size_x = (n_quads as usize).div_ceil(CHUNK_SIZE);
 
     // SAFETY: `next_jagged_mle` is freshly allocated with capacity sized to
     // `new_total_length`; the kernel below writes every element (real
     // outputs plus the per-column zero tails) before any later reader. The
     // `args!` tuple matches `fix_last_two_variables_jagged_felt`'s C
-    // signature in `sys/include/zerocheck/jagged_mle.cuh`.
+    // signature in `sys/lib/zerocheck/jagged_mle.cu`.
     unsafe {
         next_jagged_mle.dense_data.dense.assume_init();
-        next_jagged_mle.col_index.assume_init();
-        let args =
-            args!(jagged_mle.as_raw(), next_jagged_mle.as_mut_raw(), n_quads, alpha_1, alpha_2);
-        backend
-            .launch_kernel(
-                fix_last_two_variables_jagged_felt(),
-                grid_size,
-                block_dim_fold,
-                &args,
-                0,
-            )
-            .unwrap();
+        if grid_size_x > 0 {
+            let num_cols = n_columns as u32;
+            let args = args!(
+                jagged_mle.as_raw(),
+                next_jagged_mle.as_mut_raw(),
+                n_quads,
+                num_cols,
+                alpha_1,
+                alpha_2
+            );
+            backend
+                .launch_kernel(
+                    fix_last_two_variables_jagged_felt(),
+                    (grid_size_x, 1, 1),
+                    BLOCK_SIZE,
+                    &args,
+                    0,
+                )
+                .unwrap();
+        }
     }
 
     next_jagged_mle

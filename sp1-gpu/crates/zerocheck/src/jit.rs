@@ -24,7 +24,7 @@ use sp1_gpu_air::ir::bytecode::{LEAF_SOURCE_MAIN_LOCAL, LEAF_SOURCE_PREPROCESSED
 use sp1_gpu_air::ir::{BcOp, ChunkBytecode};
 use sp1_gpu_utils::{Ext, Felt};
 
-use crate::prover::{ChipLayoutC, CompiledChip, CompiledChunk, WIDE_GKR_THRESHOLD};
+use crate::prover::{ChipLayoutC, CompiledChip, CompiledChunk};
 
 const KB_MOD: u32 = 0x7f00_0001;
 const KB_ONE: u32 = 0x01ff_fffe;
@@ -40,15 +40,17 @@ const MAX_CHUNKS_PER_GROUP: usize = 4;
 /// Maximum live SSA nodes fused into a single kernel group (keeps register usage bounded and
 /// prevents `ptxas` stack spills and quadratic compile times on wide chips like KeccakPermute).
 const MAX_GROUP_LIVE_NODES: usize = 250;
-/// Maximum number of fused kernel groups compiled per NVRTC module.
-const MAX_GROUPS_PER_MODULE: usize = 4;
+/// Maximum number of fused kernel groups dispatched via `blockIdx.y` in a single NVRTC module.
+/// Kept at 1 because `switch(blockIdx.y)` merges stack frames across groups and `__noinline__`
+/// helpers force CUDA ABI caller-saved spills and REG=255.
+const MAX_GROUPS_PER_MODULE: usize = 1;
 /// Maximum live SSA nodes compiled in one NVRTC translation unit (keeps cold compile time and
 /// peak host compiler RAM tightly bounded).
 const MAX_MODULE_LIVE_NODES: usize = 600;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v5";
+const CACHE_VERSION: &str = "zc_jit_v10";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -337,19 +339,21 @@ impl Drop for JitModule {
     }
 }
 
-/// Non-owning `CUfunction` handles for one Sequential chunk (valid as long as its `JitModule`
-/// lives in `MachineBytecode`).
+/// Non-owning `CUfunction` handles for one compiled module (valid as long as its `JitModule`
+/// lives in `MachineBytecode`). Each module dispatches `n_groups` fused chunk groups via
+/// `blockIdx.y` in a single kernel launch.
 #[derive(Clone, Copy)]
 pub(crate) struct JitChunkKernels {
     pub uni_ext: CuFunction,
     pub biv_kb: CuFunction,
+    pub n_groups: u32,
 }
 
 // SAFETY: `CUfunction` handles are immutable handles owned by `JitModule`.
 unsafe impl Send for JitChunkKernels {}
 unsafe impl Sync for JitChunkKernels {}
 
-/// Kernel arguments for launching a JIT extension-field univariate kernel (`zc_uni_ext_*`).
+/// Kernel arguments for launching a JIT extension-field univariate kernel (`zc_uni_ext_mod`).
 pub(crate) struct UniLaunchArgs {
     pub chip_layouts: *const ChipLayoutC,
     pub trace_data: *const c_void,
@@ -357,7 +361,6 @@ pub(crate) struct UniLaunchArgs {
     pub powers_of_alpha: *const Ext,
     pub partial_lagrange: *const Ext,
     pub powers_of_lambda: *const Ext,
-    pub gkr_powers: *const Ext,
     pub chip_idx: u32,
     pub chip_alpha_offset: u32,
     pub row_count: u32,
@@ -366,7 +369,7 @@ pub(crate) struct UniLaunchArgs {
     pub partials: *mut Ext,
 }
 
-/// Kernel arguments for launching a JIT bivariate kernel (`zc_biv_kb_*`).
+/// Kernel arguments for launching a JIT bivariate kernel (`zc_biv_kb_mod`).
 pub(crate) struct BivLaunchArgs {
     pub chip_layouts: *const ChipLayoutC,
     pub trace_data: *const Felt,
@@ -381,35 +384,30 @@ pub(crate) struct BivLaunchArgs {
     pub partials: *mut Ext,
 }
 
-/// Choose adaptive rows-per-block (`tile_rows`) for `zc_uni_ext_*` so medium/small chips
-/// expose enough blocks to fill SMs while large chips amortize block reduction.
+/// Rows per block (`tile_rows`) for `zc_uni_ext_mod`. Always 1 row per thread (`JIT_BLOCK_SIZE`)
+/// so the kernel has no inner row loop, preventing `ptxas` LICM from hoisting and spilling column
+/// pointers / `powers_of_alpha` onto local memory while exposing full SM parallelism.
 #[inline]
-pub(crate) fn adaptive_uni_tile_rows(row_count: u32) -> u32 {
-    if row_count <= 4096 {
-        JIT_BLOCK_SIZE
-    } else if row_count <= 16384 {
-        JIT_BLOCK_SIZE * 2
-    } else {
-        JIT_BLOCK_SIZE * 4
-    }
+pub(crate) fn adaptive_uni_tile_rows(_row_count: u32) -> u32 {
+    JIT_BLOCK_SIZE
 }
 
-/// Launch a JIT univariate chunk kernel on `stream`.
+/// Launch a JIT univariate module kernel (`grid = (n_blocks, n_groups, 3)`) on `stream`.
 pub(crate) unsafe fn launch_jit_uni(
     func: CuFunction,
     n_blocks: u32,
+    n_groups: u32,
     stream: *mut c_void,
     mut a: UniLaunchArgs,
 ) {
     let api = jit_api().expect("CUDA JIT API must be initialized when launching JIT kernel");
-    let mut params: [*mut c_void; 13] = [
+    let mut params: [*mut c_void; 12] = [
         (&mut a.chip_layouts as *mut *const ChipLayoutC).cast(),
         (&mut a.trace_data as *mut *const c_void).cast(),
         (&mut a.public_values as *mut *const Felt).cast(),
         (&mut a.powers_of_alpha as *mut *const Ext).cast(),
         (&mut a.partial_lagrange as *mut *const Ext).cast(),
         (&mut a.powers_of_lambda as *mut *const Ext).cast(),
-        (&mut a.gkr_powers as *mut *const Ext).cast(),
         (&mut a.chip_idx as *mut u32).cast(),
         (&mut a.chip_alpha_offset as *mut u32).cast(),
         (&mut a.row_count as *mut u32).cast(),
@@ -420,7 +418,7 @@ pub(crate) unsafe fn launch_jit_uni(
     let rc = (api.cu_launch_kernel)(
         func,
         n_blocks,
-        1,
+        n_groups,
         3,
         JIT_BLOCK_SIZE,
         1,
@@ -433,10 +431,11 @@ pub(crate) unsafe fn launch_jit_uni(
     assert_eq!(rc, 0, "cuLaunchKernel failed for zerocheck JIT uni kernel: err={rc}");
 }
 
-/// Launch a JIT bivariate chunk kernel on `stream`.
+/// Launch a JIT bivariate module kernel (`grid = (n_blocks, n_groups, 1)`) on `stream`.
 pub(crate) unsafe fn launch_jit_biv(
     func: CuFunction,
     n_blocks: u32,
+    n_groups: u32,
     stream: *mut c_void,
     mut a: BivLaunchArgs,
 ) {
@@ -457,7 +456,7 @@ pub(crate) unsafe fn launch_jit_biv(
     let rc = (api.cu_launch_kernel)(
         func,
         n_blocks,
-        1,
+        n_groups,
         1,
         JIT_BLOCK_SIZE,
         1,
@@ -476,7 +475,7 @@ pub(crate) unsafe fn launch_jit_biv(
 
 /// Bounds concurrent NVRTC compilations across threads/machines so cold compile is fast
 /// while keeping peak compiler host RAM well under 1 GiB.
-const MAX_CONCURRENT_NVRTC: usize = 6;
+const MAX_CONCURRENT_NVRTC: usize = 2;
 
 struct NvrtcSemaphore {
     active: Mutex<usize>,
@@ -515,7 +514,7 @@ fn nvrtc_sem() -> &'static NvrtcSemaphore {
 
 struct LoadedChipJit {
     _modules: Vec<JitModule>,
-    /// One fused kernel pair per chunk group covering all Sequential chunks of the chip.
+    /// One `blockIdx.y`-dispatched kernel pair per NVRTC module covering all Sequential chunks.
     groups: Vec<JitChunkKernels>,
 }
 
@@ -523,18 +522,17 @@ struct LoadedChipJit {
 ///
 /// Unused chips (the majority of core precompiles on any given program) never
 /// pay NVRTC compile time, host memory, or device CUBIN memory. On first use,
-/// the chip's Sequential chunks are fused into kernel groups and compiled in
-/// bounded NVRTC module batches (or loaded from `~/.sp1/cache/zerocheck_jit/`),
-/// and the pending host bytecode copy is immediately freed.
+/// the chip's Sequential chunks are fused into kernel groups, bucketed by
+/// register tier, and compiled into `blockIdx.y`-dispatched NVRTC modules
+/// (or loaded from `~/.sp1/cache/zerocheck_jit/`), freeing host bytecode immediately.
 pub(crate) struct LazyChipJit {
     chip_name: String,
-    decoupled_gkr: bool,
     pending: Mutex<Option<Vec<(usize, ChunkBytecode)>>>,
     loaded: OnceLock<Option<LoadedChipJit>>,
 }
 
 impl LazyChipJit {
-    /// Returns the fused-group JIT kernels covering all Sequential chunks of this chip,
+    /// Returns the module-level JIT kernels covering all Sequential chunks of this chip,
     /// compiling/loading on first access. Returns `None` if JIT is disabled or compilation failed.
     pub(crate) fn get_groups(&self) -> Option<&[JitChunkKernels]> {
         let loaded = self.loaded.get_or_init(|| self.compile_and_load());
@@ -578,43 +576,78 @@ impl LazyChipJit {
             group_ranges.push((g_start..chunk_ssas.len(), g_nodes));
         }
 
-        // Greedily pack groups into NVRTC modules within `(MAX_GROUPS_PER_MODULE, MAX_MODULE_LIVE_NODES)`.
-        let mut mod_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut m_start = 0usize;
-        let mut m_nodes = 0usize;
-        for (g_idx, &(_, nodes)) in group_ranges.iter().enumerate() {
-            let count = g_idx - m_start;
-            if count > 0
-                && (count >= MAX_GROUPS_PER_MODULE || m_nodes + nodes > MAX_MODULE_LIVE_NODES)
-            {
-                mod_ranges.push(m_start..g_idx);
-                m_start = g_idx;
-                m_nodes = 0;
-            }
-            m_nodes += nodes;
+        // Precompute schedules and classify each group by its `uni_ext` register tier (`4` vs `2`
+        // blocks/SM) so high-register groups never drag low-register groups down to 2 blocks/SM
+        // when dispatched in the same `blockIdx.y` module kernel.
+        struct GroupSpec {
+            range: std::ops::Range<usize>,
+            live_nodes: usize,
+            uni_min_blocks: u32,
+            biv_min_blocks: u32,
         }
-        if m_start < group_ranges.len() {
-            mod_ranges.push(m_start..group_ranges.len());
+        let mut tier_hi_occ: Vec<GroupSpec> = Vec::new();
+        let mut tier_lo_occ: Vec<GroupSpec> = Vec::new();
+        for (range, live_nodes) in group_ranges {
+            let mut max_uni_regs = 0i32;
+            let mut max_biv_regs = 0i32;
+            for (_, ssa, _) in &chunk_ssas[range.clone()] {
+                let (_, pu) = schedule_ssa_chunk(ssa, true);
+                let (_, pb) = schedule_ssa_chunk(ssa, false);
+                max_uni_regs = max_uni_regs.max(pu);
+                max_biv_regs = max_biv_regs.max(pb);
+            }
+            let uni_min_blocks = if max_uni_regs <= 52 { 4 } else { 2 };
+            let biv_min_blocks = if max_biv_regs <= 28 {
+                8
+            } else if max_biv_regs <= 88 {
+                4
+            } else {
+                2
+            };
+            let spec = GroupSpec { range, live_nodes, uni_min_blocks, biv_min_blocks };
+            if uni_min_blocks == 4 {
+                tier_hi_occ.push(spec);
+            } else {
+                tier_lo_occ.push(spec);
+            }
         }
 
-        let total_groups = group_ranges.len();
+        let total_groups = tier_hi_occ.len() + tier_lo_occ.len();
+        let mut mod_groups_list: Vec<Vec<GroupSpec>> = Vec::new();
+        for tier_groups in [tier_hi_occ, tier_lo_occ] {
+            let mut cur: Vec<GroupSpec> = Vec::new();
+            let mut m_nodes = 0usize;
+            for spec in tier_groups {
+                if !cur.is_empty()
+                    && (cur.len() >= MAX_GROUPS_PER_MODULE
+                        || m_nodes + spec.live_nodes > MAX_MODULE_LIVE_NODES)
+                {
+                    mod_groups_list.push(std::mem::take(&mut cur));
+                    m_nodes = 0;
+                }
+                m_nodes += spec.live_nodes;
+                cur.push(spec);
+            }
+            if !cur.is_empty() {
+                mod_groups_list.push(cur);
+            }
+        }
+
         let cache_dir = cache_directory();
         let t0 = std::time::Instant::now();
         let compiled_any = std::sync::atomic::AtomicBool::new(false);
 
         // Compile/read all module binaries with bounded concurrency (NVRTC is thread-safe and
         // does not require a CUDA context), then load CUmodules on this CUDA thread.
-        let num_mods = mod_ranges.len();
+        let num_mods = mod_groups_list.len();
         let mut mod_bins: Vec<Option<Vec<u8>>> = (0..num_mods).map(|_| None).collect();
         let next_mod = std::sync::atomic::AtomicUsize::new(0);
         let worker_count = num_mods.min(MAX_CONCURRENT_NVRTC);
 
         let chunk_ssas_ref = &chunk_ssas;
-        let group_ranges_ref = &group_ranges;
-        let mod_ranges_ref = &mod_ranges;
+        let mod_groups_ref = &mod_groups_list;
         let cache_dir_ref = &cache_dir;
         let chip_name = self.chip_name.as_str();
-        let decoupled_gkr = self.decoupled_gkr;
         let compiled_any_ref = &compiled_any;
         let next_mod_ref = &next_mod;
         let results_mutex = Mutex::new(&mut mod_bins);
@@ -627,12 +660,16 @@ impl LazyChipJit {
                     if mod_idx >= num_mods {
                         break;
                     }
-                    let m_range = mod_ranges_ref[mod_idx].clone();
-                    let group_base = m_range.start;
+                    let specs = &mod_groups_ref[mod_idx];
+                    let uni_min_blocks = specs.iter().map(|g| g.uni_min_blocks).min().unwrap_or(2);
+                    let biv_min_blocks = specs.iter().map(|g| g.biv_min_blocks).min().unwrap_or(2);
                     let mod_group_slices: Vec<&[(ChunkBytecode, SsaChunk, usize)]> =
-                        m_range.map(|gi| &chunk_ssas_ref[group_ranges_ref[gi].0.clone()]).collect();
-                    let source =
-                        generate_module_cuda_source(&mod_group_slices, group_base, decoupled_gkr);
+                        specs.iter().map(|g| &chunk_ssas_ref[g.range.clone()]).collect();
+                    let source = generate_module_cuda_source(
+                        &mod_group_slices,
+                        uni_min_blocks,
+                        biv_min_blocks,
+                    );
                     let (h1, h2) = fnv1a_128(CACHE_VERSION, cc_major, cc_minor, &source);
                     let cache_path = cache_dir_ref.as_ref().map(|dir| {
                         dir.join(format!(
@@ -674,10 +711,10 @@ impl LazyChipJit {
         drop(results_mutex);
 
         let mut modules: Vec<JitModule> = Vec::with_capacity(num_mods);
-        let mut groups: Vec<JitChunkKernels> = Vec::with_capacity(total_groups);
+        let mut groups: Vec<JitChunkKernels> = Vec::with_capacity(num_mods);
 
-        for (mod_idx, (m_range, bin_opt)) in
-            mod_ranges.into_iter().zip(mod_bins.into_iter()).enumerate()
+        for (mod_idx, (specs, bin_opt)) in
+            mod_groups_list.into_iter().zip(mod_bins.into_iter()).enumerate()
         {
             let bin = bin_opt?;
             let mut module: CuModule = std::ptr::null_mut();
@@ -691,21 +728,22 @@ impl LazyChipJit {
                 return None;
             }
             let jit_mod = JitModule { module };
-
-            for g_idx in m_range {
-                let uni_ext = get_module_fn(api, module, &format!("zc_uni_ext_g{g_idx}"));
-                let biv_kb = get_module_fn(api, module, &format!("zc_biv_kb_g{g_idx}"));
-                match (uni_ext, biv_kb) {
-                    (Some(ue), Some(bk)) => {
-                        groups.push(JitChunkKernels { uni_ext: ue, biv_kb: bk });
-                    }
-                    _ => {
-                        tracing::warn!(
-                            "zerocheck JIT: failed to resolve group {g_idx} for chip {}; using interpreter",
-                            self.chip_name
-                        );
-                        return None;
-                    }
+            let uni_ext = get_module_fn(api, module, "zc_uni_ext_mod");
+            let biv_kb = get_module_fn(api, module, "zc_biv_kb_mod");
+            match (uni_ext, biv_kb) {
+                (Some(ue), Some(bk)) => {
+                    groups.push(JitChunkKernels {
+                        uni_ext: ue,
+                        biv_kb: bk,
+                        n_groups: specs.len() as u32,
+                    });
+                }
+                _ => {
+                    tracing::warn!(
+                        "zerocheck JIT: failed to resolve module {mod_idx} for chip {}; using interpreter",
+                        self.chip_name
+                    );
+                    return None;
                 }
             }
             modules.push(jit_mod);
@@ -745,7 +783,6 @@ pub(crate) fn prepare_machine_jit(compiled: Vec<CompiledChip>) -> Vec<Option<Arc
     compiled
         .into_iter()
         .map(|chip| {
-            let decoupled_gkr = chip.main_width + chip.prep_width > WIDE_GKR_THRESHOLD;
             let seq_chunks: Vec<(usize, ChunkBytecode)> = chip
                 .chunks
                 .into_iter()
@@ -760,7 +797,6 @@ pub(crate) fn prepare_machine_jit(compiled: Vec<CompiledChip>) -> Vec<Option<Arc
             } else {
                 Some(Arc::new(LazyChipJit {
                     chip_name: chip.name,
-                    decoupled_gkr,
                     pending: Mutex::new(Some(seq_chunks)),
                     loaded: OnceLock::new(),
                 }))
@@ -1209,6 +1245,10 @@ struct __align__(16) Ext4 {
     uint32_t v[4];
 };
 
+struct Acc64 {
+    uint64_t s0, s1, s2, s3;
+};
+
 struct ChipLayout {
     uint64_t main_ptr;
     uint64_t preprocessed_ptr;
@@ -1218,12 +1258,12 @@ struct ChipLayout {
 
 __device__ __forceinline__ uint32_t kb_add(uint32_t a, uint32_t b) {
     uint32_t s = a + b;
-    return s >= KB_MOD ? s - KB_MOD : s;
+    return min(s, s - KB_MOD);
 }
 
 __device__ __forceinline__ uint32_t kb_sub(uint32_t a, uint32_t b) {
     uint32_t d = a - b;
-    return a < b ? d + KB_MOD : d;
+    return min(d, d + KB_MOD);
 }
 
 __device__ __forceinline__ uint32_t kb_neg(uint32_t a) {
@@ -1243,7 +1283,7 @@ __device__ __forceinline__ uint32_t kb_mul(uint32_t a, uint32_t b) {
         "madc.hi.u32 %1, %2, %3, %1;\n\t"
         : "+r"(tl), "+r"(th)
         : "r"(red), "r"(KB_MOD));
-    return th >= KB_MOD ? th - KB_MOD : th;
+    return min(th, th - KB_MOD);
 }
 
 __device__ __forceinline__ uint64_t kb_fold64(uint64_t x) {
@@ -1259,7 +1299,7 @@ __device__ __forceinline__ uint32_t kb_monty_reduce_small(uint64_t x) {
         "madc.hi.u32 %1, %2, %3, %1;\n\t"
         : "+r"(lo), "+r"(hi)
         : "r"(red), "r"(KB_MOD));
-    return hi >= KB_MOD ? hi - KB_MOD : hi;
+    return min(hi, hi - KB_MOD);
 }
 
 __device__ __forceinline__ Ext4 ext_zero() {
@@ -1337,56 +1377,68 @@ __device__ __forceinline__ Ext4 ext_mul_kb(Ext4 a, uint32_t b) {
 }
 
 __device__ __forceinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
-    uint64_t a0 = (uint64_t)a.v[0] * b.v[0];
-    uint64_t a1 = (uint64_t)a.v[1] * b.v[0] + (uint64_t)a.v[0] * b.v[1];
-    uint64_t a2 = (uint64_t)a.v[2] * b.v[0] + (uint64_t)a.v[1] * b.v[1] + (uint64_t)a.v[0] * b.v[2];
-    uint64_t a3 = (uint64_t)a.v[3] * b.v[0] + (uint64_t)a.v[2] * b.v[1] + (uint64_t)a.v[1] * b.v[2] + (uint64_t)a.v[0] * b.v[3];
-    uint64_t a4 = (uint64_t)a.v[3] * b.v[1] + (uint64_t)a.v[2] * b.v[2] + (uint64_t)a.v[1] * b.v[3];
-    uint64_t a5 = (uint64_t)a.v[3] * b.v[2] + (uint64_t)a.v[2] * b.v[3];
-    uint64_t a6 = (uint64_t)a.v[3] * b.v[3];
-    a0 += (uint64_t)(uint32_t)a4 * KB_W + (uint64_t)(uint32_t)(a4 >> 32) * KB_W_X_MUL2_32;
-    a1 += (uint64_t)(uint32_t)a5 * KB_W + (uint64_t)(uint32_t)(a5 >> 32) * KB_W_X_MUL2_32;
-    a2 += (uint64_t)(uint32_t)a6 * KB_W + (uint64_t)(uint32_t)(a6 >> 32) * KB_W_X_MUL2_32;
-    a0 = kb_fold64(a0);
-    a1 = kb_fold64(a1);
-    a2 = kb_fold64(a2);
-    a3 = kb_fold64(a3);
     Ext4 r;
-    r.v[0] = kb_monty_reduce_small(a0);
-    r.v[1] = kb_monty_reduce_small(a1);
-    r.v[2] = kb_monty_reduce_small(a2);
-    r.v[3] = kb_monty_reduce_small(a3);
+    uint64_t t;
+    t = (uint64_t)a.v[3] * b.v[1] + (uint64_t)a.v[2] * b.v[2] + (uint64_t)a.v[1] * b.v[3];
+    t = (uint64_t)a.v[0] * b.v[0]
+      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
+    r.v[0] = kb_monty_reduce_small(t);
+
+    t = (uint64_t)a.v[3] * b.v[2] + (uint64_t)a.v[2] * b.v[3];
+    t = (uint64_t)a.v[1] * b.v[0] + (uint64_t)a.v[0] * b.v[1]
+      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
+    r.v[1] = kb_monty_reduce_small(kb_fold64(t));
+
+    t = (uint64_t)a.v[3] * b.v[3];
+    t = (uint64_t)a.v[2] * b.v[0] + (uint64_t)a.v[1] * b.v[1] + (uint64_t)a.v[0] * b.v[2]
+      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
+    r.v[2] = kb_monty_reduce_small(kb_fold64(t));
+
+    t = (uint64_t)a.v[3] * b.v[0] + (uint64_t)a.v[2] * b.v[1]
+      + (uint64_t)a.v[1] * b.v[2] + (uint64_t)a.v[0] * b.v[3];
+    r.v[3] = kb_monty_reduce_small(kb_fold64(t));
     return r;
 }
 
-__device__ __forceinline__ void ext_mul_acc64(
-    Ext4 a, Ext4 b,
-    uint64_t& s0, uint64_t& s1, uint64_t& s2, uint64_t& s3
+__device__ __forceinline__ Acc64 ext_mul_acc64_ptr(
+    Acc64 acc,
+    const Ext4* __restrict__ alpha_ptr,
+    Ext4 b
 ) {
-    uint64_t a0 = (uint64_t)a.v[0] * b.v[0];
-    uint64_t a1 = (uint64_t)a.v[1] * b.v[0] + (uint64_t)a.v[0] * b.v[1];
-    uint64_t a2 = (uint64_t)a.v[2] * b.v[0] + (uint64_t)a.v[1] * b.v[1] + (uint64_t)a.v[0] * b.v[2];
-    uint64_t a3 = (uint64_t)a.v[3] * b.v[0] + (uint64_t)a.v[2] * b.v[1] + (uint64_t)a.v[1] * b.v[2] + (uint64_t)a.v[0] * b.v[3];
-    uint64_t a4 = (uint64_t)a.v[3] * b.v[1] + (uint64_t)a.v[2] * b.v[2] + (uint64_t)a.v[1] * b.v[3];
-    uint64_t a5 = (uint64_t)a.v[3] * b.v[2] + (uint64_t)a.v[2] * b.v[3];
-    uint64_t a6 = (uint64_t)a.v[3] * b.v[3];
-    a0 += (uint64_t)(uint32_t)a4 * KB_W + (uint64_t)(uint32_t)(a4 >> 32) * KB_W_X_MUL2_32;
-    a1 += (uint64_t)(uint32_t)a5 * KB_W + (uint64_t)(uint32_t)(a5 >> 32) * KB_W_X_MUL2_32;
-    a2 += (uint64_t)(uint32_t)a6 * KB_W + (uint64_t)(uint32_t)(a6 >> 32) * KB_W_X_MUL2_32;
-    s0 += kb_fold64(a0);
-    s1 += kb_fold64(a1);
-    s2 += kb_fold64(a2);
-    s3 += kb_fold64(a3);
+    Ext4 a = load_ext(alpha_ptr, 0ULL);
+    uint64_t t;
+    t = (uint64_t)a.v[3] * b.v[1] + (uint64_t)a.v[2] * b.v[2] + (uint64_t)a.v[1] * b.v[3];
+    t = (uint64_t)a.v[0] * b.v[0]
+      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
+    acc.s0 += kb_fold64(t);
+
+    t = (uint64_t)a.v[3] * b.v[2] + (uint64_t)a.v[2] * b.v[3];
+    t = (uint64_t)a.v[1] * b.v[0] + (uint64_t)a.v[0] * b.v[1]
+      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
+    acc.s1 += kb_fold64(t);
+
+    t = (uint64_t)a.v[3] * b.v[3];
+    t = (uint64_t)a.v[2] * b.v[0] + (uint64_t)a.v[1] * b.v[1] + (uint64_t)a.v[0] * b.v[2]
+      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
+    acc.s2 += kb_fold64(t);
+
+    t = (uint64_t)a.v[3] * b.v[0] + (uint64_t)a.v[2] * b.v[1]
+      + (uint64_t)a.v[1] * b.v[2] + (uint64_t)a.v[0] * b.v[3];
+    acc.s3 += kb_fold64(t);
+    return acc;
 }
 
-__device__ __forceinline__ void ext_mul_kb_acc64(
-    Ext4 a, uint32_t b,
-    uint64_t& s0, uint64_t& s1, uint64_t& s2, uint64_t& s3
+__device__ __forceinline__ Acc64 ext_mul_kb_acc64_ptr(
+    Acc64 acc,
+    const Ext4* __restrict__ alpha_ptr,
+    uint32_t b
 ) {
-    s0 += kb_fold64((uint64_t)a.v[0] * b);
-    s1 += kb_fold64((uint64_t)a.v[1] * b);
-    s2 += kb_fold64((uint64_t)a.v[2] * b);
-    s3 += kb_fold64((uint64_t)a.v[3] * b);
+    Ext4 a = load_ext(alpha_ptr, 0ULL);
+    acc.s0 += kb_fold64((uint64_t)a.v[0] * b);
+    acc.s1 += kb_fold64((uint64_t)a.v[1] * b);
+    acc.s2 += kb_fold64((uint64_t)a.v[2] * b);
+    acc.s3 += kb_fold64((uint64_t)a.v[3] * b);
+    return acc;
 }
 
 // Linear interpolation of an Ext4 pair at x in {0, 2, 4} for block-uniform e = blockIdx.z:
@@ -1402,10 +1454,10 @@ __device__ __forceinline__ Ext4 interp_pair_ext_fast(
         return z;
     }
     Ext4 o = load_ext(p, 1ULL);
-    if (e == 1) {
-        return ext_sub(ext_add(o, o), z);
-    }
     Ext4 o2 = ext_add(o, o);
+    if (e == 1) {
+        return ext_sub(o2, z);
+    }
     Ext4 o4 = ext_add(o2, o2);
     Ext4 z2 = ext_add(z, z);
     Ext4 z3 = ext_add(z2, z);
@@ -1431,7 +1483,7 @@ __device__ __forceinline__ uint32_t interp_quad_kb_fast(
     if (w11 != 0) s += (int64_t)w11 * (int64_t)__ldg(p + hi_off + 1u);
     uint32_t q = (uint32_t)((uint64_t)s >> 31);
     uint32_t u = ((uint32_t)s & 0x7fffffffu) + q * 0x00ffffffu;
-    return u >= KB_MOD ? (u - KB_MOD) : u;
+    return min(u, u - KB_MOD);
 }
 
 __device__ __forceinline__ Ext4 block_reduce_ext(Ext4 val) {
@@ -1602,25 +1654,19 @@ fn schedule_ssa_chunk(ssa: &SsaChunk, ext_mode: bool) -> (Vec<SsaId>, i32) {
 
 fn generate_module_cuda_source(
     mod_groups: &[&[(ChunkBytecode, SsaChunk, usize)]],
-    group_base: usize,
-    decoupled_gkr: bool,
+    uni_min_blocks: u32,
+    biv_min_blocks: u32,
 ) -> String {
-    let mut out = String::with_capacity(32 * 1024);
+    let mut out = String::with_capacity(64 * 1024);
     out.push_str(CUDA_PREAMBLE);
 
-    for (local_g, group) in mod_groups.iter().enumerate() {
-        let g_idx = group_base + local_g;
-        let bcs: Vec<&ChunkBytecode> = group.iter().map(|(bc, _, _)| bc).collect();
-        let ssas: Vec<&SsaChunk> = group.iter().map(|(_, ssa, _)| ssa).collect();
-
-        emit_uni_ext_group_kernel(&mut out, g_idx, &bcs, &ssas, decoupled_gkr);
-        emit_biv_kb_group_kernel(&mut out, g_idx, &bcs, &ssas);
-    }
+    emit_uni_ext_module_kernel(&mut out, mod_groups, uni_min_blocks);
+    emit_biv_kb_module_kernel(&mut out, mod_groups, biv_min_blocks);
 
     out
 }
 
-fn emit_hoisted_publics_group(out: &mut String, ssas: &[&SsaChunk]) {
+fn emit_hoisted_publics_group(out: &mut String, ssas: &[&SsaChunk], indent: &str) {
     let mut seen: Vec<u32> = Vec::new();
     for ssa in ssas {
         for (id, &node) in ssa.nodes.iter().enumerate() {
@@ -1632,7 +1678,7 @@ fn emit_hoisted_publics_group(out: &mut String, ssas: &[&SsaChunk]) {
                     seen.push(pv_idx);
                     let _ = writeln!(
                         out,
-                        "    const uint32_t pub_{pv_idx} = __ldg(public_values + {pv_idx}u);"
+                        "{indent}const uint32_t pub_{pv_idx} = __ldg(public_values + {pv_idx}u);"
                     );
                 }
             }
@@ -1683,94 +1729,54 @@ fn emit_ext_assert_accum(
     if is_base {
         let _ = writeln!(
             out,
-            "{indent}ext_mul_kb_acc64(load_ext(powers_of_alpha, chip_alpha_offset + {alpha_idx}u), {val_expr}, s0, s1, s2, s3);"
+            "{indent}acc = ext_mul_kb_acc64_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
         );
     } else {
         let _ = writeln!(
             out,
-            "{indent}ext_mul_acc64(load_ext(powers_of_alpha, chip_alpha_offset + {alpha_idx}u), {val_expr}, s0, s1, s2, s3);"
+            "{indent}acc = ext_mul_acc64_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
         );
     }
     *batched += 1;
-    if *batched == 16 {
+    // Each `ext_mul*_acc64` adds `< 2^57`, so 64 accumulations stay strictly `< 2^64`.
+    if *batched == 64 {
         let _ = writeln!(
             out,
-            "{indent}s0 = kb_fold64(s0); s1 = kb_fold64(s1); s2 = kb_fold64(s2); s3 = kb_fold64(s3);"
+            "{indent}acc.s0 = kb_fold64(acc.s0); acc.s1 = kb_fold64(acc.s1); acc.s2 = kb_fold64(acc.s2); acc.s3 = kb_fold64(acc.s3);"
         );
         *batched = 0;
     }
 }
 
-fn emit_uni_ext_group_kernel(
+fn emit_uni_ext_group_fn(
     out: &mut String,
     group_idx: usize,
     bcs: &[&ChunkBytecode],
     ssas: &[&SsaChunk],
-    decoupled_gkr: bool,
 ) {
     let schedules: Vec<(Vec<SsaId>, i32)> =
         ssas.iter().map(|ssa| schedule_ssa_chunk(ssa, true)).collect();
-    let max_peak_regs = schedules.iter().map(|(_, p)| *p).max().unwrap_or(0);
-    // Keep 4 blocks/SM (<= 128 regs/thread) when the scheduled live set fits comfortably;
-    // relax to 2 blocks/SM (<= 255 regs/thread) on heavy chunks to prevent local-memory spills.
-    let min_blocks_per_sm = if max_peak_regs <= 68 { 4 } else { 2 };
-
     let _ = writeln!(
         out,
         r#"
-extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ext_g{group_idx}(
-    const ChipLayout* __restrict__ chip_layouts,
-    const Ext4* __restrict__ trace_data,
+__device__ __forceinline__ Ext4 zc_uni_group_{group_idx}(
+    const Ext4* __restrict__ main_row,
+    const Ext4* __restrict__ prep_row,
     const uint32_t* __restrict__ public_values,
     const Ext4* __restrict__ powers_of_alpha,
-    const Ext4* __restrict__ partial_lagrange,
-    const Ext4* __restrict__ powers_of_lambda,
-    const Ext4* __restrict__ gkr_powers,
-    uint32_t chip_idx,
+    uint64_t h64,
     uint32_t chip_alpha_offset,
-    uint32_t row_count,
-    uint32_t tile_rows,
-    uint32_t rest_point_dim,
-    Ext4* __restrict__ partials
-) {{
-    const ChipLayout lay = chip_layouts[chip_idx];
-    const uint64_t h64 = (uint64_t)lay.height;
-    const int e = (int)blockIdx.z;
-    const uint32_t row_start = blockIdx.x * tile_rows;
-    uint32_t row_end = row_start + tile_rows;
-    if (row_end > row_count) row_end = row_count;
-    const uint32_t row_limit = 1u << rest_point_dim;
-    if (row_end > row_limit) row_end = row_limit;
-    Ext4 thread_acc = ext_zero();"#
+    int e
+) {{"#
     );
+    emit_hoisted_publics_group(out, ssas, "    ");
+    let _ = writeln!(out, "    Acc64 acc = {{0ULL, 0ULL, 0ULL, 0ULL}};");
 
-    emit_hoisted_publics_group(out, ssas);
-
-    let _ = writeln!(
-        out,
-        r#"    for (uint32_t row_idx = row_start + threadIdx.x; row_idx < row_end; row_idx += blockDim.x) {{
-        const Ext4* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1);
-        const Ext4* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1);
-        uint64_t s0 = 0ULL, s1 = 0ULL, s2 = 0ULL, s3 = 0ULL;"#
-    );
-
+    let inner = "        ";
     let mut batched = 0usize;
-    let mut gkr_main = 0u32;
-    let mut gkr_prep = 0u32;
 
     for ((&bc, &ssa), (order, _)) in bcs.iter().zip(ssas.iter()).zip(schedules.iter()) {
-        if !decoupled_gkr {
-            if bc.gkr_main_width > 0 {
-                debug_assert_eq!(gkr_main, 0);
-                gkr_main = bc.gkr_main_width;
-            }
-            if bc.gkr_prep_width > 0 {
-                debug_assert_eq!(gkr_prep, 0);
-                gkr_prep = bc.gkr_prep_width;
-            }
-        }
-
-        let _ = writeln!(out, "        {{");
+        let _ = writeln!(out, "    {{");
         for &(c, alpha_idx) in &ssa.const_asserts {
             emit_ext_assert_accum(
                 out,
@@ -1778,21 +1784,14 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
                 true,
                 alpha_idx,
                 &mut batched,
-                "            ",
+                inner,
             );
         }
         for (id, &node) in ssa.nodes.iter().enumerate() {
             if ssa.live[id] && matches!(node, SsaNode::Public(_)) {
                 let expr = kb_expr(ssa, id);
                 for &alpha_idx in &ssa.asserts_at[id] {
-                    emit_ext_assert_accum(
-                        out,
-                        &expr,
-                        true,
-                        alpha_idx,
-                        &mut batched,
-                        "            ",
-                    );
+                    emit_ext_assert_accum(out, &expr, true, alpha_idx, &mut batched, inner);
                 }
             }
         }
@@ -1812,7 +1811,7 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
                     };
                     let _ = writeln!(
                         out,
-                        "            Ext4 v{id} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, e);",
+                        "{inner}Ext4 v{id} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, e);",
                         leaf.col
                     );
                 }
@@ -1821,19 +1820,16 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
                     let eb = kb_expr(ssa, b);
                     match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
                         (true, true) => {
-                            let _ =
-                                writeln!(out, "            uint32_t v{id} = kb_add({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_add({ea}, {eb});");
                         }
                         (false, true) => {
-                            let _ =
-                                writeln!(out, "            Ext4 v{id} = ext_add_kb({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_add_kb({ea}, {eb});");
                         }
                         (true, false) => {
-                            let _ =
-                                writeln!(out, "            Ext4 v{id} = ext_add_kb({eb}, {ea});");
+                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_add_kb({eb}, {ea});");
                         }
                         (false, false) => {
-                            let _ = writeln!(out, "            Ext4 v{id} = ext_add({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_add({ea}, {eb});");
                         }
                     }
                 }
@@ -1842,19 +1838,16 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
                     let eb = kb_expr(ssa, b);
                     match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
                         (true, true) => {
-                            let _ =
-                                writeln!(out, "            uint32_t v{id} = kb_sub({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_sub({ea}, {eb});");
                         }
                         (false, true) => {
-                            let _ =
-                                writeln!(out, "            Ext4 v{id} = ext_sub_kb({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_sub_kb({ea}, {eb});");
                         }
                         (true, false) => {
-                            let _ =
-                                writeln!(out, "            Ext4 v{id} = kb_sub_ext({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}Ext4 v{id} = kb_sub_ext({ea}, {eb});");
                         }
                         (false, false) => {
-                            let _ = writeln!(out, "            Ext4 v{id} = ext_sub({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_sub({ea}, {eb});");
                         }
                     }
                 }
@@ -1863,111 +1856,129 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
                     let eb = kb_expr(ssa, b);
                     match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
                         (true, true) => {
-                            let _ =
-                                writeln!(out, "            uint32_t v{id} = kb_mul({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_mul({ea}, {eb});");
                         }
                         (false, true) => {
-                            let _ =
-                                writeln!(out, "            Ext4 v{id} = ext_mul_kb({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_mul_kb({ea}, {eb});");
                         }
                         (true, false) => {
-                            let _ =
-                                writeln!(out, "            Ext4 v{id} = ext_mul_kb({eb}, {ea});");
+                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_mul_kb({eb}, {ea});");
                         }
                         (false, false) => {
-                            let _ = writeln!(out, "            Ext4 v{id} = ext_mul({ea}, {eb});");
+                            let _ = writeln!(out, "{inner}Ext4 v{id} = ext_mul({ea}, {eb});");
                         }
                     }
                 }
                 SsaNode::Neg(a) => {
                     let ea = kb_expr(ssa, a);
                     if is_base {
-                        let _ = writeln!(out, "            uint32_t v{id} = kb_neg({ea});");
+                        let _ = writeln!(out, "{inner}uint32_t v{id} = kb_neg({ea});");
                     } else {
-                        let _ = writeln!(out, "            Ext4 v{id} = ext_neg({ea});");
+                        let _ = writeln!(out, "{inner}Ext4 v{id} = ext_neg({ea});");
                     }
                 }
             }
             for &alpha_idx in &ssa.asserts_at[id] {
                 let expr = kb_expr(ssa, id);
-                emit_ext_assert_accum(out, &expr, is_base, alpha_idx, &mut batched, "            ");
+                emit_ext_assert_accum(out, &expr, is_base, alpha_idx, &mut batched, inner);
             }
         }
-        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
     }
 
-    if gkr_main > 0 || gkr_prep > 0 {
-        if batched > 0 {
-            let _ = writeln!(
-                out,
-                "        s0 = kb_fold64(s0); s1 = kb_fold64(s1); s2 = kb_fold64(s2); s3 = kb_fold64(s3);"
-            );
-        }
-        if gkr_main > 0 {
-            let _ = writeln!(
-                out,
-                r#"        #pragma unroll 4
-        for (uint32_t i = 0u; i < {gkr_main}u; i++) {{
-            Ext4 _v = interp_pair_ext_fast(main_row + (uint64_t)i * h64, e);
-            ext_mul_acc64(load_ext(gkr_powers, i), _v, s0, s1, s2, s3);
-            if ((i & 15u) == 15u) {{
-                s0 = kb_fold64(s0); s1 = kb_fold64(s1); s2 = kb_fold64(s2); s3 = kb_fold64(s3);
-            }}
-        }}"#
-            );
-            if (gkr_main & 15) != 0 {
-                let _ = writeln!(
-                    out,
-                    "        s0 = kb_fold64(s0); s1 = kb_fold64(s1); s2 = kb_fold64(s2); s3 = kb_fold64(s3);"
-                );
-            }
-        }
-        if gkr_prep > 0 {
-            let _ = writeln!(
-                out,
-                r#"        #pragma unroll 4
-        for (uint32_t i = 0u; i < {gkr_prep}u; i++) {{
-            Ext4 _v = interp_pair_ext_fast(prep_row + (uint64_t)i * h64, e);
-            ext_mul_acc64(load_ext(gkr_powers, {gkr_main}u + i), _v, s0, s1, s2, s3);
-            if ((i & 15u) == 15u) {{
-                s0 = kb_fold64(s0); s1 = kb_fold64(s1); s2 = kb_fold64(s2); s3 = kb_fold64(s3);
-            }}
-        }}"#
-            );
-            if (gkr_prep & 15) != 0 {
-                let _ = writeln!(
-                    out,
-                    "        s0 = kb_fold64(s0); s1 = kb_fold64(s1); s2 = kb_fold64(s2); s3 = kb_fold64(s3);"
-                );
-            }
-        }
-    } else if batched > 0 {
+    if batched > 0 {
         let _ = writeln!(
             out,
-            "        s0 = kb_fold64(s0); s1 = kb_fold64(s1); s2 = kb_fold64(s2); s3 = kb_fold64(s3);"
+            "    acc.s0 = kb_fold64(acc.s0); acc.s1 = kb_fold64(acc.s1); acc.s2 = kb_fold64(acc.s2); acc.s3 = kb_fold64(acc.s3);"
         );
     }
 
     let _ = writeln!(
         out,
-        r#"        Ext4 acc;
-        acc.v[0] = kb_monty_reduce_small(s0);
-        acc.v[1] = kb_monty_reduce_small(s1);
-        acc.v[2] = kb_monty_reduce_small(s2);
-        acc.v[3] = kb_monty_reduce_small(s3);
-        Ext4 eq = load_ext(partial_lagrange, row_idx);
-        thread_acc = ext_add(thread_acc, ext_mul(acc, eq));
+        "    Ext4 res;\n\
+         res.v[0] = kb_monty_reduce_small(acc.s0);\n\
+         res.v[1] = kb_monty_reduce_small(acc.s1);\n\
+         res.v[2] = kb_monty_reduce_small(acc.s2);\n\
+         res.v[3] = kb_monty_reduce_small(acc.s3);\n\
+         return res;\n\
+         }}"
+    );
+}
+
+fn emit_uni_ext_module_kernel(
+    out: &mut String,
+    mod_groups: &[&[(ChunkBytecode, SsaChunk, usize)]],
+    min_blocks_per_sm: u32,
+) {
+    for (local_g, group) in mod_groups.iter().enumerate() {
+        let bcs: Vec<&ChunkBytecode> = group.iter().map(|(bc, _, _)| bc).collect();
+        let ssas: Vec<&SsaChunk> = group.iter().map(|(_, ssa, _)| ssa).collect();
+        emit_uni_ext_group_fn(out, local_g, &bcs, &ssas);
+    }
+
+    let _ = writeln!(
+        out,
+        r#"
+extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ext_mod(
+    const ChipLayout* __restrict__ chip_layouts,
+    const Ext4* __restrict__ trace_data,
+    const uint32_t* __restrict__ public_values,
+    const Ext4* __restrict__ powers_of_alpha,
+    const Ext4* __restrict__ partial_lagrange,
+    const Ext4* __restrict__ powers_of_lambda,
+    uint32_t chip_idx,
+    uint32_t chip_alpha_offset,
+    uint32_t row_count,
+    uint32_t tile_rows,
+    uint32_t rest_point_dim,
+    Ext4* __restrict__ partials
+) {{
+    (void)tile_rows;
+    const uint32_t row_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row_limit = 1u << rest_point_dim;
+    const bool active = (row_idx < row_count) && (row_idx < row_limit);
+    Ext4 thread_acc = ext_zero();
+    if (active) {{
+        const ChipLayout lay = chip_layouts[chip_idx];
+        const uint64_t h64 = (uint64_t)lay.height;
+        const int e = (int)blockIdx.z;
+        const Ext4* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1);
+        const Ext4* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1);
+        Ext4 acc = ext_zero();"#
+    );
+
+    if mod_groups.len() == 1 {
+        let _ = writeln!(
+            out,
+            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, e);"
+        );
+    } else {
+        let _ = writeln!(out, "        switch (blockIdx.y) {{");
+        for local_g in 0..mod_groups.len() {
+            let _ = writeln!(
+                out,
+                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, e); break;"
+            );
+        }
+        let _ = writeln!(out, "        default: break;\n        }}");
+    }
+
+    let _ = writeln!(
+        out,
+        r#"        Ext4 eq = load_ext(partial_lagrange, row_idx);
+        thread_acc = ext_mul(acc, eq);
     }}
     Ext4 block_sum = block_reduce_ext(thread_acc);
     if (threadIdx.x == 0u) {{
         Ext4 lambda = load_ext(powers_of_lambda, chip_idx);
-        store_ext(partials, (uint64_t)blockIdx.x * 3ULL + (uint64_t)e, ext_mul(block_sum, lambda));
+        const uint64_t out_block = (uint64_t)blockIdx.y * (uint64_t)gridDim.x + (uint64_t)blockIdx.x;
+        store_ext(partials, out_block * 3ULL + (uint64_t)blockIdx.z, ext_mul(block_sum, lambda));
     }}
 }}"#
     );
 }
 
-fn emit_biv_kb_group_kernel(
+fn emit_biv_kb_group_fn(
     out: &mut String,
     group_idx: usize,
     bcs: &[&ChunkBytecode],
@@ -1975,19 +1986,123 @@ fn emit_biv_kb_group_kernel(
 ) {
     let schedules: Vec<(Vec<SsaId>, i32)> =
         ssas.iter().map(|ssa| schedule_ssa_chunk(ssa, false)).collect();
-    let max_peak_regs = schedules.iter().map(|(_, p)| *p).max().unwrap_or(0);
-    let min_blocks_per_sm = if max_peak_regs <= 28 {
-        8
-    } else if max_peak_regs <= 88 {
-        4
-    } else {
-        2
-    };
+    let _ = writeln!(
+        out,
+        r#"
+__device__ __forceinline__ Ext4 zc_biv_group_{group_idx}(
+    const uint32_t* __restrict__ main_row,
+    const uint32_t* __restrict__ prep_row,
+    const uint32_t* __restrict__ public_values,
+    const Ext4* __restrict__ powers_of_alpha,
+    uint64_t h64,
+    uint32_t chip_alpha_offset,
+    uint32_t hi_off,
+    int w00,
+    int w01,
+    int w10,
+    int w11,
+    int64_t w_bias
+) {{"#
+    );
+    emit_hoisted_publics_group(out, ssas, "    ");
+    let _ = writeln!(out, "    uint64_t s0 = 0ULL, s1 = 0ULL, s2 = 0ULL, s3 = 0ULL;");
+
+    let inner = "        ";
+    let mut batched = 0usize;
+    for ((&bc, &ssa), (order, _)) in bcs.iter().zip(ssas.iter()).zip(schedules.iter()) {
+        let _ = writeln!(out, "    {{");
+        for &(c, alpha_idx) in &ssa.const_asserts {
+            emit_kb_assert_accum(out, &format!("0x{c:08x}u"), alpha_idx, &mut batched, inner);
+        }
+        for (id, &node) in ssa.nodes.iter().enumerate() {
+            if ssa.live[id] && matches!(node, SsaNode::Public(_)) {
+                let expr = kb_expr(ssa, id);
+                for &alpha_idx in &ssa.asserts_at[id] {
+                    emit_kb_assert_accum(out, &expr, alpha_idx, &mut batched, inner);
+                }
+            }
+        }
+
+        for &id in order {
+            let node = ssa.nodes[id];
+            match node {
+                SsaNode::Const(_) | SsaNode::Public(_) => {}
+                SsaNode::Leaf(leaf_idx) => {
+                    let leaf = bc.leaves[leaf_idx as usize];
+                    let row_ptr = if leaf.source == LEAF_SOURCE_MAIN_LOCAL {
+                        "main_row"
+                    } else {
+                        debug_assert_eq!(leaf.source, LEAF_SOURCE_PREPROCESSED_LOCAL);
+                        "prep_row"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{inner}uint32_t v{id} = interp_quad_kb_fast({row_ptr} + {}ULL * h64, hi_off, w00, w01, w10, w11, w_bias);",
+                        leaf.col
+                    );
+                }
+                SsaNode::Add(a, b) => {
+                    let ea = kb_expr(ssa, a);
+                    let eb = kb_expr(ssa, b);
+                    let _ = writeln!(out, "{inner}uint32_t v{id} = kb_add({ea}, {eb});");
+                }
+                SsaNode::Sub(a, b) => {
+                    let ea = kb_expr(ssa, a);
+                    let eb = kb_expr(ssa, b);
+                    let _ = writeln!(out, "{inner}uint32_t v{id} = kb_sub({ea}, {eb});");
+                }
+                SsaNode::Mul(a, b) => {
+                    let ea = kb_expr(ssa, a);
+                    let eb = kb_expr(ssa, b);
+                    let _ = writeln!(out, "{inner}uint32_t v{id} = kb_mul({ea}, {eb});");
+                }
+                SsaNode::Neg(a) => {
+                    let ea = kb_expr(ssa, a);
+                    let _ = writeln!(out, "{inner}uint32_t v{id} = kb_neg({ea});");
+                }
+            }
+            for &alpha_idx in &ssa.asserts_at[id] {
+                let expr = kb_expr(ssa, id);
+                emit_kb_assert_accum(out, &expr, alpha_idx, &mut batched, inner);
+            }
+        }
+        let _ = writeln!(out, "    }}");
+    }
+
+    if batched > 0 {
+        let _ = writeln!(
+            out,
+            "    s0 = kb_fold64(s0); s1 = kb_fold64(s1); s2 = kb_fold64(s2); s3 = kb_fold64(s3);"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "    Ext4 acc;\n\
+         acc.v[0] = kb_monty_reduce_small(s0);\n\
+         acc.v[1] = kb_monty_reduce_small(s1);\n\
+         acc.v[2] = kb_monty_reduce_small(s2);\n\
+         acc.v[3] = kb_monty_reduce_small(s3);\n\
+         return acc;\n\
+         }}"
+    );
+}
+
+fn emit_biv_kb_module_kernel(
+    out: &mut String,
+    mod_groups: &[&[(ChunkBytecode, SsaChunk, usize)]],
+    min_blocks_per_sm: u32,
+) {
+    for (local_g, group) in mod_groups.iter().enumerate() {
+        let bcs: Vec<&ChunkBytecode> = group.iter().map(|(bc, _, _)| bc).collect();
+        let ssas: Vec<&SsaChunk> = group.iter().map(|(_, ssa, _)| ssa).collect();
+        emit_biv_kb_group_fn(out, local_g, &bcs, &ssas);
+    }
 
     let _ = writeln!(
         out,
         r#"
-extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_biv_kb_g{group_idx}(
+extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_biv_kb_mod(
     const ChipLayout* __restrict__ chip_layouts,
     const uint32_t* __restrict__ trace_data,
     const uint32_t* __restrict__ public_values,
@@ -2031,107 +2146,39 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_biv_kb
     const int neg_sum = (w00 < 0 ? -w00 : 0) + (w01 < 0 ? -w01 : 0)
                       + (w10 < 0 ? -w10 : 0) + (w11 < 0 ? -w11 : 0);
     const int64_t w_bias = (int64_t)neg_sum * (int64_t)KB_MOD;
-    Ext4 thread_acc = ext_zero();"#
-    );
-
-    emit_hoisted_publics_group(out, ssas);
-
-    let _ = writeln!(
-        out,
-        r#"    if (active) {{
+    Ext4 thread_acc = ext_zero();
+    if (active) {{
         const uint32_t* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)quad_idx << 2);
         const uint32_t* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)quad_idx << 2);
-        uint64_t s0 = 0ULL, s1 = 0ULL, s2 = 0ULL, s3 = 0ULL;"#
+        Ext4 acc = ext_zero();"#
     );
 
-    let mut batched = 0usize;
-    for ((&bc, &ssa), (order, _)) in bcs.iter().zip(ssas.iter()).zip(schedules.iter()) {
-        let _ = writeln!(out, "        {{");
-        for &(c, alpha_idx) in &ssa.const_asserts {
-            emit_kb_assert_accum(
-                out,
-                &format!("0x{c:08x}u"),
-                alpha_idx,
-                &mut batched,
-                "            ",
-            );
-        }
-        for (id, &node) in ssa.nodes.iter().enumerate() {
-            if ssa.live[id] && matches!(node, SsaNode::Public(_)) {
-                let expr = kb_expr(ssa, id);
-                for &alpha_idx in &ssa.asserts_at[id] {
-                    emit_kb_assert_accum(out, &expr, alpha_idx, &mut batched, "            ");
-                }
-            }
-        }
-
-        for &id in order {
-            let node = ssa.nodes[id];
-            match node {
-                SsaNode::Const(_) | SsaNode::Public(_) => {}
-                SsaNode::Leaf(leaf_idx) => {
-                    let leaf = bc.leaves[leaf_idx as usize];
-                    let row_ptr = if leaf.source == LEAF_SOURCE_MAIN_LOCAL {
-                        "main_row"
-                    } else {
-                        debug_assert_eq!(leaf.source, LEAF_SOURCE_PREPROCESSED_LOCAL);
-                        "prep_row"
-                    };
-                    let _ = writeln!(
-                        out,
-                        "            uint32_t v{id} = interp_quad_kb_fast({row_ptr} + {}ULL * h64, hi_off, w00, w01, w10, w11, w_bias);",
-                        leaf.col
-                    );
-                }
-                SsaNode::Add(a, b) => {
-                    let ea = kb_expr(ssa, a);
-                    let eb = kb_expr(ssa, b);
-                    let _ = writeln!(out, "            uint32_t v{id} = kb_add({ea}, {eb});");
-                }
-                SsaNode::Sub(a, b) => {
-                    let ea = kb_expr(ssa, a);
-                    let eb = kb_expr(ssa, b);
-                    let _ = writeln!(out, "            uint32_t v{id} = kb_sub({ea}, {eb});");
-                }
-                SsaNode::Mul(a, b) => {
-                    let ea = kb_expr(ssa, a);
-                    let eb = kb_expr(ssa, b);
-                    let _ = writeln!(out, "            uint32_t v{id} = kb_mul({ea}, {eb});");
-                }
-                SsaNode::Neg(a) => {
-                    let ea = kb_expr(ssa, a);
-                    let _ = writeln!(out, "            uint32_t v{id} = kb_neg({ea});");
-                }
-            }
-            for &alpha_idx in &ssa.asserts_at[id] {
-                let expr = kb_expr(ssa, id);
-                emit_kb_assert_accum(out, &expr, alpha_idx, &mut batched, "            ");
-            }
-        }
-        let _ = writeln!(out, "        }}");
-    }
-
-    if batched > 0 {
+    if mod_groups.len() == 1 {
         let _ = writeln!(
             out,
-            "        s0 = kb_fold64(s0); s1 = kb_fold64(s1); s2 = kb_fold64(s2); s3 = kb_fold64(s3);"
+            "        acc = zc_biv_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, hi_off, w00, w01, w10, w11, w_bias);"
         );
+    } else {
+        let _ = writeln!(out, "        switch (blockIdx.y) {{");
+        for local_g in 0..mod_groups.len() {
+            let _ = writeln!(
+                out,
+                "        case {local_g}u: acc = zc_biv_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, hi_off, w00, w01, w10, w11, w_bias); break;"
+            );
+        }
+        let _ = writeln!(out, "        default: break;\n        }}");
     }
 
     let _ = writeln!(
         out,
-        r#"        Ext4 acc;
-        acc.v[0] = kb_monty_reduce_small(s0);
-        acc.v[1] = kb_monty_reduce_small(s1);
-        acc.v[2] = kb_monty_reduce_small(s2);
-        acc.v[3] = kb_monty_reduce_small(s3);
-        Ext4 eq = load_ext(partial_lagrange, quad_idx);
+        r#"        Ext4 eq = load_ext(partial_lagrange, quad_idx);
         thread_acc = ext_mul(acc, eq);
     }}
     Ext4 block_sum = block_reduce_ext(thread_acc);
     if (threadIdx.x == 0u) {{
         Ext4 lambda = load_ext(powers_of_lambda, chip_idx);
-        store_ext(partials, (uint64_t)blockIdx.x, ext_mul(block_sum, lambda));
+        const uint64_t out_idx = (uint64_t)blockIdx.y * (uint64_t)gridDim.x + (uint64_t)blockIdx.x;
+        store_ext(partials, out_idx, ext_mul(block_sum, lambda));
     }}
 }}"#
     );

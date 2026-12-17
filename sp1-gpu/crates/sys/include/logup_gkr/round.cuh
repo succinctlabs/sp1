@@ -82,7 +82,7 @@ struct CircuitValues {
         return values;
     }
 
-    __device__ __forceinline__ void store(ext_t* layer, size_t i, size_t height) {
+    __device__ __forceinline__ void store(ext_t* layer, size_t i, size_t height) const {
         // Store the indices at entry [d, restrictedIndex]. This translates
         // to the index of the outut layer given by: d * 2 * height + restrictedIndex
         // where d = 0,1 for numerator_0, numerator_1, and values and d = 2,3 for
@@ -95,7 +95,7 @@ struct CircuitValues {
     }
 
     /// Compute the sumcheck sum values
-    __device__ __forceinline__ ext_t sumAsPoly(ext_t lambda, ext_t eqValue) {
+    __device__ __forceinline__ ext_t sumAsPoly(ext_t lambda, ext_t eqValue) const {
         ext_t numerator = numeratorZero * denominatorOne + numeratorOne * denominatorZero;
         ext_t denominator = denominatorZero * denominatorOne;
         return eqValue * (numerator * lambda + denominator);

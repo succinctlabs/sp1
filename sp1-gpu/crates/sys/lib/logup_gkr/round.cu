@@ -225,8 +225,8 @@ __global__ void fixLastVariableInteractionsLayer(
 }
 
 
-// Invoke this one during normal circuit layers — computes folded values in registers
-// and accumulates the next round's sumcheck evaluations directly without reloading from DRAM.
+// Invoke this one during normal circuit layers — 1-pair-per-thread coalesced fold + store
+// with warp-shuffle neighbor exchange and block-contiguous uniform-tile eqInteraction factoring.
 static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
     ext_t* __restrict__ univariate_result,
     const JaggedMle<JaggedGkrLayer>& inputJaggedMle,
@@ -236,9 +236,55 @@ static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
+    constexpr size_t EMPTY_COL = ~static_cast<size_t>(0);
+    constexpr size_t MIXED_COL = EMPTY_COL - 1u;
+
+    __shared__ CircuitValues s_warp_head[2][8];
+    __shared__ ext_t s_red[3][8];
+    __shared__ ext_t s_tot[3];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    auto block = cg::this_thread_block();
+    auto tile = cg::tiled_partition<32>(block);
+
+    if (tid < 3u) {
+        s_tot[tid] = ext_t::zero();
+    }
+
     ext_t evalZero = ext_t::zero();
     ext_t evalHalf = ext_t::zero();
     ext_t eqSum = ext_t::zero();
+
+    auto flush_acc = [&](size_t col) {
+        if (col == EMPTY_COL) {
+            return;
+        }
+        const ext_t wz = cg::reduce(tile, evalZero, cg::plus<ext_t>());
+        const ext_t wh = cg::reduce(tile, evalHalf, cg::plus<ext_t>());
+        const ext_t we = cg::reduce(tile, eqSum, cg::plus<ext_t>());
+        evalZero = ext_t::zero();
+        evalHalf = ext_t::zero();
+        eqSum = ext_t::zero();
+        if (lane == 0u) {
+            s_red[0][warp] = wz;
+            s_red[1][warp] = wh;
+            s_red[2][warp] = we;
+        }
+        __syncthreads();
+        if (tid < 3u) {
+            const ext_t scale =
+                (col == MIXED_COL) ? ext_t::one() : ext_t::load(eqInteraction, col);
+            ext_t sum = s_red[tid][0];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                sum += s_red[tid][w];
+            }
+            s_tot[tid] += sum * scale;
+        }
+        __syncthreads();
+    };
 
     const size_t inHeight = inputJaggedMle.denseData.height;
     const size_t outHeight = outputJaggedMle.denseData.height;
@@ -246,60 +292,151 @@ static __device__ __forceinline__ void fixAndSumCircuitLayerBody(
     ext_t* __restrict__ outLayer = outputJaggedMle.denseData.layer;
     const bool writeColIdx = (outputJaggedMle.colIndex != nullptr);
 
-    // Every column's pair-height is even, so firstIdx = 2i and secondIdx = 2i+1 share colIdx.
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < (inHeight >> 1);
-         i += static_cast<size_t>(blockDim.x) * gridDim.x) {
+    const size_t totalTiles = (inHeight + 255u) >> 8;
+    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
+    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
+    uint32_t buf = 0u;
+    size_t curCol = EMPTY_COL;
 
-        const size_t firstIdx = i << 1;
-        const size_t colIdx = inputJaggedMle.colIndex[firstIdx];
-        const size_t startIdx = inputJaggedMle.startIndices[colIdx];
-        const size_t interactionHeight = inputJaggedMle.startIndices[colIdx + 1] - startIdx;
-        const size_t rowIdx0 = firstIdx - startIdx; // always even
-        const size_t outStartElems = static_cast<size_t>(outputJaggedMle.startIndices[colIdx]) << 1;
-        const size_t restricted0 = outStartElems + rowIdx0;
-        const size_t restricted1 = restricted0 + 1;
+    for (size_t t = tileStart; t < tileEnd; t++) {
+        const size_t base = t << 8;
+        const size_t pLimit = (base + 256u < inHeight) ? (base + 256u) : inHeight;
+        const size_t colFirst = inputJaggedMle.colIndex[base];
+        const size_t colLast = inputJaggedMle.colIndex[pLimit - 1u];
+        const bool uniformTile = (colFirst == colLast);
 
-        const size_t inBase = firstIdx << 1; // 4i
-        CircuitValues v00 = CircuitValues::load(inLayer, inBase, inHeight);
-        CircuitValues v01 = CircuitValues::load(inLayer, inBase + 1, inHeight);
-        CircuitValues valuesZero = CircuitValues::fix_last_variable(v00, v01, alpha);
-        valuesZero.store(outLayer, restricted0, outHeight);
-
-        CircuitValues v10 = CircuitValues::load(inLayer, inBase + 2, inHeight);
-        CircuitValues v11 = CircuitValues::load(inLayer, inBase + 3, inHeight);
-        CircuitValues valuesOne = CircuitValues::fix_last_variable(v10, v11, alpha);
-        valuesOne.store(outLayer, restricted1, outHeight);
-
-        if (writeColIdx) {
-            outputJaggedMle.colIndex[restricted1 >> 1] = colIdx;
-        }
-        if ((interactionHeight & 3) && (rowIdx0 + 1 == interactionHeight - 1)) {
-            CircuitValues pad = CircuitValues::paddingValues();
-            pad.store(outLayer, restricted1 + 1, outHeight);
-            pad.store(outLayer, restricted1 + 2, outHeight);
-            if (writeColIdx) {
-                outputJaggedMle.colIndex[(restricted1 >> 1) + 1] = colIdx;
+        if (uniformTile) {
+            if (curCol != colFirst) {
+                flush_acc(curCol);
+                curCol = colFirst;
+            }
+        } else {
+            if (curCol != MIXED_COL) {
+                flush_acc(curCol);
+                curCol = MIXED_COL;
             }
         }
 
-        const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
-        const ext_t eqValueZero = ext_t::load(eqRow, rowIdx0) * eqInt;
-        const ext_t eqValueOne = ext_t::load(eqRow, rowIdx0 + 1) * eqInt;
-        const ext_t eqValueHalf = eqValueZero + eqValueOne;
+        const size_t p = base + tid;
+        const bool valid = (p < pLimit);
+        size_t colIdx = colFirst;
+        size_t rowIdx = 0;
+        CircuitValues myVal = CircuitValues::paddingValues();
 
-        eqSum += eqValueHalf;
+        if (uniformTile) {
+            const size_t startIdx = inputJaggedMle.startIndices[colFirst];
+            const size_t interactionHeight = inputJaggedMle.startIndices[colFirst + 1u] - startIdx;
+            const size_t outStartElems =
+                static_cast<size_t>(outputJaggedMle.startIndices[colFirst]) << 1;
 
-        CircuitValues valuesHalf;
-        valuesHalf.numeratorZero = valuesZero.numeratorZero + valuesOne.numeratorZero;
-        valuesHalf.numeratorOne = valuesZero.numeratorOne + valuesOne.numeratorOne;
-        valuesHalf.denominatorZero = valuesZero.denominatorZero + valuesOne.denominatorZero;
-        valuesHalf.denominatorOne = valuesZero.denominatorOne + valuesOne.denominatorOne;
+            if (valid) {
+                rowIdx = p - startIdx;
+                const size_t restrictedIdx = outStartElems + rowIdx;
+                const size_t inBase = p << 1;
+                const CircuitValues v0 = CircuitValues::load(inLayer, inBase, inHeight);
+                const CircuitValues v1 = CircuitValues::load(inLayer, inBase + 1u, inHeight);
+                myVal = CircuitValues::fix_last_variable(v0, v1, alpha);
+                myVal.store(outLayer, restrictedIdx, outHeight);
 
-        evalZero += valuesZero.sumAsPoly(lambda, eqValueZero);
-        evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
+                if (writeColIdx && (rowIdx & 1u)) {
+                    outputJaggedMle.colIndex[restrictedIdx >> 1] = colFirst;
+                }
+                if ((interactionHeight & 3u) && (rowIdx == interactionHeight - 1u)) {
+                    const CircuitValues pad = CircuitValues::paddingValues();
+                    pad.store(outLayer, restrictedIdx + 1u, outHeight);
+                    pad.store(outLayer, restrictedIdx + 2u, outHeight);
+                    if (writeColIdx) {
+                        outputJaggedMle.colIndex[(restrictedIdx >> 1) + 1u] = colFirst;
+                    }
+                }
+            }
+        } else if (valid) {
+            colIdx = inputJaggedMle.colIndex[p];
+            const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+            const size_t interactionHeight = inputJaggedMle.startIndices[colIdx + 1u] - startIdx;
+            rowIdx = p - startIdx;
+            const size_t outStartElems =
+                static_cast<size_t>(outputJaggedMle.startIndices[colIdx]) << 1;
+            const size_t restrictedIdx = outStartElems + rowIdx;
+
+            const size_t inBase = p << 1;
+            const CircuitValues v0 = CircuitValues::load(inLayer, inBase, inHeight);
+            const CircuitValues v1 = CircuitValues::load(inLayer, inBase + 1u, inHeight);
+            myVal = CircuitValues::fix_last_variable(v0, v1, alpha);
+            myVal.store(outLayer, restrictedIdx, outHeight);
+
+            if (writeColIdx && (rowIdx & 1u)) {
+                outputJaggedMle.colIndex[restrictedIdx >> 1] = colIdx;
+            }
+            if ((interactionHeight & 3u) && (rowIdx == interactionHeight - 1u)) {
+                const CircuitValues pad = CircuitValues::paddingValues();
+                pad.store(outLayer, restrictedIdx + 1u, outHeight);
+                pad.store(outLayer, restrictedIdx + 2u, outHeight);
+                if (writeColIdx) {
+                    outputJaggedMle.colIndex[(restrictedIdx >> 1) + 1u] = colIdx;
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            s_warp_head[buf][warp] = myVal;
+        }
+        CircuitValues shflNext;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            shflNext.numeratorZero.value[k].val =
+                __shfl_down_sync(0xffffffffu, myVal.numeratorZero.value[k].val, 1);
+            shflNext.numeratorOne.value[k].val =
+                __shfl_down_sync(0xffffffffu, myVal.numeratorOne.value[k].val, 1);
+            shflNext.denominatorZero.value[k].val =
+                __shfl_down_sync(0xffffffffu, myVal.denominatorZero.value[k].val, 1);
+            shflNext.denominatorOne.value[k].val =
+                __shfl_down_sync(0xffffffffu, myVal.denominatorOne.value[k].val, 1);
+        }
+        __syncthreads();
+
+        if (valid && ((rowIdx & 1u) == 0u)) {
+            CircuitValues valuesOne;
+            if (lane < 31u) {
+                valuesOne = shflNext;
+            } else if (tid + 1u < blockDim.x) {
+                valuesOne = s_warp_head[buf][warp + 1u];
+            } else {
+                const size_t nextBase = (p + 1u) << 1;
+                const CircuitValues n0 = CircuitValues::load(inLayer, nextBase, inHeight);
+                const CircuitValues n1 = CircuitValues::load(inLayer, nextBase + 1u, inHeight);
+                valuesOne = CircuitValues::fix_last_variable(n0, n1, alpha);
+            }
+
+            ext_t eqValueZero = ext_t::load(eqRow, rowIdx);
+            ext_t eqValueOne = ext_t::load(eqRow, rowIdx + 1u);
+            if (!uniformTile) {
+                const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
+                eqValueZero = eqValueZero * eqInt;
+                eqValueOne = eqValueOne * eqInt;
+            }
+            const ext_t eqValueHalf = eqValueZero + eqValueOne;
+
+            eqSum += eqValueHalf;
+
+            CircuitValues valuesHalf;
+            valuesHalf.numeratorZero = myVal.numeratorZero + valuesOne.numeratorZero;
+            valuesHalf.numeratorOne = myVal.numeratorOne + valuesOne.numeratorOne;
+            valuesHalf.denominatorZero = myVal.denominatorZero + valuesOne.denominatorZero;
+            valuesHalf.denominatorOne = myVal.denominatorOne + valuesOne.denominatorOne;
+
+            evalZero += myVal.sumAsPoly(lambda, eqValueZero);
+            evalHalf += valuesHalf.sumAsPoly(lambda, eqValueHalf);
+        }
+
+        buf ^= 1u;
     }
 
-    storeBlockReduce3(univariate_result, evalZero, evalHalf, eqSum);
+    flush_acc(curCol);
+
+    if (tid < 3u) {
+        ext_t::store(univariate_result, tid * gridDim.x + blockIdx.x, s_tot[tid]);
+    }
 }
 
 __global__ void fixAndSumCircuitLayer(

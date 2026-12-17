@@ -178,9 +178,15 @@ impl<F: Field> LtOperationUnsigned<F> {
                 *flag = F::one();
                 comparison_limbs[0] = *b_limb;
                 comparison_limbs[1] = *c_limb;
-                let b_limb = F::from_canonical_u16(*b_limb);
-                let c_limb = F::from_canonical_u16(*c_limb);
-                self.not_eq_inv = (b_limb - c_limb).inverse();
+                let b_u16 = *b_limb;
+                let c_u16 = *c_limb;
+                let b_limb = F::from_canonical_u16(b_u16);
+                let c_limb = F::from_canonical_u16(c_u16);
+                self.not_eq_inv = if b_u16 > c_u16 {
+                    crate::utils::small_inv((b_u16 - c_u16) as u32)
+                } else {
+                    -crate::utils::small_inv::<F>((c_u16 - b_u16) as u32)
+                };
                 self.comparison_limbs = [b_limb, c_limb];
                 break;
             }

@@ -121,84 +121,175 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayer(
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
-    ext_t acc[10];
-#pragma unroll
-    for (size_t k = 0; k < 10; k++) {
-        acc[k] = ext_t::zero();
-    }
+    constexpr size_t EMPTY_COL = ~static_cast<size_t>(0);
+    constexpr size_t MIXED_COL = EMPTY_COL - 1u;
 
-    const size_t numQuads = inputJaggedMle.denseData.height >> 1;
-    for (size_t q = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; q < numQuads;
-         q += static_cast<size_t>(blockDim.x) * gridDim.x) {
-
-        const size_t pairIdx = q << 1;
-        const size_t colIdx = inputJaggedMle.colIndex[pairIdx];
-        const size_t startIdx = inputJaggedMle.startIndices[colIdx];
-        const size_t quadRow = (pairIdx - startIdx) >> 1;
-        const size_t eqBase = quadRow << 2;
-
-        const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
-        const ext_t e00 = ext_t::load(eqRow, eqBase) * eqInt;
-        const ext_t e01 = ext_t::load(eqRow, eqBase + 1) * eqInt;
-
-        ScaledGkrVal v00 = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
-        ScaledGkrVal v01 = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1, lambda);
-        acc[0] += v00.eval(e00);
-        acc[1] += v01.eval(e01);
-        acc[2] += (v00 + v01).eval(e00 + e01);
-
-        const ext_t e10 = ext_t::load(eqRow, eqBase + 2) * eqInt;
-        ScaledGkrVal v10 = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2, lambda);
-        acc[3] += v10.eval(e10);
-        const ext_t e00_10 = e00 + e10;
-        acc[8] += e00_10;
-        v00 += v10; // v00 now holds (v00 + v10)
-        acc[5] += v00.eval(e00_10);
-
-        const ext_t e11 = ext_t::load(eqRow, eqBase + 3) * eqInt;
-        ScaledGkrVal v11 = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3, lambda);
-        const ext_t e01_11 = e01 + e11;
-        acc[9] += e01_11;
-        v01 += v11; // v01 now holds (v01 + v11)
-        acc[6] += v01.eval(e01_11);
-
-        v10 += v11; // v10 now holds (v10 + v11)
-        acc[4] += v10.eval(e10 + e11);
-
-        v00 += v01; // v00 now holds (v00 + v10 + v01 + v11)
-        acc[7] += v00.eval(e00_10 + e01_11);
-    }
-
-    // Single-sync 10-way block reduction across the 8 warps (blockDim.x == 256).
     __shared__ ext_t s_red[10][8];
+    __shared__ ext_t s_tot[10];
+
+    const uint32_t tid = threadIdx.x;
     auto block = cg::this_thread_block();
     auto tile = cg::tiled_partition<32>(block);
     const uint32_t lane = tile.thread_rank();
     const uint32_t warp = tile.meta_group_rank();
+
+    if (tid < 10u) {
+        s_tot[tid] = ext_t::zero();
+    }
+
+    ext_t acc[10];
 #pragma unroll
-    for (size_t k = 0; k < 10; k++) {
-        ext_t wsum = cg::reduce(tile, acc[k], cg::plus<ext_t>());
-        if (lane == 0) {
-            s_red[k][warp] = wsum;
+    for (int k = 0; k < 10; k++) {
+        acc[k] = ext_t::zero();
+    }
+
+    auto flush_acc = [&](size_t col) {
+        if (col == EMPTY_COL) {
+            return;
+        }
+#pragma unroll
+        for (int k = 0; k < 10; k++) {
+            const ext_t wsum = cg::reduce(tile, acc[k], cg::plus<ext_t>());
+            if (lane == 0u) {
+                s_red[k][warp] = wsum;
+            }
+            acc[k] = ext_t::zero();
+        }
+        __syncthreads();
+        if (tid < 10u) {
+            const ext_t scale =
+                (col == MIXED_COL) ? ext_t::one() : ext_t::load(eqInteraction, col);
+            ext_t bsum = s_red[tid][0];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                bsum += s_red[tid][w];
+            }
+            s_tot[tid] += bsum * scale;
+        }
+        __syncthreads();
+    };
+
+    const size_t numQuads = inputJaggedMle.denseData.height >> 1;
+    const size_t totalTiles = (numQuads + 255u) >> 8;
+    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
+    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
+
+    size_t curCol = EMPTY_COL;
+
+    for (size_t t = tileStart; t < tileEnd; t++) {
+        const size_t base = t << 8;
+        const size_t qLimit = (base + 256u < numQuads) ? (base + 256u) : numQuads;
+        const size_t colFirst = inputJaggedMle.colIndex[base << 1];
+        const size_t colLast = inputJaggedMle.colIndex[(qLimit - 1u) << 1];
+
+        if (colFirst == colLast) {
+            if (curCol != colFirst) {
+                flush_acc(curCol);
+                curCol = colFirst;
+            }
+            const size_t startIdx = inputJaggedMle.startIndices[colFirst];
+            const size_t q = base + tid;
+            if (q < qLimit) {
+                const size_t quadRow = ((q << 1) - startIdx) >> 1;
+                const size_t eqBase = quadRow << 2;
+
+                const ext_t e00 = ext_t::load(eqRow, eqBase);
+                const ext_t e01 = ext_t::load(eqRow, eqBase + 1u);
+
+                ScaledGkrVal v00 =
+                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
+                ScaledGkrVal v01 =
+                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1u, lambda);
+                acc[0] += v00.eval(e00);
+                acc[1] += v01.eval(e01);
+                acc[2] += (v00 + v01).eval(e00 + e01);
+
+                const ext_t e10 = ext_t::load(eqRow, eqBase + 2u);
+                ScaledGkrVal v10 =
+                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2u, lambda);
+                acc[3] += v10.eval(e10);
+                const ext_t e00_10 = e00 + e10;
+                acc[8] += e00_10;
+                v00 += v10;
+                acc[5] += v00.eval(e00_10);
+
+                const ext_t e11 = ext_t::load(eqRow, eqBase + 3u);
+                ScaledGkrVal v11 =
+                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3u, lambda);
+                const ext_t e01_11 = e01 + e11;
+                acc[9] += e01_11;
+                v01 += v11;
+                acc[6] += v01.eval(e01_11);
+
+                v10 += v11;
+                acc[4] += v10.eval(e10 + e11);
+
+                v00 += v01;
+                acc[7] += v00.eval(e00_10 + e01_11);
+            }
+        } else {
+            if (curCol != MIXED_COL) {
+                flush_acc(curCol);
+                curCol = MIXED_COL;
+            }
+            const size_t q = base + tid;
+            if (q < qLimit) {
+                const size_t pairIdx = q << 1;
+                const size_t colIdx = inputJaggedMle.colIndex[pairIdx];
+                const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+                const size_t quadRow = (pairIdx - startIdx) >> 1;
+                const size_t eqBase = quadRow << 2;
+
+                const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
+                const ext_t e00 = ext_t::load(eqRow, eqBase) * eqInt;
+                const ext_t e01 = ext_t::load(eqRow, eqBase + 1u) * eqInt;
+
+                ScaledGkrVal v00 =
+                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
+                ScaledGkrVal v01 =
+                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1u, lambda);
+                acc[0] += v00.eval(e00);
+                acc[1] += v01.eval(e01);
+                acc[2] += (v00 + v01).eval(e00 + e01);
+
+                const ext_t e10 = ext_t::load(eqRow, eqBase + 2u) * eqInt;
+                ScaledGkrVal v10 =
+                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2u, lambda);
+                acc[3] += v10.eval(e10);
+                const ext_t e00_10 = e00 + e10;
+                acc[8] += e00_10;
+                v00 += v10;
+                acc[5] += v00.eval(e00_10);
+
+                const ext_t e11 = ext_t::load(eqRow, eqBase + 3u) * eqInt;
+                ScaledGkrVal v11 =
+                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3u, lambda);
+                const ext_t e01_11 = e01 + e11;
+                acc[9] += e01_11;
+                v01 += v11;
+                acc[6] += v01.eval(e01_11);
+
+                v10 += v11;
+                acc[4] += v10.eval(e10 + e11);
+
+                v00 += v01;
+                acc[7] += v00.eval(e00_10 + e01_11);
+            }
         }
     }
-    __syncthreads();
-    if (threadIdx.x < 10) {
-        const size_t k = threadIdx.x;
-        ext_t blockSum = s_red[k][0];
-#pragma unroll
-        for (int w = 1; w < 8; w++) {
-            blockSum += s_red[k][w];
-        }
-        ext_t::store(result, k * gridDim.x + blockIdx.x, blockSum);
+
+    flush_acc(curCol);
+
+    if (tid < 10u) {
+        ext_t::store(result, tid * gridDim.x + blockIdx.x, s_tot[tid]);
     }
 }
 
 // Folds the first two challenges in one pass with 100% active warp threads: every thread
 // folds one quad and stores coalesced to `outputJaggedMle`, exchanges its folded value via
 // warp shuffles (and a 1 KiB ping-pong SMEM buffer only for warp-boundary lane 31) with a
-// single __syncthreads() per iteration. If `outputJaggedMle.colIndex == nullptr`, skips
-// writing `colIndex` (used when precomputed layer metadata is reused).
+// single __syncthreads() per tile. Uses block-contiguous tiling to elide per-thread colIndex
+// loads and factor `eqInteraction` out of the inner loop on uniform tiles.
 template <typename DenseData>
 static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
     ext_t* __restrict__ univariate_result,
@@ -210,42 +301,139 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
+    constexpr size_t EMPTY_COL = ~static_cast<size_t>(0);
+    constexpr size_t MIXED_COL = EMPTY_COL - 1u;
+
     __shared__ CircuitValues s_warp_head[2][8];
     __shared__ ext_t s_red[3][8];
+    __shared__ ext_t s_tot[3];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    auto block = cg::this_thread_block();
+    auto tile = cg::tiled_partition<32>(block);
+
+    if (tid < 3u) {
+        s_tot[tid] = ext_t::zero();
+    }
 
     ext_t evalZero = ext_t::zero();
     ext_t evalHalf = ext_t::zero();
     ext_t eqSum = ext_t::zero();
 
+    auto flush_acc = [&](size_t col) {
+        if (col == EMPTY_COL) {
+            return;
+        }
+        const ext_t wz = cg::reduce(tile, evalZero, cg::plus<ext_t>());
+        const ext_t wh = cg::reduce(tile, evalHalf, cg::plus<ext_t>());
+        const ext_t we = cg::reduce(tile, eqSum, cg::plus<ext_t>());
+        evalZero = ext_t::zero();
+        evalHalf = ext_t::zero();
+        eqSum = ext_t::zero();
+        if (lane == 0u) {
+            s_red[0][warp] = wz;
+            s_red[1][warp] = wh;
+            s_red[2][warp] = we;
+        }
+        __syncthreads();
+        if (tid < 3u) {
+            const ext_t scale =
+                (col == MIXED_COL) ? ext_t::one() : ext_t::load(eqInteraction, col);
+            ext_t sum = s_red[tid][0];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                sum += s_red[tid][w];
+            }
+            s_tot[tid] += sum * scale;
+        }
+        __syncthreads();
+    };
+
     const size_t numQuads = inputJaggedMle.denseData.height >> 1;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t warp = tid >> 5;
+    const size_t totalTiles = (numQuads + 255u) >> 8;
+    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
+    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
     const bool writeColIdx = (outputJaggedMle.colIndex != nullptr);
     uint32_t buf = 0u;
+    size_t curCol = EMPTY_COL;
 
-    for (size_t base = static_cast<size_t>(blockIdx.x) * blockDim.x; base < numQuads;
-         base += static_cast<size_t>(blockDim.x) * gridDim.x) {
+    for (size_t t = tileStart; t < tileEnd; t++) {
+        const size_t base = t << 8;
+        const size_t qLimit = (base + 256u < numQuads) ? (base + 256u) : numQuads;
+        const size_t colFirst = inputJaggedMle.colIndex[base << 1];
+        const size_t colLast = inputJaggedMle.colIndex[(qLimit - 1u) << 1];
+        const bool uniformTile = (colFirst == colLast);
+
+        if (uniformTile) {
+            if (curCol != colFirst) {
+                flush_acc(curCol);
+                curCol = colFirst;
+            }
+        } else {
+            if (curCol != MIXED_COL) {
+                flush_acc(curCol);
+                curCol = MIXED_COL;
+            }
+        }
+
         const size_t q = base + tid;
-        bool valid = (q < numQuads);
-        size_t colIdx = 0;
+        const bool valid = (q < qLimit);
+        size_t colIdx = colFirst;
         size_t quadRow = 0;
         size_t realQuads = 0;
         CircuitValues myVal = CircuitValues::paddingValues();
 
-        if (valid) {
+        if (uniformTile) {
+            const size_t startIdx = inputJaggedMle.startIndices[colFirst];
+            const size_t interactionHeight = inputJaggedMle.startIndices[colFirst + 1u] - startIdx;
+            if (interactionHeight & 1u) {
+                __trap();
+            }
+            realQuads = interactionHeight >> 1;
+            const size_t outStartElems =
+                static_cast<size_t>(outputJaggedMle.startIndices[colFirst]) << 1;
+
+            if (valid) {
+                quadRow = ((q << 1) - startIdx) >> 1;
+                const size_t restrictedIndex = outStartElems + quadRow;
+
+                myVal = twoRoundFoldQuad(inputJaggedMle.denseData, q << 2, alpha1, alpha2);
+                myVal.store(
+                    outputJaggedMle.denseData.layer,
+                    restrictedIndex,
+                    outputJaggedMle.denseData.height);
+
+                if (writeColIdx && (quadRow & 1u)) {
+                    outputJaggedMle.colIndex[restrictedIndex >> 1] = colFirst;
+                }
+
+                if (quadRow == realQuads - 1u) {
+                    const size_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
+                    const size_t hp2 = ((hp1 + 3u) >> 2) << 1;
+                    const size_t totalElems = hp2 << 1;
+                    for (size_t k = realQuads; k < totalElems; k++) {
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + k);
+                        if (writeColIdx && ((outStartElems + k) & 1u)) {
+                            outputJaggedMle.colIndex[(outStartElems + k) >> 1] = colFirst;
+                        }
+                    }
+                }
+            }
+        } else if (valid) {
             const size_t pairIdx = q << 1;
             colIdx = inputJaggedMle.colIndex[pairIdx];
             const size_t startIdx = inputJaggedMle.startIndices[colIdx];
-            const size_t interactionHeight = inputJaggedMle.startIndices[colIdx + 1] - startIdx;
-
-            if (interactionHeight & 1) {
+            const size_t interactionHeight = inputJaggedMle.startIndices[colIdx + 1u] - startIdx;
+            if (interactionHeight & 1u) {
                 __trap();
             }
 
             quadRow = (pairIdx - startIdx) >> 1;
             realQuads = interactionHeight >> 1;
-            const size_t outStartElems = static_cast<size_t>(outputJaggedMle.startIndices[colIdx]) << 1;
+            const size_t outStartElems =
+                static_cast<size_t>(outputJaggedMle.startIndices[colIdx]) << 1;
             const size_t restrictedIndex = outStartElems + quadRow;
 
             myVal = twoRoundFoldQuad(inputJaggedMle.denseData, q << 2, alpha1, alpha2);
@@ -254,18 +442,18 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
                 restrictedIndex,
                 outputJaggedMle.denseData.height);
 
-            if (writeColIdx && (quadRow & 1)) {
+            if (writeColIdx && (quadRow & 1u)) {
                 outputJaggedMle.colIndex[restrictedIndex >> 1] = colIdx;
             }
 
-            if (quadRow == realQuads - 1) {
-                const size_t hp1 = ((interactionHeight + 3) >> 2) << 1;
-                const size_t hp2 = ((hp1 + 3) >> 2) << 1;
+            if (quadRow == realQuads - 1u) {
+                const size_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
+                const size_t hp2 = ((hp1 + 3u) >> 2) << 1;
                 const size_t totalElems = hp2 << 1;
-                for (size_t t = realQuads; t < totalElems; t++) {
-                    inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + t);
-                    if (writeColIdx && ((outStartElems + t) & 1)) {
-                        outputJaggedMle.colIndex[(outStartElems + t) >> 1] = colIdx;
+                for (size_t k = realQuads; k < totalElems; k++) {
+                    inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + k);
+                    if (writeColIdx && ((outStartElems + k) & 1u)) {
+                        outputJaggedMle.colIndex[(outStartElems + k) >> 1] = colIdx;
                     }
                 }
             }
@@ -288,24 +476,28 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
         }
         __syncthreads();
 
-        if (valid && ((quadRow & 1) == 0)) {
+        if (valid && ((quadRow & 1u) == 0u)) {
             CircuitValues valuesOne;
-            if (quadRow + 1 < realQuads) {
+            if (quadRow + 1u < realQuads) {
                 if (lane < 31u) {
                     valuesOne = shflNext;
-                } else if (tid + 1 < blockDim.x) {
-                    valuesOne = s_warp_head[buf][warp + 1];
+                } else if (tid + 1u < blockDim.x) {
+                    valuesOne = s_warp_head[buf][warp + 1u];
                 } else {
                     valuesOne =
-                        twoRoundFoldQuad(inputJaggedMle.denseData, (q + 1) << 2, alpha1, alpha2);
+                        twoRoundFoldQuad(inputJaggedMle.denseData, (q + 1u) << 2, alpha1, alpha2);
                 }
             } else {
                 valuesOne = CircuitValues::paddingValues();
             }
 
-            const ext_t eqInteractionValue = ext_t::load(eqInteraction, colIdx);
-            const ext_t eqValueZero = ext_t::load(eqRow, quadRow) * eqInteractionValue;
-            const ext_t eqValueOne = ext_t::load(eqRow, quadRow + 1) * eqInteractionValue;
+            ext_t eqValueZero = ext_t::load(eqRow, quadRow);
+            ext_t eqValueOne = ext_t::load(eqRow, quadRow + 1u);
+            if (!uniformTile) {
+                const ext_t eqInteractionValue = ext_t::load(eqInteraction, colIdx);
+                eqValueZero = eqValueZero * eqInteractionValue;
+                eqValueOne = eqValueOne * eqInteractionValue;
+            }
             const ext_t eqValueHalf = eqValueZero + eqValueOne;
 
             eqSum += eqValueHalf;
@@ -318,27 +510,10 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
         buf ^= 1u;
     }
 
-    // Single-sync 3-way block reduction.
-    auto block = cg::this_thread_block();
-    auto tile = cg::tiled_partition<32>(block);
-    evalZero = cg::reduce(tile, evalZero, cg::plus<ext_t>());
-    evalHalf = cg::reduce(tile, evalHalf, cg::plus<ext_t>());
-    eqSum = cg::reduce(tile, eqSum, cg::plus<ext_t>());
-    if (lane == 0u) {
-        s_red[0][warp] = evalZero;
-        s_red[1][warp] = evalHalf;
-        s_red[2][warp] = eqSum;
-    }
-    __syncthreads();
+    flush_acc(curCol);
 
-    if (threadIdx.x < 3u) {
-        const uint32_t k = threadIdx.x;
-        ext_t sum = s_red[k][0];
-#pragma unroll
-        for (int w = 1; w < 8; w++) {
-            sum += s_red[k][w];
-        }
-        ext_t::store(univariate_result, k * gridDim.x + blockIdx.x, sum);
+    if (tid < 3u) {
+        ext_t::store(univariate_result, tid * gridDim.x + blockIdx.x, s_tot[tid]);
     }
 }
 

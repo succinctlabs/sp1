@@ -1,8 +1,7 @@
 use std::{borrow::BorrowMut, mem::MaybeUninit};
 
 use slop_algebra::PrimeField32;
-use slop_keccak_air::{generate_trace_rows, NUM_KECCAK_COLS, NUM_ROUNDS};
-use slop_matrix::Matrix;
+use slop_keccak_air::{NUM_ROUNDS, RC, U64_LIMBS};
 use slop_maybe_rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 use sp1_core_executor::{
     events::{ByteLookupEvent, KeccakPermuteEvent, PrecompileEvent},
@@ -16,6 +15,149 @@ use super::{
     columns::{KeccakMemCols, NUM_KECCAK_MEM_COLS},
     KeccakPermuteChip, STATE_SIZE,
 };
+
+const KECCAK_R: [[u32; 5]; 5] = [
+    [0, 36, 3, 41, 18],
+    [1, 44, 10, 45, 2],
+    [62, 6, 43, 15, 61],
+    [28, 55, 25, 21, 56],
+    [27, 20, 39, 8, 14],
+];
+
+#[inline(always)]
+fn write_u64_bits<F: PrimeField32>(dst: &mut [F; 64], mut word: u64, bit_lut: [F; 2]) {
+    for slot in dst.iter_mut() {
+        *slot = bit_lut[(word & 1) as usize];
+        word >>= 1;
+    }
+}
+
+#[inline(always)]
+fn write_u64_limbs<F: PrimeField32>(dst: &mut [F; U64_LIMBS], word: u64) {
+    dst[0] = F::from_canonical_u16((word & 0xFFFF) as u16);
+    dst[1] = F::from_canonical_u16(((word >> 16) & 0xFFFF) as u16);
+    dst[2] = F::from_canonical_u16(((word >> 32) & 0xFFFF) as u16);
+    dst[3] = F::from_canonical_u16((word >> 48) as u16);
+}
+
+/// Populate all 24 rows of a single Keccak-f[1600] permutation directly into `rows` using pure
+/// `u64` bitwise arithmetic and `[F::zero(), F::one()]` lookup, eliminating `p3_keccak_air`'s
+/// per-bit Montgomery reductions, per-round heap allocations, nested Rayon parallelism, and
+/// intermediate matrix copies.
+fn populate_keccak_perm_in_place<F: PrimeField32>(
+    rows: &mut [F],
+    input: [u64; STATE_SIZE],
+    event: Option<&KeccakPermuteEvent>,
+) {
+    debug_assert_eq!(rows.len(), NUM_ROUNDS * NUM_KECCAK_MEM_COLS);
+    let zero = F::zero();
+    let one = F::one();
+    let bit_lut = [zero, one];
+
+    let mut preimage_limbs = [[[zero; U64_LIMBS]; 5]; 5];
+    let mut a = [[0u64; 5]; 5];
+    for y in 0..5 {
+        for x in 0..5 {
+            let w = input[y * 5 + x];
+            a[y][x] = w;
+            write_u64_limbs(&mut preimage_limbs[y][x], w);
+        }
+    }
+
+    let (clk_high, clk_low, state_addr, is_real) = if let Some(ev) = event {
+        (
+            F::from_canonical_u32((ev.clk >> 24) as u32),
+            F::from_canonical_u32((ev.clk & 0xFFFFFF) as u32),
+            [
+                F::from_canonical_u16((ev.state_addr & 0xFFFF) as u16),
+                F::from_canonical_u16((ev.state_addr >> 16) as u16),
+                F::from_canonical_u16((ev.state_addr >> 32) as u16),
+            ],
+            one,
+        )
+    } else {
+        (zero, zero, [zero; 3], zero)
+    };
+
+    for round in 0..NUM_ROUNDS {
+        let row_slice = &mut rows[round * NUM_KECCAK_MEM_COLS..(round + 1) * NUM_KECCAK_MEM_COLS];
+        let cols: &mut KeccakMemCols<F> = row_slice.borrow_mut();
+        let k = &mut cols.keccak;
+
+        k.step_flags = [zero; NUM_ROUNDS];
+        k.step_flags[round] = one;
+        k.export = zero;
+        k.preimage = preimage_limbs;
+
+        for y in 0..5 {
+            for x in 0..5 {
+                write_u64_limbs(&mut k.a[y][x], a[y][x]);
+            }
+        }
+
+        // Theta: C[x] = xor_y A[y][x], C'[x] = C[x] ^ C[x-1] ^ rotl(C[x+1], 1).
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            let cx = a[0][x] ^ a[1][x] ^ a[2][x] ^ a[3][x] ^ a[4][x];
+            c[x] = cx;
+            write_u64_bits(&mut k.c[x], cx, bit_lut);
+        }
+
+        let mut c_prime = [0u64; 5];
+        let mut d = [0u64; 5];
+        for x in 0..5 {
+            let dx = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            let cpx = c[x] ^ dx;
+            d[x] = dx;
+            c_prime[x] = cpx;
+            write_u64_bits(&mut k.c_prime[x], cpx, bit_lut);
+        }
+
+        let mut a_prime = [[0u64; 5]; 5];
+        for y in 0..5 {
+            for x in 0..5 {
+                let ap = a[y][x] ^ d[x];
+                a_prime[y][x] = ap;
+                write_u64_bits(&mut k.a_prime[y][x], ap, bit_lut);
+            }
+        }
+
+        // Rho + Pi: B[y][x] = rotl(A'[x][(x + 3*y) % 5], R[(x + 3*y) % 5][x]).
+        let mut b = [[0u64; 5]; 5];
+        for y in 0..5 {
+            for x in 0..5 {
+                let a_idx = (x + 3 * y) % 5;
+                let rot = KECCAK_R[a_idx][x];
+                b[y][x] = a_prime[x][a_idx].rotate_left(rot);
+            }
+        }
+
+        // Chi: A''[y][x] = B[y][x] ^ (!B[y][x+1] & B[y][x+2]).
+        let mut a_pp = [[0u64; 5]; 5];
+        for y in 0..5 {
+            for x in 0..5 {
+                let app = b[y][x] ^ ((!b[y][(x + 1) % 5]) & b[y][(x + 2) % 5]);
+                a_pp[y][x] = app;
+                write_u64_limbs(&mut k.a_prime_prime[y][x], app);
+            }
+        }
+
+        write_u64_bits(&mut k.a_prime_prime_0_0_bits, a_pp[0][0], bit_lut);
+
+        // Iota: A'''[0][0] = A''[0][0] ^ RC[round].
+        let a_ppp_00 = a_pp[0][0] ^ RC[round];
+        write_u64_limbs(&mut k.a_prime_prime_prime_0_0_limbs, a_ppp_00);
+
+        a = a_pp;
+        a[0][0] = a_ppp_00;
+
+        cols.clk_high = clk_high;
+        cols.clk_low = clk_low;
+        cols.state_addr = state_addr;
+        cols.index = if event.is_some() { F::from_canonical_u32(round as u32) } else { zero };
+        cols.is_real = is_real;
+    }
+}
 
 impl<F: PrimeField32> MachineAir<F> for KeccakPermuteChip {
     type Record = ExecutionRecord;
@@ -46,79 +188,25 @@ impl<F: PrimeField32> MachineAir<F> for KeccakPermuteChip {
         let padded_nb_rows = <KeccakPermuteChip as MachineAir<F>>::num_rows(self, input).unwrap();
         let events = input.get_precompile_events(SyscallCode::KECCAK_PERMUTE);
         let num_events = events.len();
-        // 21 * 24 = 504 <= 512 keeps power-of-2 padding inside `generate_trace_rows` to ~1.5%
-        // while keeping each worker chunk L2/L3-cache-sized.
-        let chunk_size = 21;
-        let num_event_rows = events.len() * NUM_ROUNDS;
-
-        unsafe {
-            let padding_start = num_event_rows * NUM_KECCAK_MEM_COLS;
-            let padding_size = (padded_nb_rows - num_event_rows) * NUM_KECCAK_MEM_COLS;
-            if padding_size > 0 {
-                core::ptr::write_bytes(buffer[padding_start..].as_mut_ptr(), 0, padding_size);
-            }
-        }
+        let chunk_size = 16;
 
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let values = unsafe {
             core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * NUM_KECCAK_MEM_COLS)
         };
 
-        let dummy_keccak_rows = generate_trace_rows::<F>(vec![[0; STATE_SIZE]]);
-        let mut dummy_chunk = Vec::with_capacity(NUM_ROUNDS * NUM_KECCAK_MEM_COLS);
-        for i in 0..NUM_ROUNDS {
-            let dummy_row = dummy_keccak_rows.row_slice(i);
-            let mut row = [F::zero(); NUM_KECCAK_MEM_COLS];
-            row[..NUM_KECCAK_COLS].copy_from_slice(&dummy_row);
-            dummy_chunk.extend_from_slice(&row);
-        }
+        let mut dummy_chunk = vec![F::zero(); NUM_ROUNDS * NUM_KECCAK_MEM_COLS];
+        populate_keccak_perm_in_place(&mut dummy_chunk, [0; STATE_SIZE], None);
 
         values.par_chunks_mut(chunk_size * NUM_KECCAK_MEM_COLS * NUM_ROUNDS).enumerate().for_each(
             |(i, rows)| {
                 let start_idx = i * chunk_size;
-                let end_idx = (start_idx + chunk_size).min(num_events);
-                let mut valid_states = Vec::with_capacity(end_idx.saturating_sub(start_idx));
-                for event_pair in &events[start_idx..end_idx] {
-                    if let PrecompileEvent::KeccakPermute(event) = &event_pair.1 {
-                        if event_pair.0.trap_error.is_none() {
-                            valid_states.push(event.pre_state);
-                        }
-                    } else {
-                        unreachable!();
-                    }
-                }
-                let p3_keccak_trace = if valid_states.is_empty() {
-                    None
-                } else {
-                    Some(generate_trace_rows::<F>(valid_states))
-                };
-
-                let mut valid_pos = 0usize;
                 for (j, rounds) in rows.chunks_mut(NUM_ROUNDS * NUM_KECCAK_MEM_COLS).enumerate() {
                     let idx = start_idx + j;
                     if idx < num_events {
                         if let PrecompileEvent::KeccakPermute(event) = &events[idx].1 {
                             if events[idx].0.trap_error.is_none() {
-                                let trace = p3_keccak_trace.as_ref().unwrap();
-                                let base_row = valid_pos * NUM_ROUNDS;
-                                valid_pos += 1;
-                                for r in 0..NUM_ROUNDS {
-                                    let p3_keccak_row = trace.row_slice(base_row + r);
-                                    let row = &mut rounds
-                                        [r * NUM_KECCAK_MEM_COLS..(r + 1) * NUM_KECCAK_MEM_COLS];
-                                    row[..NUM_KECCAK_COLS].copy_from_slice(&p3_keccak_row);
-                                    let cols: &mut KeccakMemCols<F> = row.borrow_mut();
-                                    cols.clk_high = F::from_canonical_u32((event.clk >> 24) as u32);
-                                    cols.clk_low =
-                                        F::from_canonical_u32((event.clk & 0xFFFFFF) as u32);
-                                    cols.state_addr = [
-                                        F::from_canonical_u16((event.state_addr & 0xFFFF) as u16),
-                                        F::from_canonical_u16((event.state_addr >> 16) as u16),
-                                        F::from_canonical_u16((event.state_addr >> 32) as u16),
-                                    ];
-                                    cols.index = F::from_canonical_u32(r as u32);
-                                    cols.is_real = F::one();
-                                }
+                                populate_keccak_perm_in_place(rounds, event.pre_state, Some(event));
                             } else {
                                 rounds.copy_from_slice(&dummy_chunk[..rounds.len()]);
                             }
@@ -148,24 +236,30 @@ impl KeccakPermuteChip {
         chunk: &mut [F],
         _: &mut Vec<ByteLookupEvent>,
     ) {
-        let p3_keccak_trace = generate_trace_rows::<F>(vec![event.pre_state]);
+        populate_keccak_perm_in_place(chunk, event.pre_state, Some(event));
+    }
+}
 
-        // Create all the rows for the permutation.
-        for i in 0..NUM_ROUNDS {
-            let p3_keccak_row = p3_keccak_trace.row_slice(i);
-            let row = &mut chunk[i * NUM_KECCAK_MEM_COLS..(i + 1) * NUM_KECCAK_MEM_COLS];
-            // Copy p3_keccak_row into start of cols
-            row[..NUM_KECCAK_COLS].copy_from_slice(&p3_keccak_row);
-            let cols: &mut KeccakMemCols<F> = row.borrow_mut();
-            cols.clk_high = F::from_canonical_u32((event.clk >> 24) as u32);
-            cols.clk_low = F::from_canonical_u32((event.clk & 0xFFFFFF) as u32);
-            cols.state_addr = [
-                F::from_canonical_u16((event.state_addr & 0xFFFF) as u16),
-                F::from_canonical_u16((event.state_addr >> 16) as u16),
-                F::from_canonical_u16((event.state_addr >> 32) as u16),
-            ];
-            cols.index = F::from_canonical_u32(i as u32);
-            cols.is_real = F::one();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slop_keccak_air::{generate_trace_rows, NUM_KECCAK_COLS};
+    use slop_matrix::Matrix;
+    use sp1_primitives::SP1Field;
+
+    #[test]
+    fn test_fast_keccak_matches_p3_keccak_air() {
+        let mut pre_state = [0u64; STATE_SIZE];
+        for (i, slot) in pre_state.iter_mut().enumerate() {
+            *slot = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x1234_5678_9ABC);
+        }
+        let expected = generate_trace_rows::<SP1Field>(vec![pre_state]);
+        let mut got = vec![SP1Field::from_canonical_u32(12345); NUM_ROUNDS * NUM_KECCAK_MEM_COLS];
+        populate_keccak_perm_in_place(&mut got, pre_state, None);
+        for r in 0..NUM_ROUNDS {
+            let exp_row = expected.row_slice(r);
+            let got_row = &got[r * NUM_KECCAK_MEM_COLS..r * NUM_KECCAK_MEM_COLS + NUM_KECCAK_COLS];
+            assert_eq!(got_row, &*exp_row, "mismatch at round {r}");
         }
     }
 }

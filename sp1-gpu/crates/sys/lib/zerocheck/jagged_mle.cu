@@ -7,25 +7,115 @@ __global__ void fixLastVariableJagged(
     const JaggedMle<DenseBuffer<F>> inputJaggedMle,
     JaggedMle<DenseBuffer<ext_t>> outputJaggedMle,
     uint32_t length,
+    uint32_t num_cols,
     ext_t alpha) {
 
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < length;
-         i += blockDim.x * gridDim.x) {
-        inputJaggedMle.fixLastVariableTwoPadding(outputJaggedMle, i, alpha);
+    constexpr size_t CHUNK_SIZE = 2048;
+    constexpr uint32_t MAX_SH_COLS = 256;
+
+    const size_t g0 = (size_t)blockIdx.x * CHUNK_SIZE;
+    if (g0 >= (size_t)length) {
+        return;
+    }
+    const size_t g1 = min((size_t)length, g0 + CHUNK_SIZE);
+
+    const uint32_t* __restrict__ in_starts = inputJaggedMle.startIndices;
+    const uint32_t* __restrict__ out_starts = outputJaggedMle.startIndices;
+
+    __shared__ uint32_t sh_meta[5];  // c0, c1, in_start, in_end, out_start
+    __shared__ uint32_t sh_in[MAX_SH_COLS + 1];
+    __shared__ uint32_t sh_out[MAX_SH_COLS];
+
+    if (threadIdx.x == 0) {
+        uint32_t c0 = upper_bound_u32(in_starts, num_cols + 1, (uint32_t)g0) - 1u;
+        uint32_t c1 = upper_bound_u32(in_starts, num_cols + 1, (uint32_t)(g1 - 1)) - 1u;
+        sh_meta[0] = c0;
+        sh_meta[1] = c1;
+        if (c0 == c1) {
+            sh_meta[2] = __ldg(in_starts + c0);
+            sh_meta[3] = __ldg(in_starts + c0 + 1);
+            sh_meta[4] = __ldg(out_starts + c0);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t c0 = sh_meta[0];
+    const uint32_t c1 = sh_meta[1];
+
+    if (c0 == c1) {
+        const uint32_t in_start = sh_meta[2];
+        const uint32_t in_end = sh_meta[3];
+        const uint32_t out_start = sh_meta[4];
+        const size_t out_base = ((size_t)out_start << 1) - (size_t)in_start;
+
+        for (size_t i = g0 + threadIdx.x; i < g1; i += blockDim.x) {
+            inputJaggedMle.denseData.fixLastVariable(
+                outputJaggedMle.denseData, out_base + i, i << 1, (i << 1) | 1, alpha);
+        }
+        if (threadIdx.x == 0 && g1 == (size_t)in_end && (((in_end - in_start) & 3u) != 0u)) {
+            inputJaggedMle.denseData.pad(outputJaggedMle.denseData, out_base + in_end);
+            inputJaggedMle.denseData.pad(outputJaggedMle.denseData, out_base + in_end + 1);
+        }
+        return;
+    }
+
+    const uint32_t kcols = c1 - c0 + 1u;
+    const bool use_sh = (kcols <= MAX_SH_COLS);
+    if (use_sh) {
+        for (uint32_t t = threadIdx.x; t <= kcols; t += blockDim.x) {
+            sh_in[t] = __ldg(in_starts + c0 + t);
+        }
+        for (uint32_t t = threadIdx.x; t < kcols; t += blockDim.x) {
+            sh_out[t] = __ldg(out_starts + c0 + t);
+        }
+        __syncthreads();
+    }
+
+    for (size_t i = g0 + threadIdx.x; i < g1; i += blockDim.x) {
+        uint32_t in_start, in_end, out_start;
+        if (use_sh) {
+            uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)i) - 1u;
+            in_start = sh_in[loc];
+            in_end = sh_in[loc + 1u];
+            out_start = sh_out[loc];
+        } else {
+            uint32_t loc = upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)i) - 1u;
+            uint32_t col = c0 + loc;
+            in_start = __ldg(in_starts + col);
+            in_end = __ldg(in_starts + col + 1u);
+            out_start = __ldg(out_starts + col);
+        }
+        const size_t rowIdx = i - (size_t)in_start;
+        const size_t restrictedIndex = ((size_t)out_start << 1) + rowIdx;
+        inputJaggedMle.denseData.fixLastVariable(
+            outputJaggedMle.denseData, restrictedIndex, i << 1, (i << 1) | 1, alpha);
+        const uint32_t interactionHeight = in_end - in_start;
+        if (((interactionHeight & 3u) != 0u) && (rowIdx + 1u == (size_t)interactionHeight)) {
+            inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 1);
+            inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 2);
+        }
     }
 }
 
-// Folds the last two variables in one pass over the input (see
-// `fixLastTwoVariablesTwoPadding`); `n_quads` is the input pair count / 2.
-// Used by the zerocheck fused first-two-rounds, whose two challenges are
-// both known before any fold happens.
+// Folds the last two variables in one pass over the input without reading or
+// writing `colIndex`; `n_quads` is the input pair count / 2.
 template <typename F>
 __global__ void fixLastTwoVariablesJagged(
     const JaggedMle<DenseBuffer<F>> inputJaggedMle,
     JaggedMle<DenseBuffer<ext_t>> outputJaggedMle,
     uint32_t n_quads,
+    uint32_t num_cols,
     ext_t alpha_1,
     ext_t alpha_2) {
+
+    constexpr size_t CHUNK_SIZE = 2048;
+    constexpr uint32_t MAX_SH_COLS = 256;
+
+    const size_t g0 = (size_t)blockIdx.x * CHUNK_SIZE;
+    if (g0 >= (size_t)n_quads) {
+        return;
+    }
+    const size_t g1 = min((size_t)n_quads, g0 + CHUNK_SIZE);
 
     const ext_t one_m_a1 = ext_t::one() - alpha_1;
     const ext_t one_m_a2 = ext_t::one() - alpha_2;
@@ -34,10 +124,100 @@ __global__ void fixLastTwoVariablesJagged(
     const ext_t w10 = one_m_a1 * alpha_2;
     const ext_t w11 = alpha_1 * alpha_2;
 
-    for (size_t q = blockIdx.x * blockDim.x + threadIdx.x; q < n_quads;
-         q += blockDim.x * gridDim.x) {
-        inputJaggedMle.fixLastTwoVariablesTwoPaddingWeighted(
-            outputJaggedMle, q, w00, w01, w10, w11);
+    const uint32_t* __restrict__ in_starts = inputJaggedMle.startIndices;
+    const uint32_t* __restrict__ out_starts = outputJaggedMle.startIndices;
+
+    __shared__ uint32_t sh_meta[5];
+    __shared__ uint32_t sh_in[MAX_SH_COLS + 1];
+    __shared__ uint32_t sh_out[MAX_SH_COLS];
+
+    if (threadIdx.x == 0) {
+        uint32_t c0 = upper_bound_u32(in_starts, num_cols + 1, (uint32_t)(g0 << 1)) - 1u;
+        uint32_t c1 = upper_bound_u32(in_starts, num_cols + 1, (uint32_t)((g1 - 1) << 1)) - 1u;
+        sh_meta[0] = c0;
+        sh_meta[1] = c1;
+        if (c0 == c1) {
+            sh_meta[2] = __ldg(in_starts + c0);
+            sh_meta[3] = __ldg(in_starts + c0 + 1);
+            sh_meta[4] = __ldg(out_starts + c0);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t c0 = sh_meta[0];
+    const uint32_t c1 = sh_meta[1];
+
+    if (c0 == c1) {
+        const uint32_t in_start = sh_meta[2];
+        const uint32_t in_end = sh_meta[3];
+        const uint32_t out_start = sh_meta[4];
+        const uint32_t interactionHeight = in_end - in_start;
+        if ((in_start & 1u) || (interactionHeight & 1u)) {
+            __trap();
+        }
+        const size_t out_base = ((size_t)out_start << 1) - (size_t)(in_start >> 1);
+
+        for (size_t q = g0 + threadIdx.x; q < g1; q += blockDim.x) {
+            inputJaggedMle.denseData.fixLastTwoVariablesWeighted(
+                outputJaggedMle.denseData, out_base + q, q << 2, w00, w01, w10, w11);
+        }
+        if (threadIdx.x == 0 && (g1 << 1) == (size_t)in_end) {
+            const size_t realQuads = interactionHeight >> 1;
+            const size_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
+            const size_t hp2 = ((hp1 + 3u) >> 2) << 1;
+            const size_t totalElems = hp2 << 1;
+            const size_t outStartElems = (size_t)out_start << 1;
+            for (size_t t = realQuads; t < totalElems; t++) {
+                inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + t);
+            }
+        }
+        return;
+    }
+
+    const uint32_t kcols = c1 - c0 + 1u;
+    const bool use_sh = (kcols <= MAX_SH_COLS);
+    if (use_sh) {
+        for (uint32_t t = threadIdx.x; t <= kcols; t += blockDim.x) {
+            sh_in[t] = __ldg(in_starts + c0 + t);
+        }
+        for (uint32_t t = threadIdx.x; t < kcols; t += blockDim.x) {
+            sh_out[t] = __ldg(out_starts + c0 + t);
+        }
+        __syncthreads();
+    }
+
+    for (size_t q = g0 + threadIdx.x; q < g1; q += blockDim.x) {
+        const size_t pairIdx = q << 1;
+        uint32_t in_start, in_end, out_start;
+        if (use_sh) {
+            uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)pairIdx) - 1u;
+            in_start = sh_in[loc];
+            in_end = sh_in[loc + 1u];
+            out_start = sh_out[loc];
+        } else {
+            uint32_t loc = upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)pairIdx) - 1u;
+            uint32_t col = c0 + loc;
+            in_start = __ldg(in_starts + col);
+            in_end = __ldg(in_starts + col + 1u);
+            out_start = __ldg(out_starts + col);
+        }
+        const uint32_t interactionHeight = in_end - in_start;
+        if (interactionHeight & 1u) {
+            __trap();
+        }
+        const size_t quadRow = (pairIdx - (size_t)in_start) >> 1;
+        const size_t outStartElems = (size_t)out_start << 1;
+        inputJaggedMle.denseData.fixLastTwoVariablesWeighted(
+            outputJaggedMle.denseData, outStartElems + quadRow, pairIdx << 1, w00, w01, w10, w11);
+        const size_t realQuads = interactionHeight >> 1;
+        if (quadRow + 1u == realQuads) {
+            const size_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
+            const size_t hp2 = ((hp1 + 3u) >> 2) << 1;
+            const size_t totalElems = hp2 << 1;
+            for (size_t t = realQuads; t < totalElems; t++) {
+                inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + t);
+            }
+        }
     }
 }
 

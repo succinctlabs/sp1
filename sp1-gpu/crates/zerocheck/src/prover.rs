@@ -40,8 +40,9 @@ use sp1_gpu_cudart::sys::kernels::{
     zerocheck_fused_sequential_kb_128_kernel, zerocheck_fused_sequential_kb_256_kernel,
     zerocheck_fused_sequential_kb_32_kernel, zerocheck_fused_sequential_kb_512_kernel,
     zerocheck_fused_sequential_kb_64_kernel, zerocheck_geq_corrections_bivariate_kernel,
-    zerocheck_geq_corrections_kernel, zerocheck_gkr_corner_sweep_kb_kernel,
-    zerocheck_gkr_sweep_ext_kernel, zerocheck_gkr_sweep_kb_kernel,
+    zerocheck_geq_corrections_kernel, zerocheck_gkr_1d_eval_kernel,
+    zerocheck_gkr_1d_fold_one_kernel, zerocheck_gkr_1d_fold_two_kernel,
+    zerocheck_gkr_build_and_corners_kb_kernel,
 };
 use sp1_gpu_cudart::sys::runtime::KernelPtr;
 use sp1_gpu_cudart::{args, DeviceBuffer, DeviceCopy, DevicePoint, TaskScope};
@@ -437,12 +438,6 @@ pub(crate) struct ChunkDeviceBufs {
     pub max_reg: u16,
     pub n_instrs: u32,
     pub n_asserts: u32,
-    /// Sequential chunks that carry the chip's GKR sweep. When > 0, the
-    /// kernel appends `Σ_i gkr_powers[i] · col_i` over (main_w main cols,
-    /// then prep_w prep cols) after the bytecode + asserts pass, sharing
-    /// column reads with the constraint bytecode.
-    pub gkr_main_width: u32,
-    pub gkr_prep_width: u32,
     // ColumnTile-only (dummy-but-valid pointer + zero count for Sequential)
     pub terms: *const sp1_gpu_air::ir::ColumnTermEntry,
     pub n_terms: u32,
@@ -777,8 +772,6 @@ pub(crate) fn upload_compiled_bytecode(
         assert_alphas: (usize, usize),
         terms: (usize, usize),
         max_reg: u16,
-        gkr_main_width: u32,
-        gkr_prep_width: u32,
     }
     let mut chip_offsets: Vec<Vec<ChunkOffsets>> = Vec::with_capacity(compiled.len());
 
@@ -806,8 +799,6 @@ pub(crate) fn upload_compiled_bytecode(
                         assert_alphas: extend_flat(&mut flat_assert_alphas, &alphas),
                         terms: (flat_terms.len(), 0),
                         max_reg: bc.max_reg,
-                        gkr_main_width: bc.gkr_main_width,
-                        gkr_prep_width: bc.gkr_prep_width,
                     }
                 }
                 CompiledChunk::ColumnTile(bc) => ChunkOffsets {
@@ -820,8 +811,6 @@ pub(crate) fn upload_compiled_bytecode(
                     assert_alphas: (flat_assert_alphas.len(), 0),
                     terms: extend_flat(&mut flat_terms, &bc.terms),
                     max_reg: 0,
-                    gkr_main_width: 0,
-                    gkr_prep_width: 0,
                 },
             });
         }
@@ -911,8 +900,6 @@ pub(crate) fn upload_compiled_bytecode(
                 max_reg: o.max_reg,
                 n_instrs: o.instrs.1 as u32,
                 n_asserts: o.assert_regs.1 as u32,
-                gkr_main_width: o.gkr_main_width,
-                gkr_prep_width: o.gkr_prep_width,
                 n_terms: o.terms.1 as u32,
             })
             .collect();
@@ -1000,10 +987,11 @@ pub(crate) struct ZeroCheckJaggedPoly<'b, K: Field> {
     pub n_geq_chips: usize,
     /// Per-chip GKR widths on device, indexed by `chip_idx`. Shard-static.
     pub chip_gkr_info_dev: Buffer<ChipGkrInfoC, TaskScope>,
-    /// Chips that participate in GKR (any chip with main_width > 0 or
-    /// prep_width > 0). Used as the per-row mapping for the GKR dispatch
-    /// table built each round.
-    pub gkr_active_chips: Vec<u32>,
+    /// Pre-collapsed 1D GKR vector `G_r` (all chips combined with `powers_of_lambda` and
+    /// `gkr_powers`), built once in round 0 and folded linearly each round.
+    pub gkr_vec: Option<(Buffer<Ext, TaskScope>, u32)>,
+    /// Reusable ping-pong scratch buffer for 1D GKR folds across univariate rounds.
+    pub gkr_scratch: Option<Buffer<Ext, TaskScope>>,
 
     // ---- Per-round buffer caches (grow-only) ----
     //
@@ -1016,7 +1004,6 @@ pub(crate) struct ZeroCheckJaggedPoly<'b, K: Field> {
     // buffer and refill in place; only re-allocate when the new payload
     // exceeds the cached capacity.
     pub cached_seq_dispatch: [Option<Buffer<BlockDispatchC, TaskScope>>; 2],
-    pub cached_gkr_dispatch: Option<Buffer<BlockDispatchC, TaskScope>>,
     pub cached_shared_output: Option<Buffer<Ext, TaskScope>>,
     pub cached_totals_buf: Option<Buffer<Ext, TaskScope>>,
 
@@ -1063,9 +1050,8 @@ pub(crate) trait EvalKernels<K: Field> {
     /// tier so each kernel's local register array is sized to its tier's
     /// worst case.
     fn fused_sequential_kernel_for(max_reg_in_tier: u16) -> KernelPtr;
-    /// Per-chip GKR column sweep — one block per (chip, row-tile), warp-
-    /// per-row with lane-strided column reduction so wide chips scale.
-    fn gkr_sweep_kernel() -> KernelPtr;
+    /// True iff `K = Felt` (round-0 base-field trace).
+    fn is_base_field() -> bool;
     /// Whether this trace element type uses the native SSA JIT univariate kernel (`Ext` only;
     /// round-0 base-field uses the fused bivariate kernel instead).
     fn supports_jit_uni() -> bool;
@@ -1092,8 +1078,8 @@ impl EvalKernels<Felt> for TaskScope {
             }
         }
     }
-    fn gkr_sweep_kernel() -> KernelPtr {
-        unsafe { zerocheck_gkr_sweep_kb_kernel() }
+    fn is_base_field() -> bool {
+        true
     }
     fn supports_jit_uni() -> bool {
         false
@@ -1121,8 +1107,8 @@ impl EvalKernels<Ext> for TaskScope {
             }
         }
     }
-    fn gkr_sweep_kernel() -> KernelPtr {
-        unsafe { zerocheck_gkr_sweep_ext_kernel() }
+    fn is_base_field() -> bool {
+        false
     }
     fn supports_jit_uni() -> bool {
         true
@@ -1222,21 +1208,6 @@ where
         .collect();
     let chip_gkr_info_dev =
         DeviceBuffer::from_host_slice(&chip_gkr_info_host, scope).unwrap().into_inner();
-    // The decoupled GKR kernel runs for any chip whose carrier-chunk inline
-    // GKR doesn't (or can't) fire: wide chips (`build_seq_tiers` zeroed
-    // their inline widths) and chips that lack a Sequential carrier
-    // entirely (ColumnTile-only — narrow or wide, neither path runs
-    // otherwise). Both groups need decoupled coverage.
-    let gkr_active_chips: Vec<u32> = compiled_chips_dev
-        .iter()
-        .filter(|chip| chip.main_width + chip.prep_width > 0)
-        .filter(|chip| {
-            let has_seq_carrier =
-                chip.chunks.iter().any(|c| matches!(c.kind, ChunkKind::Sequential));
-            chip_uses_decoupled_gkr(chip.main_width, chip.prep_width) || !has_seq_carrier
-        })
-        .map(|chip| chip.chip_idx)
-        .collect();
 
     // ---- Per-chip geq state on device ----
     //
@@ -1314,9 +1285,9 @@ where
         geq_chip_indices_dev,
         n_geq_chips,
         chip_gkr_info_dev,
-        gkr_active_chips,
+        gkr_vec: None,
+        gkr_scratch: None,
         cached_seq_dispatch: [None, None],
-        cached_gkr_dispatch: None,
         cached_shared_output: None,
         cached_totals_buf: None,
         scan_block_counter,
@@ -1338,25 +1309,6 @@ where
 /// Sequential chunks, otherwise the launch fragmentation cost outweighs the
 /// per-thread footprint win.
 const TIER_SPLIT_MAX_REG: u16 = 256;
-
-/// Per-chip total GKR width (`main_width + prep_width`) above which we use
-/// the dedicated `zerocheck_gkr_sweep` kernel (warp-per-row, lane-strided
-/// columns) instead of the inline carrier-chunk loop. Narrow chips below
-/// the threshold keep their inline GKR for L1 locality with constraint
-/// reads; wide chips need column parallelism to scale.
-///
-/// Measured on RTX 5090: at 32 the kernel hand-off cost out-weighs the
-/// column-parallel win until widths reach ~hundreds; 128 keeps the current
-/// SP1 chip set (max width ~70) on the inline path while still routing
-/// future regime-2 chips (widths 100-10k) through the decoupled kernel.
-pub(crate) const WIDE_GKR_THRESHOLD: u32 = 256;
-
-/// True iff this chip's GKR work should run in the dedicated decoupled
-/// kernel. Stays false for typical SP1 chips today; flips to true for the
-/// regime-2 case of chips with widths in the hundreds-to-thousands.
-fn chip_uses_decoupled_gkr(main_width: u32, prep_width: u32) -> bool {
-    main_width + prep_width > WIDE_GKR_THRESHOLD
-}
 
 fn build_seq_tiers(
     compiled: &[CompiledChipDevice],
@@ -1388,10 +1340,6 @@ fn build_seq_tiers(
 
     for chip in compiled.iter() {
         let chip_idx = chip.chip_idx;
-        // Decoupled-GKR chips have their inline widths zeroed so the
-        // sequential kernel skips the in-line column sweep (the decoupled
-        // kernel handles them).
-        let decoupled = chip_uses_decoupled_gkr(chip.main_width, chip.prep_width);
         for chunk in chip.chunks.iter() {
             if !matches!(chunk.kind, ChunkKind::Sequential) {
                 continue;
@@ -1410,8 +1358,10 @@ fn build_seq_tiers(
                 n_instrs: chunk.n_instrs,
                 n_asserts: chunk.n_asserts,
                 chip_idx,
-                gkr_main_width: if decoupled { 0 } else { chunk.gkr_main_width },
-                gkr_prep_width: if decoupled { 0 } else { chunk.gkr_prep_width },
+                // GKR is pre-collapsed into a single 1D vector in round 0 and
+                // evaluated/folded linearly across all subsequent rounds.
+                gkr_main_width: 0,
+                gkr_prep_width: 0,
                 chip_alpha_offset: chip_alpha_offset[chip_idx as usize],
             });
         }
@@ -1621,6 +1571,94 @@ where
 }
 
 // ============================================================================
+// Linear 1D GKR pre-collapse builder (round 0).
+// ============================================================================
+
+struct GkrRound0Inputs {
+    row_limit: u32,
+    chip_layouts_ptr: *const ChipLayoutC,
+    chip_gkr_info_ptr: *const ChipGkrInfoC,
+    trace_ptr: *const Felt,
+    gkr_powers_ptr: *const Ext,
+    partial_lagrange_ptr: *const Ext,
+    powers_of_lambda_ptr: *const Ext,
+    corner_partials_ptr: *mut Ext,
+}
+
+/// Build the round-0 1D pre-collapsed GKR vector `G_0` across all active chips in a single
+/// pass over the base-field trace. When `partial_lagrange_ptr` and `corner_partials_ptr` are
+/// non-null, also fuses the 4-corner bivariate GKR reduction into `corner_partials_ptr`.
+///
+/// Returns `(gkr_vec_opt, n_blocks)` where `gkr_vec_opt` holds `(gkr_buf, 4 * n_quads_total)`
+/// and `n_blocks` is the number of 4-corner partial blocks written (0 if no active rows).
+fn build_gkr_vec_round0(
+    compiled: &[CompiledChipDevice],
+    layout_tracker: &ShardLayoutTracker,
+    inputs: GkrRound0Inputs,
+    backend: &TaskScope,
+) -> (Option<(Buffer<Ext, TaskScope>, u32)>, u32) {
+    const BLOCK: u32 = 128;
+    let mut active: Vec<(u32, u32)> = compiled
+        .iter()
+        .filter(|c| c.main_width + c.prep_width > 0)
+        .filter_map(|c| {
+            let eff_h =
+                layout_tracker.chip_height_elements(c.chip_idx as usize).min(inputs.row_limit);
+            let qc = eff_h.div_ceil(4);
+            if qc > 0 {
+                Some((c.chip_idx, qc))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if active.is_empty() {
+        return (None, 0);
+    }
+    // Sort descending by `quad_count` so threads break immediately once `quad_idx >= chip_quad_counts[ci]`.
+    active.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+    let n_quads_total = active[0].1;
+    let n_active_chips = active.len() as u32;
+    let chip_ids_host: Vec<u32> = active.iter().map(|&(id, _)| id).collect();
+    let chip_qc_host: Vec<u32> = active.iter().map(|&(_, qc)| qc).collect();
+    let chip_ids_dev = DeviceBuffer::from_host_slice(&chip_ids_host, backend).unwrap().into_inner();
+    let chip_qc_dev = DeviceBuffer::from_host_slice(&chip_qc_host, backend).unwrap().into_inner();
+
+    let n_elems = n_quads_total * 4;
+    let mut gkr_out = Buffer::<Ext, _>::with_capacity_in(n_elems as usize, backend.clone());
+    // SAFETY: `zerocheck_gkr_build_and_corners_kb` writes all `4 * n_quads_total` entries.
+    unsafe { gkr_out.assume_init() };
+    let n_blocks = n_quads_total.div_ceil(BLOCK);
+    unsafe {
+        let args = args!(
+            chip_ids_dev.as_ptr(),
+            chip_qc_dev.as_ptr(),
+            n_active_chips,
+            n_quads_total,
+            inputs.row_limit,
+            inputs.chip_layouts_ptr,
+            inputs.chip_gkr_info_ptr,
+            inputs.trace_ptr,
+            inputs.gkr_powers_ptr,
+            inputs.partial_lagrange_ptr,
+            inputs.powers_of_lambda_ptr,
+            gkr_out.as_mut_ptr(),
+            inputs.corner_partials_ptr
+        );
+        backend
+            .launch_kernel(
+                zerocheck_gkr_build_and_corners_kb_kernel(),
+                (n_blocks, 1, 1),
+                (BLOCK, 1, 1),
+                &args,
+                0,
+            )
+            .unwrap();
+    }
+    (Some((gkr_out, n_elems)), n_blocks)
+}
+
+// ============================================================================
 // Per-round kernel launcher.
 // ============================================================================
 
@@ -1633,7 +1671,7 @@ where
 //   `total_slots.max(1)`; offsets are by construction in-bounds.
 // * **`args!` tuples**: each tuple matches the C signature of the kernel it
 //   feeds (`fused_sequential_kernel_for(max_reg)`, `zerocheck_geq_corrections`,
-//   the GKR sweep, the per-chunk ColumnTile fallback) — these signatures are
+//   `zerocheck_gkr_1d_eval`, the per-chunk ColumnTile fallback) — these signatures are
 //   declared in `sys/include/zerocheck/*.cuh`. Every pointer in the tuple is
 //   live for the launch (kept alive by the borrows on `poly` and the local
 //   buffers above the launch).
@@ -1674,6 +1712,29 @@ where
     let rest_point_dim = rest.dimension() as u32;
 
     let trace_ptr = poly.data.as_ref().dense_data.dense.as_ptr();
+    let chip_layouts_ptr = poly.chip_layouts_dev.as_ptr();
+
+    // Non-bivariate round-0 fallback (e.g. `max_log_row_count == 1`, ColumnTile, or legacy mode):
+    // lazily build the 1D GKR pre-collapse vector `G_0` once from the base-field trace.
+    if poly.gkr_vec.is_none() && <TaskScope as EvalKernels<K>>::is_base_field() {
+        let row_limit = 1u32 << poly.zeta.dimension();
+        let (gkr_vec, _) = build_gkr_vec_round0(
+            &poly.compiled,
+            &poly.layout_tracker,
+            GkrRound0Inputs {
+                row_limit,
+                chip_layouts_ptr,
+                chip_gkr_info_ptr: poly.chip_gkr_info_dev.as_ptr(),
+                trace_ptr: trace_ptr.cast::<Felt>(),
+                gkr_powers_ptr: poly.gkr_powers.as_ptr(),
+                partial_lagrange_ptr: std::ptr::null(),
+                powers_of_lambda_ptr: poly.powers_of_lambda.as_ptr(),
+                corner_partials_ptr: std::ptr::null_mut(),
+            },
+            backend,
+        );
+        poly.gkr_vec = gkr_vec;
+    }
 
     let block_size_for = |tier: usize| -> u32 {
         if poly.seq_tiers[tier].max_reg > 128 {
@@ -1683,31 +1744,7 @@ where
         }
     };
 
-    // ---- Build per-round chip layouts (one entry per active chip) ----
-    //
-    // The kernel reads `chip_layouts[chunk_static.chip_idx]` to get the
-    // current trace pointers + height. Indexed by the shard-relative
-    // `chip_idx` ∈ 0..n_active_chips. Empty chips still get a slot (with
-    // zeroed height), but the dispatch builder below emits no entries for
-    // them, so the kernel never reads those slots.
-    //
-    // `chip_layouts_dev` is the source of truth — written each round by
-    // the device chip-layouts kernel from the post-fold `start_indices` +
-    // `column_heights`. Every per-chip kernel (sequential / column_tile /
-    // gkr_sweep / geq) reads it by `chip_idx` with no host round-trip.
-    let chip_layouts_ptr = poly.chip_layouts_dev.as_ptr();
-
     // ---- Walk active chips for ColumnTile fallback launches ----
-    //
-    // The Sequential dispatch table is built off `poly.seq_tiers` below.
-    // Geq inputs all live on device — built at shard init in
-    // `initialize_zerocheck_poly`, mutated in place by
-    // `zerocheck_fix_geq_state` each round — so no per-round host iteration.
-    //
-    // ColumnTile now reads `(main_ptr, preprocessed_ptr, height)` directly
-    // from `chip_layouts_dev[chip_idx]` inside the kernel — host only needs
-    // per-chip `row_count` to decide whether to emit a launch and to size
-    // the grid.
     let mut ct_launches: Vec<(u32, &ChunkDeviceBufs, u32)> = Vec::new();
     for chip in poly.compiled.iter() {
         let chip_idx = chip.chip_idx;
@@ -1722,9 +1759,9 @@ where
         }
     }
 
-    // ---- Sequential chunks: fused per-chip JIT native SSA + interpreter fallback tiers ----
-    // `(chip_idx, func, row_count, tile_rows, n_blocks)`
-    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32, u32)> = Vec::new();
+    // ---- Sequential chunks: module-level `blockIdx.y` JIT native SSA + interpreter fallback ----
+    // `(chip_idx, func, n_groups, row_count, tile_rows, n_blocks)`
+    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32, u32, u32)> = Vec::new();
     let mut chip_jit_handled = vec![false; poly.compiled.len()];
     if <TaskScope as EvalKernels<K>>::supports_jit_uni() {
         for chip in poly.compiled.iter() {
@@ -1733,11 +1770,12 @@ where
             if row_count == 0 {
                 continue;
             }
-            if let Some(groups) = chip.jit.as_ref().and_then(|j| j.get_groups()) {
+            if let Some(modules) = chip.jit.as_ref().and_then(|j| j.get_groups()) {
                 let tile_rows = crate::jit::adaptive_uni_tile_rows(row_count);
                 let n_blocks = row_count.div_ceil(tile_rows);
-                for g in groups {
-                    jit_launches.push((chip_idx, g.uni_ext, row_count, tile_rows, n_blocks));
+                for m in modules {
+                    jit_launches
+                        .push((chip_idx, m.uni_ext, m.n_groups, row_count, tile_rows, n_blocks));
                 }
                 chip_jit_handled[chip_idx as usize] = true;
             }
@@ -1767,48 +1805,27 @@ where
         }
     }
     // Longest-processing-time-first ordering for multi-stream load balancing.
-    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.4));
+    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.5 * a.2));
 
-    // ---- GKR dispatch table ----
-    //
-    // One block per (active chip, row-tile). The chip's `chip_idx` is
-    // packed into `BlockDispatchC.chunk_id` (the GKR kernel reuses the
-    // same descriptor struct, just with different field semantics).
-    // Block size for GKR is fixed (256, 8 warps); wide column sweeps
-    // use shorter row tiles to expose more independent work.
-    const GKR_BLOCK_SIZE: u32 = 256;
-    const WIDE_CHIP_MIN_COLUMNS: u32 = 256;
-    const WIDE_ROWS_PER_WARP: u32 = 8;
-    const WARP_SIZE: u32 = 32;
-
-    let mut gkr_dispatch: Vec<BlockDispatchC> = Vec::new();
-    for &chip_idx in poly.gkr_active_chips.iter() {
-        let chip = &poly.compiled[chip_idx as usize];
-        // Wide rows need more blocks to distribute their long column loops.
-        let gkr_tile = if chip.main_width + chip.prep_width >= WIDE_CHIP_MIN_COLUMNS {
-            (GKR_BLOCK_SIZE / WARP_SIZE) * WIDE_ROWS_PER_WARP
+    // ---- 1D pre-collapsed GKR evaluation sizing ----
+    let gkr_eval_params: Option<(u32, u32)> = poly.gkr_vec.as_ref().and_then(|(_, n_elems)| {
+        let row_limit = 1u32 << rest_point_dim;
+        let n_pairs = n_elems.div_ceil(2).min(row_limit);
+        if n_pairs == 0 {
+            None
         } else {
-            GKR_BLOCK_SIZE * ROWS_PER_THREAD
-        };
-        let row_count = poly.layout_tracker.chip_height_elements(chip_idx as usize) / 2;
-        if row_count == 0 {
-            continue;
+            let n_blocks = n_pairs.div_ceil(1024).min(256).max(1);
+            Some((*n_elems, n_blocks))
         }
-        let mut row_offset = 0u32;
-        while row_offset < row_count {
-            let n_rows = (row_count - row_offset).min(gkr_tile);
-            gkr_dispatch.push(BlockDispatchC { chunk_id: chip_idx, row_offset, n_rows });
-            row_offset += gkr_tile;
-        }
-    }
+    });
 
     // ---- Slot allocation in the shared output ----
     let mut tier_slot: [usize; 2] = [0, 0];
     let mut jit_slots: Vec<usize> = Vec::with_capacity(jit_launches.len());
     let mut total_slots: usize = 0;
-    for &(_, _, _, _, n_blocks) in &jit_launches {
+    for &(_, _, n_groups, _, _, n_blocks) in &jit_launches {
         jit_slots.push(total_slots);
-        total_slots += (n_blocks as usize) * NUM_EVAL_POINT;
+        total_slots += (n_blocks as usize) * (n_groups as usize) * NUM_EVAL_POINT;
     }
     for t in 0..2 {
         tier_slot[t] = total_slots;
@@ -1831,9 +1848,9 @@ where
     // host aggregation pass below adds them straight into totals.
     let geq_slot = total_slots;
     total_slots += poly.n_geq_chips * NUM_EVAL_POINT;
-    // GKR sweep slots: one (block, eval_point) per GKR dispatch entry.
+    // 1D GKR evaluation slots: one (block, eval_point) per 1D GKR reduction block.
     let gkr_slot = total_slots;
-    total_slots += gkr_dispatch.len() * NUM_EVAL_POINT;
+    total_slots += gkr_eval_params.map_or(0, |(_, b)| b as usize) * NUM_EVAL_POINT;
 
     let shared_output_ptr =
         ensure_uninit_buffer(&mut poly.cached_shared_output, total_slots, backend).as_mut_ptr();
@@ -1847,12 +1864,13 @@ where
     if !jit_launches.is_empty() {
         let raw_stream = backend.raw_stream();
         let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
-            let (chip_idx, func, row_count, tile_rows, n_blocks) = jit_launches[i];
+            let (chip_idx, func, n_groups, row_count, tile_rows, n_blocks) = jit_launches[i];
             let out_ptr = unsafe { shared_output_ptr.add(jit_slots[i]) };
             unsafe {
                 crate::jit::launch_jit_uni(
                     func,
                     n_blocks,
+                    n_groups,
                     stream,
                     crate::jit::UniLaunchArgs {
                         chip_layouts: chip_layouts_ptr,
@@ -1861,7 +1879,6 @@ where
                         powers_of_alpha: poly.powers_of_alpha.as_ptr(),
                         partial_lagrange: partial_lagrange.as_ptr(),
                         powers_of_lambda: poly.powers_of_lambda.as_ptr(),
-                        gkr_powers: poly.gkr_powers.as_ptr(),
                         chip_idx,
                         chip_alpha_offset: poly.chip_alpha_offset[chip_idx as usize],
                         row_count,
@@ -1979,36 +1996,27 @@ where
         }
     }
 
-    // ---- GKR column sweep ----
-    //
-    // Replaces the carrier-chunk piggyback that used to live inside the
-    // sequential kernel. One block per (chip, row-tile); the kernel uses
-    // warp-per-row + lane-strided column reduction so chips with widths in
-    // the thousands parallelise across the warp's lanes instead of running
-    // a O(width) column loop in a single thread.
-    if !gkr_dispatch.is_empty() {
-        let gkr_ptr = refill_buffer(&mut poly.cached_gkr_dispatch, &gkr_dispatch, backend).as_ptr();
+    // ---- 1D pre-collapsed GKR evaluation ----
+    if let (Some((gkr_buf, _)), Some((n_elems, gkr_blocks))) =
+        (poly.gkr_vec.as_ref(), gkr_eval_params)
+    {
+        const GKR_1D_BLOCK: u32 = 256;
         let out_ptr = unsafe { shared_output_ptr.add(gkr_slot) };
-        let shmem_bytes = (GKR_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
         unsafe {
             let args = args!(
-                gkr_ptr,
-                chip_layouts_ptr,
-                poly.chip_gkr_info_dev.as_ptr(),
-                trace_ptr,
-                poly.gkr_powers.as_ptr(),
+                gkr_buf.as_ptr(),
+                n_elems,
                 partial_lagrange.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
                 rest_point_dim,
                 out_ptr
             );
             backend
                 .launch_kernel(
-                    <TaskScope as EvalKernels<K>>::gkr_sweep_kernel(),
-                    (gkr_dispatch.len() as u32, 1, 1),
-                    (GKR_BLOCK_SIZE, 1, 1),
+                    zerocheck_gkr_1d_eval_kernel(),
+                    (gkr_blocks, 1, 1),
+                    (GKR_1D_BLOCK, 1, 1),
                     &args,
-                    shmem_bytes,
+                    0,
                 )
                 .unwrap();
         }
@@ -2215,9 +2223,9 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         }
     };
 
-    // ---- Sequential chunks over row QUADRUPLES: fused per-chip JIT + interpreter fallback ----
-    // `(chip_idx, biv_fn, quad_count, n_tiles)`
-    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32)> = Vec::new();
+    // ---- Sequential chunks over row QUADRUPLES: module-level JIT + interpreter fallback ----
+    // `(chip_idx, biv_fn, n_groups, quad_count, n_tiles)`
+    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32, u32)> = Vec::new();
     let mut chip_jit_handled = vec![false; poly.compiled.len()];
     for chip in poly.compiled.iter() {
         let chip_idx = chip.chip_idx;
@@ -2225,10 +2233,10 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         if quad_count == 0 {
             continue;
         }
-        if let Some(groups) = chip.jit.as_ref().and_then(|j| j.get_groups()) {
+        if let Some(modules) = chip.jit.as_ref().and_then(|j| j.get_groups()) {
             let n_tiles = quad_count.div_ceil(crate::jit::JIT_BLOCK_SIZE);
-            for g in groups {
-                jit_launches.push((chip_idx, g.biv_kb, quad_count, n_tiles));
+            for m in modules {
+                jit_launches.push((chip_idx, m.biv_kb, m.n_groups, quad_count, n_tiles));
             }
             chip_jit_handled[chip_idx as usize] = true;
         }
@@ -2257,43 +2265,33 @@ pub(crate) fn evaluate_zerocheck_bivariate(
             }
         }
     }
-    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.3));
+    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.4 * a.2));
 
-    // ---- GKR corner-sweep dispatch: EVERY chip with non-zero width ----
-    //
-    // The bivariate sequential kernel has no inline GKR path, so the corner
-    // sweep covers narrow and wide chips uniformly.
-    const GKR_BLOCK_SIZE: u32 = 256;
-    let gkr_tile: u32 = GKR_BLOCK_SIZE * ROWS_PER_THREAD;
-    let mut corner_dispatch: Vec<BlockDispatchC> = Vec::new();
-    for chip in poly.compiled.iter() {
-        if chip.main_width + chip.prep_width == 0 {
-            continue;
-        }
-        let quad_count =
-            poly.layout_tracker.chip_height_elements(chip.chip_idx as usize).div_ceil(4);
-        if quad_count == 0 {
-            continue;
-        }
-        let mut row_offset = 0u32;
-        while row_offset < quad_count {
-            let n_rows = (quad_count - row_offset).min(gkr_tile);
-            corner_dispatch.push(BlockDispatchC { chunk_id: chip.chip_idx, row_offset, n_rows });
-            row_offset += gkr_tile;
-        }
-    }
+    // ---- 1D GKR pre-collapse + corner-reduction sizing ----
+    const GKR_BUILD_BLOCK: u32 = 128;
+    let row_limit = 1u32 << poly.zeta.dimension();
+    let n_quads_total: u32 = poly
+        .compiled
+        .iter()
+        .filter(|c| c.main_width + c.prep_width > 0)
+        .map(|c| {
+            poly.layout_tracker.chip_height_elements(c.chip_idx as usize).min(row_limit).div_ceil(4)
+        })
+        .max()
+        .unwrap_or(0);
+    let corner_blocks = n_quads_total.div_ceil(GKR_BUILD_BLOCK);
 
     // ---- Slot allocation ----
     //
     // Two shared buffers by output stride: the node buffer ([group][e] with
     // 12 slots per group — sequential tiers + geq chips) and the corner
-    // buffer (4 slots per corner-sweep block).
+    // buffer (4 slots per 1D GKR build block).
     let mut tier_slot: [usize; 2] = [0, 0];
     let mut jit_slots: Vec<usize> = Vec::with_capacity(jit_launches.len());
     let mut node_slots: usize = 0;
-    for &(_, _, _, n_tiles) in &jit_launches {
+    for &(_, _, n_groups, _, n_tiles) in &jit_launches {
         jit_slots.push(node_slots);
-        node_slots += (n_tiles as usize) * NUM_NODES;
+        node_slots += (n_tiles as usize) * (n_groups as usize) * NUM_NODES;
     }
     for t in 0..2 {
         tier_slot[t] = node_slots;
@@ -2301,7 +2299,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     }
     let geq_slot = node_slots;
     node_slots += poly.n_geq_chips * NUM_NODES;
-    let corner_slots = corner_dispatch.len() * NUM_CORNERS;
+    let corner_slots = (corner_blocks as usize) * NUM_CORNERS;
 
     let mut node_partials: Tensor<Ext, TaskScope> =
         Tensor::with_sizes_in([node_slots.max(1)], backend.clone());
@@ -2323,12 +2321,13 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     if !jit_launches.is_empty() {
         let raw_stream = backend.raw_stream();
         let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
-            let (chip_idx, func, quad_count, n_tiles) = jit_launches[i];
+            let (chip_idx, func, n_groups, quad_count, n_tiles) = jit_launches[i];
             let out_ptr = unsafe { node_partials_ptr.add(jit_slots[i]) };
             unsafe {
                 crate::jit::launch_jit_biv(
                     func,
                     n_tiles * NUM_NODES as u32,
+                    n_groups,
                     stream,
                     crate::jit::BivLaunchArgs {
                         chip_layouts: chip_layouts_ptr,
@@ -2420,34 +2419,24 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         }
     }
 
-    // ---- GKR corner sweep ----
-    if !corner_dispatch.is_empty() {
-        let gkr_ptr =
-            refill_buffer(&mut poly.cached_gkr_dispatch, &corner_dispatch, backend).as_ptr();
-        let shmem_bytes = (GKR_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
-        unsafe {
-            let args = args!(
-                gkr_ptr,
-                chip_layouts_ptr,
-                poly.chip_gkr_info_dev.as_ptr(),
-                trace_ptr,
-                poly.gkr_powers.as_ptr(),
-                partial_lagrange.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
-                rest_point_dim,
-                corner_partials_ptr
-            );
-            backend
-                .launch_kernel(
-                    zerocheck_gkr_corner_sweep_kb_kernel(),
-                    (corner_dispatch.len() as u32, 1, 1),
-                    (GKR_BLOCK_SIZE, 1, 1),
-                    &args,
-                    shmem_bytes,
-                )
-                .unwrap();
-        }
-    }
+    // ---- Build 1D pre-collapsed GKR vector G_0 + fused 4-corner reduction ----
+    let (gkr_vec, built_blocks) = build_gkr_vec_round0(
+        &poly.compiled,
+        &poly.layout_tracker,
+        GkrRound0Inputs {
+            row_limit,
+            chip_layouts_ptr,
+            chip_gkr_info_ptr: poly.chip_gkr_info_dev.as_ptr(),
+            trace_ptr,
+            gkr_powers_ptr: poly.gkr_powers.as_ptr(),
+            partial_lagrange_ptr: partial_lagrange.as_ptr(),
+            powers_of_lambda_ptr: poly.powers_of_lambda.as_ptr(),
+            corner_partials_ptr,
+        },
+        backend,
+    );
+    debug_assert_eq!(built_blocks, corner_blocks);
+    poly.gkr_vec = gkr_vec;
 
     // ---- Device-side aggregation into 16 totals ----
     //
@@ -2567,13 +2556,46 @@ where
     let eq = (Ext::one() - last) * (Ext::one() - point) + last * point;
     let eq_adjustment = input.eq_adjustment * eq;
 
+    // Linearly fold the 1D pre-collapsed GKR vector in lockstep (ping-pong scratch).
+    let scope = new_data.dense().backend();
+    let (new_gkr_vec, new_gkr_scratch) = match input.gkr_vec {
+        Some((gkr_in, n_elems)) => {
+            let n_out = n_elems.div_ceil(2);
+            if n_out == 0 {
+                (None, input.gkr_scratch)
+            } else {
+                let mut gkr_out = match input.gkr_scratch {
+                    Some(b) if b.capacity() >= n_out as usize => b,
+                    _ => Buffer::<Ext, _>::with_capacity_in(n_out as usize, scope.clone()),
+                };
+                // SAFETY: `zerocheck_gkr_1d_fold_one` writes all `n_out` entries.
+                unsafe {
+                    gkr_out.set_len(n_out as usize);
+                    const BS: u32 = 256;
+                    let n_blocks = n_out.div_ceil(BS).min(1024).max(1);
+                    let args = args!(gkr_in.as_ptr(), gkr_out.as_mut_ptr(), n_elems, point);
+                    scope
+                        .launch_kernel(
+                            zerocheck_gkr_1d_fold_one_kernel(),
+                            (n_blocks, 1, 1),
+                            (BS, 1, 1),
+                            &args,
+                            0,
+                        )
+                        .unwrap();
+                }
+                (Some((gkr_out, n_out)), Some(gkr_in))
+            }
+        }
+        None => (None, input.gkr_scratch),
+    };
+
     // Mutate the device-resident per-chip geq state in place. One thread per
     // chip; pure ext arithmetic so we just hand it `point` as a kernel arg.
     let n_chips = input.compiled.len() as u32;
     if n_chips > 0 {
         const BS: u32 = 128;
         let n_blocks = n_chips.div_ceil(BS);
-        let scope = new_data.dense().backend();
         unsafe {
             let args = args!(input.chip_geq_state_dev.as_ptr(), n_chips, point);
             scope
@@ -2618,9 +2640,9 @@ where
         geq_chip_indices_dev: input.geq_chip_indices_dev,
         n_geq_chips: input.n_geq_chips,
         chip_gkr_info_dev: input.chip_gkr_info_dev,
-        gkr_active_chips: input.gkr_active_chips,
+        gkr_vec: new_gkr_vec,
+        gkr_scratch: new_gkr_scratch,
         cached_seq_dispatch: input.cached_seq_dispatch,
-        cached_gkr_dispatch: input.cached_gkr_dispatch,
         cached_shared_output: input.cached_shared_output,
         cached_totals_buf: input.cached_totals_buf,
         scan_block_counter,
@@ -2646,6 +2668,42 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
     let (rest, last_two) = input.zeta.split_at(input.zeta.dimension() - 2);
     let z_a = *last_two[0];
     let z_b = *last_two[1];
+
+    // Fold G_0 (4 * n_quads) -> G_2 (n_quads) and immediately free G_0 BEFORE allocating
+    // the folded extension trace so peak VRAM never holds both G_0 and `new_data`.
+    let scope_in = input.data.dense().backend();
+    let new_gkr_vec = match input.gkr_vec {
+        Some((gkr_in, n_elems)) => {
+            let n_quads = n_elems / 4;
+            if n_quads == 0 {
+                drop(gkr_in);
+                None
+            } else {
+                let mut gkr_out =
+                    Buffer::<Ext, _>::with_capacity_in(n_quads as usize, scope_in.clone());
+                // SAFETY: `zerocheck_gkr_1d_fold_two` writes all `n_quads` entries.
+                unsafe {
+                    gkr_out.assume_init();
+                    const BS: u32 = 256;
+                    let n_blocks = n_quads.div_ceil(BS).min(1024).max(1);
+                    let args =
+                        args!(gkr_in.as_ptr(), gkr_out.as_mut_ptr(), n_quads, alpha_1, alpha_2);
+                    scope_in
+                        .launch_kernel(
+                            zerocheck_gkr_1d_fold_two_kernel(),
+                            (n_blocks, 1, 1),
+                            (BS, 1, 1),
+                            &args,
+                            0,
+                        )
+                        .unwrap();
+                }
+                drop(gkr_in);
+                Some((gkr_out, n_quads))
+            }
+        }
+        None => None,
+    };
 
     let input_length = input.layout_tracker.total_length_pair();
     let mut layout_tracker = input.layout_tracker;
@@ -2722,9 +2780,9 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
         geq_chip_indices_dev: input.geq_chip_indices_dev,
         n_geq_chips: input.n_geq_chips,
         chip_gkr_info_dev: input.chip_gkr_info_dev,
-        gkr_active_chips: input.gkr_active_chips,
+        gkr_vec: new_gkr_vec,
+        gkr_scratch: None,
         cached_seq_dispatch: input.cached_seq_dispatch,
-        cached_gkr_dispatch: input.cached_gkr_dispatch,
         cached_shared_output: input.cached_shared_output,
         cached_totals_buf: input.cached_totals_buf,
         scan_block_counter,

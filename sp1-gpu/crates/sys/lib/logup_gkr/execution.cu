@@ -10,11 +10,41 @@ __global__ void logUpCircuitTransition(
     const JaggedMle<JaggedGkrLayer> inputJaggedMle,
     JaggedMle<JaggedGkrLayer> outputJaggedMle) {
 
-    size_t height = inputJaggedMle.denseData.height;
+    const size_t height = inputJaggedMle.denseData.height;
+    const size_t totalTiles = (height + 255u) >> 8;
+    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
+    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
+    const uint32_t tid = threadIdx.x;
 
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < height;
-         i += blockDim.x * gridDim.x) {
-        circuitTransitionTwoPadding(inputJaggedMle, outputJaggedMle, i);
+    for (size_t t = tileStart; t < tileEnd; t++) {
+        const size_t base = t << 8;
+        const size_t limit = (base + 256u < height) ? (base + 256u) : height;
+        const size_t colFirst = inputJaggedMle.colIndex[base];
+        const size_t colLast = inputJaggedMle.colIndex[limit - 1u];
+        const size_t i = base + tid;
+        if (i >= limit) {
+            continue;
+        }
+        if (colFirst == colLast) {
+            const size_t startIdx = inputJaggedMle.startIndices[colFirst];
+            const size_t interactionHeight = inputJaggedMle.startIndices[colFirst + 1u] - startIdx;
+            const size_t rowIdx = i - startIdx;
+            const size_t zeroIdx = i << 1;
+            const size_t restrictedIndex =
+                (static_cast<size_t>(outputJaggedMle.startIndices[colFirst]) << 1) + rowIdx;
+            inputJaggedMle.denseData.circuitTransition(
+                outputJaggedMle.denseData, restrictedIndex, zeroIdx, zeroIdx + 1u);
+            if ((interactionHeight & 3u) && (rowIdx == interactionHeight - 1u)) {
+                inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 1u);
+                inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 2u);
+                outputJaggedMle.colIndex[(restrictedIndex >> 1) + 1u] = colFirst;
+            }
+            if (rowIdx & 1u) {
+                outputJaggedMle.colIndex[restrictedIndex >> 1] = colFirst;
+            }
+        } else {
+            circuitTransitionTwoPadding(inputJaggedMle, outputJaggedMle, i);
+        }
     }
 }
 

@@ -101,7 +101,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
         let max_program_setups = if drop_ldes {
             let total_vram = sp1_gpu_cudart::cuda_memory_info().map_or(0, |(_, total)| total);
             if total_vram >= 28usize << 30 {
-                10
+                16
             } else {
                 3
             }

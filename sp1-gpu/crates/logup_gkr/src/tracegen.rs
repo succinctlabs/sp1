@@ -11,7 +11,11 @@ use slop_alloc::{
 use slop_multilinear::Point;
 use slop_tensor::Tensor;
 use sp1_gpu_cudart::{
-    args, sys::kernels::logup_gkr_populate_last_circuit_layer, DeviceBuffer, DevicePoint, TaskScope,
+    args,
+    sys::kernels::{
+        logup_gkr_populate_first_and_transition, logup_gkr_populate_last_circuit_layer,
+    },
+    DeviceBuffer, DevicePoint, TaskScope,
 };
 use sp1_hypercube::{air::MachineAir, Chip};
 use tracing::instrument;
@@ -22,8 +26,8 @@ use crate::{
     },
     extract_outputs,
     interactions::Interactions,
-    layer::JaggedFirstGkrLayer,
-    utils::{FirstGkrLayer, GkrCircuitLayer, GkrInputData, LogUpCudaCircuit},
+    layer::{JaggedFirstGkrLayer, JaggedGkrLayer},
+    utils::{FirstGkrLayer, GkrCircuitLayer, GkrInputData, GkrLayer, LogUpCudaCircuit},
 };
 use sp1_gpu_utils::{traces::JaggedTraceMle, JaggedMle};
 use sp1_gpu_utils::{Ext, Felt};
@@ -296,40 +300,187 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
 
     let flat_dev = DeviceBuffer::from_host_slice(&flat_host, &backend).unwrap().into_inner();
     let (s0, sl0, c0, cl0, h0) = layer_specs[0];
-    let (first_layer, _) = generate_first_layer_with_counts(
-        &input_data,
-        &backend,
-        Some(PreUploadedMeta {
-            flat: &flat_dev,
-            start_off: s0,
-            start_len: sl0,
-            cnt_off: c0,
-            cnt_len: cl0,
-            height: h0,
-        }),
-    );
-    let num_row_variables = first_layer.num_row_variables;
-    let num_interaction_variables = first_layer.num_interaction_variables;
+    let (s1, sl1, c1, cl1, h1) = layer_specs[1];
 
-    let (s1, sl1, c1, cl1, out_height) = layer_specs[1];
-    let start_dev = async_d2d_slice(&flat_dev, s1, sl1, &backend);
-    let counts_dev = async_d2d_slice(&flat_dev, c1, cl1, &backend);
-    let layer = GkrCircuitLayer::Materialized(first_layer_transition_with_meta(
-        &first_layer,
-        start_dev,
-        counts_dev,
-        out_height,
-    ));
+    let can_fuse_first_transition = input_data
+        .all_interactions
+        .iter()
+        .filter(|(name, _)| input_data.chip_set.contains(*name))
+        .all(|(name, _)| {
+            let rh = input_data.main_poly_height(name).unwrap();
+            rh == 0 || (rh >= 8 && rh.is_multiple_of(8))
+        });
 
-    let first_layer = GkrCircuitLayer::FirstLayer(first_layer);
-    if recompute_first_layer {
-        drop(first_layer);
+    let (num_row_variables, num_interaction_variables) = if can_fuse_first_transition {
+        let mut first_bufs = if recompute_first_layer {
+            None
+        } else {
+            let start_dev_0 = async_d2d_slice(&flat_dev, s0, sl0, &backend);
+            let counts_dev_0 = async_d2d_slice(&flat_dev, c0, cl0, &backend);
+            let col_index_0 = Buffer::<u32, _>::with_capacity_in(h0, backend.clone());
+            let numerator_0 = Tensor::<Felt, _>::with_sizes_in([2, 1, h0 * 2], backend.clone());
+            let denominator_0 = Tensor::<Ext, _>::with_sizes_in([2, 1, h0 * 2], backend.clone());
+            Some((start_dev_0, counts_dev_0, col_index_0, numerator_0, denominator_0))
+        };
+
+        let start_dev_1 = async_d2d_slice(&flat_dev, s1, sl1, &backend);
+        let counts_dev_1 = async_d2d_slice(&flat_dev, c1, cl1, &backend);
+        let mut col_index_1 = Buffer::<u32, _>::with_capacity_in(h1, backend.clone());
+        let mut out_layer_1 = Tensor::<Ext, _>::with_sizes_in([4, 1, h1 * 2], backend.clone());
+
+        let beta = DevicePoint::from_host(&input_data.beta_seed, &backend).unwrap().into_inner();
+        let betas = DevicePoint::new(beta).partial_lagrange();
+
+        let mut interaction_offset = 0usize;
+        for (name, interactions) in input_data
+            .all_interactions
+            .iter()
+            .filter(|(name, _)| input_data.chip_set.contains(*name))
+        {
+            let num_interactions = interactions.num_interactions;
+            let real_height = input_data.main_poly_height(name).unwrap();
+            let is_padding = real_height == 0;
+            let num_quads = if is_padding { 1 } else { real_height >> 2 };
+
+            const BLOCK_SIZE: usize = 256;
+            const QUAD_STRIDE: usize = 4;
+            const INTERACTION_STRIDE: usize = 2;
+            let grid_size = (
+                num_quads.div_ceil(BLOCK_SIZE * QUAD_STRIDE),
+                num_interactions.div_ceil(INTERACTION_STRIDE),
+                1,
+            );
+
+            let (start0_ptr, col0_ptr, num0_ptr, den0_ptr) = match first_bufs.as_mut() {
+                Some((s0_buf, _, c0_buf, n0_buf, d0_buf)) => {
+                    (s0_buf.as_ptr(), c0_buf.as_mut_ptr(), n0_buf.as_mut_ptr(), d0_buf.as_mut_ptr())
+                }
+                None => (
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+            };
+
+            unsafe {
+                let preprocessed_ptr = input_data.preprocessed_ptr(name);
+                let main_ptr = input_data.main_ptr(name);
+                let args = args!(
+                    interactions.as_raw(),
+                    start0_ptr,
+                    col0_ptr,
+                    num0_ptr,
+                    den0_ptr,
+                    start_dev_1.as_ptr(),
+                    col_index_1.as_mut_ptr(),
+                    out_layer_1.as_mut_ptr(),
+                    preprocessed_ptr,
+                    main_ptr,
+                    input_data.alpha,
+                    betas.guts().as_ptr(),
+                    interaction_offset,
+                    real_height,
+                    h0,
+                    h1,
+                    is_padding
+                );
+                backend
+                    .launch_kernel(
+                        logup_gkr_populate_first_and_transition(),
+                        grid_size,
+                        BLOCK_SIZE,
+                        &args,
+                        0,
+                    )
+                    .unwrap();
+            }
+
+            interaction_offset += num_interactions;
+        }
+
+        let num_interaction_variables = interaction_offset.next_power_of_two().ilog2();
+        if let Some((
+            start_dev_0,
+            counts_dev_0,
+            mut col_index_0,
+            mut numerator_0,
+            mut denominator_0,
+        )) = first_bufs
+        {
+            unsafe {
+                col_index_0.assume_init();
+                numerator_0.assume_init();
+                denominator_0.assume_init();
+            }
+            let first_layer = FirstGkrLayer {
+                jagged_mle: JaggedMle::new(
+                    JaggedFirstGkrLayer {
+                        numerator: numerator_0,
+                        denominator: denominator_0,
+                        height: h0,
+                    },
+                    col_index_0,
+                    start_dev_0,
+                    counts_dev_0,
+                ),
+                num_row_variables: num_row_variables_first,
+                num_interaction_variables,
+            };
+            materialized_layers.push(GkrCircuitLayer::FirstLayer(first_layer));
+        }
+
+        unsafe {
+            col_index_1.assume_init();
+            out_layer_1.assume_init();
+        }
+        let layer_1 = GkrLayer {
+            jagged_mle: JaggedMle::new(
+                JaggedGkrLayer::new(out_layer_1, h1),
+                col_index_1,
+                start_dev_1,
+                counts_dev_1,
+            ),
+            num_row_variables: num_row_variables_first - 1,
+            num_interaction_variables,
+        };
+        materialized_layers.push(GkrCircuitLayer::Materialized(layer_1));
+        (num_row_variables_first, num_interaction_variables)
     } else {
-        materialized_layers.push(first_layer);
-    }
+        let (first_layer, _) = generate_first_layer_with_counts(
+            &input_data,
+            &backend,
+            Some(PreUploadedMeta {
+                flat: &flat_dev,
+                start_off: s0,
+                start_len: sl0,
+                cnt_off: c0,
+                cnt_len: cl0,
+                height: h0,
+            }),
+        );
+        let num_row_variables = first_layer.num_row_variables;
+        let num_interaction_variables = first_layer.num_interaction_variables;
 
-    // Transition from the previous layer to generate the next one.
-    materialized_layers.push(layer);
+        let start_dev = async_d2d_slice(&flat_dev, s1, sl1, &backend);
+        let counts_dev = async_d2d_slice(&flat_dev, c1, cl1, &backend);
+        let layer = GkrCircuitLayer::Materialized(first_layer_transition_with_meta(
+            &first_layer,
+            start_dev,
+            counts_dev,
+            h1,
+        ));
+
+        let first_layer = GkrCircuitLayer::FirstLayer(first_layer);
+        if recompute_first_layer {
+            drop(first_layer);
+        } else {
+            materialized_layers.push(first_layer);
+        }
+
+        materialized_layers.push(layer);
+        (num_row_variables, num_interaction_variables)
+    };
     for i in 0..num_row_variables - 2 {
         let (si, sli, ci, cli, out_height) = layer_specs[i as usize + 2];
         let start_dev = async_d2d_slice(&flat_dev, si, sli, &backend);

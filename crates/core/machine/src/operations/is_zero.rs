@@ -38,6 +38,16 @@ pub struct IsZeroOperation<T> {
 
 impl<F: Field> IsZeroOperation<F> {
     pub fn populate(&mut self, a: u64) -> u64 {
+        if a == 0 {
+            self.inverse = F::zero();
+            self.result = F::one();
+            return 1;
+        }
+        if a <= crate::utils::SMALL_INV_MAX as u64 {
+            self.inverse = crate::utils::small_inv(a as u32);
+            self.result = F::zero();
+            return 0;
+        }
         self.populate_from_field_element(F::from_canonical_u64(a))
     }
 

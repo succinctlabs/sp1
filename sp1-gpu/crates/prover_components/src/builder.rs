@@ -136,7 +136,7 @@ pub async fn cuda_worker_builder_with_machine(
     // Compress, shrink and wrap reuse the recursion queue.
     let buffers = trace_buffers(
         RECURSION_TRACE_ALLOCATION.max(SHRINK_TRACE_ALLOCATION).max(WRAP_TRACE_ALLOCATION),
-        1,
+        2,
     );
     let core_verifier = SP1CudaProverComponents::core_verifier(machine.clone());
     let core_prover = Arc::new(

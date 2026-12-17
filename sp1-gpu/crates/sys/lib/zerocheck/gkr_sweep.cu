@@ -261,6 +261,314 @@ __global__ void zerocheck_gkr_corner_sweep(
     }
 }
 
+// ============================================================================
+// Linear 1D GKR Pre-Collapse Kernels
+//
+// Because `gkr_powers[col]` and `powers_of_lambda[chip]` are constant across
+// all zerocheck rounds and every chip zero-pads beyond its height with the
+// exact same row-folding recurrence `r -> floor(r / 2)`, the per-row GKR
+// contribution summed across all chips:
+//   G_0[r] = Σ_c λ_c · (Σ_i gkr_powers[i] · main_c[i][r] + Σ_j gkr_powers[w_c + j] · prep_c[j][r])
+// is strictly linear under variable folding:
+//   G_{k+1}[r] = (1 - α) · G_k[2r] + α · G_k[2r + 1].
+//
+// Computing G_0 ONCE in round 0 (using 4-way batched 64-bit lazy accumulation)
+// completely eliminates per-round `zerocheck_gkr_sweep` and inline GKR loops
+// in `zc_uni_ext_g0` across all subsequent rounds.
+// ============================================================================
+
+__device__ __forceinline__ uint64_t gkr_kb_fold64(uint64_t x) {
+    return (uint64_t)(uint32_t)x + (uint64_t)(uint32_t)(x >> 32) * (uint64_t)ext_t::MUL2_32;
+}
+
+__device__ __forceinline__ void gkr_fold16(
+    uint64_t a0[4], uint64_t a1[4], uint64_t a2[4], uint64_t a3[4]
+) {
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        a0[k] = gkr_kb_fold64(a0[k]);
+        a1[k] = gkr_kb_fold64(a1[k]);
+        a2[k] = gkr_kb_fold64(a2[k]);
+        a3[k] = gkr_kb_fold64(a3[k]);
+    }
+}
+
+__device__ __forceinline__ void gkr_accum_quad_cols_kb(
+    const felt_t* __restrict__ trace_data,
+    size_t base_ptr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t eff_h,
+    uint32_t elem0,
+    bool full_quad,
+    const ext_t* __restrict__ gkr_powers,
+    uint32_t power_offset,
+    uint64_t a0[4],
+    uint64_t a1[4],
+    uint64_t a2[4],
+    uint64_t a3[4],
+    uint32_t& batched
+) {
+    const size_t h64 = (size_t)height;
+    size_t off = base_ptr + (size_t)elem0;
+    const bool aligned16 =
+        ((((uintptr_t)(trace_data + base_ptr)) & 15u) == 0u) && ((height & 3u) == 0u);
+    if (full_quad) {
+        for (uint32_t col = 0; col < width; col++, off += h64) {
+            uint4 q;
+            if (aligned16) {
+                q = __ldg(reinterpret_cast<const uint4*>(trace_data + off));
+            } else {
+                q.x = __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 0));
+                q.y = __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 1));
+                q.z = __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 2));
+                q.w = __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 3));
+            }
+            uint4 p = __ldg(reinterpret_cast<const uint4*>(gkr_powers + power_offset + col));
+            a0[0] += (uint64_t)p.x * q.x;
+            a0[1] += (uint64_t)p.y * q.x;
+            a0[2] += (uint64_t)p.z * q.x;
+            a0[3] += (uint64_t)p.w * q.x;
+            a1[0] += (uint64_t)p.x * q.y;
+            a1[1] += (uint64_t)p.y * q.y;
+            a1[2] += (uint64_t)p.z * q.y;
+            a1[3] += (uint64_t)p.w * q.y;
+            a2[0] += (uint64_t)p.x * q.z;
+            a2[1] += (uint64_t)p.y * q.z;
+            a2[2] += (uint64_t)p.z * q.z;
+            a2[3] += (uint64_t)p.w * q.z;
+            a3[0] += (uint64_t)p.x * q.w;
+            a3[1] += (uint64_t)p.y * q.w;
+            a3[2] += (uint64_t)p.z * q.w;
+            a3[3] += (uint64_t)p.w * q.w;
+            batched++;
+            if (batched == 4u) {
+                gkr_fold16(a0, a1, a2, a3);
+                batched = 0u;
+            }
+        }
+    } else {
+        for (uint32_t col = 0; col < width; col++, off += h64) {
+            uint32_t qx = (elem0 + 0u < eff_h) ? __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 0)) : 0u;
+            uint32_t qy = (elem0 + 1u < eff_h) ? __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 1)) : 0u;
+            uint32_t qz = (elem0 + 2u < eff_h) ? __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 2)) : 0u;
+            uint32_t qw = (elem0 + 3u < eff_h) ? __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 3)) : 0u;
+            uint4 p = __ldg(reinterpret_cast<const uint4*>(gkr_powers + power_offset + col));
+            a0[0] += (uint64_t)p.x * qx;
+            a0[1] += (uint64_t)p.y * qx;
+            a0[2] += (uint64_t)p.z * qx;
+            a0[3] += (uint64_t)p.w * qx;
+            a1[0] += (uint64_t)p.x * qy;
+            a1[1] += (uint64_t)p.y * qy;
+            a1[2] += (uint64_t)p.z * qy;
+            a1[3] += (uint64_t)p.w * qy;
+            a2[0] += (uint64_t)p.x * qz;
+            a2[1] += (uint64_t)p.y * qz;
+            a2[2] += (uint64_t)p.z * qz;
+            a2[3] += (uint64_t)p.w * qz;
+            a3[0] += (uint64_t)p.x * qw;
+            a3[1] += (uint64_t)p.y * qw;
+            a3[2] += (uint64_t)p.z * qw;
+            a3[3] += (uint64_t)p.w * qw;
+            batched++;
+            if (batched == 4u) {
+                gkr_fold16(a0, a1, a2, a3);
+                batched = 0u;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(128, 4) void zerocheck_gkr_build_and_corners_kb(
+    const uint32_t* __restrict__ chip_ids_sorted,
+    const uint32_t* __restrict__ chip_quad_counts,
+    uint32_t n_active_chips,
+    uint32_t n_quads_total,
+    uint32_t row_limit,
+    const ChipLayout* __restrict__ chip_layouts,
+    const ChipGkrInfo* __restrict__ chip_gkr,
+    const felt_t* __restrict__ trace_data,
+    const ext_t* __restrict__ gkr_powers,
+    const ext_t* __restrict__ partial_lagrange,
+    const ext_t* __restrict__ powers_of_lambda,
+    ext_t* __restrict__ gkr_out,
+    ext_t* __restrict__ corner_partials
+) {
+    const uint32_t quad_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    ext_t g0 = ext_t::zero();
+    ext_t g1 = ext_t::zero();
+    ext_t g2 = ext_t::zero();
+    ext_t g3 = ext_t::zero();
+
+    if (quad_idx < n_quads_total) {
+        const uint32_t elem0 = quad_idx << 2;
+        for (uint32_t ci = 0; ci < n_active_chips; ci++) {
+            if (quad_idx >= __ldg(chip_quad_counts + ci)) {
+                break;
+            }
+            const uint32_t chip_idx = __ldg(chip_ids_sorted + ci);
+            const ChipLayout lay = chip_layouts[chip_idx];
+            const ChipGkrInfo gkr = chip_gkr[chip_idx];
+            const uint32_t eff_h = lay.height < row_limit ? lay.height : row_limit;
+            if (elem0 >= eff_h) {
+                continue;
+            }
+            const bool full_quad = (elem0 | 3u) < eff_h;
+
+            uint64_t a0[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+            uint64_t a1[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+            uint64_t a2[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+            uint64_t a3[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+            uint32_t batched = 0u;
+
+            if (gkr.main_width > 0u) {
+                gkr_accum_quad_cols_kb(
+                    trace_data, lay.main_ptr, gkr.main_width, lay.height, eff_h, elem0, full_quad,
+                    gkr_powers, 0u, a0, a1, a2, a3, batched);
+            }
+            if (gkr.prep_width > 0u) {
+                gkr_accum_quad_cols_kb(
+                    trace_data, lay.preprocessed_ptr, gkr.prep_width, lay.height, eff_h, elem0,
+                    full_quad, gkr_powers, gkr.main_width, a0, a1, a2, a3, batched);
+            }
+            if (batched > 0u) {
+                gkr_fold16(a0, a1, a2, a3);
+            }
+
+            ext_t c0, c1, c2, c3;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                c0.value[k] = felt_t(felt_t::monty_reduce(a0[k]));
+                c1.value[k] = felt_t(felt_t::monty_reduce(a1[k]));
+                c2.value[k] = felt_t(felt_t::monty_reduce(a2[k]));
+                c3.value[k] = felt_t(felt_t::monty_reduce(a3[k]));
+            }
+            const ext_t lambda = ext_t::load(powers_of_lambda, chip_idx);
+            g0 += c0 * lambda;
+            g1 += c1 * lambda;
+            g2 += c2 * lambda;
+            g3 += c3 * lambda;
+        }
+        const size_t out_base = (size_t)quad_idx << 2;
+        ext_t::store(gkr_out, out_base + 0, g0);
+        ext_t::store(gkr_out, out_base + 1, g1);
+        ext_t::store(gkr_out, out_base + 2, g2);
+        ext_t::store(gkr_out, out_base + 3, g3);
+    }
+
+    if (partial_lagrange != nullptr && corner_partials != nullptr) {
+        ext_t t0 = ext_t::zero();
+        ext_t t1 = ext_t::zero();
+        ext_t t2 = ext_t::zero();
+        ext_t t3 = ext_t::zero();
+        if (quad_idx < n_quads_total) {
+            const ext_t eq = ext_t::load(partial_lagrange, quad_idx);
+            t0 = g0 * eq;
+            t1 = g1 * eq;
+            t2 = g2 * eq;
+            t3 = g3 * eq;
+        }
+        __shared__ ext_t sh_red[4];
+        auto block = cg::this_thread_block();
+        auto tile_warp = cg::tiled_partition<32>(block);
+        ext_t s0 = partialBlockReduce(block, tile_warp, t0, sh_red);
+        block.sync();
+        ext_t s1 = partialBlockReduce(block, tile_warp, t1, sh_red);
+        block.sync();
+        ext_t s2 = partialBlockReduce(block, tile_warp, t2, sh_red);
+        block.sync();
+        ext_t s3 = partialBlockReduce(block, tile_warp, t3, sh_red);
+        if (threadIdx.x == 0) {
+            const size_t pbase = (size_t)blockIdx.x * 4u;
+            ext_t::store(corner_partials, pbase + 0, s0);
+            ext_t::store(corner_partials, pbase + 1, s1);
+            ext_t::store(corner_partials, pbase + 2, s2);
+            ext_t::store(corner_partials, pbase + 3, s3);
+        }
+    }
+}
+
+__global__ void zerocheck_gkr_1d_fold_two(
+    const ext_t* __restrict__ gkr_in,
+    ext_t* __restrict__ gkr_out,
+    uint32_t n_quads,
+    ext_t alpha_1,
+    ext_t alpha_2
+) {
+    const ext_t one_m_a1 = ext_t::one() - alpha_1;
+    const ext_t one_m_a2 = ext_t::one() - alpha_2;
+    const ext_t w00 = one_m_a1 * one_m_a2;
+    const ext_t w01 = alpha_1 * one_m_a2;
+    const ext_t w10 = one_m_a1 * alpha_2;
+    const ext_t w11 = alpha_1 * alpha_2;
+
+    for (uint32_t q = blockIdx.x * blockDim.x + threadIdx.x; q < n_quads;
+         q += blockDim.x * gridDim.x) {
+        const size_t base = (size_t)q << 2;
+        ext_t v0 = ext_t::load(gkr_in, base + 0);
+        ext_t v1 = ext_t::load(gkr_in, base + 1);
+        ext_t v2 = ext_t::load(gkr_in, base + 2);
+        ext_t v3 = ext_t::load(gkr_in, base + 3);
+        ext_t::store(gkr_out, q, w00 * v0 + w01 * v1 + w10 * v2 + w11 * v3);
+    }
+}
+
+__global__ void zerocheck_gkr_1d_eval(
+    const ext_t* __restrict__ gkr_in,
+    uint32_t n_elems,
+    const ext_t* __restrict__ partial_lagrange,
+    uint32_t rest_point_dim,
+    ext_t* __restrict__ partials
+) {
+    const uint32_t row_limit = 1u << rest_point_dim;
+    uint32_t n_pairs = (n_elems + 1u) >> 1;
+    if (n_pairs > row_limit) {
+        n_pairs = row_limit;
+    }
+
+    ext_t acc0 = ext_t::zero();
+    ext_t acc1 = ext_t::zero();
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_pairs;
+         i += blockDim.x * gridDim.x) {
+        const ext_t eq = ext_t::load(partial_lagrange, i);
+        const size_t idx0 = (size_t)i << 1;
+        const ext_t v0 = ext_t::load(gkr_in, idx0);
+        const ext_t v1 = (idx0 + 1u < (size_t)n_elems) ? ext_t::load(gkr_in, idx0 + 1u) : ext_t::zero();
+        acc0 += v0 * eq;
+        acc1 += v1 * eq;
+    }
+
+    __shared__ ext_t sh_red[8];
+    auto block = cg::this_thread_block();
+    auto tile_warp = cg::tiled_partition<32>(block);
+    ext_t sum0 = partialBlockReduce(block, tile_warp, acc0, sh_red);
+    block.sync();
+    ext_t sum1 = partialBlockReduce(block, tile_warp, acc1, sh_red);
+    if (threadIdx.x == 0) {
+        ext_t delta2 = (sum1 - sum0) + (sum1 - sum0);
+        const size_t pbase = (size_t)blockIdx.x * 3u;
+        ext_t::store(partials, pbase + 0, sum0);
+        ext_t::store(partials, pbase + 1, sum0 + delta2);
+        ext_t::store(partials, pbase + 2, sum0 + delta2 + delta2);
+    }
+}
+
+__global__ void zerocheck_gkr_1d_fold_one(
+    const ext_t* __restrict__ gkr_in,
+    ext_t* __restrict__ gkr_out,
+    uint32_t n_elems,
+    ext_t alpha
+) {
+    const uint32_t n_out = (n_elems + 1u) >> 1;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_out;
+         i += blockDim.x * gridDim.x) {
+        const size_t idx0 = (size_t)i << 1;
+        const ext_t v0 = ext_t::load(gkr_in, idx0);
+        const ext_t v1 = (idx0 + 1u < (size_t)n_elems) ? ext_t::load(gkr_in, idx0 + 1u) : ext_t::zero();
+        ext_t::store(gkr_out, i, alpha * (v1 - v0) + v0);
+    }
+}
+
 }  // namespace
 
 extern "C" void* zerocheck_gkr_sweep_kb_kernel() {
@@ -271,4 +579,16 @@ extern "C" void* zerocheck_gkr_sweep_ext_kernel() {
 }
 extern "C" void* zerocheck_gkr_corner_sweep_kb_kernel() {
     return (void*)zerocheck_gkr_corner_sweep<felt_t>;
+}
+extern "C" void* zerocheck_gkr_build_and_corners_kb_kernel() {
+    return (void*)zerocheck_gkr_build_and_corners_kb;
+}
+extern "C" void* zerocheck_gkr_1d_fold_two_kernel() {
+    return (void*)zerocheck_gkr_1d_fold_two;
+}
+extern "C" void* zerocheck_gkr_1d_eval_kernel() {
+    return (void*)zerocheck_gkr_1d_eval;
+}
+extern "C" void* zerocheck_gkr_1d_fold_one_kernel() {
+    return (void*)zerocheck_gkr_1d_fold_one;
 }

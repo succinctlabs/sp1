@@ -11,12 +11,10 @@ constexpr uint32_t LOGUP_ASYNC_MAX_TOTAL_VARS = 36;
 
 // Total ext_t workspace slots:
 //   2 * (8 * 2560) (layer A/B: 20480 ext_t each)
-// + 2 * 65536      (eq_row A/B: 2^16 each)
 // + 2 * 4096       (eq_int A/B: 2^12 each)
-// = 180224 ext_t = 2.75 MiB (fits in L2 cache).
+// = 49152 ext_t = 768 KiB (fits in L2 cache; eq_row is computed on-the-fly from 2 KiB SMEM).
 constexpr size_t LOGUP_FUSED_WORKSPACE_EXTS =
     2 * (static_cast<size_t>(LOGUP_FUSED_MAX_PAIRS) * 8u)
-    + 2 * (static_cast<size_t>(1u) << LOGUP_FUSED_MAX_ROW_VARS)
     + 2 * (static_cast<size_t>(1u) << LOGUP_FUSED_MAX_INT_VARS);
 
 struct PackedDuplexState {

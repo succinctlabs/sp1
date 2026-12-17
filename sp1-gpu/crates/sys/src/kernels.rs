@@ -103,6 +103,12 @@ extern "C" {
     // (raw rows of each quadruple, no interpolation). Output stride 4.
     pub fn zerocheck_gkr_corner_sweep_kb_kernel() -> KernelPtr;
 
+    // zerocheck (DAG-native): 1D linear GKR pre-collapse kernels.
+    pub fn zerocheck_gkr_build_and_corners_kb_kernel() -> KernelPtr;
+    pub fn zerocheck_gkr_1d_fold_two_kernel() -> KernelPtr;
+    pub fn zerocheck_gkr_1d_eval_kernel() -> KernelPtr;
+    pub fn zerocheck_gkr_1d_fold_one_kernel() -> KernelPtr;
+
     // zerocheck (DAG-native): per-chunk padded_row_adjustment via the
     // bytecode interpreter at the all-zero trace. One thread per chunk;
     // output is one ext_t per chunk, summed by chip on the host into the
@@ -186,6 +192,7 @@ extern "C" {
     // LogUp GKR kernels - Execution operations
     pub fn logup_gkr_circuit_transition() -> KernelPtr;
     pub fn logup_gkr_populate_last_circuit_layer() -> KernelPtr;
+    pub fn logup_gkr_populate_first_and_transition() -> KernelPtr;
     pub fn logup_gkr_extract_output() -> KernelPtr;
 
     // Logup GKR kernels - Fused fix and sum kernels

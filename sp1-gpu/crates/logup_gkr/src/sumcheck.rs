@@ -65,9 +65,8 @@ pub(crate) const LOGUP_FUSED_MAX_INT_VARS: usize = 12;
 pub(crate) const LOGUP_FUSED_MAX_TOTAL_VARS: usize = 28;
 pub(crate) const LOGUP_FUSED_MAX_PAIRS: usize = 2560;
 pub(crate) const LOGUP_ASYNC_MAX_TOTAL_VARS: usize = 36;
-pub(crate) const LOGUP_FUSED_WORKSPACE_EXTS: usize = 2 * (LOGUP_FUSED_MAX_PAIRS * 8)
-    + 2 * (1 << LOGUP_FUSED_MAX_ROW_VARS)
-    + 2 * (1 << LOGUP_FUSED_MAX_INT_VARS);
+pub(crate) const LOGUP_FUSED_WORKSPACE_EXTS: usize =
+    2 * (LOGUP_FUSED_MAX_PAIRS * 8) + 2 * (1 << LOGUP_FUSED_MAX_INT_VARS);
 const MAX_GKR_REDUCE_BLOCKS_10: usize = 340;
 const MAX_GKR_REDUCE_BLOCKS_3: usize = 510;
 const ASYNC_PARTIALS_EXTS: usize = 10 * MAX_GKR_REDUCE_BLOCKS_10;
