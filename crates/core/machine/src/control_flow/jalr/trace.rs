@@ -2,7 +2,7 @@ use std::{borrow::BorrowMut, mem::MaybeUninit};
 
 use hashbrown::HashMap;
 use itertools::Itertools;
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use rayon::prelude::*;
 use slop_air::BaseAir;
 use slop_algebra::PrimeField32;
 use sp1_core_executor::{
@@ -48,7 +48,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for JalrChip<M> {
             return;
         }
 
-        let chunk_size = std::cmp::max((input.jalr_events.len()) / num_cpus::get(), 1);
+        let chunk_size =
+            std::cmp::max((input.jalr_events.len()) / rayon::current_num_threads(), 256);
         let padded_nb_rows = <JalrChip<M> as MachineAir<F>>::num_rows(self, input).unwrap();
         let width = <JalrChip<M> as BaseAir<F>>::width(self);
         let num_event_rows = input.jalr_events.len();
@@ -65,9 +66,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for JalrChip<M> {
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * width) };
 
         let blu_events = values
-            .chunks_mut(chunk_size * width)
+            .par_chunks_mut(chunk_size * width)
             .enumerate()
-            .par_bridge()
             .map(|(i, rows)| {
                 let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
                 rows.chunks_mut(width).enumerate().for_each(|(j, row)| {

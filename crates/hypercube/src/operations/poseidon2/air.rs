@@ -51,13 +51,11 @@ pub fn external_linear_layer<AF: AbstractField + Copy>(state: &[AF; WIDTH]) -> [
 
 /// Apply a Poseidon2 internal linear layer in-place.
 pub fn internal_linear_layer_mut<F: AbstractField>(state: &mut [F; WIDTH]) {
-    let matmul_constants: [<F as AbstractField>::F; WIDTH] =
-        POSEIDON2_INTERNAL_MATRIX_DIAG_16_KOALABEAR_MONTY
-            .iter()
-            .map(|x| <F as AbstractField>::F::from_wrapped_u32(x.as_canonical_u32()))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+    let matmul_constants: [<F as AbstractField>::F; WIDTH] = array::from_fn(|i| {
+        <F as AbstractField>::F::from_wrapped_u32(
+            POSEIDON2_INTERNAL_MATRIX_DIAG_16_KOALABEAR_MONTY[i].as_canonical_u32(),
+        )
+    });
     matmul_internal(state, matmul_constants);
     let monty_inverse = F::from_wrapped_u32(MONTY_INVERSE.as_canonical_u32());
     for i in state {

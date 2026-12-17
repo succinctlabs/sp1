@@ -10,11 +10,11 @@ use crate::{
 };
 use hashbrown::HashMap;
 use itertools::Itertools;
-use rayon::iter::{IndexedParallelIterator, ParallelBridge, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use slop_air::{Air, AirBuilder, BaseAir, PairBuilder};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
-use slop_maybe_rayon::prelude::ParallelSliceMut;
+use slop_maybe_rayon::prelude::{ParallelSlice, ParallelSliceMut};
 use sp1_core_executor::{
     events::{ByteLookupEvent, ByteRecord, MemoryRecordEnum, PrecompileEvent},
     ExecutionRecord, Program, SyscallCode,
@@ -139,7 +139,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Poseidon2Chip<M> {
         // Generate the trace rows & corresponding records for each event.
         let events = input.get_precompile_events(SyscallCode::POSEIDON2);
         let num_event_rows = events.len();
-        let chunk_size = std::cmp::max(events.len() / num_cpus::get(), 1);
+        let chunk_size = std::cmp::max(events.len() / rayon::current_num_threads(), 256);
         let padded_nb_rows = <Poseidon2Chip<M> as MachineAir<F>>::num_rows(self, input).unwrap();
 
         unsafe {
@@ -306,11 +306,10 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Poseidon2Chip<M> {
 
         let width = <Poseidon2Chip<M> as BaseAir<F>>::width(self);
         let events = input.get_precompile_events(SyscallCode::POSEIDON2);
-        let chunk_size = std::cmp::max(events.len() / num_cpus::get(), 1);
-        let event_iter = events.chunks(chunk_size);
+        let chunk_size = std::cmp::max(events.len() / rayon::current_num_threads(), 256);
+        let event_iter = events.par_chunks(chunk_size);
 
         let blu_batches = event_iter
-            .par_bridge()
             .map(|events| {
                 let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
                 events.iter().for_each(|event| {

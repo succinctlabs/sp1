@@ -3,6 +3,7 @@ mod block;
 pub mod instruction;
 mod memory;
 mod opcode;
+mod poseidon2_avx512;
 mod program;
 mod public_values;
 mod record;
@@ -410,7 +411,7 @@ where
         witness_stream: Option<&mut VecDeque<Block<F>>>,
         analyzed_instruction: &AnalyzedInstruction<F>,
     ) -> Result<(), RuntimeError<F, EF>> {
-        let ExecEnv { memory, perm, debug_stdout } = state.env;
+        let ExecEnv { memory, perm, debug_stdout, use_avx512_p2 } = state.env;
         let instruction = &analyzed_instruction.inner;
         let offset = analyzed_instruction.offset;
 
@@ -528,7 +529,11 @@ where
                 let Poseidon2Instr { addrs: Poseidon2Io { input, output }, mults: _ } =
                     instr.as_ref();
                 let in_vals = std::array::from_fn(|i| memory.mr_unchecked(input[i]).val[0]);
-                let perm_output = perm.permute(in_vals);
+                let perm_output = if use_avx512_p2 {
+                    poseidon2_avx512::permute_generic(in_vals)
+                } else {
+                    perm.permute(in_vals)
+                };
 
                 perm_output.iter().zip(output).for_each(|(&val, addr)| {
                     memory.mw_unchecked(*addr, Block::from(val));
@@ -554,7 +559,13 @@ where
                     }
                 }
                 if *external {
-                    external_linear_layer_mut(&mut state);
+                    if use_avx512_p2 {
+                        poseidon2_avx512::external_linear_generic(&mut state);
+                    } else {
+                        external_linear_layer_mut(&mut state);
+                    }
+                } else if use_avx512_p2 {
+                    poseidon2_avx512::internal_linear_generic(&mut state);
                 } else {
                     internal_linear_layer_mut(&mut state);
                 }
@@ -835,12 +846,15 @@ where
 
     /// Run the program.
     pub fn run(&mut self) -> Result<(), RuntimeError<F, EF>> {
+        let perm = self.perm.as_ref().unwrap();
+        let use_avx512_p2 = poseidon2_avx512::detect_and_verify(perm);
         let record = unsafe {
             Self::execute_raw(
                 &ExecEnv {
                     memory: &self.memory,
-                    perm: self.perm.as_ref().unwrap(),
+                    perm,
                     debug_stdout: &Mutex::new(&mut self.debug_stdout),
+                    use_avx512_p2,
                 },
                 &self.program,
                 Some(&mut self.witness_stream),
@@ -915,18 +929,20 @@ struct ExecEnv<'a, 'b, F, Diffusion> {
     pub memory: &'a MemVec<F>,
     pub perm: &'a Perm<F, Diffusion>,
     pub debug_stdout: &'a Mutex<dyn Write + Send + 'b>,
+    pub use_avx512_p2: bool,
 }
 
 impl<F, Diffusion> Clone for ExecEnv<'_, '_, F, Diffusion> {
     fn clone(&self) -> Self {
-        let Self { memory, perm, debug_stdout } = self;
-        Self { memory, perm, debug_stdout }
+        let Self { memory, perm, debug_stdout, use_avx512_p2 } = *self;
+        Self { memory, perm, debug_stdout, use_avx512_p2 }
     }
 
     fn clone_from(&mut self, source: &Self) {
-        let Self { memory, perm, debug_stdout } = self;
+        let Self { memory, perm, debug_stdout, use_avx512_p2 } = self;
         memory.clone_from(&source.memory);
         perm.clone_from(&source.perm);
         debug_stdout.clone_from(&source.debug_stdout);
+        *use_avx512_p2 = source.use_avx512_p2;
     }
 }

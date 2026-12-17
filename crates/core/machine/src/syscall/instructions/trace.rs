@@ -2,7 +2,7 @@ use std::{borrow::BorrowMut, mem::MaybeUninit};
 
 use hashbrown::HashMap;
 use itertools::Itertools;
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use rayon::prelude::*;
 use slop_air::BaseAir;
 use slop_algebra::PrimeField32;
 use sp1_core_executor::{
@@ -52,7 +52,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for SyscallInstrsChip<M> {
         if input.program.enable_untrusted_programs == M::IS_TRUSTED {
             return;
         }
-        let chunk_size = std::cmp::max((input.syscall_events.len()) / num_cpus::get(), 1);
+        let chunk_size =
+            std::cmp::max((input.syscall_events.len()) / rayon::current_num_threads(), 256);
         let padded_nb_rows =
             <SyscallInstrsChip<M> as MachineAir<F>>::num_rows(self, input).unwrap();
         let num_event_rows = input.syscall_events.len();
@@ -70,9 +71,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for SyscallInstrsChip<M> {
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, num_event_rows * width) };
 
         let blu_events = values
-            .chunks_mut(chunk_size * width)
+            .par_chunks_mut(chunk_size * width)
             .enumerate()
-            .par_bridge()
             .map(|(i, rows)| {
                 let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
                 rows.chunks_mut(width).enumerate().for_each(|(j, row)| {

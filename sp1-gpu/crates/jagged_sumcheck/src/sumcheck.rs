@@ -112,7 +112,7 @@ fn two_round_sum_as_poly<'a>(poly: &JaggedFirstRoundPoly<'a>) -> [Ext; 8] {
 
     const BLOCK_SIZE: usize = 256;
     let half_height = height >> 1;
-    let grid_size_x = half_height.div_ceil(BLOCK_SIZE * 4).clamp(1, 256);
+    let grid_size_x = half_height.div_ceil(BLOCK_SIZE * 2).clamp(1, 512);
     let mut evaluations =
         Tensor::<Ext, TaskScope>::with_sizes_in([8, grid_size_x], backend.clone());
 
@@ -124,7 +124,7 @@ fn two_round_sum_as_poly<'a>(poly: &JaggedFirstRoundPoly<'a>) -> [Ext; 8] {
             .unwrap();
     }
 
-    // Copy the <= 256 per-block partial sums per grid point directly to host and reduce on CPU,
+    // Copy the <= 512 per-block partial sums per grid point directly to host and reduce on CPU,
     // avoiding a second reduction kernel launch.
     let host_evals = unsafe { evaluations.storage.copy_into_host_vec() };
     let mut result = [Ext::zero(); 8];
@@ -203,7 +203,7 @@ fn fold_eq_z_row_2(
     let out_len = in_len >> 2;
     let mut out = Buffer::<Ext, TaskScope>::with_capacity_in(out_len, backend.clone());
     const BLOCK_SIZE: usize = 256;
-    let grid_dim = out_len.div_ceil(BLOCK_SIZE).clamp(1, 256);
+    let grid_dim = out_len.div_ceil(BLOCK_SIZE).clamp(1, 512);
     unsafe {
         out.assume_init();
         let args = args!(eq_in, out.as_mut_ptr(), alpha_1, alpha_2, out_len);
@@ -224,7 +224,7 @@ fn two_round_sum_after_two<'a>(
 
     const BLOCK_SIZE: usize = 256;
     let num_blocks_16 = height >> 3;
-    let grid_size_x = num_blocks_16.div_ceil(BLOCK_SIZE * 4).clamp(1, 256);
+    let grid_size_x = num_blocks_16.div_ceil(BLOCK_SIZE * 2).clamp(1, 512);
     let mut evaluations =
         Tensor::<Ext, TaskScope>::with_sizes_in([8, grid_size_x], backend.clone());
     let eq_z_row_2_ptr = eq_z_row_2.map_or(std::ptr::null(), |b| b.as_ptr());
@@ -269,7 +269,7 @@ fn fix_four_and_sum_fifth_round<'a>(
 
     const BLOCK_SIZE: usize = 256;
     let total_iters = height >> 4;
-    let grid_size_x = total_iters.div_ceil(BLOCK_SIZE * 4).clamp(1, 256);
+    let grid_size_x = total_iters.div_ceil(BLOCK_SIZE * 2).clamp(1, 512);
     let mut evaluations =
         Tensor::<Ext, TaskScope>::with_sizes_in([2, grid_size_x], backend.clone());
     let eq_z_row_4_ptr = eq_z_row_4.map_or(std::ptr::null(), |b| b.as_ptr());

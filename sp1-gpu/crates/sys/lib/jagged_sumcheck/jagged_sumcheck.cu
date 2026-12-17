@@ -38,79 +38,165 @@ __global__ void jaggedTwoRoundSumAsPoly(
     ext_t* evaluations,
     const JaggedMle<JaggedSumcheckData> inputJaggedMle) {
 
-    ext_t acc[8];
-#pragma unroll
-    for (int k = 0; k < 8; k++) {
-        acc[k] = ext_t::zero();
-    }
-
-    const size_t halfHeight = inputJaggedMle.denseData.height >> 1;
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < halfHeight;
-         i += blockDim.x * gridDim.x) {
-        const uint2 cols = reinterpret_cast<const uint2*>(inputJaggedMle.colIndex)[i];
-        ext_t q00, q01, q10, q11;
-        if (cols.x == cols.y) {
-            const size_t colIdx = cols.x;
-            const size_t startIdx = inputJaggedMle.startIndices[colIdx];
-            const size_t rowBase = ((i << 1) - startIdx) << 1;
-            const ext_t eqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, colIdx);
-            q00 = eqZCol * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 0);
-            q01 = eqZCol * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 1);
-            q10 = eqZCol * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 2);
-            q11 = eqZCol * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 3);
-        } else {
-            const size_t j0 = i << 1;
-            const size_t s0 = inputJaggedMle.startIndices[cols.x];
-            const ext_t c0 = ext_t::load(inputJaggedMle.denseData.eqZCol, cols.x);
-            const size_t r0 = (j0 - s0) << 1;
-            q00 = c0 * ext_t::load(inputJaggedMle.denseData.eqZRow, r0);
-            q01 = c0 * ext_t::load(inputJaggedMle.denseData.eqZRow, r0 + 1);
-
-            const size_t s1 = inputJaggedMle.startIndices[cols.y];
-            const ext_t c1 = ext_t::load(inputJaggedMle.denseData.eqZCol, cols.y);
-            const size_t r1 = (j0 + 1 - s1) << 1;
-            q10 = c1 * ext_t::load(inputJaggedMle.denseData.eqZRow, r1);
-            q11 = c1 * ext_t::load(inputJaggedMle.denseData.eqZRow, r1 + 1);
-        }
-
-        const uint4 b4 = reinterpret_cast<const uint4*>(inputJaggedMle.denseData.base)[i];
-        felt_t b00, b01, b10, b11;
-        b00.val = b4.x;
-        b01.val = b4.y;
-        b10.val = b4.z;
-        b11.val = b4.w;
-
-        const ext_t q0_sum = q00 + q01;
-        const ext_t q1_sum = q10 + q11;
-        acc[0] += b00 * q00;
-        acc[1] += b01 * q01;
-        acc[2] += (b00 + b01) * q0_sum;
-        acc[3] += b10 * q10;
-        acc[4] += (b10 + b11) * q1_sum;
-        acc[5] += (b00 + b10) * (q00 + q10);
-        acc[6] += (b01 + b11) * (q01 + q11);
-        acc[7] += (b00 + b01 + b10 + b11) * (q0_sum + q1_sum);
-    }
-
-    __shared__ ext_t s_red[8];
+    constexpr uint32_t NO_COL = 0xffffffffu;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
+
+    __shared__ ext_t s_total[8][8];
+    if (threadIdx.x < 64) {
+        s_total[threadIdx.x >> 3][threadIdx.x & 7] = ext_t::zero();
+    }
+    __syncthreads();
+
+    ext_t colAcc[8];
 #pragma unroll
     for (int k = 0; k < 8; k++) {
-        const ext_t wsum = warpReduceSumJs(acc[k]);
-        if (lane == 0) {
-            s_red[warp] = wsum;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            ext_t total = s_red[0];
+        colAcc[k] = ext_t::zero();
+    }
+
+    uint32_t curCol = NO_COL;
+    size_t curStartIdx = 0;
+    ext_t curEqZCol = ext_t::zero();
+
+    const size_t halfHeight = inputJaggedMle.denseData.height >> 1;
+    const size_t totalWarps = static_cast<size_t>(gridDim.x) * 8;
+    const size_t globalWarp = static_cast<size_t>(blockIdx.x) * 8 + warp;
+    const size_t chunk = (halfHeight + totalWarps - 1) / totalWarps;
+    const size_t w_start = min(halfHeight, globalWarp * chunk);
+    const size_t w_end = min(halfHeight, w_start + chunk);
+
+    const uint2* __restrict__ colPairs = reinterpret_cast<const uint2*>(inputJaggedMle.colIndex);
+    const uint4* __restrict__ base4 = reinterpret_cast<const uint4*>(inputJaggedMle.denseData.base);
+
+    for (size_t base = w_start; base < w_end; base += 32) {
+        const size_t i = base + lane;
+        const bool active = (i < w_end);
+        const uint2 cols = active ? colPairs[i] : uint2{0u, 0u};
+        const uint32_t leadCol = __shfl_sync(0xffffffffu, cols.x, 0);
+        const bool warpSameCol =
+            __all_sync(0xffffffffu, !active || (cols.x == leadCol && cols.y == leadCol));
+
+        if (warpSameCol) {
+            if (leadCol != curCol) {
+                if (curCol != NO_COL) {
 #pragma unroll
-            for (int w = 1; w < 8; w++) {
-                total += s_red[w];
+                    for (int k = 0; k < 8; k++) {
+                        const ext_t wsum = warpReduceSumJs(colAcc[k]);
+                        if (lane == 0) {
+                            s_total[warp][k] += curEqZCol * wsum;
+                        }
+                        colAcc[k] = ext_t::zero();
+                    }
+                }
+                curCol = leadCol;
+                curStartIdx = inputJaggedMle.startIndices[curCol];
+                curEqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, curCol);
             }
-            ext_t::store(evaluations, k * gridDim.x + blockIdx.x, total);
+
+            if (active) {
+                const size_t rowBase = ((i << 1) - curStartIdx) << 1;
+                const ext_t r00 = ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 0);
+                const ext_t r01 = ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 1);
+                const ext_t r10 = ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 2);
+                const ext_t r11 = ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 3);
+
+                const uint4 b4 = base4[i];
+                felt_t b00, b01, b10, b11;
+                b00.val = b4.x;
+                b01.val = b4.y;
+                b10.val = b4.z;
+                b11.val = b4.w;
+
+                const ext_t r0_sum = r00 + r01;
+                const ext_t r1_sum = r10 + r11;
+                colAcc[0] += b00 * r00;
+                colAcc[1] += b01 * r01;
+                colAcc[2] += (b00 + b01) * r0_sum;
+                colAcc[3] += b10 * r10;
+                colAcc[4] += (b10 + b11) * r1_sum;
+                colAcc[5] += (b00 + b10) * (r00 + r10);
+                colAcc[6] += (b01 + b11) * (r01 + r11);
+                colAcc[7] += (b00 + b01 + b10 + b11) * (r0_sum + r1_sum);
+            }
+        } else {
+            ext_t t[8];
+            if (active) {
+                ext_t q00, q01, q10, q11;
+                if (cols.x == cols.y) {
+                    const size_t colIdx = cols.x;
+                    const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+                    const size_t rowBase = ((i << 1) - startIdx) << 1;
+                    const ext_t eqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, colIdx);
+                    q00 = eqZCol * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 0);
+                    q01 = eqZCol * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 1);
+                    q10 = eqZCol * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 2);
+                    q11 = eqZCol * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + 3);
+                } else {
+                    const size_t j0 = i << 1;
+                    const size_t s0 = inputJaggedMle.startIndices[cols.x];
+                    const ext_t c0 = ext_t::load(inputJaggedMle.denseData.eqZCol, cols.x);
+                    const size_t r0 = (j0 - s0) << 1;
+                    q00 = c0 * ext_t::load(inputJaggedMle.denseData.eqZRow, r0);
+                    q01 = c0 * ext_t::load(inputJaggedMle.denseData.eqZRow, r0 + 1);
+
+                    const size_t s1 = inputJaggedMle.startIndices[cols.y];
+                    const ext_t c1 = ext_t::load(inputJaggedMle.denseData.eqZCol, cols.y);
+                    const size_t r1 = (j0 + 1 - s1) << 1;
+                    q10 = c1 * ext_t::load(inputJaggedMle.denseData.eqZRow, r1);
+                    q11 = c1 * ext_t::load(inputJaggedMle.denseData.eqZRow, r1 + 1);
+                }
+                const uint4 b4 = base4[i];
+                felt_t b00, b01, b10, b11;
+                b00.val = b4.x;
+                b01.val = b4.y;
+                b10.val = b4.z;
+                b11.val = b4.w;
+
+                const ext_t q0_sum = q00 + q01;
+                const ext_t q1_sum = q10 + q11;
+                t[0] = b00 * q00;
+                t[1] = b01 * q01;
+                t[2] = (b00 + b01) * q0_sum;
+                t[3] = b10 * q10;
+                t[4] = (b10 + b11) * q1_sum;
+                t[5] = (b00 + b10) * (q00 + q10);
+                t[6] = (b01 + b11) * (q01 + q11);
+                t[7] = (b00 + b01 + b10 + b11) * (q0_sum + q1_sum);
+            } else {
+#pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    t[k] = ext_t::zero();
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const ext_t wsum = warpReduceSumJs(t[k]);
+                if (lane == 0) {
+                    s_total[warp][k] += wsum;
+                }
+            }
         }
-        __syncthreads();
+    }
+
+    if (curCol != NO_COL) {
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const ext_t wsum = warpReduceSumJs(colAcc[k]);
+            if (lane == 0) {
+                s_total[warp][k] += curEqZCol * wsum;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 8) {
+        const int k = threadIdx.x;
+        ext_t total = s_total[0][k];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            total += s_total[w][k];
+        }
+        ext_t::store(evaluations, k * gridDim.x + blockIdx.x, total);
     }
 }
 
@@ -118,12 +204,16 @@ __global__ void jaggedTwoRoundSumAsPoly(
 // compact base trace (writing nothing to DRAM) and accumulates the 8 bivariate grid values for
 // rounds 3 & 4, letting the host derive both alpha3 and alpha4 before materializing (p, q).
 // Must be launched with blockDim.x == 256.
-__global__ void jaggedTwoRoundSumAfterTwo(
+__global__ __launch_bounds__(256, 2) void jaggedTwoRoundSumAfterTwo(
     ext_t* evaluations,
     const JaggedMle<JaggedSumcheckData> inputJaggedMle,
     ext_t alpha1,
     ext_t alpha2,
     const ext_t* __restrict__ eqZRow2) {
+
+    constexpr uint32_t NO_COL = 0xffffffffu;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
 
     const ext_t oneMinusA1 = ext_t::one() - alpha1;
     const ext_t oneMinusA2 = ext_t::one() - alpha2;
@@ -132,114 +222,223 @@ __global__ void jaggedTwoRoundSumAfterTwo(
     const ext_t w10 = alpha2 * oneMinusA1;
     const ext_t w11 = alpha2 * alpha1;
 
-    ext_t acc[8];
+    __shared__ ext_t s_total[8][8];
+    if (threadIdx.x < 64) {
+        s_total[threadIdx.x >> 3][threadIdx.x & 7] = ext_t::zero();
+    }
+    __syncthreads();
+
+    ext_t colAcc[8];
 #pragma unroll
     for (int k = 0; k < 8; k++) {
-        acc[k] = ext_t::zero();
+        colAcc[k] = ext_t::zero();
     }
+
+    uint32_t curCol = NO_COL;
+    size_t curStartIdx = 0;
+    ext_t curEqZCol = ext_t::zero();
 
     const size_t numBlocks16 = inputJaggedMle.denseData.height >> 3; // height / 8 (16 elems each)
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < numBlocks16;
-         i += blockDim.x * gridDim.x) {
+    const size_t totalWarps = static_cast<size_t>(gridDim.x) * 8;
+    const size_t globalWarp = static_cast<size_t>(blockIdx.x) * 8 + warp;
+    const size_t chunk = (numBlocks16 + totalWarps - 1) / totalWarps;
+    const size_t w_start = min(numBlocks16, globalWarp * chunk);
+    const size_t w_end = min(numBlocks16, w_start + chunk);
 
-        ext_t p[4];
-#pragma unroll
-        for (int k = 0; k < 4; k++) {
-            const uint4 b4 =
-                reinterpret_cast<const uint4*>(inputJaggedMle.denseData.base)[(i << 2) + k];
-            felt_t f0, f1, f2, f3;
-            f0.val = b4.x;
-            f1.val = b4.y;
-            f2.val = b4.z;
-            f3.val = b4.w;
-            p[k] = w00 * f0 + w01 * f1 + w10 * f2 + w11 * f3;
+    const uint4* __restrict__ col4 = reinterpret_cast<const uint4*>(inputJaggedMle.colIndex);
+    const uint4* __restrict__ base4 = reinterpret_cast<const uint4*>(inputJaggedMle.denseData.base);
+
+    for (size_t base = w_start; base < w_end; base += 32) {
+        const size_t i = base + lane;
+        const bool active = (i < w_end);
+        uint4 c_lo{0u, 0u, 0u, 0u}, c_hi{0u, 0u, 0u, 0u};
+        bool sameCol = true;
+        if (active) {
+            c_lo = col4[i << 1];
+            c_hi = col4[(i << 1) + 1];
+            sameCol =
+                (c_lo.x == c_lo.y) && (c_lo.x == c_lo.z) && (c_lo.x == c_lo.w) &&
+                (c_lo.x == c_hi.x) && (c_lo.x == c_hi.y) && (c_lo.x == c_hi.z) &&
+                (c_lo.x == c_hi.w);
         }
+        const uint32_t leadCol = __shfl_sync(0xffffffffu, c_lo.x, 0);
+        const bool warpSameCol =
+            __all_sync(0xffffffffu, !active || (sameCol && c_lo.x == leadCol));
 
-        const uint4 c_lo = reinterpret_cast<const uint4*>(inputJaggedMle.colIndex)[i << 1];
-        const uint4 c_hi = reinterpret_cast<const uint4*>(inputJaggedMle.colIndex)[(i << 1) + 1];
-        const bool sameCol =
-            (c_lo.x == c_lo.y) && (c_lo.x == c_lo.z) && (c_lo.x == c_lo.w) &&
-            (c_lo.x == c_hi.x) && (c_lo.x == c_hi.y) && (c_lo.x == c_hi.z) && (c_lo.x == c_hi.w);
+        if (warpSameCol) {
+            if (leadCol != curCol) {
+                if (curCol != NO_COL) {
+#pragma unroll
+                    for (int k = 0; k < 8; k++) {
+                        const ext_t wsum = warpReduceSumJs(colAcc[k]);
+                        if (lane == 0) {
+                            s_total[warp][k] += curEqZCol * wsum;
+                        }
+                        colAcc[k] = ext_t::zero();
+                    }
+                }
+                curCol = leadCol;
+                curStartIdx = inputJaggedMle.startIndices[curCol];
+                curEqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, curCol);
+            }
 
-        ext_t q[4];
-        if (sameCol) {
-            const size_t colIdx = c_lo.x;
-            const size_t startIdx = inputJaggedMle.startIndices[colIdx];
-            const size_t rowBase = ((i << 3) - startIdx) << 1;
-            const ext_t eqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, colIdx);
-            if (eqZRow2 != nullptr && (rowBase & 3u) == 0u) {
-                const size_t r2Base = rowBase >> 2;
+            if (active) {
+                ext_t p[4];
 #pragma unroll
                 for (int k = 0; k < 4; k++) {
-                    q[k] = eqZCol * ext_t::load(eqZRow2, r2Base + k);
+                    const uint4 b4 = base4[(i << 2) + k];
+                    felt_t f0, f1, f2, f3;
+                    f0.val = b4.x;
+                    f1.val = b4.y;
+                    f2.val = b4.z;
+                    f3.val = b4.w;
+                    p[k] = w00 * f0 + w01 * f1 + w10 * f2 + w11 * f3;
                 }
-            } else {
+
+                const size_t rowBase = ((i << 3) - curStartIdx) << 1;
+                ext_t r[4];
+                if (eqZRow2 != nullptr && (rowBase & 3u) == 0u) {
+                    const size_t r2Base = rowBase >> 2;
 #pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    const size_t rb = rowBase + (k << 2);
-                    const ext_t r0 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 0);
-                    const ext_t r1 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 1);
-                    const ext_t r2 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 2);
-                    const ext_t r3 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 3);
-                    const ext_t r01 = r0 + alpha1 * (r1 - r0);
-                    const ext_t r23 = r2 + alpha1 * (r3 - r2);
-                    q[k] = eqZCol * (r01 + alpha2 * (r23 - r01));
+                    for (int k = 0; k < 4; k++) {
+                        r[k] = ext_t::load(eqZRow2, r2Base + k);
+                    }
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        const size_t rb = rowBase + (k << 2);
+                        const ext_t r0 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 0);
+                        const ext_t r1 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 1);
+                        const ext_t r2 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 2);
+                        const ext_t r3 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 3);
+                        const ext_t r01 = r0 + alpha1 * (r1 - r0);
+                        const ext_t r23 = r2 + alpha1 * (r3 - r2);
+                        r[k] = r01 + alpha2 * (r23 - r01);
+                    }
                 }
+
+                const ext_t p01 = p[0] + p[1];
+                const ext_t p23 = p[2] + p[3];
+                const ext_t r01 = r[0] + r[1];
+                const ext_t r23 = r[2] + r[3];
+                colAcc[0] += p[0] * r[0];
+                colAcc[1] += p[1] * r[1];
+                colAcc[2] += p01 * r01;
+                colAcc[3] += p[2] * r[2];
+                colAcc[4] += p23 * r23;
+                colAcc[5] += (p[0] + p[2]) * (r[0] + r[2]);
+                colAcc[6] += (p[1] + p[3]) * (r[1] + r[3]);
+                colAcc[7] += (p01 + p23) * (r01 + r23);
             }
         } else {
-            const uint32_t colArr[8] = {
-                c_lo.x, c_lo.y, c_lo.z, c_lo.w, c_hi.x, c_hi.y, c_hi.z, c_hi.w};
+            ext_t t[8];
+            if (active) {
+                ext_t p[4];
 #pragma unroll
-            for (int k = 0; k < 4; k++) {
-                ext_t onceQ[2];
-#pragma unroll
-                for (int u = 0; u < 2; u++) {
-                    const size_t j = (i << 3) + (k << 1) + u;
-                    const size_t colIdx = colArr[(k << 1) + u];
-                    const size_t startIdx = inputJaggedMle.startIndices[colIdx];
-                    const size_t rb = (j - startIdx) << 1;
-                    const ext_t eqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, colIdx);
-                    const ext_t r0 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb);
-                    const ext_t r1 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 1);
-                    onceQ[u] = eqZCol * (r0 + alpha1 * (r1 - r0));
+                for (int k = 0; k < 4; k++) {
+                    const uint4 b4 = base4[(i << 2) + k];
+                    felt_t f0, f1, f2, f3;
+                    f0.val = b4.x;
+                    f1.val = b4.y;
+                    f2.val = b4.z;
+                    f3.val = b4.w;
+                    p[k] = w00 * f0 + w01 * f1 + w10 * f2 + w11 * f3;
                 }
-                q[k] = onceQ[0] + alpha2 * (onceQ[1] - onceQ[0]);
+
+                ext_t q[4];
+                if (sameCol) {
+                    const size_t colIdx = c_lo.x;
+                    const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+                    const size_t rowBase = ((i << 3) - startIdx) << 1;
+                    const ext_t eqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, colIdx);
+                    if (eqZRow2 != nullptr && (rowBase & 3u) == 0u) {
+                        const size_t r2Base = rowBase >> 2;
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            q[k] = eqZCol * ext_t::load(eqZRow2, r2Base + k);
+                        }
+                    } else {
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            const size_t rb = rowBase + (k << 2);
+                            const ext_t r0 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 0);
+                            const ext_t r1 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 1);
+                            const ext_t r2 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 2);
+                            const ext_t r3 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 3);
+                            const ext_t r01 = r0 + alpha1 * (r1 - r0);
+                            const ext_t r23 = r2 + alpha1 * (r3 - r2);
+                            q[k] = eqZCol * (r01 + alpha2 * (r23 - r01));
+                        }
+                    }
+                } else {
+                    const uint32_t colArr[8] = {
+                        c_lo.x, c_lo.y, c_lo.z, c_lo.w, c_hi.x, c_hi.y, c_hi.z, c_hi.w};
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        ext_t onceQ[2];
+#pragma unroll
+                        for (int u = 0; u < 2; u++) {
+                            const size_t j = (i << 3) + (k << 1) + u;
+                            const size_t colIdx = colArr[(k << 1) + u];
+                            const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+                            const size_t rb = (j - startIdx) << 1;
+                            const ext_t eqZCol =
+                                ext_t::load(inputJaggedMle.denseData.eqZCol, colIdx);
+                            const ext_t r0 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb);
+                            const ext_t r1 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb + 1);
+                            onceQ[u] = eqZCol * (r0 + alpha1 * (r1 - r0));
+                        }
+                        q[k] = onceQ[0] + alpha2 * (onceQ[1] - onceQ[0]);
+                    }
+                }
+
+                const ext_t p01 = p[0] + p[1];
+                const ext_t p23 = p[2] + p[3];
+                const ext_t q01 = q[0] + q[1];
+                const ext_t q23 = q[2] + q[3];
+                t[0] = p[0] * q[0];
+                t[1] = p[1] * q[1];
+                t[2] = p01 * q01;
+                t[3] = p[2] * q[2];
+                t[4] = p23 * q23;
+                t[5] = (p[0] + p[2]) * (q[0] + q[2]);
+                t[6] = (p[1] + p[3]) * (q[1] + q[3]);
+                t[7] = (p01 + p23) * (q01 + q23);
+            } else {
+#pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    t[k] = ext_t::zero();
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const ext_t wsum = warpReduceSumJs(t[k]);
+                if (lane == 0) {
+                    s_total[warp][k] += wsum;
+                }
             }
         }
-
-        const ext_t p01 = p[0] + p[1];
-        const ext_t p23 = p[2] + p[3];
-        const ext_t q01 = q[0] + q[1];
-        const ext_t q23 = q[2] + q[3];
-        acc[0] += p[0] * q[0];
-        acc[1] += p[1] * q[1];
-        acc[2] += p01 * q01;
-        acc[3] += p[2] * q[2];
-        acc[4] += p23 * q23;
-        acc[5] += (p[0] + p[2]) * (q[0] + q[2]);
-        acc[6] += (p[1] + p[3]) * (q[1] + q[3]);
-        acc[7] += (p01 + p23) * (q01 + q23);
     }
 
-    __shared__ ext_t s_red[8];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    if (curCol != NO_COL) {
 #pragma unroll
-    for (int k = 0; k < 8; k++) {
-        const ext_t wsum = warpReduceSumJs(acc[k]);
-        if (lane == 0) {
-            s_red[warp] = wsum;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            ext_t total = s_red[0];
-#pragma unroll
-            for (int w = 1; w < 8; w++) {
-                total += s_red[w];
+        for (int k = 0; k < 8; k++) {
+            const ext_t wsum = warpReduceSumJs(colAcc[k]);
+            if (lane == 0) {
+                s_total[warp][k] += curEqZCol * wsum;
             }
-            ext_t::store(evaluations, k * gridDim.x + blockIdx.x, total);
         }
-        __syncthreads();
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 8) {
+        const int k = threadIdx.x;
+        ext_t total = s_total[0][k];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            total += s_total[w][k];
+        }
+        ext_t::store(evaluations, k * gridDim.x + blockIdx.x, total);
     }
 }
 

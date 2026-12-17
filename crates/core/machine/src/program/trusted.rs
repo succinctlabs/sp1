@@ -7,7 +7,7 @@ use crate::{air::ProgramAirBuilder, program::InstructionCols, utils::next_multip
 use slop_air::{Air, BaseAir, PairBuilder};
 use slop_algebra::PrimeField32;
 use slop_matrix::Matrix;
-use slop_maybe_rayon::prelude::{ParallelBridge, ParallelIterator};
+use slop_maybe_rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 use sp1_core_executor::{ExecutionRecord, Program};
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::air::{MachineAir, SP1AirBuilder};
@@ -100,13 +100,10 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
                 padded_nb_rows * NUM_PROGRAM_PREPROCESSED_COLS,
             )
         };
-        let chunk_size = std::cmp::max((nb_rows + 1) / num_cpus::get(), 1);
+        let chunk_size = std::cmp::max((nb_rows + 1) / rayon::current_num_threads(), 256);
 
-        values
-            .chunks_mut(chunk_size * NUM_PROGRAM_PREPROCESSED_COLS)
-            .enumerate()
-            .par_bridge()
-            .for_each(|(i, rows)| {
+        values.par_chunks_mut(chunk_size * NUM_PROGRAM_PREPROCESSED_COLS).enumerate().for_each(
+            |(i, rows)| {
                 rows.chunks_mut(NUM_PROGRAM_PREPROCESSED_COLS).enumerate().for_each(|(j, row)| {
                     let mut idx = i * chunk_size + j;
                     if idx >= nb_rows {
@@ -123,7 +120,8 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
                     let instruction = program.instructions[idx];
                     cols.instruction.populate(&instruction);
                 });
-            });
+            },
+        );
     }
 
     fn generate_dependencies(&self, _input: &ExecutionRecord, _output: &mut ExecutionRecord) {
@@ -138,12 +136,16 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
     ) {
         let base = input.program.pc_base;
         let instructions = input.program.instructions.len();
-        let mut counts = vec![0usize; instructions];
+        let mut counts = vec![0u32; instructions];
+        let instr_len = instructions as u64;
         // Untrusted and unaligned PCs have no row in the trusted program table.
         let mut count_pc = |pc: u64| {
             let offset = pc.wrapping_sub(base);
-            if offset.is_multiple_of(4) && offset / 4 < instructions as u64 {
-                counts[(offset / 4) as usize] += 1;
+            if (offset & 3) == 0 {
+                let idx = offset >> 2;
+                if idx < instr_len {
+                    counts[idx as usize] += 1;
+                }
             }
         };
         macro_rules! count_events {
@@ -183,10 +185,11 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
 
         let padded_rows = <Self as MachineAir<F>>::num_rows(self, input).unwrap();
         const _: () = assert!(NUM_PROGRAM_MULT_COLS == 1);
+        let zero = F::zero();
         for (row, count) in buffer[..instructions].iter_mut().zip(counts) {
-            row.write(F::from_canonical_usize(count));
+            row.write(if count == 0 { zero } else { F::from_canonical_u32(count) });
         }
-        buffer[instructions..padded_rows].fill(MaybeUninit::new(F::zero()));
+        buffer[instructions..padded_rows].fill(MaybeUninit::new(zero));
     }
 
     fn included(&self, _: &Self::Record) -> bool {

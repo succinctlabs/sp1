@@ -190,6 +190,7 @@ eval_cubic_device(const ext_t& c0, const ext_t& c1, const ext_t& c2, const ext_t
     return ((c3 * x + c2) * x + c1) * x + c0;
 }
 
+template <bool AlwaysPendingAlpha>
 __device__ __forceinline__ void run_fused_tail_body(
     const ext_t* __restrict__ init_layer,
     const ext_t* __restrict__ init_eq_int,
@@ -266,6 +267,7 @@ __device__ __forceinline__ void run_fused_tail_body(
     const ext_t inv_eight = ext_t(kb31_t::from_canonical_u32(1864368129u));
     const ext_t four = ext_t(kb31_t::from_canonical_u32(4u));
     const ext_t one = ext_t::one();
+    const bool pending = AlwaysPendingAlpha || (has_pending_alpha != 0u);
 
     // Final fold (cur_point_len == 1): folds the last remaining variable and writes out_evals.
     auto fold_final = [&](const ext_t& alpha) {
@@ -293,13 +295,13 @@ __device__ __forceinline__ void run_fused_tail_body(
     };
 
     // Handle edge case where pending_alpha folds the very last variable (total_rounds == 0).
-    if (has_pending_alpha && cur_point_len == 1u) {
+    if (pending && cur_point_len == 1u) {
         fold_final(s_alpha);
         return;
     }
 
-    // Fused fold + next-round sum (assumes `s_eq_lo`/`s_eq_hi` are already populated for
-    // `cur_row_vars - 1` whenever `cur_row_vars >= 3`).
+    // Fused fold + next-round sum (single call site inside the main round loop to avoid
+    // duplicating 200+ lines of inlined PTX and blowing the register budget).
     auto fold_and_sum = [&](const ext_t& alpha,
                             ext_t& evalZero,
                             ext_t& evalHalf,
@@ -312,7 +314,7 @@ __device__ __forceinline__ void run_fused_tail_body(
         const ext_t z_last = s_point.coords[cur_point_len - 1u];
         const ext_t eq_factor = z_last * alpha + (one - z_last) * (one - alpha);
 
-        if (cur_row_vars >= 3u) {
+        if (cur_row_vars >= 2u) {
             const uint32_t next_depth = cur_row_vars - 1u;
             const uint32_t next_height = s_meta.heights[next_depth];
             const uint32_t* cur_col_idx = s_meta.col_idx[cur_row_vars];
@@ -320,6 +322,7 @@ __device__ __forceinline__ void run_fused_tail_body(
             const uint32_t* nxt_start = s_meta.start_idx[next_depth];
             ext_t* nxt_layer = pick_nxt_layer(cur_layer, next_height * 8u);
             const uint32_t num_quads = cur_height >> 1;
+            const bool use_eq_row = (cur_row_vars >= 3u);
             work = num_quads;
 
             for (uint32_t q = tid; q < num_quads; q += blockDim.x) {
@@ -349,13 +352,15 @@ __device__ __forceinline__ void run_fused_tail_body(
                     pad.store(nxt_layer, restricted0 + 3u, next_height);
                 }
 
-                const uint32_t next_row_idx = rowIdx0 >> 1;
-                const ext_t eqRowH = s_eq_hi[next_row_idx >> 6] * s_eq_lo[next_row_idx & 63u];
-                const ext_t eqInt = ext_t::load(cur_eq_int, colIdx);
-                const ext_t eqValH = eqRowH * eqInt;
-                eqSum += eqValH;
-                evalZero += vf0.sumAsPoly(lambda, eqValH);
-                evalHalf += add_circuit_values(vf0, vf1).sumAsPoly(lambda, eqValH);
+                if (use_eq_row || rowIdx0 == 0u) {
+                    const ext_t eqInt = ext_t::load(cur_eq_int, colIdx);
+                    const ext_t eqValH = use_eq_row
+                        ? ((s_eq_hi[rowIdx0 >> 7] * s_eq_lo[(rowIdx0 >> 1) & 63u]) * eqInt)
+                        : eqInt;
+                    eqSum += eqValH;
+                    evalZero += vf0.sumAsPoly(lambda, eqValH);
+                    evalHalf += add_circuit_values(vf0, vf1).sumAsPoly(lambda, eqValH);
+                }
             }
 
             if (tid == 0u) {
@@ -365,56 +370,6 @@ __device__ __forceinline__ void run_fused_tail_body(
             cur_layer = nxt_layer;
             cur_height = next_height;
             cur_row_vars = next_depth;
-            cur_point_len -= 1u;
-        } else if (cur_row_vars == 2u) {
-            const uint32_t next_height = s_meta.heights[1];
-            const uint32_t* cur_col_idx = s_meta.col_idx[2];
-            const uint32_t* cur_start = s_meta.start_idx[2];
-            const uint32_t* nxt_start = s_meta.start_idx[1];
-            ext_t* nxt_layer = pick_nxt_layer(cur_layer, next_height * 8u);
-            const uint32_t num_quads = cur_height >> 1;
-            work = num_quads;
-
-            for (uint32_t q = tid; q < num_quads; q += blockDim.x) {
-                const uint32_t firstIdx = q << 1;
-                const uint32_t colIdx = cur_col_idx[firstIdx];
-                const uint32_t startIdx = cur_start[colIdx];
-                const uint32_t interactionHeight = cur_start[colIdx + 1u] - startIdx;
-                const uint32_t rowIdx0 = firstIdx - startIdx; // always 0 at depth 2
-                const uint32_t restricted0 = (nxt_start[colIdx] << 1) + rowIdx0;
-                const uint32_t inBase = firstIdx << 1;
-
-                const CircuitValues v00 = CircuitValues::load(cur_layer, inBase, cur_height);
-                const CircuitValues v01 = CircuitValues::load(cur_layer, inBase + 1u, cur_height);
-                const CircuitValues vf0 = CircuitValues::fix_last_variable(v00, v01, alpha);
-                vf0.store(nxt_layer, restricted0, next_height);
-
-                const CircuitValues v10 = CircuitValues::load(cur_layer, inBase + 2u, cur_height);
-                const CircuitValues v11 = CircuitValues::load(cur_layer, inBase + 3u, cur_height);
-                const CircuitValues vf1 = CircuitValues::fix_last_variable(v10, v11, alpha);
-                vf1.store(nxt_layer, restricted0 + 1u, next_height);
-
-                if ((interactionHeight & 3u) && (rowIdx0 + 1u == interactionHeight - 1u)) {
-                    const CircuitValues pad = CircuitValues::paddingValues();
-                    pad.store(nxt_layer, restricted0 + 2u, next_height);
-                    pad.store(nxt_layer, restricted0 + 3u, next_height);
-                }
-
-                if (rowIdx0 == 0u) {
-                    const ext_t eqInt = ext_t::load(cur_eq_int, colIdx);
-                    eqSum += eqInt;
-                    evalZero += vf0.sumAsPoly(lambda, eqInt);
-                    evalHalf += add_circuit_values(vf0, vf1).sumAsPoly(lambda, eqInt);
-                }
-            }
-
-            if (tid == 0u) {
-                s_pad_adj = s_pad_adj * eq_factor;
-            }
-
-            cur_layer = nxt_layer;
-            cur_height = next_height;
-            cur_row_vars = 1u;
             cur_point_len -= 1u;
         } else if (cur_row_vars == 1u) {
             // Transition CircuitLayer (depth 1) -> InteractionsLayer (depth 0).
@@ -528,20 +483,20 @@ __device__ __forceinline__ void run_fused_tail_body(
         }
     };
 
-    // Initial round accumulation.
+    // Initial round setup.
     ext_t evalZero = ext_t::zero();
     ext_t evalHalf = ext_t::zero();
     ext_t eqSum = ext_t::zero();
     uint32_t work = 0u;
 
-    if (has_pending_alpha) {
+    const uint32_t total_rounds = pending ? (cur_point_len - 1u) : cur_point_len;
+    if (pending) {
         if (cur_row_vars >= 3u) {
             build_eq_row_tables_warps12(
                 s_point.coords + cur_int_vars, cur_row_vars - 1u, s_eq_lo, s_eq_hi, tid);
             __syncthreads();
         }
-        fold_and_sum(s_alpha, evalZero, evalHalf, eqSum, work);
-    } else {
+    } else if constexpr (!AlwaysPendingAlpha) {
         if (cur_row_vars >= 2u) {
             build_eq_row_tables_warps12(
                 s_point.coords + cur_int_vars, cur_row_vars, s_eq_lo, s_eq_hi, tid);
@@ -592,8 +547,11 @@ __device__ __forceinline__ void run_fused_tail_body(
         }
     }
 
-    const uint32_t total_rounds = cur_point_len;
     for (uint32_t r = 0; r < total_rounds; r++) {
+        if (pending || r > 0u) {
+            fold_and_sum(s_alpha, evalZero, evalHalf, eqSum, work);
+        }
+
         ext_t blkZero, blkHalf, blkEq;
         if (work <= 32u && cur_row_vars < 3u) {
             if (tid < 32u) {
@@ -667,20 +625,16 @@ __device__ __forceinline__ void run_fused_tail_body(
                 s_point.coords + cur_int_vars, cur_row_vars - 1u, s_eq_lo, s_eq_hi, tid);
         }
         __syncthreads();
-
-        if (r + 1u < total_rounds) {
-            fold_and_sum(s_alpha, evalZero, evalHalf, eqSum, work);
-        } else {
-            if (tid < 16u) {
-                s_ch.sponge_state[tid] = sponge_lane;
-            }
-            __syncthreads();
-            fold_final(s_alpha);
-        }
     }
+
+    if (tid < 16u) {
+        s_ch.sponge_state[tid] = sponge_lane;
+    }
+    __syncthreads();
+    fold_final(s_alpha);
 }
 
-__global__ void logupGkrFusedTailSumcheckDuplex(
+__global__ __launch_bounds__(256, 1) void logupGkrFusedTailSumcheckDuplex(
     const ext_t* __restrict__ init_layer,
     const ext_t* __restrict__ init_eq_row,
     const ext_t* __restrict__ init_eq_int,
@@ -727,7 +681,7 @@ __global__ void logupGkrFusedTailSumcheckDuplex(
     }
     __syncthreads();
 
-    run_fused_tail_body(
+    run_fused_tail_body<false>(
         init_layer,
         init_eq_int,
         init_height,
@@ -757,7 +711,7 @@ __global__ void logupGkrFusedTailSumcheckDuplex(
         s_eq_int_b);
 }
 
-__global__ void logupGkrFusedTailFromState(
+__global__ __launch_bounds__(256, 1) void logupGkrFusedTailFromState(
     const ext_t* __restrict__ init_layer,
     const ext_t* __restrict__ init_eq_row,
     const ext_t* __restrict__ init_eq_int,
@@ -799,7 +753,7 @@ __global__ void logupGkrFusedTailFromState(
     }
     __syncthreads();
 
-    run_fused_tail_body(
+    run_fused_tail_body<true>(
         init_layer,
         init_eq_int,
         init_height,

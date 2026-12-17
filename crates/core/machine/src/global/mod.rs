@@ -3,10 +3,7 @@ use std::{
     mem::{transmute, MaybeUninit},
 };
 
-use rayon::iter::{
-    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelBridge,
-    ParallelIterator,
-};
+use rayon::prelude::*;
 use rayon_scan::ScanParallelIterator;
 use slop_air::{Air, BaseAir, PairBuilder};
 use slop_algebra::PrimeField32;
@@ -85,11 +82,10 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
     fn generate_dependencies(&self, input: &Self::Record, output: &mut Self::Record) {
         let events = &input.global_interaction_events;
 
-        let chunk_size = std::cmp::max(events.len() / num_cpus::get(), 1);
+        let chunk_size = std::cmp::max(events.len() / rayon::current_num_threads(), 256);
 
         let blu_batches = events
-            .chunks(chunk_size)
-            .par_bridge()
+            .par_chunks(chunk_size)
             .map(|events| {
                 let mut blu: Vec<ByteLookupEvent> = Vec::new();
                 let mut row = [F::zero(); NUM_GLOBAL_COLS];
@@ -215,25 +211,23 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
         let start_digest_plus_dummy = start_digest.add_incomplete(dummy);
 
         let chunk_size = std::cmp::max(padded_nb_rows / num_cpus::get(), 0) + 1;
-        values.chunks_mut(chunk_size * NUM_GLOBAL_COLS).enumerate().par_bridge().for_each(
-            |(i, rows)| {
-                rows.chunks_mut(NUM_GLOBAL_COLS).enumerate().for_each(|(j, row)| {
-                    let idx = i * chunk_size + j;
-                    if idx >= nb_rows {
-                        unsafe {
-                            core::ptr::write_bytes(row.as_mut_ptr(), 0, NUM_GLOBAL_COLS);
-                        }
+        values.par_chunks_mut(chunk_size * NUM_GLOBAL_COLS).enumerate().for_each(|(i, rows)| {
+            rows.chunks_mut(NUM_GLOBAL_COLS).enumerate().for_each(|(j, row)| {
+                let idx = i * chunk_size + j;
+                if idx >= nb_rows {
+                    unsafe {
+                        core::ptr::write_bytes(row.as_mut_ptr(), 0, NUM_GLOBAL_COLS);
                     }
-                    let cols: &mut GlobalCols<F> = row.borrow_mut();
-                    if idx < nb_rows {
-                        cols.accumulation.populate_real(&cumulative_sum[idx..idx + 2]);
-                    } else {
-                        cols.interaction.populate_dummy();
-                        cols.accumulation.populate_dummy(start_digest, start_digest_plus_dummy);
-                    }
-                });
-            },
-        );
+                }
+                let cols: &mut GlobalCols<F> = row.borrow_mut();
+                if idx < nb_rows {
+                    cols.accumulation.populate_real(&cumulative_sum[idx..idx + 2]);
+                } else {
+                    cols.interaction.populate_dummy();
+                    cols.accumulation.populate_dummy(start_digest, start_digest_plus_dummy);
+                }
+            });
+        });
     }
 
     fn included(&self, _: &Self::Record) -> bool {

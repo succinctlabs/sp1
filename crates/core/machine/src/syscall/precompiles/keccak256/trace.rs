@@ -32,12 +32,136 @@ fn write_u64_bits<F: PrimeField32>(dst: &mut [F; 64], mut word: u64, bit_lut: [F
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn write_u64_bits_avx512(dst: *mut u32, word: u64, v_one: std::arch::x86_64::__m512i) {
+    use std::arch::x86_64::*;
+    _mm512_storeu_si512(dst.cast(), _mm512_maskz_mov_epi32(word as u16, v_one));
+    _mm512_storeu_si512(dst.add(16).cast(), _mm512_maskz_mov_epi32((word >> 16) as u16, v_one));
+    _mm512_storeu_si512(dst.add(32).cast(), _mm512_maskz_mov_epi32((word >> 32) as u16, v_one));
+    _mm512_storeu_si512(dst.add(48).cast(), _mm512_maskz_mov_epi32((word >> 48) as u16, v_one));
+}
+
 #[inline(always)]
 fn write_u64_limbs<F: PrimeField32>(dst: &mut [F; U64_LIMBS], word: u64) {
     dst[0] = F::from_canonical_u16((word & 0xFFFF) as u16);
     dst[1] = F::from_canonical_u16(((word >> 16) & 0xFFFF) as u16);
     dst[2] = F::from_canonical_u16(((word >> 32) & 0xFFFF) as u16);
     dst[3] = F::from_canonical_u16((word >> 48) as u16);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn populate_keccak_perm_in_place_avx512<F: PrimeField32>(
+    rows: &mut [F],
+    input: [u64; STATE_SIZE],
+    event: Option<&KeccakPermuteEvent>,
+) {
+    use std::arch::x86_64::_mm512_set1_epi32;
+    debug_assert_eq!(rows.len(), NUM_ROUNDS * NUM_KECCAK_MEM_COLS);
+    let zero = F::zero();
+    let one = F::one();
+    let raw_one: u32 = core::mem::transmute_copy(&one);
+    let v_one = _mm512_set1_epi32(raw_one as i32);
+
+    let mut preimage_limbs = [[[zero; U64_LIMBS]; 5]; 5];
+    let mut a = [[0u64; 5]; 5];
+    for y in 0..5 {
+        for x in 0..5 {
+            let w = input[y * 5 + x];
+            a[y][x] = w;
+            write_u64_limbs(&mut preimage_limbs[y][x], w);
+        }
+    }
+
+    let (clk_high, clk_low, state_addr, is_real) = if let Some(ev) = event {
+        (
+            F::from_canonical_u32((ev.clk >> 24) as u32),
+            F::from_canonical_u32((ev.clk & 0xFFFFFF) as u32),
+            [
+                F::from_canonical_u16((ev.state_addr & 0xFFFF) as u16),
+                F::from_canonical_u16((ev.state_addr >> 16) as u16),
+                F::from_canonical_u16((ev.state_addr >> 32) as u16),
+            ],
+            one,
+        )
+    } else {
+        (zero, zero, [zero; 3], zero)
+    };
+
+    for round in 0..NUM_ROUNDS {
+        let row_slice = &mut rows[round * NUM_KECCAK_MEM_COLS..(round + 1) * NUM_KECCAK_MEM_COLS];
+        let cols: &mut KeccakMemCols<F> = row_slice.borrow_mut();
+        let k = &mut cols.keccak;
+
+        k.step_flags = [zero; NUM_ROUNDS];
+        k.step_flags[round] = one;
+        k.export = zero;
+        k.preimage = preimage_limbs;
+
+        for y in 0..5 {
+            for x in 0..5 {
+                write_u64_limbs(&mut k.a[y][x], a[y][x]);
+            }
+        }
+
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            let cx = a[0][x] ^ a[1][x] ^ a[2][x] ^ a[3][x] ^ a[4][x];
+            c[x] = cx;
+            write_u64_bits_avx512(k.c[x].as_mut_ptr().cast(), cx, v_one);
+        }
+
+        let mut d = [0u64; 5];
+        for x in 0..5 {
+            let dx = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            let cpx = c[x] ^ dx;
+            d[x] = dx;
+            write_u64_bits_avx512(k.c_prime[x].as_mut_ptr().cast(), cpx, v_one);
+        }
+
+        let mut a_prime = [[0u64; 5]; 5];
+        for y in 0..5 {
+            for x in 0..5 {
+                let ap = a[y][x] ^ d[x];
+                a_prime[y][x] = ap;
+                write_u64_bits_avx512(k.a_prime[y][x].as_mut_ptr().cast(), ap, v_one);
+            }
+        }
+
+        let mut b = [[0u64; 5]; 5];
+        for y in 0..5 {
+            for x in 0..5 {
+                let a_idx = (x + 3 * y) % 5;
+                let rot = KECCAK_R[a_idx][x];
+                b[y][x] = a_prime[x][a_idx].rotate_left(rot);
+            }
+        }
+
+        let mut a_pp = [[0u64; 5]; 5];
+        for y in 0..5 {
+            for x in 0..5 {
+                let app = b[y][x] ^ ((!b[y][(x + 1) % 5]) & b[y][(x + 2) % 5]);
+                a_pp[y][x] = app;
+                write_u64_limbs(&mut k.a_prime_prime[y][x], app);
+            }
+        }
+
+        write_u64_bits_avx512(k.a_prime_prime_0_0_bits.as_mut_ptr().cast(), a_pp[0][0], v_one);
+
+        let a_ppp_00 = a_pp[0][0] ^ RC[round];
+        write_u64_limbs(&mut k.a_prime_prime_prime_0_0_limbs, a_ppp_00);
+
+        a = a_pp;
+        a[0][0] = a_ppp_00;
+
+        cols.clk_high = clk_high;
+        cols.clk_low = clk_low;
+        cols.state_addr = state_addr;
+        cols.index = if event.is_some() { F::from_canonical_u32(round as u32) } else { zero };
+        cols.is_real = is_real;
+    }
 }
 
 /// Populate all 24 rows of a single Keccak-f[1600] permutation directly into `rows` using pure
@@ -49,6 +173,20 @@ fn populate_keccak_perm_in_place<F: PrimeField32>(
     input: [u64; STATE_SIZE],
     event: Option<&KeccakPermuteEvent>,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if core::mem::size_of::<F>() == 4
+            && core::mem::align_of::<F>() == 4
+            && std::is_x86_feature_detected!("avx512f")
+        {
+            let zero_raw: u32 = unsafe { core::mem::transmute_copy(&F::zero()) };
+            if zero_raw == 0 {
+                unsafe { populate_keccak_perm_in_place_avx512(rows, input, event) };
+                return;
+            }
+        }
+    }
+
     debug_assert_eq!(rows.len(), NUM_ROUNDS * NUM_KECCAK_MEM_COLS);
     let zero = F::zero();
     let one = F::one();
