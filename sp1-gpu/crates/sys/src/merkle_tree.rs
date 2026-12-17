@@ -8,6 +8,7 @@ extern "C" {
     pub fn compress_top_levels_koala_bear_16_kernel() -> KernelPtr;
     pub fn compute_paths_merkle_tree_koala_bear_16_kernel() -> KernelPtr;
     pub fn recompute_bottom_paths_merkle_tree_koala_bear_16_kernel() -> KernelPtr;
+    pub fn recompute_bottom_paths_from_subtrees_merkle_tree_koala_bear_16_kernel() -> KernelPtr;
     pub fn compute_openings_merkle_tree_koala_bear_16_kernel() -> KernelPtr;
 
     pub fn leaf_hash_merkle_tree_bn254_kernel() -> KernelPtr;
@@ -15,7 +16,9 @@ extern "C" {
     pub fn compress_top_levels_bn254_kernel() -> KernelPtr;
     pub fn compute_paths_merkle_tree_bn254_kernel() -> KernelPtr;
     pub fn recompute_bottom_paths_merkle_tree_bn254_kernel() -> KernelPtr;
+    pub fn recompute_bottom_paths_from_subtrees_merkle_tree_bn254_kernel() -> KernelPtr;
     pub fn compute_openings_merkle_tree_bn254_kernel() -> KernelPtr;
 
     pub fn compute_openings_direct_merkle_tree_kernel() -> KernelPtr;
+    pub fn compute_openings_from_subtrees_merkle_tree_kernel() -> KernelPtr;
 }

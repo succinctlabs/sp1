@@ -58,12 +58,66 @@ constexpr InvTwiddleTable make_inv_twiddle_table() {
 
 __constant__ constexpr InvTwiddleTable KB31_INV_TWIDDLES = make_inv_twiddle_table();
 
+// Canonical KoalaBear 2^24-th two-adic generator 3^127 mod P.
+constexpr uint32_t KB31_G24_CANON = kb31_pow_canon(3u, 127u);
+static_assert(
+    kb31_mul_canon(KB31_G24_CANON, KB31_G24_INV_CANON) == 1u,
+    "KB31_G24_CANON must be inverse of KB31_G24_INV_CANON");
+
+struct FwdTwiddleTable {
+    uint32_t t0[256];   // g_24^{k}
+    uint32_t t1[256];   // g_24^{k << 8}
+    uint32_t t2[256];   // g_24^{k << 16}
+    uint32_t w256[128]; // omega_256^{k} = g_24^{k << 16}
+};
+
+constexpr FwdTwiddleTable make_fwd_twiddle_table() {
+    FwdTwiddleTable tbl{};
+    const uint32_t g0 = KB31_G24_CANON;
+    const uint32_t g1 = kb31_pow_canon(g0, 256u);
+    const uint32_t g2 = kb31_pow_canon(g1, 256u);
+    uint32_t cur = 1u;
+    for (int k = 0; k < 256; k++) {
+        tbl.t0[k] = kb31_to_mont_c(cur);
+        cur = kb31_mul_canon(cur, g0);
+    }
+    cur = 1u;
+    for (int k = 0; k < 256; k++) {
+        tbl.t1[k] = kb31_to_mont_c(cur);
+        cur = kb31_mul_canon(cur, g1);
+    }
+    cur = 1u;
+    for (int k = 0; k < 256; k++) {
+        uint32_t m = kb31_to_mont_c(cur);
+        tbl.t2[k] = m;
+        if (k < 128) {
+            tbl.w256[k] = m;
+        }
+        cur = kb31_mul_canon(cur, g2);
+    }
+    return tbl;
+}
+
+__constant__ constexpr FwdTwiddleTable KB31_FWD_TWIDDLES = make_fwd_twiddle_table();
+
 __device__ __forceinline__ kb31_t lookup_inv_twiddle_e24(uint32_t e24) {
     kb31_t a, b, c;
     a.val = KB31_INV_TWIDDLES.t0[e24 & 0xFFu];
     b.val = KB31_INV_TWIDDLES.t1[(e24 >> 8) & 0xFFu];
     c.val = KB31_INV_TWIDDLES.t2[e24 >> 16];
-    return (a * b) * c;
+    a *= b;
+    a *= c;
+    return a;
+}
+
+__device__ __forceinline__ kb31_t lookup_fwd_twiddle_e24(uint32_t e24) {
+    kb31_t a, b, c;
+    a.val = KB31_FWD_TWIDDLES.t0[e24 & 0xFFu];
+    b.val = KB31_FWD_TWIDDLES.t1[(e24 >> 8) & 0xFFu];
+    c.val = KB31_FWD_TWIDDLES.t2[(e24 >> 16) & 0xFFu];
+    a *= b;
+    a *= c;
+    return a;
 }
 
 __device__ __forceinline__ kb31_extension_t warpReduceSumExtBf(kb31_extension_t v) {
@@ -658,4 +712,235 @@ __global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
 
 extern "C" void* basefold_fused_fri_tail_duplex_kernel() {
     return (void*)basefoldFusedFriTailDuplex;
+}
+
+// Directly evaluates the 256-leaf bit-reversed DFT subtrees for `num_queries` FRI queries from
+// stacked polynomial coefficients `d_in[P, 1 << log_height]`, avoiding materializing the full
+// 2^(log_height + log_blowup) codeword.
+//
+// For query q with subtree base = indices[q] & ~255, let k0 = bitrev_L(base), r = omega_N^k0.
+// Then codeword[p, base + j] = sum_{m=0}^{255} (r^m * sum_{t=0}^{D/256-1} c[p, 256*t+m] * (r^256)^t)
+//                                              * omega_256^{m * bitrev_8(j)}.
+// Output layout: d_subtrees[(q * num_polys + p) * 256 + j].
+// Launch with grid = (ceil(num_queries / 12), num_polys), block = 256.
+__launch_bounds__(256, 2)
+__global__ void evalDftQuerySubtrees256Kernel(
+    const kb31_t* __restrict__ d_in,
+    kb31_t* __restrict__ d_subtrees,
+    const size_t* __restrict__ d_indices,
+    size_t num_queries,
+    size_t num_polys,
+    uint32_t log_height,
+    uint32_t log_blowup) {
+    constexpr uint32_t Q_TILE = 12;
+    const uint32_t m = threadIdx.x;
+    const size_t q_base = static_cast<size_t>(blockIdx.x) * Q_TILE;
+    const size_t p = static_cast<size_t>(blockIdx.y);
+    if (q_base >= num_queries || p >= num_polys) return;
+
+    const uint32_t q_cnt = static_cast<uint32_t>(
+        (q_base + Q_TILE <= num_queries) ? Q_TILE : (num_queries - q_base));
+
+    __shared__ uint32_t s_e24_r[Q_TILE];
+    __shared__ kb31_t s_rS[Q_TILE];
+    __shared__ kb31_t s_ntt[256];
+
+    if (m < q_cnt) {
+        const uint32_t base = static_cast<uint32_t>(d_indices[q_base + m]) & ~255u;
+        // k0 * 2^(24 - L) == __brev(base) >> 8 for all 8 <= L <= 24.
+        const uint32_t e24_r = __brev(base) >> 8;
+        s_e24_r[m] = e24_r;
+        s_rS[m] = lookup_fwd_twiddle_e24((e24_r << 8) & 0xFFFFFFu);
+    }
+    __syncthreads();
+
+    kb31_t rS[Q_TILE];
+    kb31_t acc[Q_TILE];
+#pragma unroll
+    for (uint32_t qi = 0; qi < Q_TILE; ++qi) {
+        rS[qi] = (qi < q_cnt) ? s_rS[qi] : kb31_t::zero();
+        acc[qi] = kb31_t::zero();
+    }
+
+    const size_t domain_size = static_cast<size_t>(1) << log_height;
+    const kb31_t* poly_in = d_in + p * domain_size;
+
+    if (log_height >= 8) {
+        const uint32_t T = 1u << (log_height - 8u);
+        if (T >= 4) {
+            for (int t = static_cast<int>(T) - 1; t >= 3; t -= 4) {
+                const kb31_t v0 = poly_in[(static_cast<size_t>(t) << 8) + m];
+                const kb31_t v1 = poly_in[(static_cast<size_t>(t - 1) << 8) + m];
+                const kb31_t v2 = poly_in[(static_cast<size_t>(t - 2) << 8) + m];
+                const kb31_t v3 = poly_in[(static_cast<size_t>(t - 3) << 8) + m];
+#pragma unroll
+                for (uint32_t qi = 0; qi < Q_TILE; ++qi) {
+                    kb31_t a = acc[qi];
+                    const kb31_t step = rS[qi];
+                    a *= step;
+                    a += v0;
+                    a *= step;
+                    a += v1;
+                    a *= step;
+                    a += v2;
+                    a *= step;
+                    a += v3;
+                    acc[qi] = a;
+                }
+            }
+        } else {
+            for (int t = static_cast<int>(T) - 1; t >= 0; --t) {
+                const kb31_t v = poly_in[(static_cast<size_t>(t) << 8) + m];
+#pragma unroll
+                for (uint32_t qi = 0; qi < Q_TILE; ++qi) {
+                    acc[qi] *= rS[qi];
+                    acc[qi] += v;
+                }
+            }
+        }
+    } else {
+        const kb31_t v = (m < domain_size) ? poly_in[m] : kb31_t::zero();
+#pragma unroll
+        for (uint32_t qi = 0; qi < Q_TILE; ++qi) {
+            acc[qi] = v;
+        }
+    }
+
+    const uint32_t lane = m & 31u;
+    kb31_t tw16, tw8, tw4, tw2;
+    tw16.val = KB31_FWD_TWIDDLES.w256[(lane & 15u) << 3];
+    tw8.val = KB31_FWD_TWIDDLES.w256[(lane & 7u) << 4];
+    tw4.val = KB31_FWD_TWIDDLES.w256[(lane & 3u) << 5];
+    tw2.val = KB31_FWD_TWIDDLES.w256[(lane & 1u) << 6];
+
+    for (uint32_t qi = 0; qi < q_cnt; ++qi) {
+        const uint32_t e24_r = s_e24_r[qi];
+        const kb31_t rm = lookup_fwd_twiddle_e24((e24_r * m) & 0xFFFFFFu);
+        kb31_t init_v = acc[qi];
+        init_v *= rm;
+        s_ntt[m] = init_v;
+        __syncthreads();
+
+        // Stage 7: half = 128
+        if (m < 128u) {
+            kb31_t u = s_ntt[m];
+            kb31_t v = s_ntt[m + 128u];
+            kb31_t tw;
+            tw.val = KB31_FWD_TWIDDLES.w256[m];
+            kb31_t diff = u - v;
+            diff *= tw;
+            s_ntt[m] = u + v;
+            s_ntt[m + 128u] = diff;
+        }
+        __syncthreads();
+
+        // Stage 6: half = 64
+        if ((m & 64u) == 0u) {
+            kb31_t u = s_ntt[m];
+            kb31_t v = s_ntt[m + 64u];
+            kb31_t tw;
+            tw.val = KB31_FWD_TWIDDLES.w256[(m & 63u) << 1];
+            kb31_t diff = u - v;
+            diff *= tw;
+            s_ntt[m] = u + v;
+            s_ntt[m + 64u] = diff;
+        }
+        __syncthreads();
+
+        // Stage 5: half = 32
+        if ((m & 32u) == 0u) {
+            kb31_t u = s_ntt[m];
+            kb31_t v = s_ntt[m + 32u];
+            kb31_t tw;
+            tw.val = KB31_FWD_TWIDDLES.w256[(m & 31u) << 2];
+            kb31_t diff = u - v;
+            diff *= tw;
+            s_ntt[m] = u + v;
+            s_ntt[m + 32u] = diff;
+        }
+        __syncthreads();
+
+        // Stages 4..0 in warp shuffles (zero __syncthreads).
+        kb31_t val = s_ntt[m];
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 16);
+            kb31_t diff = peer - val;
+            diff *= tw16;
+            val = (lane & 16u) ? diff : (val + peer);
+        }
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 8);
+            kb31_t diff = peer - val;
+            diff *= tw8;
+            val = (lane & 8u) ? diff : (val + peer);
+        }
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 4);
+            kb31_t diff = peer - val;
+            diff *= tw4;
+            val = (lane & 4u) ? diff : (val + peer);
+        }
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 2);
+            kb31_t diff = peer - val;
+            diff *= tw2;
+            val = (lane & 2u) ? diff : (val + peer);
+        }
+        {
+            kb31_t peer;
+            peer.val = __shfl_xor_sync(0xffffffffu, val.val, 1);
+            val = (lane & 1u) ? (peer - val) : (val + peer);
+        }
+
+        d_subtrees[((q_base + qi) * num_polys + p) * 256u + m] = val;
+        __syncthreads();
+    }
+}
+
+// Generic fallback for small trees with bottom_levels < 8 (e.g. unit tests with height < 8).
+// Launch with grid = (num_queries, num_polys), block = 1 << bottom_levels.
+__global__ void evalDftQuerySubtreesGenericKernel(
+    const kb31_t* __restrict__ d_in,
+    kb31_t* __restrict__ d_subtrees,
+    const size_t* __restrict__ d_indices,
+    size_t num_queries,
+    size_t num_polys,
+    uint32_t log_height,
+    uint32_t log_blowup,
+    uint32_t bottom_levels) {
+    const size_t q = static_cast<size_t>(blockIdx.x);
+    const size_t p = static_cast<size_t>(blockIdx.y);
+    const uint32_t t = threadIdx.x;
+    const uint32_t subtree_leaves = 1u << bottom_levels;
+    if (q >= num_queries || p >= num_polys || t >= subtree_leaves) return;
+
+    const uint32_t L = log_height + log_blowup;
+    const size_t domain_size = static_cast<size_t>(1) << log_height;
+    const size_t leaf_idx = d_indices[q];
+    const uint32_t base =
+        static_cast<uint32_t>((leaf_idx >> bottom_levels) << bottom_levels);
+    const uint32_t row = base + t;
+    const uint32_t e24 =
+        (L == 0u) ? 0u : ((__brev(row) >> (32u - L)) << (24u - L));
+    const kb31_t x = lookup_fwd_twiddle_e24(e24);
+
+    const kb31_t* poly_in = d_in + p * domain_size;
+    kb31_t acc = kb31_t::zero();
+    for (int n = static_cast<int>(domain_size) - 1; n >= 0; --n) {
+        acc *= x;
+        acc += poly_in[n];
+    }
+    d_subtrees[(q * num_polys + p) * subtree_leaves + t] = acc;
+}
+
+extern "C" void* eval_dft_query_subtrees_256_koala_bear_kernel() {
+    return (void*)evalDftQuerySubtrees256Kernel;
+}
+
+extern "C" void* eval_dft_query_subtrees_generic_koala_bear_kernel() {
+    return (void*)evalDftQuerySubtreesGenericKernel;
 }

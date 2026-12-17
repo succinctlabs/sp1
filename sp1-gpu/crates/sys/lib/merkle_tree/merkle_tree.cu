@@ -393,11 +393,77 @@ __global__ void recomputeBottomPaths(
     }
 }
 
-// Fast RATE-packed bottom path recomputation for KoalaBear16.
-template <typename Hasher_t, typename HashParams>
-__global__ void recomputeBottomPathsPacked(
+
+// Recomputes the bottom `bottom_levels` path siblings of each query from a compact
+// `[numIndices, widths, 1 << bottom_levels]` subtrees buffer (generic / BN254).
+template <typename Hasher_t, typename HashParams, typename HasherState_t>
+__global__ void recomputeBottomPathsFromSubtrees(
     Hasher_t hasher,
-    const typename HashParams::F_t* __restrict__ input,
+    kb31_t* subtrees,
+    typename HashParams::F_t (*paths)[HashParams::DIGEST_WIDTH],
+    const size_t* __restrict__ indices,
+    size_t index_shift,
+    size_t numIndices,
+    size_t widths,
+    size_t tree_height,
+    size_t bottom_levels) {
+    using FDW_t = poseidon2::FDW_t<HashParams>;
+    static_assert(
+        sizeof(FDW_t) == HashParams::DIGEST_WIDTH * sizeof(typename HashParams::F_t),
+        "digest slots must be tightly packed");
+    extern __shared__ unsigned char smemRaw[];
+    FDW_t* nodes = reinterpret_cast<FDW_t*>(smemRaw);
+
+    const size_t subtreeLeaves = (size_t)1 << bottom_levels;
+    const size_t mask = subtreeLeaves - 1;
+
+    for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {
+        const size_t local = (indices[q] >> index_shift) & mask;
+        kb31_t* qSubtree = subtrees + ((q * widths) << bottom_levels);
+
+        for (size_t t = threadIdx.x; t < subtreeLeaves; t += blockDim.x) {
+            HasherState_t state;
+            state.absorbRow(hasher, qSubtree, static_cast<int>(t), widths, subtreeLeaves);
+            state.finalize(hasher, nodes[t].v);
+        }
+        __syncthreads();
+
+        size_t levelBase = 0;
+        size_t levelLen = subtreeLeaves;
+        for (size_t k = 0; k < bottom_levels; k++) {
+            if (threadIdx.x == 0) {
+                FDW_t* sibling = &nodes[levelBase + ((local >> k) ^ 1)];
+                typename HashParams::F_t* path_digest = paths[q * tree_height + k];
+#pragma unroll
+                for (int j = 0; j < HashParams::DIGEST_WIDTH; j++) {
+                    path_digest[j] = sibling->v[j];
+                }
+            }
+            if (k + 1 == bottom_levels) {
+                break;
+            }
+            size_t nextBase = levelBase + levelLen;
+            for (size_t t = threadIdx.x; t < (levelLen >> 1); t += blockDim.x) {
+                hasher.compress(
+                    nodes[levelBase + 2 * t].v,
+                    nodes[levelBase + 2 * t + 1].v,
+                    nodes[nextBase + t].v);
+            }
+            __syncthreads();
+            levelBase = nextBase;
+            levelLen >>= 1;
+        }
+        __syncthreads();
+    }
+}
+
+// Fast RATE-packed bottom path recomputation from compact `[numIndices, widths, 1 << bottom_levels]`
+// query subtrees (KoalaBear16). Column stride is `1 << bottom_levels` (1 KB for 256 leaves),
+// avoiding L2/TLB thrashing.
+template <typename Hasher_t, typename HashParams>
+__global__ void recomputeBottomPathsPackedFromSubtrees(
+    Hasher_t hasher,
+    const typename HashParams::F_t* __restrict__ subtrees,
     typename HashParams::F_t (*paths)[HashParams::DIGEST_WIDTH],
     const size_t* __restrict__ indices,
     size_t index_shift,
@@ -415,13 +481,12 @@ __global__ void recomputeBottomPathsPacked(
     extern __shared__ unsigned char smemRaw[];
     FDW_t* nodes = reinterpret_cast<FDW_t*>(smemRaw);
 
-    const size_t matrixHeight = (size_t)1 << tree_height;
     const size_t subtreeLeaves = (size_t)1 << bottom_levels;
+    const size_t mask = subtreeLeaves - 1;
 
     for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {
-        const size_t leafIdx = indices[q] >> index_shift;
-        const size_t base = (leafIdx >> bottom_levels) << bottom_levels;
-        const size_t local = leafIdx - base;
+        const size_t local = (indices[q] >> index_shift) & mask;
+        const F_t* qSubtree = subtrees + ((q * widths) << bottom_levels);
 
         for (size_t t = threadIdx.x; t < subtreeLeaves; t += blockDim.x) {
             __align__(16) F_t state[WIDTH];
@@ -429,14 +494,14 @@ __global__ void recomputeBottomPathsPacked(
             for (int i = 0; i < WIDTH; i++) {
                 state[i].set_to_zero();
             }
-            const F_t* col = input + (base + t);
+            const F_t* col = qSubtree + t;
             size_t j = 0;
             for (; j + RATE <= widths; j += RATE) {
 #pragma unroll
                 for (int k = 0; k < RATE; k++) {
-                    state[k] = col[k * matrixHeight];
+                    state[k] = col[k * subtreeLeaves];
                 }
-                col += RATE * matrixHeight;
+                col += RATE * subtreeLeaves;
                 hasher.permute(state, state);
             }
             const size_t rem = widths - j;
@@ -444,7 +509,7 @@ __global__ void recomputeBottomPathsPacked(
 #pragma unroll
                 for (int k = 0; k < RATE; k++) {
                     if ((size_t)k < rem) {
-                        state[k] = col[k * matrixHeight];
+                        state[k] = col[k * subtreeLeaves];
                     }
                 }
                 hasher.permute(state, state);
@@ -658,6 +723,19 @@ extern "C" void* recompute_bottom_paths_merkle_tree_bn254_kernel() {
         poseidon2::Bn254HasherState>;
 }
 
+extern "C" void* recompute_bottom_paths_from_subtrees_merkle_tree_koala_bear_16_kernel() {
+    return (void*)recomputeBottomPathsPackedFromSubtrees<
+        poseidon2::KoalaBearHasher,
+        poseidon2_kb31_16::KoalaBear>;
+}
+
+extern "C" void* recompute_bottom_paths_from_subtrees_merkle_tree_bn254_kernel() {
+    return (void*)recomputeBottomPathsFromSubtrees<
+        poseidon2::Bn254Hasher,
+        poseidon2_bn254_3::Bn254,
+        poseidon2::Bn254HasherState>;
+}
+
 // Direct single-tensor opening gather with index_shift, avoiding host pointer-table uploads
 // and parallelizing across both queries and columns.
 __global__ void computeOpeningsDirect(
@@ -678,8 +756,33 @@ __global__ void computeOpeningsDirect(
     }
 }
 
+// Gathers query openings from a compact `[numIndices, width, 1 << bottom_levels]` subtrees buffer
+// where `subtrees[((q * width + j) << bottom_levels) + t] == full_tensor[j, base_q + t]`.
+__global__ void computeOpeningsFromSubtrees(
+    const kb31_t* __restrict__ subtrees,
+    kb31_t* __restrict__ output,
+    const size_t* __restrict__ indices,
+    size_t index_shift,
+    size_t numIndices,
+    size_t width,
+    size_t bottom_levels) {
+    const size_t total = numIndices * width;
+    const size_t mask = ((size_t)1 << bottom_levels) - 1;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)blockDim.x * gridDim.x) {
+        const size_t q = idx / width;
+        const size_t j = idx - q * width;
+        const size_t local = (indices[q] >> index_shift) & mask;
+        output[idx] = subtrees[((q * width + j) << bottom_levels) + local];
+    }
+}
+
 extern "C" void* compute_openings_direct_merkle_tree_kernel() {
     return (void*)computeOpeningsDirect;
+}
+
+extern "C" void* compute_openings_from_subtrees_merkle_tree_kernel() {
+    return (void*)computeOpeningsFromSubtrees;
 }
 
 

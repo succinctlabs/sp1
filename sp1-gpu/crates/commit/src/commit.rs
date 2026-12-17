@@ -34,10 +34,8 @@ pub fn commit_multilinears<GC: IopCtx<F = Felt, EF = Ext>, P: CudaTcsProver<GC>>
         index.values().map(|x| x.num_polys).collect::<Vec<_>>(),
     );
 
-    let drop_traces = drop_main_traces && !use_preprocessed;
-
     let (commitment, data) =
-        basefold_prover.encode_and_commit(use_preprocessed, drop_traces, jagged_trace_mle)?;
+        basefold_prover.encode_and_commit(use_preprocessed, drop_main_traces, jagged_trace_mle)?;
 
     let num_added_cols = padding.div_ceil(1 << max_log_row_count).max(1);
 

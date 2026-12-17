@@ -14,12 +14,16 @@ use sp1_gpu_cudart::{
         merkle_tree::{
             compress_merkle_tree_bn254_kernel, compress_merkle_tree_koala_bear_16_kernel,
             compress_top_levels_bn254_kernel, compress_top_levels_koala_bear_16_kernel,
-            compute_openings_direct_merkle_tree_kernel, compute_openings_merkle_tree_bn254_kernel,
+            compute_openings_direct_merkle_tree_kernel,
+            compute_openings_from_subtrees_merkle_tree_kernel,
+            compute_openings_merkle_tree_bn254_kernel,
             compute_openings_merkle_tree_koala_bear_16_kernel,
             compute_paths_merkle_tree_bn254_kernel, compute_paths_merkle_tree_koala_bear_16_kernel,
             leaf_hash_compress_bottom5_koala_bear_16_kernel,
             leaf_hash_compress_full_koala_bear_16_kernel, leaf_hash_merkle_tree_bn254_kernel,
             leaf_hash_merkle_tree_koala_bear_16_kernel,
+            recompute_bottom_paths_from_subtrees_merkle_tree_bn254_kernel,
+            recompute_bottom_paths_from_subtrees_merkle_tree_koala_bear_16_kernel,
             recompute_bottom_paths_merkle_tree_bn254_kernel,
             recompute_bottom_paths_merkle_tree_koala_bear_16_kernel,
         },
@@ -58,6 +62,8 @@ pub unsafe trait MerkleTreeSingleLayerKernels<GC: IopCtx>: 'static + Send + Sync
     fn recompute_bottom_paths_block_dim(bottom: usize) -> usize {
         (1usize << bottom).min(256)
     }
+
+    fn recompute_bottom_paths_from_subtrees_kernel() -> KernelPtr;
 
     fn compute_openings_kernel() -> KernelPtr;
 }
@@ -127,6 +133,32 @@ pub trait CudaTcsProver<GC: IopCtx>: Send + Sync + 'static {
         &self,
         data: &MerkleTreeProverData<GC::Digest>,
         leaf_tensor: &Tensor<GC::F, TaskScope>,
+        indices: &Buffer<usize, TaskScope>,
+        index_shift: usize,
+        out: &mut Buffer<GC::Digest, TaskScope>,
+        out_offset: usize,
+    ) -> Result<(), ProverError>;
+
+    /// Enqueue gathering openings from a compact
+    /// `[indices.len(), data.3, 1 << data.0.truncated_levels()]` subtrees buffer into
+    /// `out[out_offset .. out_offset + indices.len() * data.3]` without syncing.
+    fn enqueue_openings_from_subtrees_into(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        subtrees: &Buffer<GC::F, TaskScope>,
+        indices: &Buffer<usize, TaskScope>,
+        index_shift: usize,
+        out: &mut Buffer<GC::F, TaskScope>,
+        out_offset: usize,
+    );
+
+    /// Enqueue computing Merkle paths for `data` from a compact
+    /// `[indices.len(), data.3, 1 << data.0.truncated_levels()]` subtrees buffer
+    /// into `out[out_offset .. out_offset + indices.len() * data.0.height]` without syncing.
+    fn enqueue_paths_from_subtrees_into(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        subtrees: &Buffer<GC::F, TaskScope>,
         indices: &Buffer<usize, TaskScope>,
         index_shift: usize,
         out: &mut Buffer<GC::Digest, TaskScope>,
@@ -421,6 +453,121 @@ where
         }
     }
 
+    fn enqueue_openings_from_subtrees_into(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        subtrees: &Buffer<GC::F, TaskScope>,
+        indices: &Buffer<usize, TaskScope>,
+        index_shift: usize,
+        out: &mut Buffer<GC::F, TaskScope>,
+        out_offset: usize,
+    ) {
+        let width = data.3;
+        let bottom = data.0.truncated_levels();
+        assert_eq!(
+            subtrees.len(),
+            indices.len() * width * (1usize << bottom),
+            "subtrees buffer does not match the tree"
+        );
+        let total = indices.len() * width;
+        assert!(out_offset + total <= out.capacity(), "openings output buffer too small");
+        if total == 0 {
+            return;
+        }
+        let scope = out.backend().clone();
+        unsafe {
+            let out_ptr = out.as_mut_ptr().add(out_offset);
+            let block_dim = 256usize;
+            let grid_dim = total.div_ceil(block_dim);
+            let args = args!(
+                subtrees.as_ptr(),
+                out_ptr,
+                indices.as_ptr(),
+                index_shift,
+                indices.len(),
+                width,
+                bottom
+            );
+            scope
+                .launch_kernel(
+                    compute_openings_from_subtrees_merkle_tree_kernel(),
+                    grid_dim,
+                    block_dim,
+                    &args,
+                    0,
+                )
+                .unwrap();
+        }
+    }
+
+    fn enqueue_paths_from_subtrees_into(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        subtrees: &Buffer<GC::F, TaskScope>,
+        indices: &Buffer<usize, TaskScope>,
+        index_shift: usize,
+        out: &mut Buffer<GC::Digest, TaskScope>,
+        out_offset: usize,
+    ) -> Result<(), ProverError> {
+        let tree = &data.0;
+        let height = tree.height;
+        let bottom = tree.truncated_levels();
+        let width = data.3;
+        assert_eq!(
+            subtrees.len(),
+            indices.len() * width * (1usize << bottom),
+            "subtrees buffer does not match the tree"
+        );
+        let count = indices.len() * height;
+        assert!(out_offset + count <= out.capacity(), "paths output buffer too small");
+        if count == 0 {
+            return Ok(());
+        }
+        let scope = out.backend().clone();
+        unsafe {
+            let out_ptr = out.as_mut_ptr().add(out_offset);
+            if bottom > 0 {
+                let subtree = 1usize << bottom;
+                let shared_mem = (2 * subtree - 2) * std::mem::size_of::<GC::Digest>();
+                let args = args!(
+                    self.hasher_device.as_raw(),
+                    subtrees.as_ptr(),
+                    out_ptr,
+                    indices.as_ptr(),
+                    index_shift,
+                    indices.len(),
+                    width,
+                    height,
+                    bottom
+                );
+                scope.launch_kernel(
+                    K::recompute_bottom_paths_from_subtrees_kernel(),
+                    indices.len(),
+                    subtree.min(256),
+                    &args,
+                    shared_mem,
+                )?;
+            }
+
+            if tree.stored_height > 0 {
+                let block_dim = 256;
+                let grid_dim = indices.len().div_ceil(block_dim);
+                let args = args!(
+                    out_ptr,
+                    height,
+                    bottom,
+                    indices.as_ptr(),
+                    index_shift + bottom,
+                    indices.len(),
+                    tree.digests.as_ptr(),
+                    tree.stored_height
+                );
+                scope.launch_kernel(K::compute_paths_kernel(), grid_dim, block_dim, &args, 0)?;
+            }
+        }
+        Ok(())
+    }
+
     fn prove_openings_at_indices(
         &self,
         data: &MerkleTreeProverData<GC::Digest>,
@@ -575,6 +722,11 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
     }
 
     #[inline]
+    fn recompute_bottom_paths_from_subtrees_kernel() -> KernelPtr {
+        unsafe { recompute_bottom_paths_from_subtrees_merkle_tree_koala_bear_16_kernel() }
+    }
+
+    #[inline]
     fn compute_openings_kernel() -> KernelPtr {
         unsafe { compute_openings_merkle_tree_koala_bear_16_kernel() }
     }
@@ -606,6 +758,11 @@ unsafe impl MerkleTreeSingleLayerKernels<BNGC<SP1Field, SP1ExtensionField>>
     #[inline]
     fn recompute_bottom_paths_kernel() -> KernelPtr {
         unsafe { recompute_bottom_paths_merkle_tree_bn254_kernel() }
+    }
+
+    #[inline]
+    fn recompute_bottom_paths_from_subtrees_kernel() -> KernelPtr {
+        unsafe { recompute_bottom_paths_from_subtrees_merkle_tree_bn254_kernel() }
     }
 
     #[inline]

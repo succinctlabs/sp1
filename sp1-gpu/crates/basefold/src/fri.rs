@@ -13,7 +13,7 @@ use slop_commit::Rounds;
 use slop_merkle_tree::{MerkleTreeOpeningAndProof, MerkleTreeTcsProof};
 use slop_multilinear::{partial_lagrange_blocking, Mle, MultilinearPcsChallenger, Point};
 use slop_symmetric::CryptographicHasher;
-use slop_tensor::Tensor;
+use slop_tensor::{Tensor, TensorView};
 use sp1_primitives::{SP1ExtensionField, SP1Field, SP1GlobalContext};
 
 use sp1_gpu_challenger::KoalaBearDuplexChallenger;
@@ -23,9 +23,10 @@ use sp1_gpu_cudart::{
         basefold::{
             basefold_fused_fri_tail_duplex_kernel, batch_and_flatten_koala_bear_base_ext_kernel,
             batch_koala_bear_base_ext_kernel, batch_koala_bear_base_ext_kernel_flattened,
-            dot_even_ext_koala_bear_kernel, flatten_to_base_koala_bear_base_ext_kernel,
-            fold_leaves_final_koala_bear_kernel, fold_leaves_to_leaves_koala_bear_kernel,
-            fold_mle_eq_and_dot_even_koala_bear_kernel,
+            dot_even_ext_koala_bear_kernel, eval_dft_query_subtrees_256_koala_bear_kernel,
+            eval_dft_query_subtrees_generic_koala_bear_kernel,
+            flatten_to_base_koala_bear_base_ext_kernel, fold_leaves_final_koala_bear_kernel,
+            fold_leaves_to_leaves_koala_bear_kernel, fold_mle_eq_and_dot_even_koala_bear_kernel,
             transpose_even_odd_koala_bear_base_ext_kernel,
         },
         runtime::KernelPtr,
@@ -269,6 +270,79 @@ const _: () = assert!(std::mem::size_of::<PackedDuplexState>() == 136);
 const _: () = assert!(std::mem::size_of::<FriTailRoundBufs>() == 768);
 const _: () = assert!(std::mem::size_of::<FriTailOutput>() == 1304);
 
+fn eval_dft_query_subtrees(
+    virtual_tensor: TensorView<'_, Felt, TaskScope>,
+    indices: &Buffer<usize, TaskScope>,
+    log_height: u32,
+    log_blowup: u32,
+    bottom_levels: usize,
+) -> Buffer<Felt, TaskScope> {
+    let num_queries = indices.len();
+    let num_polys = virtual_tensor.sizes()[0];
+    let subtree_leaves = 1usize << bottom_levels;
+    let scope = indices.backend().clone();
+    let mut subtrees = Buffer::<Felt, TaskScope>::with_capacity_in(
+        num_queries * num_polys * subtree_leaves,
+        scope.clone(),
+    );
+    unsafe {
+        subtrees.assume_init();
+    }
+    if num_queries == 0 || num_polys == 0 {
+        return subtrees;
+    }
+    if bottom_levels == 8 {
+        const Q_TILE: usize = 12;
+        let grid = (num_queries.div_ceil(Q_TILE), num_polys, 1usize);
+        let block = 256usize;
+        let args = args!(
+            virtual_tensor.as_ptr(),
+            subtrees.as_mut_ptr(),
+            indices.as_ptr(),
+            num_queries,
+            num_polys,
+            log_height,
+            log_blowup
+        );
+        unsafe {
+            scope
+                .launch_kernel(
+                    eval_dft_query_subtrees_256_koala_bear_kernel(),
+                    grid,
+                    block,
+                    &args,
+                    0,
+                )
+                .unwrap();
+        }
+    } else {
+        let grid = (num_queries, num_polys, 1usize);
+        let block = subtree_leaves;
+        let bottom_u32 = bottom_levels as u32;
+        let args = args!(
+            virtual_tensor.as_ptr(),
+            subtrees.as_mut_ptr(),
+            indices.as_ptr(),
+            num_queries,
+            num_polys,
+            log_height,
+            log_blowup,
+            bottom_u32
+        );
+        unsafe {
+            scope
+                .launch_kernel(
+                    eval_dft_query_subtrees_generic_koala_bear_kernel(),
+                    grid,
+                    block,
+                    &args,
+                    0,
+                )
+                .unwrap();
+        }
+    }
+    subtrees
+}
 pub struct FriCudaProver<GC, P, F> {
     pub tcs_prover: P,
     pub config: FriConfig<F>,
@@ -425,7 +499,6 @@ where
         GC::Challenger: DeviceGrindingChallenger<Witness = GC::F>,
     {
         let scope = mles.dense().dense.backend().clone();
-
         let total_num_polynomials = mles.dense().dense.len() >> self.log_height;
         let num_batching_variables = total_num_polynomials.next_power_of_two().ilog2();
 
@@ -711,7 +784,7 @@ where
         indices_device.extend_from_host_slice(&query_indices).unwrap();
 
         let total_openings_elems: usize =
-            codewords.iter().map(|c| num_queries * c.sizes()[0]).sum::<usize>()
+            prover_data.iter().map(|d| num_queries * d.merkle_tree_tcs_data.3).sum::<usize>()
                 + commit_phase_values.iter().map(|l| num_queries * l.sizes()[0]).sum::<usize>();
         let total_paths_elems: usize = prover_data
             .iter()
@@ -730,26 +803,62 @@ where
 
         let mut openings_offset = 0usize;
         let mut paths_offset = 0usize;
-        for (data, codeword) in prover_data.iter().zip(codewords.iter()) {
-            self.tcs_prover.enqueue_openings_into(
-                codeword,
-                &indices_device,
-                0,
-                &mut all_openings_dev,
-                openings_offset,
-            );
-            openings_offset += num_queries * codeword.sizes()[0];
-
-            self.tcs_prover
-                .enqueue_paths_into(
-                    &data.merkle_tree_tcs_data,
+        let num_prover_rounds = prover_data.len();
+        for (round_idx, data) in prover_data.iter().enumerate() {
+            let width = data.merkle_tree_tcs_data.3;
+            if let Some(ref codeword) = data.codeword_mle {
+                self.tcs_prover.enqueue_openings_into(
                     codeword,
                     &indices_device,
                     0,
-                    &mut all_paths_dev,
-                    paths_offset,
-                )
-                .map_err(BasefoldProverError::TcsCommitError)?;
+                    &mut all_openings_dev,
+                    openings_offset,
+                );
+                self.tcs_prover
+                    .enqueue_paths_into(
+                        &data.merkle_tree_tcs_data,
+                        codeword,
+                        &indices_device,
+                        0,
+                        &mut all_paths_dev,
+                        paths_offset,
+                    )
+                    .map_err(BasefoldProverError::TcsCommitError)?;
+            } else {
+                let virtual_tensor = if num_prover_rounds == 2 && round_idx == 0 {
+                    mles.preprocessed_virtual_tensor(self.log_height)
+                } else {
+                    mles.main_virtual_tensor(self.log_height)
+                };
+                debug_assert_eq!(virtual_tensor.sizes()[0], width);
+                let bottom_levels = data.merkle_tree_tcs_data.0.truncated_levels();
+                let subtrees = eval_dft_query_subtrees(
+                    virtual_tensor,
+                    &indices_device,
+                    self.log_height,
+                    self.config.log_blowup as u32,
+                    bottom_levels,
+                );
+                self.tcs_prover.enqueue_openings_from_subtrees_into(
+                    &data.merkle_tree_tcs_data,
+                    &subtrees,
+                    &indices_device,
+                    0,
+                    &mut all_openings_dev,
+                    openings_offset,
+                );
+                self.tcs_prover
+                    .enqueue_paths_from_subtrees_into(
+                        &data.merkle_tree_tcs_data,
+                        &subtrees,
+                        &indices_device,
+                        0,
+                        &mut all_paths_dev,
+                        paths_offset,
+                    )
+                    .map_err(BasefoldProverError::TcsCommitError)?;
+            }
+            openings_offset += num_queries * width;
             paths_offset += num_queries * data.merkle_tree_tcs_data.0.height;
         }
 
@@ -788,9 +897,9 @@ where
         let mut paths_cursor = 0usize;
 
         let mut component_polynomials_query_openings_and_proofs =
-            Vec::with_capacity(codewords.len());
-        for (data, codeword) in prover_data.iter().zip(codewords.iter()) {
-            let width = codeword.sizes()[0];
+            Vec::with_capacity(num_prover_rounds);
+        for data in prover_data.iter() {
+            let width = data.merkle_tree_tcs_data.3;
             let open_len = num_queries * width;
             let values = Tensor::from(
                 all_openings_host[openings_cursor..openings_cursor + open_len].to_vec(),
@@ -928,6 +1037,73 @@ mod tests {
                 assert_eq!(actual, expected, "log_height={log_height}, index={i}");
             }
         }
+    }
+
+    #[test]
+    fn test_eval_dft_query_subtrees() {
+        use crate::CudaB31Kernels;
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(20261217);
+        run_sync_in_place(|scope| {
+            CudaB31Kernels::initialize_twiddles(18, &scope).unwrap();
+            for (log_height, log_blowup, bottom_levels, num_polys, num_queries) in [
+                (4u32, 2u32, 0usize, 3usize, 7usize),
+                (5, 3, 4, 5, 13),
+                (6, 3, 8, 4, 15),
+                (8, 2, 8, 3, 25),
+                (9, 2, 8, 3, 25),
+                (12, 3, 8, 4, 30),
+            ] {
+                let domain_size = 1usize << log_height;
+                let codeword_size = 1usize << (log_height + log_blowup);
+                let subtree_leaves = 1usize << bottom_levels;
+                let input = Tensor::<Felt>::rand(&mut rng, [num_polys, domain_size]);
+                let query_indices: Vec<usize> =
+                    (0..num_queries).map(|_| rng.gen_range(0..codeword_size)).collect();
+
+                let input_dev = DeviceTensor::from_host(&input, &scope).unwrap();
+                let mut full_cw_dev =
+                    Tensor::<Felt, TaskScope>::with_sizes_in([num_polys, codeword_size], scope.clone());
+                unsafe {
+                    full_cw_dev.assume_init();
+                }
+                encode_batch(
+                    CudaDftKoalaBear::default(),
+                    log_blowup,
+                    input_dev.view().as_view(),
+                    &mut full_cw_dev,
+                )
+                .unwrap();
+                let full_cw_host = DeviceTensor::from_raw(full_cw_dev).to_host().unwrap();
+
+                let mut indices_dev = Buffer::with_capacity_in(num_queries, scope.clone());
+                indices_dev.extend_from_host_slice(&query_indices).unwrap();
+                let subtrees_dev = eval_dft_query_subtrees(
+                    input_dev.view().as_view(),
+                    &indices_dev,
+                    log_height,
+                    log_blowup,
+                    bottom_levels,
+                );
+                let subtrees_host = unsafe { subtrees_dev.copy_into_host_vec() };
+
+                for (q, &idx) in query_indices.iter().enumerate() {
+                    let base = (idx >> bottom_levels) << bottom_levels;
+                    for p in 0..num_polys {
+                        for t in 0..subtree_leaves {
+                            let expected = full_cw_host.as_slice()[p * codeword_size + base + t];
+                            let actual =
+                                subtrees_host[(q * num_polys + p) * subtree_leaves + t];
+                            assert_eq!(
+                                actual, expected,
+                                "mismatch at lh={log_height} lb={log_blowup} bl={bottom_levels} q={q} p={p} t={t}"
+                            );
+                        }
+                    }
+                }
+            }
+        })
+        .unwrap();
     }
 
     #[test]

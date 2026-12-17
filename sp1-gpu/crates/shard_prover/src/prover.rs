@@ -431,8 +431,9 @@ impl ShardWorkspace {
         if codeword {
             self.codeword + logup.max(self.openings)
         } else {
-            // The commit and the openings hold the codeword and its Merkle tree for a while.
-            (self.codeword + 3 * SCRATCH_BYTES).max(logup).max(self.zerocheck)
+            // The commit holds the codeword and its Merkle tree briefly, then drops it before
+            // LogUp, zerocheck, and FRI openings (which evaluate query subtrees directly).
+            (self.codeword + 3 * SCRATCH_BYTES).max(logup).max(self.zerocheck).max(self.openings)
         }
     }
 }
@@ -501,7 +502,11 @@ where
                         ShardWorkspace::new(codeword * shape.main, cells, shape.interaction_rows);
                     // A large shard decides at LogUp what it keeps, and takes permits then.
                     let small = shape.interaction_rows < ShardWorkspace::LARGE;
-                    6 * cells + codeword * setup + parts.peak(small, small)
+                    if self.inner.drop_ldes {
+                        6 * cells + (codeword * setup).max(parts.peak(false, small))
+                    } else {
+                        6 * cells + codeword * setup + parts.peak(small, small)
+                    }
                 },
                 true,
             )
@@ -903,13 +908,25 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                         .codeword_mle
                         .as_ref()
                         .map_or(0, |codeword| codeword.total_len() * size_of::<Felt>());
+                    let reserved_codeword_bytes = if self.drop_ldes {
+                        (traces.dense().main_size() * size_of::<Felt>())
+                            << self.basefold_prover.config.log_blowup()
+                    } else {
+                        codeword_bytes
+                    };
                     let parts = ShardWorkspace::new(
-                        codeword_bytes,
+                        reserved_codeword_bytes,
                         traces.dense().dense.len(),
                         interaction_rows,
                     );
                     let least = parts.peak(false, false);
-                    let own = if permit.try_grow(parts.peak(true, true) - least) {
+                    let own = if self.drop_ldes {
+                        if permit.try_grow(parts.peak(false, true) - least) {
+                            workspace
+                        } else {
+                            0
+                        }
+                    } else if permit.try_grow(parts.peak(true, true) - least) {
                         workspace
                     } else if permit.try_grow(parts.peak(false, true) - least) {
                         workspace.saturating_sub(codeword_bytes)

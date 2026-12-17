@@ -50,7 +50,7 @@ pub fn local_gpu_opts() -> SP1CoreOpts {
 
     opts.global_dependencies_opt = true;
     opts.recompute_gkr_trace = false;
-    opts.drop_ldes = opts.full_size_shards && gpu_memory_gb <= 30;
+    opts.drop_ldes = gpu_memory_gb <= 30;
 
     opts
 }
@@ -93,10 +93,18 @@ pub async fn recursion_prover_and_verifier(
     CudaShardProver<SP1GlobalContext, CudaProverRecursionComponents>,
     MachineVerifier<SP1GlobalContext, InnerSC<CompressAir<SP1Field>>>,
 ) {
+    let opts = local_gpu_opts();
     let recursion_verifier = SP1CudaProverComponents::compress_verifier();
     (
-        new_cuda_prover(&recursion_verifier, RECURSION_TRACE_ALLOCATION, 4, false, false, scope)
-            .await,
+        new_cuda_prover(
+            &recursion_verifier,
+            RECURSION_TRACE_ALLOCATION,
+            4,
+            false,
+            opts.drop_ldes,
+            scope,
+        )
+        .await,
         recursion_verifier,
     )
 }
@@ -147,7 +155,7 @@ pub async fn cuda_worker_builder_with_machine(
         RECURSION_TRACE_ALLOCATION,
         buffers.clone(),
         false,
-        false,
+        opts.drop_ldes,
         scope.clone(),
     ));
 
@@ -157,7 +165,7 @@ pub async fn cuda_worker_builder_with_machine(
         SHRINK_TRACE_ALLOCATION,
         buffers.clone(),
         false,
-        false,
+        opts.drop_ldes,
         scope.clone(),
     ));
 
@@ -167,7 +175,7 @@ pub async fn cuda_worker_builder_with_machine(
         WRAP_TRACE_ALLOCATION,
         buffers,
         false,
-        false,
+        opts.drop_ldes,
         scope,
     ));
 
