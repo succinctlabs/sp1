@@ -40,7 +40,7 @@ __device__ __forceinline__ void duplex_observe_poly4_and_sample_warp16(
         sponge_lane, reinterpret_cast<sp1_duplex::PackedDuplexState&>(s_ch), s_vals, s_alpha, lane);
 }
 
-__device__ __noinline__ void interpolate_gkr_device(
+__device__ __forceinline__ void interpolate_gkr_device(
     const ext_t& z,
     const ext_t& y0,
     const ext_t& y1,

@@ -2,9 +2,11 @@
 #include "fields/kb31_extension_t.cuh"
 #include "fields/kb31_t.cuh"
 #include "challenger/challenger.cuh"
+#include "poseidon2/duplex_challenger_warp16.cuh"
 #include "runtime/exception.cuh"
 #include <cooperative_groups.h>
 #include <cstdio>
+#include <type_traits>
 
 // The points are stored in column major order.
 template<typename F>
@@ -561,7 +563,24 @@ __global__ void fusedJaggedEvalSumcheck(
     __shared__ EF s_z_index[MAX_LAYERS];
     __shared__ EF s_next_rho[MAX_LAYERS];
     __shared__ EF s_red[2][8];
+    __shared__ EF s_coeffs[3];
     __shared__ EF s_alpha;
+    __shared__ sp1_duplex::PackedDuplexState s_ch;
+
+    kb31_t sponge_lane = kb31_t::zero();
+    if constexpr (std::is_same_v<Challenger, DuplexChallenger>) {
+        if (bid == 0 && tid < 16) {
+            sponge_lane = challenger.raw_sponge()[tid];
+            if (tid < 8) {
+                s_ch.input_buffer[tid] = challenger.raw_input()[tid];
+                s_ch.output_buffer[tid] = challenger.raw_output()[tid];
+            }
+            if (tid == 0) {
+                s_ch.in_len = static_cast<uint32_t>(challenger.raw_sizes()[0]);
+                s_ch.out_len = static_cast<uint32_t>(challenger.raw_sizes()[1]);
+            }
+        }
+    }
 
     for (int l = tid; l < MAX_LAYERS; l += blockDim.x) {
         s_z_row[l] = (l < (int)z_row_length) ? EF::load(z_row, (int)z_row_length - 1 - l) : EF::zero();
@@ -606,6 +625,94 @@ __global__ void fusedJaggedEvalSumcheck(
             st.s[k] = EF::load(bot_buf, k * num_columns + col);
         }
         return st;
+    };
+
+    auto reduce_and_sample = [&](int round, const EF& sum0, const EF& sumHalf, bool save_next_rho) {
+        EF blk0, blkHalf;
+        blockReduceSum2(sum0, sumHalf, s_red, blk0, blkHalf);
+        if (nblocks > 1) {
+            if (tid == 0) {
+                EF::store(g_block_red0, bid, blk0);
+                EF::store(g_block_red1, bid, blkHalf);
+            }
+            grid.sync();
+        }
+
+        if (bid == 0) {
+            if (tid == 0) {
+                EF total0 = blk0;
+                EF totalHalf = blkHalf;
+                if (nblocks > 1) {
+                    total0 = EF::load(g_block_red0, 0);
+                    totalHalf = EF::load(g_block_red1, 0);
+                    for (int b = 1; b < nblocks; b++) {
+                        total0 += EF::load(g_block_red0, b);
+                        totalHalf += EF::load(g_block_red1, b);
+                    }
+                }
+                const EF y_0 = total0;
+                const EF y_half = totalHalf * half_base;
+                const EF y_1 = claim - y_0;
+                EF::store(sum_values_out, 3 * round + 0, y_0);
+                EF::store(sum_values_out, 3 * round + 1, y_half);
+                EF::store(sum_values_out, 3 * round + 2, y_1);
+
+                EF quadratic = y_0 + y_1 - y_half - y_half;
+                quadratic += quadratic;
+                s_coeffs[0] = y_0;
+                s_coeffs[1] = y_1 - y_0 - quadratic;
+                s_coeffs[2] = quadratic;
+            }
+            if constexpr (std::is_same_v<Challenger, DuplexChallenger>) {
+                if (tid < 16) {
+                    __syncwarp(0xffffu);
+                    sp1_duplex::duplex_observe_12_and_sample_ext_warp16(
+                        sponge_lane,
+                        s_ch,
+                        reinterpret_cast<const kb31_t*>(s_coeffs),
+                        s_alpha,
+                        static_cast<uint32_t>(tid));
+                }
+            } else {
+                if (tid == 0) {
+                    EF c0 = s_coeffs[0];
+                    EF c1 = s_coeffs[1];
+                    EF c2 = s_coeffs[2];
+                    challenger.observe_ext(&c0);
+                    challenger.observe_ext(&c1);
+                    challenger.observe_ext(&c2);
+                    s_alpha = challenger.sample_ext();
+                }
+            }
+            if (tid == 0) {
+                const EF alpha = s_alpha;
+                if (nblocks > 1) {
+                    EF::store(g_alpha, 0, alpha);
+                }
+                EF::store(rho_out, 2 * P - 1 - round, alpha);
+                if (save_next_rho) {
+                    s_next_rho[round] = alpha;
+                }
+                EF t(s_coeffs[2]);
+                t *= alpha;
+                t += s_coeffs[1];
+                t *= alpha;
+                t += s_coeffs[0];
+                claim = t;
+            }
+        }
+
+        if (nblocks > 1) {
+            grid.sync();
+            if (bid != 0 && tid == 0) {
+                const EF alpha = EF::load(g_alpha, 0);
+                s_alpha = alpha;
+                if (save_next_rho) {
+                    s_next_rho[round] = alpha;
+                }
+            }
+        }
+        __syncthreads();
     };
 
     // ==================== PHASE 1: rounds 0 .. P - 1 (varying next_prefix_sum) ====================
@@ -682,55 +789,7 @@ __global__ void fusedJaggedEvalSumcheck(
             }
         }
 
-        EF blk0, blkHalf;
-        blockReduceSum2(sum0, sumHalf, s_red, blk0, blkHalf);
-        if (tid == 0) {
-            EF::store(g_block_red0, bid, blk0);
-            EF::store(g_block_red1, bid, blkHalf);
-        }
-        grid.sync();
-
-        if (bid == 0 && tid == 0) {
-            EF total0 = EF::load(g_block_red0, 0);
-            EF totalHalf = EF::load(g_block_red1, 0);
-            for (int b = 1; b < nblocks; b++) {
-                total0 += EF::load(g_block_red0, b);
-                totalHalf += EF::load(g_block_red1, b);
-            }
-            const EF y_0 = total0;
-            const EF y_half = totalHalf * half_base;
-            const EF y_1 = claim - y_0;
-            EF::store(sum_values_out, 3 * round + 0, y_0);
-            EF::store(sum_values_out, 3 * round + 1, y_half);
-            EF::store(sum_values_out, 3 * round + 2, y_1);
-
-            EF quadratic = y_0 + y_1 - y_half - y_half;
-            quadratic += quadratic;
-            EF coefficients[3] = {y_0, y_1 - y_0 - quadratic, quadratic};
-
-            challenger.observe_ext(&coefficients[0]);
-            challenger.observe_ext(&coefficients[1]);
-            challenger.observe_ext(&coefficients[2]);
-
-            const EF alpha = challenger.sample_ext();
-            EF::store(g_alpha, 0, alpha);
-            EF::store(rho_out, 2 * P - 1 - round, alpha);
-
-            EF t(coefficients[2]);
-            t *= alpha;
-            t += coefficients[1];
-            t *= alpha;
-            t += coefficients[0];
-            claim = t;
-        }
-        grid.sync();
-
-        if (tid == 0) {
-            const EF alpha = EF::load(g_alpha, 0);
-            s_alpha = alpha;
-            s_next_rho[round] = alpha;
-        }
-        __syncthreads();
+        reduce_and_sample(round, sum0, sumHalf, true);
 
         const EF alpha = s_alpha;
         const EF one_minus_alpha = EF::one() - alpha;
@@ -827,55 +886,9 @@ __global__ void fusedJaggedEvalSumcheck(
             }
         }
 
-        EF blk0, blkHalf;
-        blockReduceSum2(sum0, sumHalf, s_red, blk0, blkHalf);
-        if (tid == 0) {
-            EF::store(g_block_red0, bid, blk0);
-            EF::store(g_block_red1, bid, blkHalf);
-        }
-        grid.sync();
-
-        if (bid == 0 && tid == 0) {
-            EF total0 = EF::load(g_block_red0, 0);
-            EF totalHalf = EF::load(g_block_red1, 0);
-            for (int b = 1; b < nblocks; b++) {
-                total0 += EF::load(g_block_red0, b);
-                totalHalf += EF::load(g_block_red1, b);
-            }
-            const EF y_0 = total0;
-            const EF y_half = totalHalf * half_base;
-            const EF y_1 = claim - y_0;
-            EF::store(sum_values_out, 3 * round + 0, y_0);
-            EF::store(sum_values_out, 3 * round + 1, y_half);
-            EF::store(sum_values_out, 3 * round + 2, y_1);
-
-            EF quadratic = y_0 + y_1 - y_half - y_half;
-            quadratic += quadratic;
-            EF coefficients[3] = {y_0, y_1 - y_0 - quadratic, quadratic};
-
-            challenger.observe_ext(&coefficients[0]);
-            challenger.observe_ext(&coefficients[1]);
-            challenger.observe_ext(&coefficients[2]);
-
-            const EF alpha = challenger.sample_ext();
-            EF::store(g_alpha, 0, alpha);
-            EF::store(rho_out, 2 * P - 1 - round, alpha);
-
-            EF t(coefficients[2]);
-            t *= alpha;
-            t += coefficients[1];
-            t *= alpha;
-            t += coefficients[0];
-            claim = t;
-        }
-        grid.sync();
+        reduce_and_sample(round, sum0, sumHalf, false);
 
         if (k + 1 < P) {
-            if (tid == 0) {
-                s_alpha = EF::load(g_alpha, 0);
-            }
-            __syncthreads();
-
             const EF alpha = s_alpha;
             const EF one_minus_alpha = EF::one() - alpha;
             const bool update_bot = (k < num_layers);
@@ -894,6 +907,20 @@ __global__ void fusedJaggedEvalSumcheck(
                     b = applyLayerBackward(b, r, i, alpha, false, false, n_val);
                     storeBot(col, b);
                 }
+            }
+        }
+    }
+
+    if constexpr (std::is_same_v<Challenger, DuplexChallenger>) {
+        if (bid == 0 && tid < 16) {
+            challenger.raw_sponge()[tid] = sponge_lane;
+            if (tid < 8) {
+                challenger.raw_input()[tid] = s_ch.input_buffer[tid];
+                challenger.raw_output()[tid] = s_ch.output_buffer[tid];
+            }
+            if (tid == 0) {
+                challenger.raw_sizes()[0] = static_cast<size_t>(s_ch.in_len);
+                challenger.raw_sizes()[1] = static_cast<size_t>(s_ch.out_len);
             }
         }
     }

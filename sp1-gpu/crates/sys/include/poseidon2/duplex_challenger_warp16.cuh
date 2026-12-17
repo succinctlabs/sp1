@@ -114,30 +114,21 @@ ext_linear_warp16(uint32_t sv, uint32_t lane, uint32_t add_rc) {
     uint32_t sum = KB::kb_add32(sv, __shfl_xor_sync(0xffffu, sv, 4));
     sum = KB::kb_add32(sum, __shfl_xor_sync(0xffffu, sum, 8));
     const uint32_t x = KB::kb_add32(sv, sum);
-    const int base = static_cast<int>(lane & ~3u);
-    const uint32_t s0 = __shfl_sync(0xffffu, x, base + 0);
-    const uint32_t s1 = __shfl_sync(0xffffu, x, base + 1);
-    const uint32_t s2 = __shfl_sync(0xffffu, x, base + 2);
-    const uint32_t s3 = __shfl_sync(0xffffu, x, base + 3);
-    const uint32_t t01 = KB::kb_add32(s0, s1);
-    const uint32_t t23 = KB::kb_add32(s2, s3);
-    const uint32_t t0123 = KB::kb_add32(t01, t23);
-    const uint32_t sub = lane & 3u;
-    uint32_t yi;
-    if (sub == 0u) {
-        yi = KB::kb_add32(KB::kb_add32(t0123, s1), t01);
-    } else if (sub == 1u) {
-        yi = KB::kb_add32(KB::kb_add32(t0123, s1), KB::kb_add32(s2, s2));
-    } else if (sub == 2u) {
-        yi = KB::kb_add32(KB::kb_add32(t0123, s3), t23);
-    } else {
-        yi = KB::kb_add32(KB::kb_add32(t0123, s3), KB::kb_add32(s0, s0));
-    }
+    // M4 is circulant: y[sub] = t0123 + x[sub] + 2 * x[(sub + 1) & 3].
+    const uint32_t x_p1 = __shfl_xor_sync(0xffffu, x, 1);
+    const uint32_t t_pair = KB::kb_add32(x, x_p1);
+    const uint32_t t0123 = KB::kb_add32(t_pair, __shfl_xor_sync(0xffffu, t_pair, 2));
+    const int next_lane = static_cast<int>((lane & ~3u) | ((lane + 1u) & 3u));
+    const uint32_t x_next = __shfl_sync(0xffffu, x, next_lane);
+    const uint32_t two_next = KB::kb_add32(x_next, x_next);
+    const uint32_t yi = KB::kb_add32(KB::kb_add32(t0123, x), two_next);
     return KB::kb_add32(yi, add_rc);
 }
 
 // 16-lane warp-parallel KoalaBear16 Poseidon2 permutation (lanes 0..15 of warp 0).
-__device__ __noinline__ inline kb31_t poseidon2_permute_warp16(kb31_t s, uint32_t lane) {
+// Force-inlined so single-block callers (LogUp GKR fused tail, steppers, jagged eval)
+// avoid CUDA ABI stack frames and 144B/thread local-memory spills.
+__device__ __forceinline__ kb31_t poseidon2_permute_warp16(kb31_t s, uint32_t lane) {
     using KB = poseidon2_kb31_16::KoalaBear;
     using namespace poseidon2_kb31_16::constants;
 
@@ -157,17 +148,19 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_warp16(kb31_t s, uint32_
             s.val = KB::kb_add32(s.val, INTERNAL_ROUND_CONSTANTS[r].val);
             s = KB::sbox3(s);
         }
-        // Two unreduced lanes satisfy 2*(MOD + 16264) < UINT32_MAX, saving one 64-bit shuffle.
-        const uint32_t pair_sum = s.val + __shfl_xor_sync(0xffffu, s.val, 1);
-        uint64_t sum64 = static_cast<uint64_t>(pair_sum);
-        sum64 += shfl_xor_u64(0xffffu, sum64, 2);
-        sum64 += shfl_xor_u64(0xffffu, sum64, 4);
-        sum64 += shfl_xor_u64(0xffffu, sum64, 8);
+        // 32-bit 4-shuffle sum mod P: each lane starts < MOD + 16264, so after 4 steps
+        // max operand is < MOD + 130080 and 2*(MOD + 130080) < UINT32_MAX (no overflow).
+        uint32_t sum32 = KB::kb_add32(s.val, __shfl_xor_sync(0xffffu, s.val, 1));
+        sum32 = KB::kb_add32(sum32, __shfl_xor_sync(0xffffu, sum32, 2));
+        sum32 = KB::kb_add32(sum32, __shfl_xor_sync(0xffffu, sum32, 4));
+        sum32 = KB::kb_add32(sum32, __shfl_xor_sync(0xffffu, sum32, 8));
+        sum32 = min(sum32, sum32 - kb31_t::MOD);
         if (lane == 0u) {
-            const uint64_t s0 = sum64 + static_cast<uint64_t>(2u * kb31_t::MOD - (s.val << 1));
+            const uint64_t s0 =
+                static_cast<uint64_t>(sum32) + static_cast<uint64_t>(2u * kb31_t::MOD - (s.val << 1));
             s.val = KB::monty_reduce_32(s0);
         } else {
-            const uint64_t si = KB::mad_wide_u32(s.val, mul_sh, sum64);
+            const uint64_t si = KB::mad_wide_u32(s.val, mul_sh, static_cast<uint64_t>(sum32));
             s.val = KB::monty_reduce_unreduced(si);
         }
     }

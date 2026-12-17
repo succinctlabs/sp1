@@ -114,7 +114,7 @@ struct ScaledGkrVal {
 // restricted to Y = 0 and Y = 1 respectively: the host needs eq[8] + eq[9] for round 1's
 // padding correction and their alpha_1-interpolation for round 2's.
 template <typename DenseData>
-__global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayer(
+__global__ __launch_bounds__(256, 1) void logupGkrTwoRoundSumLayer(
     ext_t* __restrict__ result,
     const JaggedMle<DenseData> inputJaggedMle,
     const ext_t* __restrict__ eqRow,
@@ -181,100 +181,65 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayer(
         const size_t qLimit = (base + 256u < numQuads) ? (base + 256u) : numQuads;
         const size_t colFirst = inputJaggedMle.colIndex[base << 1];
         const size_t colLast = inputJaggedMle.colIndex[(qLimit - 1u) << 1];
+        const bool uniformTile = (colFirst == colLast);
+        const size_t targetCol = uniformTile ? colFirst : MIXED_COL;
+        if (curCol != targetCol) {
+            flush_acc(curCol);
+            curCol = targetCol;
+        }
 
-        if (colFirst == colLast) {
-            if (curCol != colFirst) {
-                flush_acc(curCol);
-                curCol = colFirst;
+        const size_t q = base + tid;
+        if (q < qLimit) {
+            const size_t pairIdx = q << 1;
+            const size_t colIdx = uniformTile ? colFirst : inputJaggedMle.colIndex[pairIdx];
+            const size_t startIdx = inputJaggedMle.startIndices[colIdx];
+            const size_t eqBase = ((pairIdx - startIdx) >> 1) << 2;
+
+            ext_t e00 = ext_t::load(eqRow, eqBase);
+            ext_t e01 = ext_t::load(eqRow, eqBase + 1u);
+            ext_t eqInt = ext_t::one();
+            if (!uniformTile) {
+                eqInt = ext_t::load(eqInteraction, colIdx);
+                e00 = e00 * eqInt;
+                e01 = e01 * eqInt;
             }
-            const size_t startIdx = inputJaggedMle.startIndices[colFirst];
-            const size_t q = base + tid;
-            if (q < qLimit) {
-                const size_t quadRow = ((q << 1) - startIdx) >> 1;
-                const size_t eqBase = quadRow << 2;
 
-                const ext_t e00 = ext_t::load(eqRow, eqBase);
-                const ext_t e01 = ext_t::load(eqRow, eqBase + 1u);
+            ScaledGkrVal v00 =
+                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
+            ScaledGkrVal v01 =
+                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1u, lambda);
+            acc[0] += v00.eval(e00);
+            acc[1] += v01.eval(e01);
+            acc[2] += (v00 + v01).eval(e00 + e01);
 
-                ScaledGkrVal v00 =
-                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
-                ScaledGkrVal v01 =
-                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1u, lambda);
-                acc[0] += v00.eval(e00);
-                acc[1] += v01.eval(e01);
-                acc[2] += (v00 + v01).eval(e00 + e01);
-
-                const ext_t e10 = ext_t::load(eqRow, eqBase + 2u);
-                ScaledGkrVal v10 =
-                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2u, lambda);
-                acc[3] += v10.eval(e10);
-                const ext_t e00_10 = e00 + e10;
-                acc[8] += e00_10;
-                v00 += v10;
-                acc[5] += v00.eval(e00_10);
-
-                const ext_t e11 = ext_t::load(eqRow, eqBase + 3u);
-                ScaledGkrVal v11 =
-                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3u, lambda);
-                const ext_t e01_11 = e01 + e11;
-                acc[9] += e01_11;
-                v01 += v11;
-                acc[6] += v01.eval(e01_11);
-
-                v10 += v11;
-                acc[4] += v10.eval(e10 + e11);
-
-                v00 += v01;
-                acc[7] += v00.eval(e00_10 + e01_11);
+            ext_t e10 = ext_t::load(eqRow, eqBase + 2u);
+            if (!uniformTile) {
+                e10 = e10 * eqInt;
             }
-        } else {
-            if (curCol != MIXED_COL) {
-                flush_acc(curCol);
-                curCol = MIXED_COL;
+            ScaledGkrVal v10 =
+                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2u, lambda);
+            acc[3] += v10.eval(e10);
+            const ext_t e00_10 = e00 + e10;
+            acc[8] += e00_10;
+            v00 += v10;
+            acc[5] += v00.eval(e00_10);
+
+            ext_t e11 = ext_t::load(eqRow, eqBase + 3u);
+            if (!uniformTile) {
+                e11 = e11 * eqInt;
             }
-            const size_t q = base + tid;
-            if (q < qLimit) {
-                const size_t pairIdx = q << 1;
-                const size_t colIdx = inputJaggedMle.colIndex[pairIdx];
-                const size_t startIdx = inputJaggedMle.startIndices[colIdx];
-                const size_t quadRow = (pairIdx - startIdx) >> 1;
-                const size_t eqBase = quadRow << 2;
+            ScaledGkrVal v11 =
+                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3u, lambda);
+            const ext_t e01_11 = e01 + e11;
+            acc[9] += e01_11;
+            v01 += v11;
+            acc[6] += v01.eval(e01_11);
 
-                const ext_t eqInt = ext_t::load(eqInteraction, colIdx);
-                const ext_t e00 = ext_t::load(eqRow, eqBase) * eqInt;
-                const ext_t e01 = ext_t::load(eqRow, eqBase + 1u) * eqInt;
+            v10 += v11;
+            acc[4] += v10.eval(e10 + e11);
 
-                ScaledGkrVal v00 =
-                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
-                ScaledGkrVal v01 =
-                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1u, lambda);
-                acc[0] += v00.eval(e00);
-                acc[1] += v01.eval(e01);
-                acc[2] += (v00 + v01).eval(e00 + e01);
-
-                const ext_t e10 = ext_t::load(eqRow, eqBase + 2u) * eqInt;
-                ScaledGkrVal v10 =
-                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2u, lambda);
-                acc[3] += v10.eval(e10);
-                const ext_t e00_10 = e00 + e10;
-                acc[8] += e00_10;
-                v00 += v10;
-                acc[5] += v00.eval(e00_10);
-
-                const ext_t e11 = ext_t::load(eqRow, eqBase + 3u) * eqInt;
-                ScaledGkrVal v11 =
-                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3u, lambda);
-                const ext_t e01_11 = e01 + e11;
-                acc[9] += e01_11;
-                v01 += v11;
-                acc[6] += v01.eval(e01_11);
-
-                v10 += v11;
-                acc[4] += v10.eval(e10 + e11);
-
-                v00 += v01;
-                acc[7] += v00.eval(e00_10 + e01_11);
-            }
+            v00 += v01;
+            acc[7] += v00.eval(e00_10 + e01_11);
         }
     }
 
