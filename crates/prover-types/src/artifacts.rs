@@ -392,6 +392,7 @@ pub struct InMemoryArtifactClient {
     artifacts: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
     refs: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     index: ProofArtifacts,
+    shard_permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl fmt::Debug for InMemoryArtifactClient {
@@ -412,6 +413,18 @@ impl InMemoryArtifactClient {
             artifacts: Arc::new(RwLock::new(HashMap::new())),
             refs: Arc::new(Mutex::new(HashMap::new())),
             index,
+            shard_permits: None,
+        }
+    }
+
+    /// Like [`with_index`](Self::with_index), plus a bounded in-flight shard permit semaphore
+    /// to cap peak host memory when task queues are deeper than the worker pool.
+    pub fn with_index_and_shard_permits(index: ProofArtifacts, max_inflight_shards: usize) -> Self {
+        Self {
+            artifacts: Arc::new(RwLock::new(HashMap::new())),
+            refs: Arc::new(Mutex::new(HashMap::new())),
+            index,
+            shard_permits: Some(Arc::new(tokio::sync::Semaphore::new(max_inflight_shards.max(1)))),
         }
     }
 
@@ -519,6 +532,16 @@ impl ArtifactClient for InMemoryArtifactClient {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    async fn acquire_shard_permit(&self, _artifact: &impl ArtifactId) -> ShardPermit {
+        match &self.shard_permits {
+            Some(sem) => match Arc::clone(sem).acquire_owned().await {
+                Ok(permit) => ShardPermit::new(permit),
+                Err(_) => ShardPermit::noop(),
+            },
+            None => ShardPermit::noop(),
+        }
     }
 }
 

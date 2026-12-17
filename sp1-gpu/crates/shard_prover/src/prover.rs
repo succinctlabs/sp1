@@ -535,7 +535,7 @@ where
                     ShardSetup::Program { program, .. } => Preprocessed::Program(program.clone()),
                 },
                 record,
-                &buffer,
+                buffer,
                 self.inner.max_trace_size,
                 self.inner.basefold_prover.log_height,
                 self.inner.max_log_row_count,
@@ -578,7 +578,6 @@ where
             )
             .instrument(tracing::debug_span!("generate all traces"))
             .await;
-            drop(buffer);
 
             let (pk, vk) = match setup {
                 ShardSetup::Shared((vk, _, preprocessed_data)) => {

@@ -67,7 +67,7 @@ impl LocalWorkerClientInner {
             TaskType::UtilVkeyMapController,
             TaskType::CoreExecute,
         ] {
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(256);
             task_outputs.insert(task_type, rx);
             task_queues.insert(task_type, tx);
         }

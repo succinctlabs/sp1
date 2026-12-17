@@ -256,6 +256,7 @@ pub fn get_normalize_program(
 #[derive(Default)]
 struct ParsedProgramCache {
     entry: std::sync::Mutex<Option<(Vec<u8>, Arc<Program>)>>,
+    split_opts: std::sync::Mutex<Option<(usize, bool, SplitOpts)>>,
 }
 
 impl ParsedProgramCache {
@@ -271,6 +272,23 @@ impl ParsedProgramCache {
         })?);
         *entry = Some((elf, program.clone()));
         Ok(program)
+    }
+
+    fn get_split_opts(
+        &self,
+        opts: &SP1CoreOpts,
+        program_len: usize,
+        enable_untrusted_programs: bool,
+    ) -> SplitOpts {
+        let mut guard = self.split_opts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_len, cached_untrusted, cached_opts)) = guard.as_ref() {
+            if *cached_len == program_len && *cached_untrusted == enable_untrusted_programs {
+                return *cached_opts;
+            }
+        }
+        let computed = SplitOpts::new(opts, program_len, enable_untrusted_programs);
+        *guard = Some((program_len, enable_untrusted_programs, computed));
+        computed
     }
 }
 
@@ -577,13 +595,17 @@ where
             let deferred_marker_task = TaskId::new(input.deferred_marker_task.clone().to_id());
             let opts = self.opts.clone();
             let program = program.clone();
+            let parsed_program_cache = self.parsed_program_cache.clone();
             tokio::spawn(
                 async move {
-                    // SplitOpts::new() parses JSON and builds lookup tables - run in spawn_blocking
                     let program_len = program.instructions.len();
                     let enable_untrusted_programs = program.enable_untrusted_programs;
                     let split_opts = tokio::task::spawn_blocking(move || {
-                        SplitOpts::new(&opts, program_len, enable_untrusted_programs)
+                        parsed_program_cache.get_split_opts(
+                            &opts,
+                            program_len,
+                            enable_untrusted_programs,
+                        )
                     })
                     .await
                     .map_err(|e| TaskError::Fatal(e.into()))?;

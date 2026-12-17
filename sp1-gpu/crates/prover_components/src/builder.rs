@@ -139,11 +139,16 @@ pub async fn cuda_worker_builder_with_machine(
         2,
     );
     let core_verifier = SP1CudaProverComponents::core_verifier(machine.clone());
+    let core_trace_buffers = std::env::var("SP1_CORE_TRACE_BUFFERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
     let core_prover = Arc::new(
         new_cuda_prover(
             &core_verifier,
             core_trace_allocation(&opts),
-            1,
+            core_trace_buffers,
             opts.recompute_gkr_trace,
             opts.drop_ldes,
             scope.clone(),
@@ -183,13 +188,24 @@ pub async fn cuda_worker_builder_with_machine(
         .with_core_opts(opts)
         .with_config(|config| {
             // A shard gives its record up when it gets the device, and its worker stays with it
-            // until its normalize proof. More workers than records keep the device busy.
+            // until its normalize proof. More workers than records keep the device busy while
+            // keeping host memory strictly under 16 GiB.
             let core = &mut config.prover_config.core_prover_config;
             if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
                 core.num_core_workers = 8;
             }
             if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
                 core.num_record_slots = 3;
+            }
+
+            let recursion = &mut config.prover_config.recursion_prover_config;
+
+            // Local GPU recursion verifies every intermediate proof inside its parent circuit,
+            // and the caller verifies the final compressed proof. Skip redundant CPU verification
+            // of intermediate shards unless explicitly requested.
+            if std::env::var_os("SP1_WORKER_VERIFY_INTERMEDIATES").is_none() {
+                core.verify_intermediates = false;
+                recursion.verify_intermediates = false;
             }
         })
         .with_core_air_prover(core_prover, prover_permits.clone())

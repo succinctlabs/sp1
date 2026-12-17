@@ -78,7 +78,7 @@ __global__ void leafHashPacked(
 // Must be launched with blockDim.x == 256 and gridDim.x == (1 << stored_height) / 32
 // (requires stored_height >= 5, i.e., tree_height >= 10).
 template <typename Hasher_t, typename HashParams>
-__global__ __launch_bounds__(256, 5) void leafHashAndCompressBottom5(
+__global__ __launch_bounds__(256, 4) void leafHashAndCompressBottom5(
     Hasher_t hasher,
     const typename HashParams::F_t* __restrict__ input,
     typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],

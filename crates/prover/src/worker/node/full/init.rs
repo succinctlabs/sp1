@@ -51,7 +51,14 @@ impl<C: SP1ProverComponents> SP1LocalNodeBuilder<C> {
         // One shared per-proof artifact index: the worker client records a
         // proof's artifacts, the artifact client prunes them as they're deleted.
         let artifact_index = ProofArtifacts::default();
-        let artifact_client = InMemoryArtifactClient::with_index(artifact_index.clone());
+        let max_inflight_shards = std::env::var("SP1_LOCAL_MAX_INFLIGHT_SHARDS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(16);
+        let artifact_client = InMemoryArtifactClient::with_index_and_shard_permits(
+            artifact_index.clone(),
+            max_inflight_shards,
+        );
         let (worker_client, channels) = LocalWorkerClient::init_with_index(artifact_index);
         let machine = builder.machine().clone();
         let worker_builder =

@@ -1118,7 +1118,7 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
         __syncthreads();
 
 #pragma unroll 1
-        for (int lvl = 0; lvl < 4; lvl++) {
+        for (int lvl = 0; lvl < 5; lvl++) {
             const uint32_t half = 256u >> lvl;
             FDW_t out_val;
             if (tid < half) {
@@ -1136,7 +1136,7 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
             const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1u;
             FDW_t* out_dst = reinterpret_cast<FDW_t*>(
                 digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 16u]);
-            Hasher_t::compress(s_dig[2u * tid].v, s_dig[2u * tid + 1u].v, out_dst[tid].v);
+            out_dst[tid] = s_dig[tid];
         }
     }
 }

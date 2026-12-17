@@ -457,9 +457,16 @@ async fn device_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
             let trace_len = height * width;
             let mut storage: Buffer<Felt, TaskScope> =
                 Buffer::with_capacity_in(trace_len, backend.clone());
-            let slice =
-                unsafe { std::slice::from_raw_parts_mut(start_pointer as *mut Felt, trace_len) };
-            storage.extend_from_host_slice(slice).unwrap();
+            unsafe {
+                backend
+                    .copy_from_pinned_host_async(
+                        start_pointer as *const u8,
+                        storage.as_mut_ptr() as *mut u8,
+                        trace_len * std::mem::size_of::<Felt>(),
+                    )
+                    .unwrap();
+                storage.set_len(trace_len);
+            }
             let dims: Dimensions = [height, width].try_into().unwrap();
             let tensor = Tensor { storage, dimensions: dims };
             let guts = DeviceTensor::from_raw(tensor).transpose().into_inner();
@@ -751,6 +758,7 @@ pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
     // - Generating traces on the device.
     let preprocessed_traces =
         device_preprocessed_tracegen(program, host_phase_tracegen, backend).await;
+    backend.synchronize().await.unwrap();
 
     let capacity = padded_trace_size(&preprocessed_traces, log_stacking_height);
     assert!(capacity <= max_trace_size, "trace exceeds the configured maximum");
@@ -912,9 +920,16 @@ async fn device_main_tracegen<A: CudaTracegenAir<Felt>>(
         let trace_len = height * width;
         let mut storage: Buffer<Felt, TaskScope> =
             Buffer::with_capacity_in(trace_len, backend.clone());
-        let slice =
-            unsafe { std::slice::from_raw_parts_mut(start_pointer as *mut Felt, trace_len) };
-        storage.extend_from_host_slice(slice).unwrap();
+        unsafe {
+            backend
+                .copy_from_pinned_host_async(
+                    start_pointer as *const u8,
+                    storage.as_mut_ptr() as *mut u8,
+                    trace_len * std::mem::size_of::<Felt>(),
+                )
+                .unwrap();
+            storage.set_len(trace_len);
+        }
         let dims: Dimensions = [height, width].try_into().unwrap();
         let tensor = Tensor { storage, dimensions: dims };
         let guts = DeviceTensor::from_raw(tensor).transpose().into_inner();
@@ -1007,6 +1022,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     // - Generating traces on the device.
     let (traces, public_values) =
         device_main_tracegen(machine, host_phase_tracegen, record, initial_traces, backend).await;
+    backend.synchronize().await.unwrap();
 
     log_chip_stats(machine, &chip_set, &traces);
 
@@ -1066,11 +1082,12 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     prover_permits: ProverSemaphore,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
-    full_tracegen_permit(
+    full_tracegen_permit_inner(
         machine,
         Preprocessed::Program(program),
         record,
-        buffer,
+        buffer.as_ptr() as usize,
+        || (),
         max_trace_size,
         log_stacking_height,
         max_log_row_count,
@@ -1089,7 +1106,40 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
     preprocessed: Preprocessed<'_, <A as MachineAir<Felt>>::Program>,
     record: Arc<<A as MachineAir<Felt>>::Record>,
-    buffer: &Worker<PinnedBuffer<Felt>>,
+    buffer: Worker<PinnedBuffer<Felt>>,
+    max_trace_size: usize,
+    log_stacking_height: u32,
+    max_log_row_count: u32,
+    backend: &TaskScope,
+    prover_permits: ProverSemaphore,
+    workspace: impl FnOnce(TraceShape) -> usize,
+    global_dependencies_opt: bool,
+) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
+    let buffer_ptr = buffer.as_ptr() as usize;
+    full_tracegen_permit_inner(
+        machine,
+        preprocessed,
+        record,
+        buffer_ptr,
+        move || drop(buffer),
+        max_trace_size,
+        log_stacking_height,
+        max_log_row_count,
+        backend,
+        prover_permits,
+        workspace,
+        global_dependencies_opt,
+    )
+    .await
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+async fn full_tracegen_permit_inner<A: CudaTracegenAir<Felt>>(
+    machine: &Machine<Felt, A>,
+    preprocessed: Preprocessed<'_, <A as MachineAir<Felt>>::Program>,
+    record: Arc<<A as MachineAir<Felt>>::Record>,
+    buffer_ptr: usize,
+    on_buffer_done: impl FnOnce(),
     max_trace_size: usize,
     log_stacking_height: u32,
     max_log_row_count: u32,
@@ -1105,15 +1155,14 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
         Preprocessed::Setup(prefix) => Either::Left(prefix),
         Preprocessed::Program(program) => {
             let host_phase_tracegen =
-                host_preprocessed_tracegen(machine, buffer.as_ptr() as usize, program.clone())
-                    .await;
+                host_preprocessed_tracegen(machine, buffer_ptr, program.clone()).await;
             Either::Right((program, host_phase_tracegen))
         }
     };
     let start_idx = preprocessed.as_ref().right().map_or(0, |(_, (_, start_idx))| *start_idx);
 
     let (main_host_phase_tracegen, HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set }) =
-        host_main_tracegen(machine, buffer.as_ptr() as usize, start_idx, record.clone()).await;
+        host_main_tracegen(machine, buffer_ptr, start_idx, record.clone()).await;
 
     // Wait for a prover to be available.
     let permit = prover_permits
@@ -1165,6 +1214,10 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
         },
         device_main_tracegen(machine, main_host_phase_tracegen, record, initial_traces, backend)
     );
+    // Ensure all async H2D copies from the pinned trace buffer have completed, then release it
+    // before jagged trace assembly so the next shard can begin host tracegen immediately.
+    backend.synchronize().await.unwrap();
+    on_buffer_done();
 
     log_chip_stats(machine, &chip_set, &main_traces);
 

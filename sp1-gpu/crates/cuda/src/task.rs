@@ -8,7 +8,7 @@ use std::{
     ptr::{self, NonNull},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
     task::{Context, Poll},
     time::Duration,
@@ -28,7 +28,7 @@ use sp1_gpu_sys::runtime::{
 use thiserror::Error;
 use tokio::{sync::oneshot, task::JoinHandle};
 
-use crate::{DeviceCopy, ToDevice};
+use crate::{DeviceCopy, PinnedBuffer, ToDevice};
 
 use super::{
     stream::{StreamRef, INTERVAL_MS},
@@ -37,6 +37,7 @@ use super::{
 };
 
 const DEFAULT_NUM_TASKS: usize = 64;
+const H2D_STAGING_HALF_BYTES: usize = 64 * 1024;
 
 static GLOBAL_TASK_POOL: OnceLock<Arc<TaskPool>> = OnceLock::new();
 
@@ -204,7 +205,10 @@ impl TaskPoolBuilder {
         for (i, _) in (0..num_tasks).enumerate() {
             let stream = CudaStream::create().map_err(TaskPoolBuildError::StreamCreationFailed)?;
             let end_event = CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?;
-            tasks.push(Task { owner_id: id, id: i, stream, end_event });
+            let h2d_staging = Mutex::new(
+                H2dStagingRing::new().map_err(TaskPoolBuildError::EventCreationFailed)?,
+            );
+            tasks.push(Task { owner_id: id, id: i, stream, end_event, h2d_staging });
         }
         let inner = Arc::new(WorkerQueue::new(tasks));
 
@@ -435,6 +439,26 @@ impl TaskScope {
         dst.copy_from_slice(src, self)
     }
 
+    /// Asynchronously copies `size` bytes from pinned host memory `src` into device memory `dst`
+    /// on this task's stream without synchronizing the host thread.
+    ///
+    /// # Safety
+    /// `src` must point to valid pinned host memory that remains alive and unmodified until the
+    /// stream completes this copy, and `dst` must point to at least `size` bytes of valid device
+    /// memory on this stream.
+    #[inline]
+    pub unsafe fn copy_from_pinned_host_async(
+        &self,
+        src: *const u8,
+        dst: *mut u8,
+        size: usize,
+    ) -> Result<(), CopyError> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.stream.copy_nonoverlapping(src, dst, size, CopyDirection::HostToDevice)
+    }
+
     /// Waits for all work enqueued so far in this task to finish.
     ///
     /// This function can be useful in case there is work to be enqueued but for some reason this
@@ -561,12 +585,69 @@ impl StreamRef for TaskScope {
     }
 }
 
+struct H2dStagingRing {
+    buf: PinnedBuffer<u8>,
+    half_events: [CudaEvent; 2],
+    half_in_use: [bool; 2],
+    cur_half: usize,
+    offset: usize,
+}
+
+impl std::fmt::Debug for H2dStagingRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("H2dStagingRing")
+            .field("cur_half", &self.cur_half)
+            .field("offset", &self.offset)
+            .finish()
+    }
+}
+
+impl H2dStagingRing {
+    fn new() -> Result<Self, CudaError> {
+        Ok(Self {
+            buf: PinnedBuffer::with_capacity(2 * H2D_STAGING_HALF_BYTES),
+            half_events: [CudaEvent::create()?, CudaEvent::create()?],
+            half_in_use: [false, false],
+            cur_half: 0,
+            offset: 0,
+        })
+    }
+
+    #[inline]
+    unsafe fn stage_and_copy(
+        &mut self,
+        stream: &CudaStream,
+        src: *const u8,
+        dst: *mut u8,
+        size: usize,
+    ) -> Result<(), CopyError> {
+        let aligned = size.next_multiple_of(16);
+        if self.offset + aligned > H2D_STAGING_HALF_BYTES {
+            stream.record_unchecked(&self.half_events[self.cur_half]).map_err(|_| CopyError)?;
+            self.half_in_use[self.cur_half] = true;
+            self.cur_half ^= 1;
+            self.offset = 0;
+            if self.half_in_use[self.cur_half] {
+                self.half_events[self.cur_half].synchronize().map_err(|_| CopyError)?;
+                self.half_in_use[self.cur_half] = false;
+            }
+        }
+        let staged =
+            self.buf.as_mut_ptr().add(self.cur_half * H2D_STAGING_HALF_BYTES + self.offset);
+        ptr::copy_nonoverlapping(src, staged, size);
+        stream.copy_nonoverlapping(staged, dst, size, CopyDirection::HostToDevice)?;
+        self.offset += aligned;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Task {
     pub(crate) owner_id: usize,
     pub(crate) id: usize,
     pub(crate) stream: CudaStream,
     end_event: CudaEvent,
+    h2d_staging: Mutex<H2dStagingRing>,
 }
 
 impl PartialEq for Task {
@@ -626,6 +707,10 @@ impl DeviceMemory for TaskScope {
     ) -> Result<(), CopyError> {
         if size == 0 {
             return Ok(());
+        }
+        if direction == CopyDirection::HostToDevice && size <= H2D_STAGING_HALF_BYTES {
+            let mut ring = self.h2d_staging.lock().unwrap_or_else(|e| e.into_inner());
+            return ring.stage_and_copy(&self.stream, src, dst, size);
         }
         self.stream.copy_nonoverlapping(src, dst, size, direction)?;
         // Buffer and Tensor expose their host data immediately after this call. A
