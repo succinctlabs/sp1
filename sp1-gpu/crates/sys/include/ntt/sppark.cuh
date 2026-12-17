@@ -197,7 +197,7 @@ __device__ __forceinline__ void warp_dif_5_stages_pair(fr_t& v0, fr_t& v1, uint3
 // segments to d_out.
 // Must be launched with blockDim.x == 256, gridDim.x == (1 << R2) / 8, gridDim.y == poly_count,
 // shared_mem == P_nz * 9 * sizeof(fr_t).
-template <uint32_t COUNT>
+template <uint32_t COUNT, bool SELECTIVE = false>
 __global__ void zeroPaddedCosetNttPass1(
     fr_t* __restrict__ d_out,
     const fr_t* __restrict__ d_in,
@@ -206,7 +206,9 @@ __global__ void zeroPaddedCosetNttPass1(
     uint32_t R1,
     uint32_t R2,
     bool perform_shift,
-    fr_t shift_arg) {
+    fr_t shift_arg,
+    const int32_t* __restrict__ d_u_to_slot = nullptr,
+    uint32_t num_slots = 0u) {
     constexpr uint32_t TILE_Q = 8u;
     constexpr uint32_t STRIDE_Q = 9u; // padded by 1 -> coprime to 32 -> zero bank conflicts
 
@@ -231,7 +233,9 @@ __global__ void zeroPaddedCosetNttPass1(
     const size_t M = static_cast<size_t>(1) << lg_ext;
 
     const fr_t* in_poly = d_in + static_cast<size_t>(poly) * N;
-    fr_t* out_poly = d_out + static_cast<size_t>(poly) * M;
+    fr_t* out_poly = SELECTIVE
+                         ? (d_out + static_cast<size_t>(poly) * static_cast<size_t>(num_slots) * Q)
+                         : (d_out + static_cast<size_t>(poly) * M);
 
     // Coalesced global load + optional coset shift -> transpose into s_work.
     fr_t shift_q;
@@ -438,7 +442,16 @@ __global__ void zeroPaddedCosetNttPass1(
             const uint32_t p = g_p_tid + (idx << 5);
             if (p < P_nz) {
                 const uint32_t u_idx = (s << R1_nz) + p;
-                out_poly[static_cast<size_t>(u_idx) * Q + q_g] = s_work[p * STRIDE_Q + g_q_loc];
+                if constexpr (SELECTIVE) {
+                    const int32_t slot = __ldg(d_u_to_slot + u_idx);
+                    if (slot >= 0) {
+                        out_poly[static_cast<size_t>(slot) * Q + q_g] =
+                            s_work[p * STRIDE_Q + g_q_loc];
+                    }
+                } else {
+                    out_poly[static_cast<size_t>(u_idx) * Q + q_g] =
+                        s_work[p * STRIDE_Q + g_q_loc];
+                }
             }
         }
         if (s + 1u < B) {
@@ -451,18 +464,18 @@ __global__ void zeroPaddedCosetNttPass1(
 // Each block processes one contiguous Q = 2^R2 row in-place in shared memory, executing paired
 // Radix-4 DIF SMEM stages and fusing the final 5 (or 6 when R2 is even) stages directly in warp
 // registers via __shfl_xor_sync.
-// Must be launched with gridDim.x == 1 << R1, gridDim.y == poly_count, shared_mem == Q * sizeof(fr_t).
+// Must be launched with gridDim.x == num_rows, gridDim.y == poly_count, shared_mem == Q * sizeof(fr_t).
 __global__ void zeroPaddedCosetNttPass2(
     fr_t* __restrict__ d_out,
-    uint32_t R1,
+    uint32_t num_rows,
     uint32_t R2) {
     extern __shared__ fr_t s_buf[]; // [Q]
 
-    const uint32_t u_idx = blockIdx.x;
+    const uint32_t row_idx = blockIdx.x;
     const uint32_t poly = blockIdx.y;
     const uint32_t Q = 1u << R2;
-    const size_t M = static_cast<size_t>(1) << (R1 + R2);
-    fr_t* row = d_out + static_cast<size_t>(poly) * M + static_cast<size_t>(u_idx) * Q;
+    const size_t poly_stride = static_cast<size_t>(num_rows) * Q;
+    fr_t* row = d_out + static_cast<size_t>(poly) * poly_stride + static_cast<size_t>(row_idx) * Q;
 
     // Coalesced vectorized load into shared memory (Q >= 256 is a multiple of 4).
     const uint32_t q4 = Q >> 2;
@@ -536,18 +549,69 @@ __global__ void zeroPaddedCosetNttPass2(
     }
 }
 
-template __global__ void zeroPaddedCosetNttPass1<1u>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t);
-template __global__ void zeroPaddedCosetNttPass1<2u>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t);
-template __global__ void zeroPaddedCosetNttPass1<4u>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t);
-template __global__ void zeroPaddedCosetNttPass1<8u>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t);
-template __global__ void zeroPaddedCosetNttPass1<16u>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t);
-template __global__ void zeroPaddedCosetNttPass1<32u>(
-    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t);
+// Gather contiguous query subtrees out of the selective Pass-2 buffer into d_subtrees[q][p][leaf].
+__global__ void gatherDftQuerySubtreesKernel(
+    const fr_t* __restrict__ d_sel,
+    fr_t* __restrict__ d_subtrees,
+    const uint32_t* __restrict__ d_query_slots,
+    const uint32_t* __restrict__ d_query_offs,
+    uint32_t num_queries,
+    uint32_t poly_count,
+    uint32_t num_slots,
+    uint32_t Q,
+    uint32_t subtree_leaves) {
+    const uint32_t q = blockIdx.x;
+    if (q >= num_queries) return;
+    const uint32_t slot = __ldg(d_query_slots + q);
+    const uint32_t off = __ldg(d_query_offs + q);
+    const size_t poly_stride = static_cast<size_t>(num_slots) * Q;
+    if (subtree_leaves == 32u) {
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t p = blockIdx.y * 8u + (threadIdx.x >> 5);
+        if (p < poly_count) {
+            d_subtrees[(static_cast<size_t>(q) * poly_count + p) * 32u + lane] =
+                d_sel[static_cast<size_t>(p) * poly_stride + static_cast<size_t>(slot) * Q + off +
+                      lane];
+        }
+    } else {
+        const uint32_t p = blockIdx.y;
+        if (p < poly_count) {
+            const fr_t* src =
+                d_sel + static_cast<size_t>(p) * poly_stride + static_cast<size_t>(slot) * Q + off;
+            fr_t* dst =
+                d_subtrees + (static_cast<size_t>(q) * poly_count + p) * subtree_leaves;
+            for (uint32_t leaf = threadIdx.x; leaf < subtree_leaves; leaf += blockDim.x) {
+                dst[leaf] = src[leaf];
+            }
+        }
+    }
+}
+
+template __global__ void zeroPaddedCosetNttPass1<1u, false>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<2u, false>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<4u, false>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<8u, false>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<16u, false>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<32u, false>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+
+template __global__ void zeroPaddedCosetNttPass1<1u, true>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<2u, true>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<4u, true>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<8u, true>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<16u, true>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1<32u, true>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t);
 
 } // namespace kb31_fast_ntt
 #endif
@@ -730,7 +794,7 @@ extern "C" rustCudaError_t batch_coset_dft(
                     dim3 grid2(P, poly_count, 1u);
                     dim3 block2(block2_x, 1u, 1u);
                     kb31_fast_ntt::zeroPaddedCosetNttPass2<<<grid2, block2, smem2, stream>>>(
-                        d_out, R1, R2);
+                        d_out, P, R2);
                     CUDA_OK(cudaGetLastError());
                     return CUDA_SUCCESS_CSL;
                 }
@@ -973,6 +1037,121 @@ batch_iNTT(fr_t* d_inout, uint32_t lg_domain_size, uint32_t poly_count, const cu
         false,
         stream));
     return CUDA_SUCCESS_CSL;
+}
+
+extern "C" rustCudaError_t batch_dft_query_subtrees(
+    fr_t* d_subtrees,
+    fr_t* d_sel_scratch,
+    const fr_t* d_in,
+    const int32_t* d_u_to_slot,
+    const uint32_t* d_query_slots,
+    const uint32_t* d_query_offs,
+    uint32_t lg_domain_size,
+    uint32_t lg_blowup,
+    uint32_t R1,
+    uint32_t R2,
+    uint32_t poly_count,
+    uint32_t num_slots,
+    uint32_t num_queries,
+    uint32_t bottom_levels,
+    const cudaStream_t stream) {
+    if (poly_count == 0u || num_queries == 0u || num_slots == 0u) {
+        return CUDA_SUCCESS_CSL;
+    }
+#if defined(FEATURE_KOALA_BEAR) && !defined(NVIDIA_NTT)
+    const uint32_t lg_ext = lg_domain_size + lg_blowup;
+    const uint32_t P_nz = 1u << (R1 - lg_blowup);
+    const uint32_t Q = 1u << R2;
+    const size_t smem1 = static_cast<size_t>(P_nz) * 9u * sizeof(fr_t);
+    const size_t smem2 = static_cast<size_t>(Q) * sizeof(fr_t);
+    dim3 grid1(Q / 8u, poly_count, 1u);
+    dim3 block1(256u, 1u, 1u);
+    const uint32_t count = (P_nz + 31u) >> 5;
+    fr_t dummy_shift;
+    dummy_shift.val = 0u;
+    switch (count) {
+    case 1u:
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<1u, true><<<grid1, block1, smem1, stream>>>(
+            d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
+        break;
+    case 2u:
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<2u, true><<<grid1, block1, smem1, stream>>>(
+            d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
+        break;
+    case 4u:
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<4u, true><<<grid1, block1, smem1, stream>>>(
+            d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
+        break;
+    case 8u:
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<8u, true><<<grid1, block1, smem1, stream>>>(
+            d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
+        break;
+    case 16u:
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<16u, true><<<grid1, block1, smem1, stream>>>(
+            d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
+        break;
+    default:
+        kb31_fast_ntt::zeroPaddedCosetNttPass1<32u, true><<<grid1, block1, smem1, stream>>>(
+            d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
+        break;
+    }
+    CUDA_OK(cudaGetLastError());
+
+    const uint32_t block2_x = (Q >= 2048u) ? 512u : ((Q >= 1024u) ? 256u : 128u);
+    dim3 grid2(num_slots, poly_count, 1u);
+    dim3 block2(block2_x, 1u, 1u);
+    kb31_fast_ntt::zeroPaddedCosetNttPass2<<<grid2, block2, smem2, stream>>>(
+        d_sel_scratch, num_slots, R2);
+    CUDA_OK(cudaGetLastError());
+
+    const uint32_t subtree_leaves = 1u << bottom_levels;
+    if (subtree_leaves == 32u) {
+        dim3 grid3(num_queries, (poly_count + 7u) / 8u, 1u);
+        dim3 block3(256u, 1u, 1u);
+        kb31_fast_ntt::gatherDftQuerySubtreesKernel<<<grid3, block3, 0, stream>>>(
+            d_sel_scratch,
+            d_subtrees,
+            d_query_slots,
+            d_query_offs,
+            num_queries,
+            poly_count,
+            num_slots,
+            Q,
+            subtree_leaves);
+    } else {
+        dim3 grid3(num_queries, poly_count, 1u);
+        dim3 block3(subtree_leaves < 256u ? subtree_leaves : 256u, 1u, 1u);
+        kb31_fast_ntt::gatherDftQuerySubtreesKernel<<<grid3, block3, 0, stream>>>(
+            d_sel_scratch,
+            d_subtrees,
+            d_query_slots,
+            d_query_offs,
+            num_queries,
+            poly_count,
+            num_slots,
+            Q,
+            subtree_leaves);
+    }
+    CUDA_OK(cudaGetLastError());
+    return CUDA_SUCCESS_CSL;
+#else
+    (void)d_subtrees;
+    (void)d_sel_scratch;
+    (void)d_in;
+    (void)d_u_to_slot;
+    (void)d_query_slots;
+    (void)d_query_offs;
+    (void)lg_domain_size;
+    (void)lg_blowup;
+    (void)R1;
+    (void)R2;
+    (void)poly_count;
+    (void)num_slots;
+    (void)num_queries;
+    (void)bottom_levels;
+    (void)stream;
+    return static_cast<rustCudaError_t>(cudaErrorNotSupported);
+#endif
 }
 
 #endif

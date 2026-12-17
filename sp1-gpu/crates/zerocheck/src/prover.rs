@@ -41,9 +41,7 @@ use sp1_gpu_cudart::sys::kernels::{
     zerocheck_fused_sequential_kb_32_kernel, zerocheck_fused_sequential_kb_512_kernel,
     zerocheck_fused_sequential_kb_64_kernel, zerocheck_geq_corrections_bivariate_kernel,
     zerocheck_geq_corrections_kernel, zerocheck_gkr_corner_sweep_kb_kernel,
-    zerocheck_gkr_sweep_ext_kernel, zerocheck_gkr_sweep_kb_kernel, zerocheck_pad_adj_1024_kernel,
-    zerocheck_pad_adj_128_kernel, zerocheck_pad_adj_256_kernel, zerocheck_pad_adj_32_kernel,
-    zerocheck_pad_adj_512_kernel, zerocheck_pad_adj_64_kernel,
+    zerocheck_gkr_sweep_ext_kernel, zerocheck_gkr_sweep_kb_kernel,
 };
 use sp1_gpu_cudart::sys::runtime::KernelPtr;
 use sp1_gpu_cudart::{args, DeviceBuffer, DeviceCopy, DevicePoint, TaskScope};
@@ -456,6 +454,232 @@ pub(crate) enum ChunkKind {
     ColumnTile,
 }
 
+/// Compact host-side evaluator for a chip's `padded_row_adjustment` (the chip's
+/// Sequential constraint bytecode evaluated at the all-zero trace, where every
+/// `LoadLeaf` evaluates to 0). Compiled once at machine init with full constant
+/// folding, so almost every chip collapses to a few constants/public ops and
+/// evaluates in nanoseconds on the host with zero GPU launch or stream sync.
+#[derive(Clone, Default)]
+pub(crate) struct ZeroTraceEval {
+    /// Non-zero constant asserts `(felt_val, chip_relative_alpha_idx)`.
+    const_asserts: Vec<(Felt, u32)>,
+    /// Live public-dependent DAG ops.
+    ops: Vec<ZeroTraceOp>,
+    /// Public-dependent asserts `(op_idx, chip_relative_alpha_idx)`.
+    dyn_asserts: Vec<(usize, u32)>,
+}
+
+#[derive(Clone, Copy)]
+enum ZeroTraceOp {
+    Const(Felt),
+    Public(u32),
+    Add(usize, usize),
+    Sub(usize, usize),
+    Mul(usize, usize),
+    Neg(usize),
+}
+
+impl ZeroTraceEval {
+    fn from_chip(chip: &CompiledChip) -> Self {
+        use sp1_gpu_air::ir::BcOp;
+
+        #[derive(Clone, Copy)]
+        enum Val {
+            Const(Felt),
+            Node(usize),
+        }
+
+        let mut raw_ops: Vec<ZeroTraceOp> = Vec::new();
+        let mut const_asserts: Vec<(Felt, u32)> = Vec::new();
+        let mut raw_dyn_asserts: Vec<(usize, u32)> = Vec::new();
+
+        let to_node = |v: Val, ops: &mut Vec<ZeroTraceOp>| -> usize {
+            match v {
+                Val::Node(id) => id,
+                Val::Const(c) => {
+                    let id = ops.len();
+                    ops.push(ZeroTraceOp::Const(c));
+                    id
+                }
+            }
+        };
+
+        for chunk in &chip.chunks {
+            let CompiledChunk::Sequential(bc) = chunk else {
+                continue;
+            };
+            let mut regs = vec![Val::Const(Felt::zero()); (bc.max_reg as usize).max(1)];
+            for instr in &bc.instrs {
+                let res = match instr.opcode {
+                    x if x == BcOp::LoadLeaf as u8 => Val::Const(Felt::zero()),
+                    x if x == BcOp::LoadConst as u8 => Val::Const(bc.consts[instr.a as usize]),
+                    x if x == BcOp::LoadPublic as u8 => {
+                        let id = raw_ops.len();
+                        raw_ops.push(ZeroTraceOp::Public(bc.publics[instr.a as usize]));
+                        Val::Node(id)
+                    }
+                    x if x == BcOp::AddF as u8 => match (regs[instr.a as usize], regs[instr.b as usize]) {
+                        (Val::Const(a), Val::Const(b)) => Val::Const(a + b),
+                        (Val::Const(c), other) | (other, Val::Const(c)) if c == Felt::zero() => other,
+                        (va, vb) => {
+                            let ia = to_node(va, &mut raw_ops);
+                            let ib = to_node(vb, &mut raw_ops);
+                            let id = raw_ops.len();
+                            raw_ops.push(ZeroTraceOp::Add(ia, ib));
+                            Val::Node(id)
+                        }
+                    },
+                    x if x == BcOp::SubF as u8 => match (regs[instr.a as usize], regs[instr.b as usize]) {
+                        (Val::Const(a), Val::Const(b)) => Val::Const(a - b),
+                        (va, Val::Const(c)) if c == Felt::zero() => va,
+                        (Val::Const(c), Val::Node(ib)) if c == Felt::zero() => {
+                            let id = raw_ops.len();
+                            raw_ops.push(ZeroTraceOp::Neg(ib));
+                            Val::Node(id)
+                        }
+                        (va, vb) => {
+                            let ia = to_node(va, &mut raw_ops);
+                            let ib = to_node(vb, &mut raw_ops);
+                            let id = raw_ops.len();
+                            raw_ops.push(ZeroTraceOp::Sub(ia, ib));
+                            Val::Node(id)
+                        }
+                    },
+                    x if x == BcOp::MulF as u8 => match (regs[instr.a as usize], regs[instr.b as usize]) {
+                        (Val::Const(a), Val::Const(b)) => Val::Const(a * b),
+                        (Val::Const(c), _) | (_, Val::Const(c)) if c == Felt::zero() => {
+                            Val::Const(Felt::zero())
+                        }
+                        (Val::Const(c), other) | (other, Val::Const(c)) if c == Felt::one() => other,
+                        (va, vb) => {
+                            let ia = to_node(va, &mut raw_ops);
+                            let ib = to_node(vb, &mut raw_ops);
+                            let id = raw_ops.len();
+                            raw_ops.push(ZeroTraceOp::Mul(ia, ib));
+                            Val::Node(id)
+                        }
+                    },
+                    x if x == BcOp::MulConst as u8 => {
+                        let c = bc.consts[instr.b as usize];
+                        match regs[instr.a as usize] {
+                            Val::Const(a) => Val::Const(a * c),
+                            _ if c == Felt::zero() => Val::Const(Felt::zero()),
+                            va if c == Felt::one() => va,
+                            va => {
+                                let ia = to_node(va, &mut raw_ops);
+                                let ib = to_node(Val::Const(c), &mut raw_ops);
+                                let id = raw_ops.len();
+                                raw_ops.push(ZeroTraceOp::Mul(ia, ib));
+                                Val::Node(id)
+                            }
+                        }
+                    }
+                    x if x == BcOp::NegF as u8 => match regs[instr.a as usize] {
+                        Val::Const(a) => Val::Const(-a),
+                        Val::Node(ia) => {
+                            let id = raw_ops.len();
+                            raw_ops.push(ZeroTraceOp::Neg(ia));
+                            Val::Node(id)
+                        }
+                    },
+                    other => unreachable!("unsupported BcOp {other}"),
+                };
+                regs[instr.out as usize] = res;
+            }
+            for &(reg, alpha_idx) in &bc.asserts {
+                match regs[reg as usize] {
+                    Val::Const(c) => {
+                        if c != Felt::zero() {
+                            const_asserts.push((c, alpha_idx));
+                        }
+                    }
+                    Val::Node(id) => raw_dyn_asserts.push((id, alpha_idx)),
+                }
+            }
+        }
+
+        if raw_dyn_asserts.is_empty() {
+            return Self { const_asserts, ops: Vec::new(), dyn_asserts: Vec::new() };
+        }
+
+        // Dead-code elimination so only ops reachable from live dyn_asserts remain.
+        let mut live = vec![false; raw_ops.len()];
+        let mut stack: Vec<usize> = raw_dyn_asserts.iter().map(|&(id, _)| id).collect();
+        for &id in &stack {
+            live[id] = true;
+        }
+        while let Some(id) = stack.pop() {
+            match raw_ops[id] {
+                ZeroTraceOp::Add(a, b) | ZeroTraceOp::Sub(a, b) | ZeroTraceOp::Mul(a, b) => {
+                    if !live[a] {
+                        live[a] = true;
+                        stack.push(a);
+                    }
+                    if !live[b] {
+                        live[b] = true;
+                        stack.push(b);
+                    }
+                }
+                ZeroTraceOp::Neg(a) => {
+                    if !live[a] {
+                        live[a] = true;
+                        stack.push(a);
+                    }
+                }
+                ZeroTraceOp::Const(_) | ZeroTraceOp::Public(_) => {}
+            }
+        }
+
+        let mut remap = vec![0usize; raw_ops.len()];
+        let mut ops = Vec::new();
+        for (old_id, &op) in raw_ops.iter().enumerate() {
+            if !live[old_id] {
+                continue;
+            }
+            remap[old_id] = ops.len();
+            ops.push(match op {
+                ZeroTraceOp::Add(a, b) => ZeroTraceOp::Add(remap[a], remap[b]),
+                ZeroTraceOp::Sub(a, b) => ZeroTraceOp::Sub(remap[a], remap[b]),
+                ZeroTraceOp::Mul(a, b) => ZeroTraceOp::Mul(remap[a], remap[b]),
+                ZeroTraceOp::Neg(a) => ZeroTraceOp::Neg(remap[a]),
+                other => other,
+            });
+        }
+        let dyn_asserts =
+            raw_dyn_asserts.into_iter().map(|(id, a)| (remap[id], a)).collect();
+
+        Self { const_asserts, ops, dyn_asserts }
+    }
+
+    fn eval(&self, public_values: &[Felt], powers_of_alpha: &[Ext], chip_alpha_offset: u32) -> Ext {
+        let mut acc = Ext::zero();
+        for &(c, alpha_idx) in &self.const_asserts {
+            acc += powers_of_alpha[(chip_alpha_offset + alpha_idx) as usize] * c;
+        }
+        if !self.dyn_asserts.is_empty() {
+            let mut vals: Vec<Felt> = Vec::with_capacity(self.ops.len());
+            for &op in &self.ops {
+                let v = match op {
+                    ZeroTraceOp::Const(c) => c,
+                    ZeroTraceOp::Public(idx) => public_values[idx as usize],
+                    ZeroTraceOp::Add(a, b) => vals[a] + vals[b],
+                    ZeroTraceOp::Sub(a, b) => vals[a] - vals[b],
+                    ZeroTraceOp::Mul(a, b) => vals[a] * vals[b],
+                    ZeroTraceOp::Neg(a) => -vals[a],
+                };
+                vals.push(v);
+            }
+            for &(id, alpha_idx) in &self.dyn_asserts {
+                let v = vals[id];
+                if v != Felt::zero() {
+                    acc += powers_of_alpha[(chip_alpha_offset + alpha_idx) as usize] * v;
+                }
+            }
+        }
+        acc
+    }
+}
+
 /// Per-chip device views into the flat machine bytecode.
 #[derive(Clone)]
 pub(crate) struct CompiledChipDevice {
@@ -465,6 +689,8 @@ pub(crate) struct CompiledChipDevice {
     pub chunks: Vec<ChunkDeviceBufs>,
     /// Lazy per-chip native SSA CUDA JIT compiler/cache handle.
     pub jit: Option<std::sync::Arc<crate::jit::LazyChipJit>>,
+    /// Pre-folded host evaluator for `padded_row_adjustment`.
+    pub zero_trace_eval: Arc<ZeroTraceEval>,
 }
 
 /// The whole machine's compiled v2 bytecode, uploaded once (at prover
@@ -634,13 +860,23 @@ pub(crate) fn upload_compiled_bytecode(
     let assert_alphas_base = flat_assert_alphas_buf.as_ptr();
     let terms_base = flat_terms_buf.as_ptr();
 
-    let chip_meta: Vec<(String, u32, u32, u32)> =
-        compiled.iter().map(|c| (c.name.clone(), c.chip_idx, c.main_width, c.prep_width)).collect();
+    let chip_meta: Vec<(String, u32, u32, u32, Arc<ZeroTraceEval>)> = compiled
+        .iter()
+        .map(|c| {
+            (
+                c.name.clone(),
+                c.chip_idx,
+                c.main_width,
+                c.prep_width,
+                Arc::new(ZeroTraceEval::from_chip(c)),
+            )
+        })
+        .collect();
     let lazy_jits = crate::jit::prepare_machine_jit(compiled);
 
     let mut device_chips = Vec::with_capacity(chip_meta.len());
     let mut chip_index = BTreeMap::new();
-    for (((name, chip_idx, main_width, prep_width), offsets), jit) in
+    for (((name, chip_idx, main_width, prep_width, zero_trace_eval), offsets), jit) in
         chip_meta.into_iter().zip(chip_offsets.iter()).zip(lazy_jits)
     {
         // SAFETY: each `o.<arr>.0` is the start offset into its corresponding
@@ -670,7 +906,14 @@ pub(crate) fn upload_compiled_bytecode(
             })
             .collect();
         chip_index.insert(name, device_chips.len());
-        device_chips.push(CompiledChipDevice { chip_idx, main_width, prep_width, chunks, jit });
+        device_chips.push(CompiledChipDevice {
+            chip_idx,
+            main_width,
+            prep_width,
+            chunks,
+            jit,
+            zero_trace_eval,
+        });
     }
 
     MachineBytecode {
@@ -931,6 +1174,21 @@ where
     let chip_alpha_offset: Vec<u32> =
         chips.iter().map(|c| max_num_constraints - c.num_constraints as u32).collect();
 
+    // Compute `padded_row_adjustment` directly on the host using each chip's
+    // pre-folded `ZeroTraceEval` (all `LoadLeaf`s already folded to 0 at machine
+    // init). Avoids launching the `zerocheck_pad_adj` interpreter kernel and
+    // avoids a GPU→CPU stream synchronization per shard.
+    let padded_row_adjustment: Vec<Ext> = compiled_chips_dev
+        .iter()
+        .map(|chip| {
+            chip.zero_trace_eval.eval(
+                &public_values,
+                &powers_of_alpha,
+                chip_alpha_offset[chip.chip_idx as usize],
+            )
+        })
+        .collect();
+
     let public_values_device =
         DeviceBuffer::from_host(&Buffer::from(public_values), scope).unwrap().into_inner();
     let powers_of_alpha_device =
@@ -988,21 +1246,6 @@ where
     let chip_geq_state_dev =
         DeviceBuffer::from_host_slice(&geq_state_host, scope).unwrap().into_inner();
 
-    // ---- padded_row_adjustment on device ----
-    //
-    // Replaces the per-chip CPU `chip.air.eval` loop that used to run at
-    // shard init. The bytecode interpreter knows how to evaluate every
-    // chip's constraints; we just run it at the all-zero trace and sum
-    // asserts. ColumnTile chunks contribute exactly zero at the zero trace
-    // (every term is `coeff · 0`), so summing only Sequential chunks is
-    // mathematically exact.
-    let padded_row_adjustment = compute_padded_row_adjustment(
-        compiled_chips_dev.len(),
-        &seq_tiers,
-        &public_values_device,
-        &powers_of_alpha_device,
-        scope,
-    );
     let chip_pad_adj_dev =
         DeviceBuffer::from_host_slice(&padded_row_adjustment, scope).unwrap().into_inner();
 
@@ -1195,89 +1438,6 @@ fn refill_buffer<'a, T: Copy + DeviceCopy>(
     }
     buf.extend_from_host_slice(host_data).unwrap();
     cache.as_ref().unwrap()
-}
-
-/// Pick the `zerocheck_pad_adj` template that covers a tier's worst-case
-/// register footprint. Mirrors the `fused_sequential_kernel_for` ladder.
-fn pad_adj_kernel_for(max_reg_in_tier: u16) -> KernelPtr {
-    unsafe {
-        if max_reg_in_tier <= 32 {
-            zerocheck_pad_adj_32_kernel()
-        } else if max_reg_in_tier <= 64 {
-            zerocheck_pad_adj_64_kernel()
-        } else if max_reg_in_tier <= 128 {
-            zerocheck_pad_adj_128_kernel()
-        } else if max_reg_in_tier <= 256 {
-            zerocheck_pad_adj_256_kernel()
-        } else if max_reg_in_tier <= 512 {
-            zerocheck_pad_adj_512_kernel()
-        } else {
-            zerocheck_pad_adj_1024_kernel()
-        }
-    }
-}
-
-/// Compute the per-chip `padded_row_adjustment` on device: run the bytecode
-/// interpreter at the all-zero trace for each chunk, sum asserts, then sum
-/// per chip on the host (`chip_indices` tells us which chip each tier slot
-/// belongs to).
-///
-/// Replaces the CPU `chip.air.eval` loop that used to run at shard init —
-/// the device already has the bytecode and the alpha powers it needs.
-/// ColumnTile chunks contribute exactly zero at the zero trace (every term
-/// is `coeff · 0`), so summing only Sequential chunks is exact.
-fn compute_padded_row_adjustment(
-    n_chips: usize,
-    seq_tiers: &[SeqTierStatic; 2],
-    public_values: &Buffer<Felt, TaskScope>,
-    powers_of_alpha: &Buffer<Ext, TaskScope>,
-    scope: &TaskScope,
-) -> Vec<Ext> {
-    let mut padded_row_adjustment = vec![Ext::zero(); n_chips];
-    const PAD_ADJ_BLOCK_SIZE: u32 = 64;
-    for tier in seq_tiers.iter() {
-        let n_chunks = tier.static_host.len();
-        if n_chunks == 0 {
-            continue;
-        }
-        let static_buf = tier.static_buf.as_ref().unwrap();
-        let mut output: Tensor<Ext, TaskScope> = Tensor::with_sizes_in([n_chunks], scope.clone());
-        // SAFETY: the kernel below writes exactly `n_chunks` `Ext` values into
-        // `output`; we promise to read no slot the kernel hasn't written.
-        unsafe {
-            output.assume_init();
-        }
-        let n_blocks = (n_chunks as u32).div_ceil(PAD_ADJ_BLOCK_SIZE);
-        // SAFETY: the `args!` tuple matches `zerocheck_pad_adj_*`'s C
-        // signature in `sys/include/zerocheck/pad_adj.cuh` — five pointer/u32
-        // arguments in this order. Every pointer is live for the duration of
-        // the launch (held by the surrounding `&Buffer` / `Tensor` borrows).
-        unsafe {
-            let args = args!(
-                static_buf.as_ptr(),
-                (n_chunks as u32),
-                public_values.as_ptr(),
-                powers_of_alpha.as_ptr(),
-                output.as_mut_ptr()
-            );
-            scope
-                .launch_kernel(
-                    pad_adj_kernel_for(tier.max_reg),
-                    (n_blocks, 1u32, 1u32),
-                    (PAD_ADJ_BLOCK_SIZE, 1u32, 1u32),
-                    &args,
-                    0,
-                )
-                .unwrap();
-        }
-        // SAFETY: the `pad_adj` kernel above fully wrote `output`; the
-        // host-side copy synchronizes on `scope`.
-        let per_chunk: Vec<Ext> = unsafe { output.into_buffer().copy_into_host_vec() };
-        for (i, &chip_idx) in tier.chip_indices.iter().enumerate() {
-            padded_row_adjustment[chip_idx as usize] += per_chunk[i];
-        }
-    }
-    padded_row_adjustment
 }
 
 /// Build the shard-static `ChipColumnLayoutEntry` array — per-chip

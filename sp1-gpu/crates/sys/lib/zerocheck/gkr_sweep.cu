@@ -36,6 +36,8 @@ __global__ void zerocheck_gkr_sweep(
 
     const uint32_t row_limit = 1u << rest_point_dim;
     const uint32_t row_end = disp.row_offset + disp.n_rows;
+    const uint32_t eff_row_end = row_end < row_limit ? row_end : row_limit;
+    const uint32_t eff_rows = eff_row_end > disp.row_offset ? (eff_row_end - disp.row_offset) : 0u;
     const ext_t lambda = ext_t::load(powers_of_lambda, chip_idx);
     constexpr int WARP_SIZE = 32;
     constexpr int WARPS_PER_BLOCK = GKR_SWEEP_BLOCK_SIZE / WARP_SIZE;
@@ -43,19 +45,24 @@ __global__ void zerocheck_gkr_sweep(
     auto warp = cg::tiled_partition<WARP_SIZE>(block);
     const uint32_t total_width = gkr.main_width + gkr.prep_width;
     ext_t acc0 = ext_t::zero(), acc1 = ext_t::zero();
-    if (total_width <= (uint32_t)WARP_SIZE) {
+    // Trace data is column-major (`col * height + row`), so thread-per-row achieves
+    // 100% coalesced DRAM reads and uniform broadcast of `gkr_powers[col]` across
+    // every warp. Only fall back to warp-per-row on tiny tail rounds (< 32 rows)
+    // of wide chips where a single warp wouldn't saturate the block.
+    if (eff_rows >= (uint32_t)WARP_SIZE || total_width <= (uint32_t)WARP_SIZE) {
         for (uint32_t row = disp.row_offset + threadIdx.x;
-             row < row_end; row += blockDim.x) {
-            if (row >= row_limit) continue;
+             row < eff_row_end; row += blockDim.x) {
             ext_t sum0 = ext_t::zero(), sum1 = ext_t::zero();
-            for (uint32_t col = 0; col < gkr.main_width; col++) {
-                size_t off = lay.main_ptr + (size_t)col * lay.height + ((size_t)row << 1);
+            const size_t row_off = (size_t)row << 1;
+            const size_t h = (size_t)lay.height;
+            size_t off = lay.main_ptr + row_off;
+            for (uint32_t col = 0; col < gkr.main_width; col++, off += h) {
                 ext_t power = ext_t::load(gkr_powers, col);
                 sum0 += power * K::load(trace_data, off);
                 sum1 += power * K::load(trace_data, off + 1);
             }
-            for (uint32_t col = 0; col < gkr.prep_width; col++) {
-                size_t off = lay.preprocessed_ptr + (size_t)col * lay.height + ((size_t)row << 1);
+            off = lay.preprocessed_ptr + row_off;
+            for (uint32_t col = 0; col < gkr.prep_width; col++, off += h) {
                 ext_t power = ext_t::load(gkr_powers, gkr.main_width + col);
                 sum0 += power * K::load(trace_data, off);
                 sum1 += power * K::load(trace_data, off + 1);
@@ -68,8 +75,7 @@ __global__ void zerocheck_gkr_sweep(
         const int lane = threadIdx.x % WARP_SIZE;
         const int warp_id = threadIdx.x / WARP_SIZE;
         for (uint32_t row = disp.row_offset + warp_id;
-             row < row_end; row += WARPS_PER_BLOCK) {
-            if (row >= row_limit) continue;
+             row < eff_row_end; row += WARPS_PER_BLOCK) {
             ext_t sum0 = ext_t::zero(), sum1 = ext_t::zero();
             for (uint32_t col = lane; col < gkr.main_width; col += WARP_SIZE) {
                 size_t off = lay.main_ptr + (size_t)col * lay.height + ((size_t)row << 1);
@@ -139,6 +145,16 @@ __device__ __forceinline__ void corner_accumulate(
     const size_t col_off = (size_t)col * (size_t)height;
     const size_t quad_base = base + col_off + ((size_t)quad_idx << 2);
     const uint32_t elem0 = quad_idx << 2;
+    if constexpr (sizeof(K) == sizeof(uint32_t)) {
+        if ((elem0 | 3u) < height) {
+            uint4 q = __ldg(reinterpret_cast<const uint4*>(trace_data + quad_base));
+            acc[0] += power * felt_t(q.x);
+            acc[1] += power * felt_t(q.y);
+            acc[2] += power * felt_t(q.z);
+            acc[3] += power * felt_t(q.w);
+            return;
+        }
+    }
 #pragma unroll
     for (int c = 0; c < BIVARIATE_NUM_CORNERS; c++) {
         if ((elem0 | (uint32_t)c) < height) {
@@ -166,6 +182,9 @@ __global__ void zerocheck_gkr_corner_sweep(
 
     const uint32_t quad_limit = 1u << rest_point_dim;
     const uint32_t quad_end = disp.row_offset + disp.n_rows;
+    const uint32_t eff_quad_end = quad_end < quad_limit ? quad_end : quad_limit;
+    const uint32_t eff_quads =
+        eff_quad_end > disp.row_offset ? (eff_quad_end - disp.row_offset) : 0u;
     const ext_t lambda = ext_t::load(powers_of_lambda, chip_idx);
 
     constexpr int WARP_SIZE = 32;
@@ -175,15 +194,13 @@ __global__ void zerocheck_gkr_corner_sweep(
     const uint32_t total_width = gkr.main_width + gkr.prep_width;
     ext_t thread_acc[BIVARIATE_NUM_CORNERS] = {
         ext_t::zero(), ext_t::zero(), ext_t::zero(), ext_t::zero()};
-    if (total_width <= (uint32_t)WARP_SIZE) {
-        // ---- Narrow path: thread-per-quad, columns in inner loop ----
+    // Thread-per-quad gives 100% coalesced 128-bit reads along each column and
+    // uniform warp-broadcast of `gkr_powers[col]`.
+    if (eff_quads >= (uint32_t)WARP_SIZE || total_width <= (uint32_t)WARP_SIZE) {
         for (uint32_t quad_idx = disp.row_offset + threadIdx.x;
-             quad_idx < quad_end;
+             quad_idx < eff_quad_end;
              quad_idx += blockDim.x)
         {
-            if (quad_idx >= quad_limit) {
-                continue;
-            }
             ext_t acc[BIVARIATE_NUM_CORNERS] = {
                 ext_t::zero(), ext_t::zero(), ext_t::zero(), ext_t::zero()};
             for (uint32_t i = 0; i < gkr.main_width; i++) {
@@ -202,16 +219,13 @@ __global__ void zerocheck_gkr_corner_sweep(
             }
         }
     } else {
-        // ---- Wide path: warp-per-quad, lane-strided columns ----
+        // ---- Tiny-quad fallback: warp-per-quad, lane-strided columns ----
         const int warp_id = threadIdx.x / WARP_SIZE;
         const int lane = threadIdx.x % WARP_SIZE;
         auto warp = cg::tiled_partition<WARP_SIZE>(block);
-        for (uint32_t quad_idx = disp.row_offset + warp_id; quad_idx < quad_end;
+        for (uint32_t quad_idx = disp.row_offset + warp_id; quad_idx < eff_quad_end;
              quad_idx += WARPS_PER_BLOCK)
         {
-            if (quad_idx >= quad_limit) {
-                continue;
-            }
             ext_t lane_sum[BIVARIATE_NUM_CORNERS] = {
                 ext_t::zero(), ext_t::zero(), ext_t::zero(), ext_t::zero()};
             for (uint32_t col = (uint32_t)lane; col < gkr.main_width; col += WARP_SIZE) {

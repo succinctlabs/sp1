@@ -71,13 +71,15 @@ class Hasher {
 
 #pragma unroll 1
             for (int i = 0; i < Params::ROUNDS_P; i++) {
-                state[0] += roundConstants.internalRoundConstants[i];
-                state[0] = Params::sbox3(state[0]);
-                Params::internalLinearLayerLazy(state);
+                Params::internalRoundLazy(state, roundConstants.internalRoundConstants[i]);
             }
             Params::finalizeLazyState(state);
 
-            addExtRc(state, roundConstants.externalRoundConstants + 4 * Params::WIDTH);
+#pragma unroll
+            for (int k = 0; k < Params::WIDTH; k++) {
+                state[k].val = Params::kb_add32(
+                    state[k].val, roundConstants.externalRoundConstants[4 * Params::WIDTH + k].val);
+            }
             sbox_fast(state);
 #pragma unroll 1
             for (int i = 5; i < 8; i++) {

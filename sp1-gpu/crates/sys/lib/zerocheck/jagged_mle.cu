@@ -27,9 +27,17 @@ __global__ void fixLastTwoVariablesJagged(
     ext_t alpha_1,
     ext_t alpha_2) {
 
+    const ext_t one_m_a1 = ext_t::one() - alpha_1;
+    const ext_t one_m_a2 = ext_t::one() - alpha_2;
+    const ext_t w00 = one_m_a1 * one_m_a2;
+    const ext_t w01 = alpha_1 * one_m_a2;
+    const ext_t w10 = one_m_a1 * alpha_2;
+    const ext_t w11 = alpha_1 * alpha_2;
+
     for (size_t q = blockIdx.x * blockDim.x + threadIdx.x; q < n_quads;
          q += blockDim.x * gridDim.x) {
-        inputJaggedMle.fixLastTwoVariablesTwoPadding(outputJaggedMle, q, alpha_1, alpha_2);
+        inputJaggedMle.fixLastTwoVariablesTwoPaddingWeighted(
+            outputJaggedMle, q, w00, w01, w10, w11);
     }
 }
 

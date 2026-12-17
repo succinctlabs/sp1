@@ -66,6 +66,24 @@ extern "C" {
         poly_count: u32,
         stream: CudaStreamHandle,
     ) -> CudaRustError;
+
+    pub fn batch_dft_query_subtrees(
+        d_subtrees: *mut SP1Field,
+        d_sel_scratch: *mut SP1Field,
+        d_in: *const SP1Field,
+        d_u_to_slot: *const i32,
+        d_query_slots: *const u32,
+        d_query_offs: *const u32,
+        lg_domain_size: u32,
+        lg_blowup: u32,
+        r1: u32,
+        r2: u32,
+        poly_count: u32,
+        num_slots: u32,
+        num_queries: u32,
+        bottom_levels: u32,
+        stream: CudaStreamHandle,
+    ) -> CudaRustError;
 }
 
 #[cfg(test)]

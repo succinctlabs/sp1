@@ -29,11 +29,44 @@ struct DenseBuffer {
         ext_t::store(other.data, restrictedIdx, ext_t::zero());
     }
 
-    /// The composition of two `fixLastVariable` folds on one quadruple:
-    ///   out1[k] = in[2k]  + alpha_1 · (in[2k+1] − in[2k])
-    ///   out2[j] = out1[2j] + alpha_2 · (out1[2j+1] − out1[2j])
-    /// evaluated on elements `baseIdx .. baseIdx+3`, without materializing
-    /// the intermediate.
+    /// Precomputed bilinear fold over 4 consecutive elements with weights
+    /// w00=(1-a1)(1-a2), w01=a1(1-a2), w10=(1-a1)a2, w11=a1*a2.
+    /// For base-field `felt_t` inputs, performs a single 128-bit `uint4` load and
+    /// accumulates all 4 products per extension lane into a single `uint64_t`
+    /// before one Montgomery reduction — zero `ext * ext` multiplies!
+    __forceinline__ __device__ void fixLastTwoVariablesWeighted(
+        DenseBuffer<ext_t>& other,
+        size_t restrictedIdx,
+        size_t baseIdx,
+        ext_t w00,
+        ext_t w01,
+        ext_t w10,
+        ext_t w11) const {
+        if constexpr (sizeof(F) == sizeof(uint32_t)) {
+            uint4 v = __ldg(reinterpret_cast<const uint4*>(data + baseIdx));
+            ext_t result;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                uint64_t acc = (uint64_t)w00.value[k].val * v.x +
+                               (uint64_t)w01.value[k].val * v.y +
+                               (uint64_t)w10.value[k].val * v.z +
+                               (uint64_t)w11.value[k].val * v.w;
+                // acc < 4 * MOD^2 < 2^64; fold hi32 into 57 bits then monty_reduce.
+                uint64_t folded = (uint64_t)(uint32_t)acc +
+                                  (uint64_t)(uint32_t)(acc >> 32) * (uint64_t)ext_t::MUL2_32;
+                result.value[k] = felt_t(felt_t::monty_reduce(folded));
+            }
+            ext_t::store(other.data, restrictedIdx, result);
+        } else {
+            F v0 = F::load(data, baseIdx);
+            F v1 = F::load(data, baseIdx + 1);
+            F v2 = F::load(data, baseIdx + 2);
+            F v3 = F::load(data, baseIdx + 3);
+            ext_t result = w00 * v0 + w01 * v1 + w10 * v2 + w11 * v3;
+            ext_t::store(other.data, restrictedIdx, result);
+        }
+    }
+
     __forceinline__ __device__ void fixLastTwoVariables(
         DenseBuffer<ext_t>& other,
         size_t restrictedIdx,
@@ -41,15 +74,16 @@ struct DenseBuffer {
         ext_t alpha_1,
         ext_t alpha_2) const {
 
-        F v0 = F::load(data, baseIdx);
-        F v1 = F::load(data, baseIdx + 1);
-        F v2 = F::load(data, baseIdx + 2);
-        F v3 = F::load(data, baseIdx + 3);
-
-        ext_t lo = alpha_1 * (v1 - v0) + v0;
-        ext_t hi = alpha_1 * (v3 - v2) + v2;
-        ext_t result = alpha_2 * (hi - lo) + lo;
-        ext_t::store(other.data, restrictedIdx, result);
+        ext_t one_m_a1 = ext_t::one() - alpha_1;
+        ext_t one_m_a2 = ext_t::one() - alpha_2;
+        fixLastTwoVariablesWeighted(
+            other,
+            restrictedIdx,
+            baseIdx,
+            one_m_a1 * one_m_a2,
+            alpha_1 * one_m_a2,
+            one_m_a1 * alpha_2,
+            alpha_1 * alpha_2);
     }
 
     __forceinline__ __device__ ext_t evaluate(uint32_t index, ext_t coef) const {

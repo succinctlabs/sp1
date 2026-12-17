@@ -273,12 +273,14 @@ const _: () = assert!(std::mem::size_of::<FriTailOutput>() == 1304);
 
 fn eval_dft_query_subtrees(
     virtual_tensor: TensorView<'_, Felt, TaskScope>,
+    query_indices_host: &[usize],
     indices: &Buffer<usize, TaskScope>,
     log_height: u32,
     log_blowup: u32,
     bottom_levels: usize,
 ) -> Buffer<Felt, TaskScope> {
     let num_queries = indices.len();
+    debug_assert_eq!(query_indices_host.len(), num_queries);
     let num_polys = virtual_tensor.sizes()[0];
     let subtree_leaves = 1usize << bottom_levels;
     let scope = indices.backend().clone();
@@ -292,6 +294,86 @@ fn eval_dft_query_subtrees(
     if num_queries == 0 || num_polys == 0 {
         return subtrees;
     }
+
+    // Selective 2-pass NTT: O(N log N) Pass 1 writing only the K <= num_queries distinct
+    // R1-rows, followed by Pass 2 on only those K rows (25x faster than O(N * Q) direct DFT
+    // on core/recursion shards, using ~150 MiB temporary scratch instead of ~6 GiB).
+    #[cfg(not(feature = "nvidia-ntt"))]
+    {
+        let lg_ext = log_height + log_blowup;
+        if (14..=24).contains(&lg_ext) {
+            let r1_max = 12u32.min(10 + log_blowup);
+            let r2 = (bottom_levels as u32).max(8).max(lg_ext.saturating_sub(r1_max));
+            let r1 = lg_ext.saturating_sub(r2);
+            if r2 <= 12
+                && r1 <= 12
+                && r1 >= log_blowup
+                && r1 - log_blowup <= 10
+                && (bottom_levels as u32) <= r2
+            {
+                let p_rows = 1usize << r1;
+                let q_cols = 1usize << r2;
+                let q_mask = q_cols - 1;
+                let mut u_to_slot_host = vec![-1i32; p_rows];
+                let mut query_slots_host = Vec::with_capacity(num_queries);
+                let mut query_offs_host = Vec::with_capacity(num_queries);
+                let mut num_slots = 0u32;
+                for &idx in query_indices_host {
+                    let base = (idx >> bottom_levels) << bottom_levels;
+                    let u = base >> r2;
+                    let off = (base & q_mask) as u32;
+                    let slot = if u_to_slot_host[u] >= 0 {
+                        u_to_slot_host[u] as u32
+                    } else {
+                        let s = num_slots;
+                        u_to_slot_host[u] = s as i32;
+                        num_slots += 1;
+                        s
+                    };
+                    query_slots_host.push(slot);
+                    query_offs_host.push(off);
+                }
+
+                let mut d_u_to_slot = Buffer::<i32, TaskScope>::with_capacity_in(p_rows, scope.clone());
+                d_u_to_slot.extend_from_host_slice(&u_to_slot_host).unwrap();
+                let mut d_query_slots =
+                    Buffer::<u32, TaskScope>::with_capacity_in(num_queries, scope.clone());
+                d_query_slots.extend_from_host_slice(&query_slots_host).unwrap();
+                let mut d_query_offs =
+                    Buffer::<u32, TaskScope>::with_capacity_in(num_queries, scope.clone());
+                d_query_offs.extend_from_host_slice(&query_offs_host).unwrap();
+                let mut d_sel_scratch = Buffer::<Felt, TaskScope>::with_capacity_in(
+                    num_polys * (num_slots as usize) * q_cols,
+                    scope.clone(),
+                );
+                unsafe {
+                    d_sel_scratch.assume_init();
+                    sp1_gpu_cudart::CudaError::result_from_ffi(
+                        sp1_gpu_cudart::sys::dft::batch_dft_query_subtrees(
+                            subtrees.as_mut_ptr(),
+                            d_sel_scratch.as_mut_ptr(),
+                            virtual_tensor.as_ptr(),
+                            d_u_to_slot.as_ptr(),
+                            d_query_slots.as_ptr(),
+                            d_query_offs.as_ptr(),
+                            log_height,
+                            log_blowup,
+                            r1,
+                            r2,
+                            num_polys as u32,
+                            num_slots,
+                            num_queries as u32,
+                            bottom_levels as u32,
+                            scope.handle(),
+                        ),
+                    )
+                    .unwrap();
+                }
+                return subtrees;
+            }
+        }
+    }
+
     if bottom_levels == 5 {
         const Q_TILE: usize = 16;
         const WARPS_PER_BLOCK: usize = 8;
@@ -834,6 +916,7 @@ where
                 let bottom_levels = data.merkle_tree_tcs_data.0.truncated_levels();
                 let subtrees = eval_dft_query_subtrees(
                     virtual_tensor,
+                    &query_indices,
                     &indices_device,
                     self.log_height,
                     self.config.log_blowup as u32,
@@ -1045,7 +1128,7 @@ mod tests {
         use rand::{rngs::StdRng, Rng, SeedableRng};
         let mut rng = StdRng::seed_from_u64(20261217);
         run_sync_in_place(|scope| {
-            CudaB31Kernels::initialize_twiddles(18, &scope).unwrap();
+            CudaB31Kernels::initialize_twiddles(22, &scope).unwrap();
             for (log_height, log_blowup, bottom_levels, num_polys, num_queries) in [
                 (4u32, 2u32, 0usize, 3usize, 7usize),
                 (5, 3, 4, 5, 13),
@@ -1053,6 +1136,9 @@ mod tests {
                 (8, 2, 8, 3, 25),
                 (9, 2, 8, 3, 25),
                 (12, 3, 8, 4, 30),
+                (14, 2, 5, 4, 40),
+                (16, 2, 5, 3, 50),
+                (17, 3, 5, 2, 60),
             ] {
                 let domain_size = 1usize << log_height;
                 let codeword_size = 1usize << (log_height + log_blowup);
@@ -1080,6 +1166,7 @@ mod tests {
                 indices_dev.extend_from_host_slice(&query_indices).unwrap();
                 let subtrees_dev = eval_dft_query_subtrees(
                     input_dev.view().as_view(),
+                    &query_indices,
                     &indices_dev,
                     log_height,
                     log_blowup,

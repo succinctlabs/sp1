@@ -98,6 +98,16 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
             })));
             LazyLock::new(Box::new(move || upload.0.take().unwrap().join().unwrap()) as Box<_>)
         };
+        let max_program_setups = if drop_ldes {
+            let total_vram = sp1_gpu_cudart::cuda_memory_info().map_or(0, |(_, total)| total);
+            if total_vram >= 28usize << 30 {
+                10
+            } else {
+                3
+            }
+        } else {
+            0
+        };
         Self {
             inner: Arc::new(CudaShardProverInner {
                 trace_buffers,
@@ -109,6 +119,9 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
                 all_interactions,
                 machine_bytecode,
                 last_setup: Default::default(),
+                program_setups: Default::default(),
+                seen_programs: Default::default(),
+                max_program_setups,
                 recompute_first_layer,
                 drop_ldes,
                 _marker: PhantomData,
@@ -158,6 +171,14 @@ type ProgramSetup<GC> = (
     Arc<JaggedProverData<GC, CudaStackedPcsProverData<GC>>>,
 );
 
+/// Cached preprocessed setup keyed by the stable `Arc<Program>` allocation address.
+/// Retaining `_program` keeps the address unique for the entry's lifetime.
+pub(crate) struct CachedProgramSetup<GC: IopCtx, PC: CudaShardProverComponents<GC>> {
+    pub program_ptr: usize,
+    pub _program: Arc<<PC::Air as MachineAir<GC::F>>::Program>,
+    pub setup: ProgramSetup<GC>,
+}
+
 /// The thread uses the task's scope, so a prover that is dropped before its first shard joins it.
 struct UploadThread(Option<std::thread::JoinHandle<Arc<MachineBytecode>>>);
 
@@ -186,6 +207,13 @@ pub(crate) struct CudaShardProverInner<GC: IopCtx, PC: CudaShardProverComponents
     pub machine_bytecode: LazyLock<Arc<MachineBytecode>, BytecodeUpload>,
     /// The preprocessed traces and their commitment from the last setup inside a proof.
     pub last_setup: std::sync::Mutex<Option<ProgramSetup<GC>>>,
+    /// Bounded LRU cache of preprocessed setups keyed by `Arc<Program>` pointer (used for
+    /// normalize shards where `vk` is `None` and programs come from `SP1NormalizeCache`).
+    pub program_setups: std::sync::Mutex<Vec<CachedProgramSetup<GC, PC>>>,
+    /// Tracks `Arc<Program>` pointers already seen so only recurring normalize shapes take
+    /// an exclusive permit to populate `program_setups`.
+    pub seen_programs: std::sync::Mutex<std::collections::HashSet<usize>>,
+    pub max_program_setups: usize,
     pub recompute_first_layer: bool,
     pub drop_ldes: bool,
     pub _marker: PhantomData<GC>,
@@ -272,18 +300,37 @@ where
         ProverPermit,
     ) {
         // The shards of a program share its setup: the key commits to the preprocessed traces.
-        let setup = self
-            .inner
-            .last_setup
-            .lock()
-            .unwrap()
-            .clone()
-            .filter(|(setup_vk, _, _)| vk.as_ref() == Some(setup_vk));
+        // For core shards (`vk.is_some()`), check `last_setup`; for normalize/deferred shards
+        // (`vk.is_none()`), check the bounded LRU `program_setups` keyed by `Arc::as_ptr`.
+        let program_ptr = Arc::as_ptr(&program) as usize;
+        let setup = if vk.is_some() {
+            self.inner
+                .last_setup
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|(setup_vk, _, _)| vk.as_ref() == Some(setup_vk))
+        } else if self.inner.max_program_setups > 0 {
+            let mut cache = self.inner.program_setups.lock().unwrap();
+            if let Some(pos) = cache.iter().position(|e| e.program_ptr == program_ptr) {
+                let entry = cache.remove(pos);
+                let setup = entry.setup.clone();
+                cache.push(entry);
+                Some(setup)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let Some(setup) = setup else {
             // Get the initial global cumulative sum and pc start.
             let pc_start = program.pc_start();
             let untrusted_config = program.untrusted_config();
-            let keep = vk.is_some();
+            let cache_program = vk.is_none()
+                && self.inner.max_program_setups > 0
+                && !self.inner.seen_programs.lock().unwrap().insert(program_ptr);
+            let keep = vk.is_some() || cache_program;
             let initial_global_cumulative_sum = if let Some(vk) = vk {
                 vk.initial_global_cumulative_sum
             } else {
@@ -299,6 +346,7 @@ where
                 initial_global_cumulative_sum,
                 untrusted_config,
                 keep,
+                cache_program,
             };
             // A setup that is kept outlives a stream of the pool, so its shard proves alone on
             // the prover's own stream.
@@ -449,6 +497,7 @@ enum ShardSetup<GC: IopCtx, P> {
         initial_global_cumulative_sum: SepticDigest<GC::F>,
         untrusted_config: UntrustedConfig<GC::F>,
         keep: bool,
+        cache_program: bool,
     },
 }
 
@@ -519,11 +568,12 @@ where
                     (CudaShardProverData::new(trace_data, preprocessed_data), vk)
                 }
                 ShardSetup::Program {
+                    program,
                     pc_start,
                     initial_global_cumulative_sum,
                     untrusted_config,
                     keep,
-                    ..
+                    cache_program,
                 } => {
                     let inner = self.inner.clone();
                     let (pk, vk) = tokio::task::spawn_blocking({
@@ -548,8 +598,26 @@ where
                         );
                         // Shards on other streams read the setup once it is kept.
                         scope.synchronize().await.unwrap();
-                        *self.inner.last_setup.lock().unwrap() =
-                            Some((vk.clone(), Arc::new(prefix), pk.preprocessed_data.clone()));
+                        let saved = (vk.clone(), Arc::new(prefix), pk.preprocessed_data.clone());
+                        if cache_program {
+                            let program_ptr = Arc::as_ptr(&program) as usize;
+                            let mut cache = self.inner.program_setups.lock().unwrap();
+                            if let Some(pos) =
+                                cache.iter().position(|e| e.program_ptr == program_ptr)
+                            {
+                                cache.remove(pos);
+                            }
+                            cache.push(CachedProgramSetup {
+                                program_ptr,
+                                _program: program,
+                                setup: saved,
+                            });
+                            while cache.len() > self.inner.max_program_setups {
+                                cache.remove(0);
+                            }
+                        } else {
+                            *self.inner.last_setup.lock().unwrap() = Some(saved);
+                        }
                     }
                     (pk, vk)
                 }
@@ -1148,6 +1216,8 @@ mod tests {
                     all_interactions,
                     machine_bytecode,
                     last_setup: Default::default(),
+                    program_setups: Default::default(),
+                    max_program_setups: 0,
                     max_log_row_count: CORE_MAX_LOG_ROW_COUNT,
                     basefold_prover,
                     max_trace_size: CORE_MAX_TRACE_SIZE as usize,
