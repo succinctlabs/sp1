@@ -251,34 +251,79 @@ __global__ __launch_bounds__(256, 1) void logupGkrTwoRoundSumLayer(
     }
 }
 
-static __device__ __forceinline__ void
-storeScaledSmem(uint32_t s[16][256], uint32_t tid, const ScaledGkrVal& v) {
-#pragma unroll
-    for (int c = 0; c < 4; c++) {
-        s[c + 0][tid] = v.n0_d0.value[c].val;
-        s[c + 4][tid] = v.n1_l.value[c].val;
-        s[c + 8][tid] = v.d0.value[c].val;
-        s[c + 12][tid] = v.d1.value[c].val;
-    }
+static __device__ __forceinline__ ScaledGkrVal
+scaleCircuitValues(const CircuitValues& v, ext_t lambda) {
+    ScaledGkrVal s;
+    s.n0_d0 = lambda * v.numeratorZero + v.denominatorZero;
+    s.n1_l = lambda * v.numeratorOne;
+    s.d0 = v.denominatorZero;
+    s.d1 = v.denominatorOne;
+    return s;
 }
 
 static __device__ __forceinline__ ScaledGkrVal
-loadScaledSmem(const uint32_t s[16][256], uint32_t tid) {
-    ScaledGkrVal v;
+shflXorScaled(const ScaledGkrVal& v, int mask) {
+    ScaledGkrVal out;
 #pragma unroll
     for (int c = 0; c < 4; c++) {
-        v.n0_d0.value[c].val = s[c + 0][tid];
-        v.n1_l.value[c].val = s[c + 4][tid];
-        v.d0.value[c].val = s[c + 8][tid];
-        v.d1.value[c].val = s[c + 12][tid];
+        out.n0_d0.value[c].val = __shfl_xor_sync(0xffffffffu, v.n0_d0.value[c].val, mask);
+        out.n1_l.value[c].val = __shfl_xor_sync(0xffffffffu, v.n1_l.value[c].val, mask);
+        out.d0.value[c].val = __shfl_xor_sync(0xffffffffu, v.d0.value[c].val, mask);
+        out.d1.value[c].val = __shfl_xor_sync(0xffffffffu, v.d1.value[c].val, mask);
+    }
+    return out;
+}
+
+static __device__ __forceinline__ ext_t
+shflExt(const ext_t& v, int srcLane) {
+    ext_t out;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        out.value[c].val = __shfl_sync(0xffffffffu, v.value[c].val, srcLane);
+    }
+    return out;
+}
+
+static __device__ __forceinline__ ext_t
+reduceExtStride4(ext_t v) {
+#pragma unroll
+    for (int off = 16; off >= 4; off >>= 1) {
+        ext_t o;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            o.value[c].val = __shfl_down_sync(0xffffffffu, v.value[c].val, off);
+        }
+        v += o;
     }
     return v;
 }
 
-// SMEM-factored eq_row two-round sum kernel: factors out `(1 - z_x, z_x) x (1 - z_y, z_y)`
-// and computes `eq(row_point[0..d-2])[r]` from 9 KiB SMEM tables (zero global eq_row reads,
-// 9 accumulators instead of 10, conflict-free SMEM staging keeps <= 2 ScaledGkrVal live ->
-// zero register spills at 2 blocks/SM).
+// Evaluate all 8 two-round grid points across 4 lanes of a quad using only 2 warp shuffles
+// (sub = lane & 3 holds v00, v01, v10, v11). Every lane executes exactly 2 eval() calls:
+//   sub=0: accA -> u[0] (v00),        accB -> u[2] (v00+v01)
+//   sub=1: accA -> u[1] (v01),        accB -> u[6] (v01+v11)
+//   sub=2: accA -> u[3] (v10),        accB -> u[5] (v00+v10)
+//   sub=3: accA -> u[4] (v10+v11),    accB -> u[7] (v00+v01+v10+v11)
+static __device__ __forceinline__ void accumulateTwoRoundQuadShuffle(
+    const ScaledGkrVal& s,
+    const ext_t& e_hi,
+    uint32_t sub,
+    bool valid,
+    ext_t& accA,
+    ext_t& accB) {
+    const ScaledGkrVal s_y = s + shflXorScaled(s, 1);
+    const ScaledGkrVal peer2 = shflXorScaled((sub == 1u) ? s_y : s, 2);
+    if (valid) {
+        const ScaledGkrVal a = (sub == 3u) ? s_y : s;
+        const ScaledGkrVal b = (sub == 0u) ? s_y : ((sub == 3u) ? (s_y + peer2) : (s + peer2));
+        accA += a.eval(e_hi);
+        accB += b.eval(e_hi);
+    }
+}
+
+// 4-lane-per-quad warp-shuffle SMEM-factored eq_row two-round sum kernel:
+// 1 thread = 1 dense element (100% coalesced loads), 4 lanes form one quad, zero SMEM staging
+// (~10.5 KiB SMEM -> 2+ blocks/SM without register spills), 2 eval()/thread, 3 accumulators/thread, stride-4 warp reduce.
 template <typename DenseData>
 __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
     ext_t* __restrict__ result,
@@ -294,40 +339,48 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
     __shared__ ext_t s_eq_lo[256];
     __shared__ ext_t s_eq_mid[256];
     __shared__ ext_t s_eq_hi[64];
-    __shared__ uint32_t s_v01[16][256];
-    __shared__ uint32_t s_v00[16][256];
     __shared__ ext_t s_red[9][8];
     __shared__ ext_t s_tot[9];
 
     const uint32_t tid = threadIdx.x;
     build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
 
-    auto block = cg::this_thread_block();
-    auto tile = cg::tiled_partition<32>(block);
-    const uint32_t lane = tile.thread_rank();
-    const uint32_t warp = tile.meta_group_rank();
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t sub = lane & 3u;
+    const int quadHead = static_cast<int>(lane & ~3u);
 
     if (tid < 9u) {
         s_tot[tid] = ext_t::zero();
     }
 
-    ext_t acc[9];
-#pragma unroll
-    for (int k = 0; k < 9; k++) {
-        acc[k] = ext_t::zero();
-    }
+    ext_t accA = ext_t::zero();
+    ext_t accB = ext_t::zero();
+    ext_t accEq = ext_t::zero();
 
     auto flush_acc = [&](size_t col) {
         if (col == EMPTY_COL) {
             return;
         }
-#pragma unroll
-        for (int k = 0; k < 9; k++) {
-            const ext_t wsum = cg::reduce(tile, acc[k], cg::plus<ext_t>());
-            if (lane == 0u) {
-                s_red[k][warp] = wsum;
-            }
-            acc[k] = ext_t::zero();
+        const ext_t wa = reduceExtStride4(accA);
+        const ext_t wb = reduceExtStride4(accB);
+        const ext_t we = reduceExtStride4(accEq);
+        accA = ext_t::zero();
+        accB = ext_t::zero();
+        accEq = ext_t::zero();
+        if (lane == 0u) {
+            s_red[0][warp] = wa;
+            s_red[2][warp] = wb;
+            s_red[8][warp] = we;
+        } else if (lane == 1u) {
+            s_red[1][warp] = wa;
+            s_red[6][warp] = wb;
+        } else if (lane == 2u) {
+            s_red[3][warp] = wa;
+            s_red[5][warp] = wb;
+        } else if (lane == 3u) {
+            s_red[4][warp] = wa;
+            s_red[7][warp] = wb;
         }
         __syncthreads();
         if (tid < 9u) {
@@ -344,16 +397,16 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
     };
 
     const size_t numQuads = inputJaggedMle.denseData.height >> 1;
-    const size_t totalTiles = (numQuads + 255u) >> 8;
+    const size_t totalTiles = (numQuads + 63u) >> 6;
     const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
     const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
 
     size_t curCol = EMPTY_COL;
 
     for (size_t t = tileStart; t < tileEnd; t++) {
-        const size_t base = t << 8;
-        const size_t qLimit = (base + 256u < numQuads) ? (base + 256u) : numQuads;
-        const size_t colFirst = inputJaggedMle.colIndex[base << 1];
+        const size_t qBase = t << 6;
+        const size_t qLimit = (qBase + 64u < numQuads) ? (qBase + 64u) : numQuads;
+        const size_t colFirst = inputJaggedMle.colIndex[qBase << 1];
         const size_t colLast = inputJaggedMle.colIndex[(qLimit - 1u) << 1];
         const bool uniformTile = (colFirst == colLast);
         const size_t targetCol = uniformTile ? colFirst : MIXED_COL;
@@ -362,50 +415,191 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundSumLayerEqSmem(
             curCol = targetCol;
         }
 
-        const size_t q = base + tid;
-        if (q < qLimit) {
-            const size_t pairIdx = q << 1;
-            const size_t colIdx = uniformTile ? colFirst : inputJaggedMle.colIndex[pairIdx];
-            const size_t startIdx = inputJaggedMle.startIndices[colIdx];
-            const uint32_t r = static_cast<uint32_t>((pairIdx - startIdx) >> 1);
+        const size_t uniformStartIdx = uniformTile ? inputJaggedMle.startIndices[colFirst] : 0u;
+        const size_t q = qBase + (tid >> 2);
+        const bool valid = (q < qLimit);
 
-            ext_t e_hi = eval_eq_smem(r, eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
-            if (!uniformTile) {
-                e_hi = e_hi * ext_t::load(eqInteraction, colIdx);
+        ScaledGkrVal s{};
+        ext_t e_hi = ext_t::zero();
+        if (valid) {
+            s = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) | sub, lambda);
+            if (sub == 0u) {
+                const size_t pairIdx = q << 1;
+                const size_t colIdx = uniformTile ? colFirst : inputJaggedMle.colIndex[pairIdx];
+                const size_t startIdx =
+                    uniformTile ? uniformStartIdx : inputJaggedMle.startIndices[colIdx];
+                const uint32_t r = static_cast<uint32_t>((pairIdx - startIdx) >> 1);
+                e_hi = eval_eq_smem(r, eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
+                if (!uniformTile) {
+                    e_hi = e_hi * ext_t::load(eqInteraction, colIdx);
+                }
+                accEq += e_hi;
             }
-            acc[8] += e_hi;
-
-            ScaledGkrVal v00 =
-                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, q << 2, lambda);
-            {
-                ScaledGkrVal v01 =
-                    ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 1u, lambda);
-                acc[0] += v00.eval(e_hi);
-                acc[1] += v01.eval(e_hi);
-                acc[2] += (v00 + v01).eval(e_hi);
-                storeScaledSmem(s_v01, tid, v01);
-            }
-
-            ScaledGkrVal v10 =
-                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 2u, lambda);
-            acc[3] += v10.eval(e_hi);
-            v00 += v10;
-            acc[5] += v00.eval(e_hi);
-            storeScaledSmem(s_v00, tid, v00);
-
-            ScaledGkrVal v11 =
-                ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) + 3u, lambda);
-            v10 += v11;
-            acc[4] += v10.eval(e_hi);
-
-            ScaledGkrVal v01_r = loadScaledSmem(s_v01, tid);
-            v01_r += v11;
-            acc[6] += v01_r.eval(e_hi);
-
-            ScaledGkrVal v00_r = loadScaledSmem(s_v00, tid);
-            v00_r += v01_r;
-            acc[7] += v00_r.eval(e_hi);
         }
+        e_hi = shflExt(e_hi, quadHead);
+        accumulateTwoRoundQuadShuffle(s, e_hi, sub, valid, accA, accB);
+    }
+
+    flush_acc(curCol);
+
+    if (tid < 9u) {
+        ext_t::store(result, tid * gridDim.x + blockIdx.x, s_tot[tid]);
+    }
+}
+
+// Fused two-round fold (`cur_d -> cur_d - 2`) + two-round lookahead on the output layer
+// (`cur_d - 2 -> cur_d - 4`). Iterates over output elements (4 lanes = 1 output quad):
+// each thread folds 1 input quad (or generates padding), stores coalesced to `outputJaggedMle`,
+// and runs the 2-shuffle 4-lane-per-quad two-round lookahead directly from registers.
+// `outputJaggedMle.colIndex` and `outputJaggedMle.startIndices` are precomputed read-only metadata.
+template <typename DenseData>
+__global__ __launch_bounds__(256, 2) void logupGkrTwoRoundFixAndTwoRoundSumLayerDevAlphaEqSmem(
+    ext_t* __restrict__ result,
+    const JaggedMle<DenseData> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> outputJaggedMle,
+    const ext_t* __restrict__ alpha1_ptr,
+    const ext_t* __restrict__ alpha2_ptr,
+    EqRowPointArg row_pt,
+    uint32_t eq_m,
+    const ext_t* __restrict__ eqInteraction,
+    const ext_t lambda) {
+
+    constexpr size_t EMPTY_COL = ~static_cast<size_t>(0);
+    constexpr size_t MIXED_COL = EMPTY_COL - 1u;
+
+    __shared__ ext_t s_eq_lo[256];
+    __shared__ ext_t s_eq_mid[256];
+    __shared__ ext_t s_eq_hi[64];
+    __shared__ ext_t s_red[9][8];
+    __shared__ ext_t s_tot[9];
+
+    const uint32_t tid = threadIdx.x;
+    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+
+    const ext_t alpha1 = ext_t::load(alpha1_ptr, 0);
+    const ext_t alpha2 = ext_t::load(alpha2_ptr, 0);
+
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t sub = lane & 3u;
+    const int quadHead = static_cast<int>(lane & ~3u);
+
+    if (tid < 9u) {
+        s_tot[tid] = ext_t::zero();
+    }
+
+    ext_t accA = ext_t::zero();
+    ext_t accB = ext_t::zero();
+    ext_t accEq = ext_t::zero();
+
+    auto flush_acc = [&](size_t col) {
+        if (col == EMPTY_COL) {
+            return;
+        }
+        const ext_t wa = reduceExtStride4(accA);
+        const ext_t wb = reduceExtStride4(accB);
+        const ext_t we = reduceExtStride4(accEq);
+        accA = ext_t::zero();
+        accB = ext_t::zero();
+        accEq = ext_t::zero();
+        if (lane == 0u) {
+            s_red[0][warp] = wa;
+            s_red[2][warp] = wb;
+            s_red[8][warp] = we;
+        } else if (lane == 1u) {
+            s_red[1][warp] = wa;
+            s_red[6][warp] = wb;
+        } else if (lane == 2u) {
+            s_red[3][warp] = wa;
+            s_red[5][warp] = wb;
+        } else if (lane == 3u) {
+            s_red[4][warp] = wa;
+            s_red[7][warp] = wb;
+        }
+        __syncthreads();
+        if (tid < 9u) {
+            const ext_t scale =
+                (col == MIXED_COL) ? ext_t::one() : ext_t::load(eqInteraction, col);
+            ext_t bsum = s_red[tid][0];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                bsum += s_red[tid][w];
+            }
+            s_tot[tid] += bsum * scale;
+        }
+        __syncthreads();
+    };
+
+    const size_t outNumQuads = outputJaggedMle.denseData.height >> 1;
+    const size_t totalTiles = (outNumQuads + 63u) >> 6;
+    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
+    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
+
+    size_t curCol = EMPTY_COL;
+
+    for (size_t t = tileStart; t < tileEnd; t++) {
+        const size_t qBase = t << 6;
+        const size_t qLimit = (qBase + 64u < outNumQuads) ? (qBase + 64u) : outNumQuads;
+        const size_t colFirst = outputJaggedMle.colIndex[qBase << 1];
+        const size_t colLast = outputJaggedMle.colIndex[(qLimit - 1u) << 1];
+        const bool uniformTile = (colFirst == colLast);
+        const size_t targetCol = uniformTile ? colFirst : MIXED_COL;
+        if (curCol != targetCol) {
+            flush_acc(curCol);
+            curCol = targetCol;
+        }
+
+        size_t uOutStartPairs = 0u;
+        size_t uInStartPairs = 0u;
+        size_t uRealOutElems = 0u;
+        if (uniformTile) {
+            uOutStartPairs = outputJaggedMle.startIndices[colFirst];
+            uInStartPairs = inputJaggedMle.startIndices[colFirst];
+            uRealOutElems = (inputJaggedMle.startIndices[colFirst + 1u] - uInStartPairs) >> 1;
+        }
+
+        const size_t q = qBase + (tid >> 2);
+        const bool valid = (q < qLimit);
+
+        ScaledGkrVal s{};
+        ext_t e_hi = ext_t::zero();
+        if (valid) {
+            const size_t elemOut = (q << 2) | sub;
+            const size_t colIdx = uniformTile ? colFirst : outputJaggedMle.colIndex[q << 1];
+            const size_t outStartPairs =
+                uniformTile ? uOutStartPairs : static_cast<size_t>(outputJaggedMle.startIndices[colIdx]);
+            const size_t inStartPairs =
+                uniformTile ? uInStartPairs : static_cast<size_t>(inputJaggedMle.startIndices[colIdx]);
+            const size_t realOutElems = uniformTile
+                ? uRealOutElems
+                : ((static_cast<size_t>(inputJaggedMle.startIndices[colIdx + 1u]) - inStartPairs) >> 1);
+            const size_t outRow = elemOut - (outStartPairs << 1);
+
+            CircuitValues myVal;
+            if (outRow < realOutElems) {
+                const size_t inElemBase = (inStartPairs << 1) + (outRow << 2);
+                myVal = twoRoundFoldQuad(inputJaggedMle.denseData, inElemBase, alpha1, alpha2);
+            } else {
+                myVal = CircuitValues::paddingValues();
+            }
+            myVal.store(
+                outputJaggedMle.denseData.layer,
+                elemOut,
+                outputJaggedMle.denseData.height);
+
+            s = scaleCircuitValues(myVal, lambda);
+
+            if (sub == 0u) {
+                const uint32_t r = static_cast<uint32_t>(outRow >> 2);
+                e_hi = eval_eq_smem(r, eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
+                if (!uniformTile) {
+                    e_hi = e_hi * ext_t::load(eqInteraction, colIdx);
+                }
+                accEq += e_hi;
+            }
+        }
+        e_hi = shflExt(e_hi, quadHead);
+        accumulateTwoRoundQuadShuffle(s, e_hi, sub, valid, accA, accB);
     }
 
     flush_acc(curCol);
@@ -793,4 +987,12 @@ extern "C" void* logup_gkr_two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem
 
 extern "C" void* logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha_eq_smem() {
     return (void*)logupGkrTwoRoundFixAndSumLayerDevAlphaEqSmem<JaggedFirstGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_fix_and_two_round_sum_circuit_layer_dev_alpha_eq_smem() {
+    return (void*)logupGkrTwoRoundFixAndTwoRoundSumLayerDevAlphaEqSmem<JaggedGkrLayer>;
+}
+
+extern "C" void* logup_gkr_two_round_fix_and_two_round_sum_first_layer_dev_alpha_eq_smem() {
+    return (void*)logupGkrTwoRoundFixAndTwoRoundSumLayerDevAlphaEqSmem<JaggedFirstGkrLayer>;
 }

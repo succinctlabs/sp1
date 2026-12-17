@@ -812,13 +812,17 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailFromState(
         s_eq_int_b);
 }
 
-// Single-warp (32 threads) device-side stepper for the 9-slot SMEM-factored two-round
-// lookahead grid. Replaces the first two D2H syncs + host interpolations + challenger ops.
-__global__ void logupGkrStepTwoRoundDuplex(
+// Shared single-warp (32 threads) device-side stepper for the 9-slot SMEM-factored two-round
+// lookahead grid. When `FromState == false`, initializes `state` from `init_header` at round 0;
+// when `FromState == true`, reads claim/eq_adj/pad_adj/challenger from `state` at `round_idx`
+// and scales raw SMEM-factored `u[0..8]` by `state->padding_adjustment`.
+template <bool FromState>
+static __device__ __forceinline__ void step_two_round_duplex_body(
     AsyncGkrState* __restrict__ state,
-    AsyncGkrHeader init_header,
+    const AsyncGkrHeader* init_header,
     const ext_t* __restrict__ grid_partials,
     uint32_t grid_dim,
+    uint32_t round_idx,
     ext_t z_y,
     ext_t z_x) {
 
@@ -900,11 +904,22 @@ __global__ void logupGkrStepTwoRoundDuplex(
     const ext_t omzx = one - z_x;
 
     if (tid == 0u) {
-        s_ch = init_header.challenger;
-        eq_adj = init_header.eq_adjustment;
-        pad_adj = init_header.padding_adjustment;
-        claim = init_header.claim;
-        state->eq_adjustment = eq_adj;
+        if constexpr (FromState) {
+            s_ch = state->challenger;
+            eq_adj = state->eq_adjustment;
+            pad_adj = state->padding_adjustment;
+            claim = state->claim;
+#pragma unroll
+            for (int k = 0; k < 9; k++) {
+                u[k] = u[k] * pad_adj;
+            }
+        } else {
+            s_ch = init_header->challenger;
+            eq_adj = init_header->eq_adjustment;
+            pad_adj = init_header->padding_adjustment;
+            claim = init_header->claim;
+            state->eq_adjustment = eq_adj;
+        }
 
         g0 = u[0] * (omzx * omzy);
         g1 = u[1] * (omzx * z_y);
@@ -926,10 +941,11 @@ __global__ void logupGkrStepTwoRoundDuplex(
         s_poly[1] = c1;
         s_poly[2] = c2;
         s_poly[3] = c3;
-        state->polys[0] = c0;
-        state->polys[1] = c1;
-        state->polys[2] = c2;
-        state->polys[3] = c3;
+        const uint32_t p0 = round_idx * 4u;
+        state->polys[p0 + 0u] = c0;
+        state->polys[p0 + 1u] = c1;
+        state->polys[p0 + 2u] = c2;
+        state->polys[p0 + 3u] = c3;
     }
     __syncwarp();
     kb31_t sponge_lane = (tid < 16u) ? s_ch.sponge_state[tid] : kb31_t::zero();
@@ -942,7 +958,7 @@ __global__ void logupGkrStepTwoRoundDuplex(
     ext_t alpha_1;
     if (tid == 0u) {
         alpha_1 = s_alpha;
-        state->alphas[0] = alpha_1;
+        state->alphas[round_idx] = alpha_1;
         claim_2 = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha_1);
 
         ext_t c0, c1, c2, c3;
@@ -965,10 +981,11 @@ __global__ void logupGkrStepTwoRoundDuplex(
         s_poly[1] = c1;
         s_poly[2] = c2;
         s_poly[3] = c3;
-        state->polys[4] = c0;
-        state->polys[5] = c1;
-        state->polys[6] = c2;
-        state->polys[7] = c3;
+        const uint32_t p1 = (round_idx + 1u) * 4u;
+        state->polys[p1 + 0u] = c0;
+        state->polys[p1 + 1u] = c1;
+        state->polys[p1 + 2u] = c2;
+        state->polys[p1 + 3u] = c3;
     }
     __syncwarp();
     if (tid < 16u) {
@@ -978,13 +995,33 @@ __global__ void logupGkrStepTwoRoundDuplex(
     __syncwarp();
     if (tid == 0u) {
         const ext_t alpha_2 = s_alpha;
-        state->alphas[1] = alpha_2;
+        state->alphas[round_idx + 1u] = alpha_2;
         state->prev_alpha = alpha_1;
         state->cur_alpha = alpha_2;
         state->claim = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha_2);
         state->padding_adjustment = pad_adj_1 * (z_x * alpha_2 + omzx * (one - alpha_2));
         state->challenger = s_ch;
     }
+}
+
+__global__ void logupGkrStepTwoRoundDuplex(
+    AsyncGkrState* __restrict__ state,
+    AsyncGkrHeader init_header,
+    const ext_t* __restrict__ grid_partials,
+    uint32_t grid_dim,
+    ext_t z_y,
+    ext_t z_x) {
+    step_two_round_duplex_body<false>(state, &init_header, grid_partials, grid_dim, 0u, z_y, z_x);
+}
+
+__global__ void logupGkrStepTwoRoundFromStateDuplex(
+    AsyncGkrState* __restrict__ state,
+    const ext_t* __restrict__ grid_partials,
+    uint32_t grid_dim,
+    uint32_t round_idx,
+    ext_t z_y,
+    ext_t z_x) {
+    step_two_round_duplex_body<true>(state, nullptr, grid_partials, grid_dim, round_idx, z_y, z_x);
 }
 
 // Single-warp (32 threads) device-side stepper for a 3-slot unscaled EqSmem univariate round.
@@ -1109,6 +1146,10 @@ extern "C" void* logup_gkr_fused_tail_from_state() {
 
 extern "C" void* logup_gkr_step_two_round_duplex() {
     return (void*)logupGkrStepTwoRoundDuplex;
+}
+
+extern "C" void* logup_gkr_step_two_round_from_state_duplex() {
+    return (void*)logupGkrStepTwoRoundFromStateDuplex;
 }
 
 extern "C" void* logup_gkr_step_univar_duplex() {

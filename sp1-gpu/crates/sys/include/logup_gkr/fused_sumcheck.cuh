@@ -72,6 +72,7 @@ static_assert(sizeof(AsyncGkrState) == 3168, "AsyncGkrState layout mismatch");
 extern "C" void* logup_gkr_fused_tail_sumcheck_duplex();
 extern "C" void* logup_gkr_fused_tail_from_state();
 extern "C" void* logup_gkr_step_two_round_duplex();
+extern "C" void* logup_gkr_step_two_round_from_state_duplex();
 extern "C" void* logup_gkr_step_univar_duplex();
 extern "C" void* logup_gkr_eq_row_fold1_dev_alpha();
 extern "C" void* logup_gkr_eq_row_fold2_dev_alpha();

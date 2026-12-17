@@ -30,6 +30,7 @@ use sp1_gpu_cudart::{
             logup_gkr_fused_tail_from_state as fused_tail_from_state_kernel,
             logup_gkr_fused_tail_sumcheck_duplex as fused_tail_sumcheck_duplex_kernel,
             logup_gkr_step_two_round_duplex as step_two_round_duplex_kernel,
+            logup_gkr_step_two_round_from_state_duplex as step_two_round_from_state_duplex_kernel,
             logup_gkr_step_univar_duplex as step_univar_duplex_kernel,
             logup_gkr_sum_as_poly_circuit_layer as sum_as_poly_circuit_layer_kernel,
             logup_gkr_sum_as_poly_first_layer as sum_as_poly_first_layer_kernel,
@@ -37,6 +38,8 @@ use sp1_gpu_cudart::{
             logup_gkr_two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem as two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem_kernel,
             logup_gkr_two_round_fix_and_sum_first_layer as two_round_fix_and_sum_first_layer_kernel,
             logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha_eq_smem as two_round_fix_and_sum_first_layer_dev_alpha_eq_smem_kernel,
+            logup_gkr_two_round_fix_and_two_round_sum_circuit_layer_dev_alpha_eq_smem as two_round_fix_and_two_round_sum_circuit_layer_dev_alpha_eq_smem_kernel,
+            logup_gkr_two_round_fix_and_two_round_sum_first_layer_dev_alpha_eq_smem as two_round_fix_and_two_round_sum_first_layer_dev_alpha_eq_smem_kernel,
             logup_gkr_two_round_sum_circuit_layer as two_round_sum_circuit_layer_kernel,
             logup_gkr_two_round_sum_circuit_layer_eq_smem as two_round_sum_circuit_layer_eq_smem_kernel,
             logup_gkr_two_round_sum_first_layer as two_round_sum_first_layer_kernel,
@@ -282,6 +285,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
     eval_point: &Point<Ext>,
     two_round_sum_eq_smem_kernel: unsafe extern "C" fn() -> KernelPtr,
     two_round_fix_and_sum_dev_eq_smem_kernel: unsafe extern "C" fn() -> KernelPtr,
+    two_round_fix_and_two_round_sum_dev_eq_smem_kernel: unsafe extern "C" fn() -> KernelPtr,
     cached_meta: &[Option<CachedDepthMeta>],
     challenger: &mut C,
     ws: &mut FusedTailWorkspace,
@@ -320,7 +324,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
 
     // 1. Two-round lookahead on input layer (rounds 0 & 1) with SMEM-factored eq_row.
     let num_quads = in_height >> 1;
-    let grid_dim_10 = num_quads.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_10);
+    let grid_dim_10 = num_quads.div_ceil(128).clamp(1, MAX_GKR_REDUCE_BLOCKS_10);
     let z_y = eval_point[total_vars - 1];
     let z_x = eval_point[total_vars - 2];
     unsafe {
@@ -337,48 +341,252 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
             .unwrap();
     }
 
-    // 2. Two-round fold into `ping_a` + round 2 sum (SMEM-factored eq_row, no global eq_row fold).
+    // 2. Two-round fold from `raw_in` into `ping_a` (`d -> d - 2`), fused with either:
+    //    - 2-round lookahead on `d - 2` (if `cur_d >= 3` and not ready for fused-tail handoff), or
+    //    - 1-round lookahead on `d - 2` (ready to hand off to fused tail / depth-2 fallback).
     let mut cur_d = d - 2;
-    let mut cur_height = cached_meta[cur_d].as_ref().unwrap().height;
+    let cur_meta_0 = cached_meta[cur_d].as_ref().unwrap();
+    let mut cur_height = cur_meta_0.height;
     ensure_ext_buf(&mut ws.ping_a, cur_height * 8, backend);
 
-    let grid_dim_3 = num_quads.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
-    let z_2 = eval_point[total_vars - 3];
+    let mut two_pending =
+        cur_d >= 3 && !can_handoff_fused_tail_async(cur_d, k, cur_height, cached_meta);
+    let mut rounds_processed: usize;
     unsafe {
-        let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
-            col_index: std::ptr::null_mut(),
-            start_indices: cached_meta[cur_d].as_ref().unwrap().start_indices.as_ptr() as *mut u32,
-            dense_data: JaggedGkrLayerMutRaw { layer: ws.ping_a.as_mut_ptr(), height: cur_height },
-        };
-        let fix_args = args!(
-            ws.partials.as_mut_ptr(),
-            raw_in,
-            output_raw,
-            prev_alpha_ptr,
-            cur_alpha_ptr,
-            row_pt_arg,
-            (cur_d - 1) as u32,
-            eq_int,
-            lambda
-        );
-        backend
-            .launch_kernel(
-                two_round_fix_and_sum_dev_eq_smem_kernel(),
-                (grid_dim_3, 1, 1),
-                BLOCK_SIZE,
-                &fix_args,
-                0,
-            )
-            .unwrap();
+        if two_pending {
+            let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
+                col_index: cur_meta_0.col_index.as_ptr() as *mut u32,
+                start_indices: cur_meta_0.start_indices.as_ptr() as *mut u32,
+                dense_data: JaggedGkrLayerMutRaw {
+                    layer: ws.ping_a.as_mut_ptr(),
+                    height: cur_height,
+                },
+            };
+            let out_num_quads = cur_height >> 1;
+            let grid_dim = out_num_quads.div_ceil(128).clamp(1, MAX_GKR_REDUCE_BLOCKS_10);
+            let z_y2 = eval_point[cur_d + k - 1];
+            let z_x2 = eval_point[cur_d + k - 2];
+            let fix_args = args!(
+                ws.partials.as_mut_ptr(),
+                raw_in,
+                output_raw,
+                prev_alpha_ptr,
+                cur_alpha_ptr,
+                row_pt_arg,
+                (cur_d - 2) as u32,
+                eq_int,
+                lambda
+            );
+            backend
+                .launch_kernel(
+                    two_round_fix_and_two_round_sum_dev_eq_smem_kernel(),
+                    (grid_dim, 1, 1),
+                    BLOCK_SIZE,
+                    &fix_args,
+                    0,
+                )
+                .unwrap();
 
-        let step_args =
-            args!(state_ptr, ws.partials.as_ptr(), grid_dim_3 as u32, 2u32, z_2, 0u32, Ext::zero());
-        backend.launch_kernel(step_univar_duplex_kernel(), 1usize, 32usize, &step_args, 0).unwrap();
+            let step_args = args!(
+                state_ptr,
+                ws.partials.as_ptr(),
+                grid_dim as u32,
+                2u32,
+                z_y2,
+                z_x2
+            );
+            backend
+                .launch_kernel(
+                    step_two_round_from_state_duplex_kernel(),
+                    1usize,
+                    32usize,
+                    &step_args,
+                    0,
+                )
+                .unwrap();
+            rounds_processed = 4;
+        } else {
+            let grid_dim_3 = num_quads.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
+            let z_2 = eval_point[total_vars - 3];
+            let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
+                col_index: std::ptr::null_mut(),
+                start_indices: cur_meta_0.start_indices.as_ptr() as *mut u32,
+                dense_data: JaggedGkrLayerMutRaw {
+                    layer: ws.ping_a.as_mut_ptr(),
+                    height: cur_height,
+                },
+            };
+            let fix_args = args!(
+                ws.partials.as_mut_ptr(),
+                raw_in,
+                output_raw,
+                prev_alpha_ptr,
+                cur_alpha_ptr,
+                row_pt_arg,
+                (cur_d - 1) as u32,
+                eq_int,
+                lambda
+            );
+            backend
+                .launch_kernel(
+                    two_round_fix_and_sum_dev_eq_smem_kernel(),
+                    (grid_dim_3, 1, 1),
+                    BLOCK_SIZE,
+                    &fix_args,
+                    0,
+                )
+                .unwrap();
+
+            let step_args = args!(
+                state_ptr,
+                ws.partials.as_ptr(),
+                grid_dim_3 as u32,
+                2u32,
+                z_2,
+                0u32,
+                Ext::zero()
+            );
+            backend
+                .launch_kernel(step_univar_duplex_kernel(), 1usize, 32usize, &step_args, 0)
+                .unwrap();
+            rounds_processed = 3;
+        }
     }
 
-    // 3. Single-round folds while layer is too large for single-block fused tail.
+    // 2b. Two-round folds on ping-pong `JaggedGkrLayer` buffers (`cur_d -> cur_d - 2`), never
+    //     materializing intermediate odd depths until handoff to fused tail or depth < 3.
     let mut ping_is_a = true;
-    let mut rounds_processed: usize = 3;
+    while two_pending {
+        let next_d = cur_d - 2;
+        let cur_meta = cached_meta[cur_d].as_ref().unwrap();
+        let nxt_meta = cached_meta[next_d].as_ref().unwrap();
+        let next_height = nxt_meta.height;
+
+        if ping_is_a {
+            ensure_ext_buf(&mut ws.ping_b, next_height * 8, backend);
+        } else {
+            ensure_ext_buf(&mut ws.ping_a, next_height * 8, backend);
+        }
+
+        let (cur_layer_ptr, nxt_layer_ptr) = if ping_is_a {
+            (ws.ping_a.as_ptr(), ws.ping_b.as_mut_ptr())
+        } else {
+            (ws.ping_b.as_ptr(), ws.ping_a.as_mut_ptr())
+        };
+
+        let continue_two =
+            next_d >= 3 && !can_handoff_fused_tail_async(next_d, k, next_height, cached_meta);
+
+        let input_raw = JaggedMleRaw::<JaggedGkrLayer, TaskScope> {
+            col_index: cur_meta.col_index.as_ptr(),
+            start_indices: cur_meta.start_indices.as_ptr(),
+            dense_data: JaggedGkrLayerRaw { layer: cur_layer_ptr, height: cur_height },
+        };
+
+        unsafe {
+            if continue_two {
+                let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
+                    col_index: nxt_meta.col_index.as_ptr() as *mut u32,
+                    start_indices: nxt_meta.start_indices.as_ptr() as *mut u32,
+                    dense_data: JaggedGkrLayerMutRaw { layer: nxt_layer_ptr, height: next_height },
+                };
+                let out_num_quads = next_height >> 1;
+                let grid_dim = out_num_quads.div_ceil(128).clamp(1, MAX_GKR_REDUCE_BLOCKS_10);
+                let z_yn = eval_point[next_d + k - 1];
+                let z_xn = eval_point[next_d + k - 2];
+                let fix_args = args!(
+                    ws.partials.as_mut_ptr(),
+                    input_raw,
+                    output_raw,
+                    prev_alpha_ptr,
+                    cur_alpha_ptr,
+                    row_pt_arg,
+                    (next_d - 2) as u32,
+                    eq_int,
+                    lambda
+                );
+                backend
+                    .launch_kernel(
+                        two_round_fix_and_two_round_sum_circuit_layer_dev_alpha_eq_smem_kernel(),
+                        (grid_dim, 1, 1),
+                        BLOCK_SIZE,
+                        &fix_args,
+                        0,
+                    )
+                    .unwrap();
+
+                let step_args = args!(
+                    state_ptr,
+                    ws.partials.as_ptr(),
+                    grid_dim as u32,
+                    rounds_processed as u32,
+                    z_yn,
+                    z_xn
+                );
+                backend
+                    .launch_kernel(
+                        step_two_round_from_state_duplex_kernel(),
+                        1usize,
+                        32usize,
+                        &step_args,
+                        0,
+                    )
+                    .unwrap();
+                rounds_processed += 2;
+            } else {
+                let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
+                    col_index: std::ptr::null_mut(),
+                    start_indices: nxt_meta.start_indices.as_ptr() as *mut u32,
+                    dense_data: JaggedGkrLayerMutRaw { layer: nxt_layer_ptr, height: next_height },
+                };
+                let in_num_quads = cur_height >> 1;
+                let grid_dim =
+                    in_num_quads.div_ceil(BLOCK_SIZE * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
+                let z_cur = eval_point[next_d + k - 1];
+                let fix_args = args!(
+                    ws.partials.as_mut_ptr(),
+                    input_raw,
+                    output_raw,
+                    prev_alpha_ptr,
+                    cur_alpha_ptr,
+                    row_pt_arg,
+                    (next_d - 1) as u32,
+                    eq_int,
+                    lambda
+                );
+                backend
+                    .launch_kernel(
+                        two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem_kernel(),
+                        (grid_dim, 1, 1),
+                        BLOCK_SIZE,
+                        &fix_args,
+                        0,
+                    )
+                    .unwrap();
+
+                let step_args = args!(
+                    state_ptr,
+                    ws.partials.as_ptr(),
+                    grid_dim as u32,
+                    rounds_processed as u32,
+                    z_cur,
+                    0u32,
+                    Ext::zero()
+                );
+                backend
+                    .launch_kernel(step_univar_duplex_kernel(), 1usize, 32usize, &step_args, 0)
+                    .unwrap();
+                rounds_processed += 1;
+            }
+        }
+
+        ping_is_a = !ping_is_a;
+        cur_d = next_d;
+        cur_height = next_height;
+        two_pending = continue_two;
+    }
+
+    // 3. Single-round folds (only reachable if `cur_d == 2` and still too large for fused tail).
     while cur_d >= 2 && !can_handoff_fused_tail_async(cur_d, k, cur_height, cached_meta) {
         let next_d = cur_d - 1;
         let next_height = cached_meta[next_d].as_ref().unwrap().height;
@@ -548,6 +756,7 @@ pub(crate) fn try_prove_async_circuit_layer_duplex<C: FieldChallenger<Felt> + 's
         eval_point,
         two_round_sum_circuit_layer_eq_smem_kernel,
         two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem_kernel,
+        two_round_fix_and_two_round_sum_circuit_layer_dev_alpha_eq_smem_kernel,
         cached_meta,
         challenger,
         ws,
@@ -579,6 +788,7 @@ pub(crate) fn try_prove_async_first_layer_duplex<C: FieldChallenger<Felt> + 'sta
         eval_point,
         two_round_sum_first_layer_eq_smem_kernel,
         two_round_fix_and_sum_first_layer_dev_alpha_eq_smem_kernel,
+        two_round_fix_and_two_round_sum_first_layer_dev_alpha_eq_smem_kernel,
         cached_meta,
         challenger,
         ws,
@@ -2001,6 +2211,7 @@ where
             &poly.point,
             two_round_sum_first_layer_eq_smem_kernel,
             two_round_fix_and_sum_first_layer_dev_alpha_eq_smem_kernel,
+            two_round_fix_and_two_round_sum_first_layer_dev_alpha_eq_smem_kernel,
             cached_meta,
             challenger,
             ws,
@@ -2132,6 +2343,7 @@ pub(crate) fn active_round_sumcheck_with_context<'a, C: FieldChallenger<Felt> + 
             &poly.point,
             two_round_sum_circuit_layer_eq_smem_kernel,
             two_round_fix_and_sum_circuit_layer_dev_alpha_eq_smem_kernel,
+            two_round_fix_and_two_round_sum_circuit_layer_dev_alpha_eq_smem_kernel,
             cached_meta,
             challenger,
             ws,
