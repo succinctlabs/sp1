@@ -25,7 +25,9 @@ use sp1_gpu_cudart::sys::kernels::{
     count_and_add_kernel, fill_buffer, generate_col_index, generate_start_indices,
     sum_to_trace_kernel,
 };
-use sp1_gpu_cudart::{args, DeviceBuffer, DeviceTensor, PinnedBuffer, TaskScope};
+use sp1_gpu_cudart::{
+    args, transpose_raw_into, DeviceBuffer, DeviceTensor, PinnedBuffer, TaskScope,
+};
 use sp1_gpu_tracegen::CudaTracegenAir;
 use sp1_hypercube::prover::{ProverPermit, ProverSemaphore};
 
@@ -660,6 +662,238 @@ fn update_global_dependencies(
     );
 }
 
+enum ChipSpec {
+    Real { height: usize, width: usize },
+    Padding(usize),
+}
+
+fn reconstruct_preprocessed_column_heights(
+    dense: &TraceDenseData<Felt, TaskScope>,
+    max_log_row_count: u32,
+) -> Vec<u32> {
+    let mut column_heights = Vec::with_capacity(dense.preprocessed_cols);
+    for offset in dense.preprocessed_table_index.values() {
+        let h = (offset.poly_size >> 1) as u32;
+        column_heights.resize(column_heights.len() + offset.num_polys, h);
+    }
+    let num_added_cols = dense.prep_padding_col_count;
+    if num_added_cols > 0 {
+        if dense.preprocessed_padding == 0 {
+            column_heights.resize(column_heights.len() + num_added_cols, 0);
+        } else {
+            let max_rows = 1usize << max_log_row_count;
+            let remainder = dense.preprocessed_padding % max_rows;
+            column_heights.extend((0..num_added_cols - 1).map(|_| (max_rows >> 1) as u32));
+            column_heights.push((remainder >> 1) as u32);
+        }
+    }
+    debug_assert_eq!(column_heights.len(), dense.preprocessed_cols);
+    column_heights
+}
+
+/// Initializes jagged main-trace metadata (`col_index`, `start_indices`, `column_heights`,
+/// `main_table_index`, and tail zero-padding in `dense`) upfront from known chip dimensions so
+/// host traces can transpose directly into `dense` without intermediate per-chip buffers or D2D
+/// copies.
+fn init_main_jagged_layout(
+    jagged_traces: &mut JaggedTraceMle<Felt, TaskScope>,
+    specs: &BTreeMap<String, ChipSpec>,
+    log_stacking_height: u32,
+    max_log_row_count: u32,
+) {
+    let mut column_heights_host =
+        reconstruct_preprocessed_column_heights(jagged_traces.dense(), max_log_row_count);
+
+    let JaggedMle { dense_data: trace_dense_data, col_index, start_indices, column_heights } =
+        &mut **jagged_traces;
+
+    let TraceDenseData {
+        dense: dense_data,
+        preprocessed_offset,
+        preprocessed_cols,
+        main_table_index,
+        main_padding,
+        main_padding_col_count,
+        ..
+    } = trace_dense_data;
+
+    let main_cells: usize = specs
+        .values()
+        .map(|spec| match spec {
+            ChipSpec::Real { height, width } => height * width,
+            ChipSpec::Padding(_) => 0,
+        })
+        .sum();
+    let required = *preprocessed_offset + main_cells.next_multiple_of(1 << log_stacking_height);
+    reserve_trace(dense_data, *preprocessed_offset, required);
+    reserve_trace(col_index, *preprocessed_offset >> 1, required >> 1);
+
+    unsafe {
+        dense_data.set_len(dense_data.capacity());
+        col_index.set_len(col_index.capacity());
+        start_indices.set_len(start_indices.capacity());
+    }
+
+    let backend = dense_data.backend().clone();
+    let mut offset = *preprocessed_offset;
+    let mut cols_so_far = *preprocessed_cols;
+    let mut table_index = BTreeMap::new();
+
+    for (name, spec) in specs {
+        match *spec {
+            ChipSpec::Real { height, width } => {
+                let trace_size = height * width;
+                let dense_range = offset..offset + trace_size;
+                let col_index_start = offset >> 1;
+                let start_indices_start = cols_so_far;
+
+                column_heights_host
+                    .resize(column_heights_host.len() + width, (height >> 1) as u32);
+                table_index.insert(
+                    name.clone(),
+                    TraceOffset { dense_offset: dense_range, poly_size: height, num_polys: width },
+                );
+
+                unsafe {
+                    let args = args!(
+                        col_index.as_mut_ptr().add(col_index_start),
+                        cols_so_far as u32,
+                        width,
+                        height
+                    );
+                    const BLOCK_SIZE: usize = 256;
+                    let grid_dim = (trace_size >> 1).div_ceil(BLOCK_SIZE);
+                    backend
+                        .launch_kernel(generate_col_index(), grid_dim, BLOCK_SIZE, &args, 0)
+                        .unwrap();
+                }
+
+                unsafe {
+                    let args = args!(
+                        start_indices.as_mut_ptr().add(start_indices_start),
+                        offset,
+                        width,
+                        height
+                    );
+                    const BLOCK_SIZE: usize = 256;
+                    let grid_dim = width.div_ceil(BLOCK_SIZE);
+                    backend
+                        .launch_kernel(generate_start_indices(), grid_dim, BLOCK_SIZE, &args, 0)
+                        .unwrap();
+                }
+
+                offset += trace_size;
+                cols_so_far += width;
+            }
+            ChipSpec::Padding(padding_cols) => {
+                column_heights_host.resize(column_heights_host.len() + padding_cols, 0);
+                table_index.insert(
+                    name.clone(),
+                    TraceOffset {
+                        dense_offset: offset..offset,
+                        poly_size: 0,
+                        num_polys: padding_cols,
+                    },
+                );
+                unsafe {
+                    fill_buf(
+                        start_indices.as_mut_ptr().add(cols_so_far),
+                        (offset >> 1) as u32,
+                        padding_cols,
+                        max_log_row_count,
+                        &backend,
+                    );
+                }
+                cols_so_far += padding_cols;
+            }
+        }
+    }
+
+    let next_multiple = offset.next_multiple_of(1 << log_stacking_height);
+    let num_added_vals = next_multiple - offset;
+    let num_added_cols = num_added_vals.div_ceil(1 << max_log_row_count).max(1);
+    let remainder = num_added_vals % (1 << max_log_row_count);
+
+    let (final_offset, final_cols, final_main_padding, final_main_padding_col_count) =
+        if next_multiple == offset {
+            let end_idx = [(offset >> 1) as u32, (offset >> 1) as u32];
+            unsafe {
+                backend
+                    .copy_nonoverlapping(
+                        end_idx.as_ptr() as *const u8,
+                        start_indices.as_mut_ptr().add(cols_so_far) as *mut u8,
+                        std::mem::size_of::<u32>() * 2,
+                        slop_alloc::mem::CopyDirection::HostToDevice,
+                    )
+                    .unwrap();
+            }
+            column_heights_host.push(0);
+            cols_so_far += 1;
+            (next_multiple, cols_so_far, 0, 1)
+        } else {
+            let dst_dense_slice = &mut dense_data[offset..next_multiple];
+            let dst_col_idx_slice = &mut col_index[offset >> 1..(next_multiple >> 1)];
+            let dst_start_idx_slice =
+                &mut start_indices[cols_so_far..cols_so_far + 1 + num_added_cols];
+
+            unsafe {
+                backend
+                    .write_bytes(
+                        dst_dense_slice.as_mut_ptr() as *mut u8,
+                        0u8,
+                        num_added_vals * size_of::<Felt>(),
+                    )
+                    .unwrap();
+            }
+
+            fill_buf(
+                dst_col_idx_slice.as_mut_ptr(),
+                cols_so_far as u32,
+                num_added_vals >> 1,
+                max_log_row_count,
+                &backend,
+            );
+
+            let mut start_idx_vec = Vec::with_capacity(num_added_cols + 1);
+            start_idx_vec.push((offset >> 1) as u32);
+            for i in 0..num_added_cols - 1 {
+                start_idx_vec.push(
+                    (offset >> 1) as u32 + ((i + 1) * (1 << (max_log_row_count - 1))) as u32,
+                );
+            }
+            start_idx_vec.push((next_multiple >> 1) as u32);
+
+            unsafe {
+                backend
+                    .copy_nonoverlapping(
+                        start_idx_vec.as_ptr() as *const u8,
+                        dst_start_idx_slice.as_mut_ptr() as *mut u8,
+                        start_idx_vec.len() * std::mem::size_of::<u32>(),
+                        slop_alloc::mem::CopyDirection::HostToDevice,
+                    )
+                    .unwrap();
+            }
+
+            column_heights_host
+                .extend((0..num_added_cols - 1).map(|_| (1 << (max_log_row_count - 1)) as u32));
+            column_heights_host.push((remainder >> 1) as u32);
+            cols_so_far += num_added_cols;
+            (next_multiple, cols_so_far, num_added_vals, num_added_cols)
+        };
+
+    *column_heights =
+        DeviceBuffer::from_host_slice(&column_heights_host, &backend).unwrap().into_inner();
+    *main_table_index = table_index;
+    *main_padding = final_main_padding;
+    *main_padding_col_count = final_main_padding_col_count;
+
+    unsafe {
+        dense_data.set_len(final_offset);
+        col_index.set_len(final_offset >> 1);
+        start_indices.set_len(final_cols + 1);
+    }
+}
+
 async fn copy_main_jagged_traces(
     traces: BTreeMap<String, Trace<TaskScope>>,
     jagged_traces: &mut JaggedTraceMle<Felt, TaskScope>,
@@ -667,6 +901,10 @@ async fn copy_main_jagged_traces(
     max_log_row_count: u32,
     global_dependencies_opt: bool,
 ) {
+    // Reconstruct preprocessed column heights on host instead of issuing a synchronous D2H copy.
+    let mut column_heights_host =
+        reconstruct_preprocessed_column_heights(jagged_traces.dense(), max_log_row_count);
+
     // At this point, all traces are on device. Now we need to copy them into the Jagged MLE struct.
     let JaggedMle { dense_data: trace_dense_data, col_index, start_indices, column_heights } =
         &mut **jagged_traces;
@@ -691,12 +929,7 @@ async fn copy_main_jagged_traces(
         start_indices.set_len(start_indices.capacity());
     }
 
-    // `column_heights` is device-resident; download for the host-side
-    // generation loop, then upload the new vector back. The loop is the
-    // host's tracegen — no benefit to keeping the device buffer live during
-    // it.
     let backend = dense_data.backend().clone();
-    let mut column_heights_host: Vec<u32> = unsafe { column_heights.copy_into_host_vec() };
 
     // Put them in right places. Todo: parallelize.
     let (
@@ -1133,13 +1366,136 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     .await
 }
 
+#[instrument(skip_all, level = "debug")]
+async fn device_main_tracegen_direct<A: CudaTracegenAir<Felt>>(
+    machine: &Machine<Felt, A>,
+    host_phase_tracegen: HostPhaseTracegen<A>,
+    record: Arc<<A as MachineAir<Felt>>::Record>,
+    jagged_mle: &mut JaggedTraceMle<Felt, TaskScope>,
+    backend: &TaskScope,
+    on_buffer_done: impl FnOnce() + Send + 'static,
+    patch_global_lookups: bool,
+) -> Vec<Felt> {
+    let HostPhaseTracegen { device_airs, mut host_traces } = host_phase_tracegen;
+    let outer_span = tracing::Span::current();
+    let counts = A::byte_lookups_deferred(&record)
+        .then(|| lookup_counts::LookupCounts::new(machine, &record, backend));
+
+    let dense_base_addr = jagged_mle.dense_data.dense.as_mut_ptr() as usize;
+    let main_table_index = &jagged_mle.dense_data.main_table_index;
+
+    let host_fut = async {
+        while let Some((name, start_pointer, height, width)) = host_traces.next().await {
+            let offset = main_table_index.get(&name).unwrap();
+            assert_eq!(offset.poly_size, height);
+            assert_eq!(offset.num_polys, width);
+            let trace_len = height * width;
+            let mut storage: Buffer<Felt, TaskScope> =
+                Buffer::with_capacity_in(trace_len, backend.clone());
+            unsafe {
+                backend
+                    .copy_from_pinned_host_async(
+                        start_pointer as *const u8,
+                        storage.as_mut_ptr() as *mut u8,
+                        trace_len * std::mem::size_of::<Felt>(),
+                    )
+                    .unwrap();
+                let dst_ptr = (dense_base_addr as *mut Felt).add(offset.dense_offset.start);
+                transpose_raw_into(storage.as_ptr(), dst_ptr, height, width, backend);
+                if let Some(counts) = &counts {
+                    counts.count_raw(&name, dst_ptr, height, width);
+                }
+            }
+        }
+        // Release the pinned host trace buffer asynchronously as soon as the H2D copies complete,
+        // without blocking this shard from launching remaining work and Basefold commit.
+        let rx = backend.on_stream_complete().unwrap();
+        tokio::spawn(async move {
+            let _ = rx.await;
+            on_buffer_done();
+        });
+    };
+
+    let dev_fut = async {
+        let mut device_traces = device_airs
+            .into_iter()
+            .map(|air| {
+                let record = record.as_ref();
+                let outer_span = outer_span.clone();
+                async move {
+                    let trace = air
+                        .generate_trace_device(record, &mut A::Record::default(), backend)
+                        .instrument(tracing::trace_span!(
+                            parent: &outer_span,
+                            "device chip tracegen",
+                            chip = %air.name()
+                        ))
+                        .await
+                        .unwrap();
+                    let mle: Mle<Felt, TaskScope> = trace.into();
+                    (air.name().to_string(), mle)
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+
+        while let Some((name, trace)) = device_traces.next().await {
+            let offset = main_table_index.get(&name).unwrap();
+            assert_eq!(offset.poly_size, trace.num_non_zero_entries());
+            assert_eq!(offset.num_polys, trace.num_polynomials());
+            let src_buf = trace.guts().as_buffer();
+            unsafe {
+                let dst_ptr = (dense_base_addr as *mut Felt).add(offset.dense_offset.start);
+                backend
+                    .copy_nonoverlapping(
+                        src_buf.as_ptr() as *const u8,
+                        dst_ptr as *mut u8,
+                        src_buf.len() * std::mem::size_of::<Felt>(),
+                        slop_alloc::mem::CopyDirection::DeviceToDevice,
+                    )
+                    .unwrap();
+                if let Some(counts) = &counts {
+                    counts.count_raw(&name, dst_ptr, offset.poly_size, offset.num_polys);
+                }
+            }
+            drop(trace);
+        }
+    };
+
+    join!(host_fut, dev_fut);
+
+    if let Some(counts) = counts {
+        let byte_off = main_table_index.get("Byte").expect("missing Byte");
+        assert_eq!(byte_off.num_polys, 6);
+        assert_eq!(byte_off.poly_size, 1 << 16);
+        let range_off = main_table_index.get("Range").expect("missing Range");
+        assert_eq!(range_off.num_polys, 1);
+        assert_eq!(range_off.poly_size, 1 << 17);
+        unsafe {
+            let base = dense_base_addr as *mut Felt;
+            counts.finalize_raw(
+                base.add(byte_off.dense_offset.start),
+                base.add(range_off.dense_offset.start),
+            );
+        }
+    }
+
+    if patch_global_lookups && jagged_mle.dense_data.main_table_index.contains_key("Global") {
+        let dense_data = &mut jagged_mle.dense_data;
+        update_global_dependencies(&mut dense_data.dense, &dense_data.main_table_index);
+    }
+
+    let public_values = record.public_values::<Felt>();
+    tokio::task::spawn_blocking(move || drop(record));
+    public_values
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 async fn full_tracegen_permit_inner<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
     preprocessed: Preprocessed<'_, <A as MachineAir<Felt>>::Program>,
     record: Arc<<A as MachineAir<Felt>>::Record>,
     buffer_ptr: usize,
-    on_buffer_done: impl FnOnce(),
+    on_buffer_done: impl FnOnce() + Send + 'static,
     max_trace_size: usize,
     log_stacking_height: u32,
     max_log_row_count: u32,
@@ -1198,6 +1554,46 @@ async fn full_tracegen_permit_inner<A: CudaTracegenAir<Felt>>(
         .instrument(tracing::debug_span!("acquire"))
         .await
         .unwrap();
+
+    // Fast path when preprocessed traces come from a shared setup (all shards after setup):
+    // allocate `jagged_mle` once upfront, transpose host traces directly into `dense` without
+    // intermediate per-chip buffers or D2D copies, and release the pinned host buffer via an
+    // async stream callback with zero `backend.synchronize()` stall.
+    if let Either::Left(prefix) = preprocessed {
+        let mut specs = BTreeMap::new();
+        let mut main_cells = 0usize;
+        for chip in machine.smallest_cluster(&chip_set).unwrap() {
+            let name = chip.name().to_string();
+            if chip_set.contains(chip) {
+                let height = chip.num_rows(record.as_ref()).unwrap();
+                let width = chip.width();
+                main_cells += height * width;
+                specs.insert(name, ChipSpec::Real { height, width });
+            } else {
+                specs.insert(name, ChipSpec::Padding(chip.width()));
+            }
+        }
+        let capacity =
+            prefix.dense().preprocessed_offset + main_cells.next_multiple_of(1 << log_stacking_height);
+        assert!(capacity <= max_trace_size, "trace exceeds the configured maximum");
+
+        let mut jagged_mle = copy_program_prefix(prefix, capacity, backend);
+        init_main_jagged_layout(&mut jagged_mle, &specs, log_stacking_height, max_log_row_count);
+
+        let public_values = device_main_tracegen_direct(
+            machine,
+            main_host_phase_tracegen,
+            record,
+            &mut jagged_mle,
+            backend,
+            on_buffer_done,
+            patch_global_lookups,
+        )
+        .await;
+
+        log_chip_stats_from_index(machine, &chip_set, &jagged_mle.dense().main_table_index);
+        return (public_values, jagged_mle, chip_set, permit);
+    }
 
     // Now that the permit is acquired, we can begin the following two tasks:
     // - Copying host traces to the device.
@@ -1265,6 +1661,27 @@ fn log_chip_stats<A: CudaTracegenAir<Felt>>(
     for (chip, trace) in machine.smallest_cluster(chip_set).unwrap().iter().zip_eq(traces.values())
     {
         let height = trace.num_real_entries();
+        let stats = ChipStatistics::new(chip, height);
+        tracing::debug!("{}", stats);
+        total_number_of_cells += stats.total_number_of_cells();
+    }
+
+    tracing::debug!(
+        "Total number of cells: {}, number of variables: {}",
+        total_number_of_cells,
+        total_number_of_cells.next_power_of_two().ilog2(),
+    );
+}
+
+fn log_chip_stats_from_index<A: CudaTracegenAir<Felt>>(
+    machine: &Machine<Felt, A>,
+    chip_set: &BTreeSet<Chip<Felt, A>>,
+    table_index: &BTreeMap<String, TraceOffset>,
+) {
+    let mut total_number_of_cells = 0;
+    tracing::debug!("Proving shard");
+    for chip in machine.smallest_cluster(chip_set).unwrap() {
+        let height = table_index.get(chip.name()).map_or(0, |o| o.poly_size);
         let stats = ChipStatistics::new(chip, height);
         tracing::debug!("{}", stats);
         total_number_of_cells += stats.total_number_of_cells();

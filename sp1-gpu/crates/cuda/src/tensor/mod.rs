@@ -6,7 +6,7 @@ pub mod transpose;
 pub use dot::dot_along_dim_view;
 use slop_alloc::{mem::CopyError, CpuBackend, HasBackend};
 use slop_tensor::{Tensor, TensorView, TensorViewMut};
-pub use transpose::DeviceTransposeKernel;
+pub use transpose::{transpose_raw_into, DeviceTransposeKernel};
 
 use crate::{DeviceBuffer, DeviceCopy};
 

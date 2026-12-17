@@ -75,36 +75,52 @@ impl LookupCounts {
         }
     }
     pub(crate) fn count(&mut self, name: &str, trace: &Mle<Felt, TaskScope>) {
+        unsafe {
+            self.count_raw(
+                name,
+                trace.guts().as_ptr(),
+                trace.num_non_zero_entries(),
+                trace.num_polynomials(),
+            );
+        }
+    }
+
+    pub(crate) unsafe fn count_raw(
+        &self,
+        name: &str,
+        trace_ptr: *const Felt,
+        rows: usize,
+        width: usize,
+    ) {
         let Some(expressions) = self.expressions.get(name) else {
             return;
         };
-        assert_eq!(trace.num_polynomials(), expressions.width);
-        let rows = trace.num_non_zero_entries();
+        assert_eq!(width, expressions.width);
         if rows == 0 {
             return;
         }
         // Each selected trace is counted exactly once. Device atomics reject u32 overflow;
         // finalization rejects totals outside the field, including host-owned counts.
+        let counters_ptr = self.counters.as_ptr() as *mut u32;
         let args = args!(
-            trace.guts().as_ptr(),
+            trace_ptr,
             rows,
             expressions.words.as_ptr(),
             expressions.offsets.as_ptr(),
-            self.counters.as_mut_ptr(),
+            counters_ptr,
             self.replicas
         );
-        unsafe {
-            self.scope
-                .launch_kernel(
-                    trace_lookup_count(),
-                    (rows.div_ceil(256).min(1024) as u32, expressions.interactions, 1u32),
-                    256,
-                    &args,
-                    0,
-                )
-                .unwrap();
-        }
+        self.scope
+            .launch_kernel(
+                trace_lookup_count(),
+                (rows.div_ceil(256).min(1024) as u32, expressions.interactions, 1u32),
+                256,
+                &args,
+                0,
+            )
+            .unwrap();
     }
+
     pub(crate) fn finalize(&self, traces: &mut BTreeMap<String, Trace>) {
         let Trace::Real(byte) = traces.get_mut("Byte").unwrap() else {
             panic!("missing Byte");
@@ -118,10 +134,14 @@ impl LookupCounts {
         assert_eq!(range.num_polynomials(), 1);
         assert_eq!(range.num_non_zero_entries(), 1 << 17);
         let range_ptr = range.guts_mut().as_mut_ptr();
-        let args = args!(self.counters.as_ptr(), byte_ptr, range_ptr, self.replicas);
         unsafe {
-            self.scope.launch_kernel(trace_lookup_finalize(), 256, 256, &args, 0).unwrap();
+            self.finalize_raw(byte_ptr, range_ptr);
         }
+    }
+
+    pub(crate) unsafe fn finalize_raw(&self, byte_ptr: *mut Felt, range_ptr: *mut Felt) {
+        let args = args!(self.counters.as_ptr(), byte_ptr, range_ptr, self.replicas);
+        self.scope.launch_kernel(trace_lookup_finalize(), 256, 256, &args, 0).unwrap();
     }
 }
 fn encode(expr: &VirtualPairCol<Felt>, width: usize, words: &mut Vec<u32>, offsets: &mut Vec<u32>) {

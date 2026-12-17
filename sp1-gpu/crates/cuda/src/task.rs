@@ -348,7 +348,7 @@ unsafe extern "C" fn sleep(ptr: *mut c_void) {
 
 unsafe extern "C" fn sync_host(ptr: *mut c_void) {
     let tx = unsafe { Box::from_raw(ptr as *mut oneshot::Sender<bool>) };
-    tx.send(true).unwrap();
+    let _ = tx.send(true);
 }
 
 impl TaskScope {
@@ -494,6 +494,20 @@ impl TaskScope {
         }
 
         Ok(())
+    }
+
+    /// Enqueues a host-side notification on this stream that resolves when all previously
+    /// enqueued stream operations complete, without blocking the caller or stalling the stream.
+    pub fn on_stream_complete(&self) -> Result<oneshot::Receiver<bool>, CudaError> {
+        let (tx, rx) = oneshot::channel::<bool>();
+        let tx_ptr = Box::into_raw(Box::new(tx));
+        if let Err(e) = unsafe { self.launch_host_fn(sync_host, tx_ptr as *mut c_void) } {
+            unsafe {
+                drop(Box::from_raw(tx_ptr));
+            }
+            return Err(e);
+        }
+        Ok(rx)
     }
 
     /// Joins this task into another task.
