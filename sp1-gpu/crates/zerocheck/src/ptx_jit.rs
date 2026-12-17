@@ -1728,6 +1728,7 @@ mod tests {
         if find_ptxas().is_none() {
             return;
         }
+        let was_strict = std::env::var_os("SP1_GPU_ZEROCHECK_JIT_STRICT").is_some();
         std::env::set_var("SP1_GPU_ZEROCHECK_JIT_STRICT", "1");
         let (tx, rx) = mpsc::channel();
         for _ in 0..2 {
@@ -1739,7 +1740,9 @@ mod tests {
         }
         let limit = Duration::from_secs(30);
         let panicked = [rx.recv_timeout(limit), rx.recv_timeout(limit)];
-        std::env::remove_var("SP1_GPU_ZEROCHECK_JIT_STRICT");
+        if !was_strict {
+            std::env::remove_var("SP1_GPU_ZEROCHECK_JIT_STRICT");
+        }
         assert_eq!(panicked, [Ok(true), Ok(true)]);
     }
 }
