@@ -142,7 +142,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for AluX0Chip<M> {
                         cols.adapter_cols.is_trusted = F::from_bool(!event.1.is_untrusted);
                         let mut sel = AluX0OpcodeSelectors::<F>::default();
                         let op = event.0.opcode;
-                        let imm_c = event.1.c.is_none();
+                        let imm_c = event.1.is_imm;
                         let (instr_type, imm_instr_type) = op.instruction_type();
                         let (base_opcode, imm_base_opcode) = op.base_opcode();
                         if imm_c {

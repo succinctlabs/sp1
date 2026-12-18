@@ -15,14 +15,14 @@ pub struct AluEvent {
     pub clk: u64,
     /// The program counter.
     pub pc: u64,
-    /// The opcode.
-    pub opcode: Opcode,
     /// The first operand value.
     pub a: u64,
     /// The second operand value.
     pub b: u64,
     /// The third operand value.
     pub c: u64,
+    /// The opcode.
+    pub opcode: Opcode,
     /// Whether the first operand is register 0.
     pub op_a_0: bool,
 }
@@ -32,7 +32,7 @@ impl AluEvent {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(clk: u64, pc: u64, opcode: Opcode, a: u64, b: u64, c: u64, op_a_0: bool) -> Self {
-        Self { clk, pc, opcode, a, b, c, op_a_0 }
+        Self { clk, pc, a, b, c, opcode, op_a_0 }
     }
 }
 
@@ -46,18 +46,18 @@ pub struct MemInstrEvent {
     pub clk: u64,
     /// The program counter.
     pub pc: u64,
-    /// The opcode.
-    pub opcode: Opcode,
     /// The first operand value.
     pub a: u64,
     /// The second operand value.
     pub b: u64,
     /// The third operand value.
     pub c: u64,
-    /// Whether the first operand is register 0.
-    pub op_a_0: bool,
     /// The memory access record for memory operations.
     pub mem_access: MemoryRecordEnum,
+    /// The opcode.
+    pub opcode: Opcode,
+    /// Whether the first operand is register 0.
+    pub op_a_0: bool,
 }
 
 impl MemInstrEvent {
@@ -74,7 +74,7 @@ impl MemInstrEvent {
         op_a_0: bool,
         mem_access: MemoryRecordEnum,
     ) -> Self {
-        Self { clk, pc, opcode, a, b, c, op_a_0, mem_access }
+        Self { clk, pc, a, b, c, mem_access, opcode, op_a_0 }
     }
 }
 
@@ -88,20 +88,20 @@ pub struct TrapMemInstrEvent {
     pub clk: u64,
     /// The program counter.
     pub pc: u64,
-    /// The opcode.
-    pub opcode: Opcode,
     /// The first operand value.
     pub a: u64,
     /// The second operand value.
     pub b: u64,
     /// The third operand value.
     pub c: u64,
-    /// Whether the first operand is register 0.
-    pub op_a_0: bool,
     /// The page permission record for memory operations.
     pub page_prot_access: PageProtRecord,
     /// The trap result.
     pub trap_result: TrapResult,
+    /// The opcode.
+    pub opcode: Opcode,
+    /// Whether the first operand is register 0.
+    pub op_a_0: bool,
 }
 
 /// Branch Instruction Event.
@@ -116,14 +116,14 @@ pub struct BranchEvent {
     pub pc: u64,
     /// The next program counter.
     pub next_pc: u64,
-    /// The opcode.
-    pub opcode: Opcode,
     /// The first operand value.
     pub a: u64,
     /// The second operand value.
     pub b: u64,
     /// The third operand value.
     pub c: u64,
+    /// The opcode.
+    pub opcode: Opcode,
     /// Whether the first operand is register 0.
     pub op_a_0: bool,
 }
@@ -142,7 +142,7 @@ impl BranchEvent {
         c: u64,
         op_a_0: bool,
     ) -> Self {
-        Self { clk, pc, next_pc, opcode, a, b, c, op_a_0 }
+        Self { clk, pc, next_pc, a, b, c, opcode, op_a_0 }
     }
 }
 
@@ -158,14 +158,14 @@ pub struct JumpEvent {
     pub pc: u64,
     /// The next program counter.
     pub next_pc: u64,
-    /// The opcode.
-    pub opcode: Opcode,
     /// The first operand value.
     pub a: u64,
     /// The second operand value.
     pub b: u64,
     /// The third operand value.
     pub c: u64,
+    /// The opcode.
+    pub opcode: Opcode,
     /// Whether the first operand is register 0.
     pub op_a_0: bool,
 }
@@ -184,7 +184,7 @@ impl JumpEvent {
         c: u64,
         op_a_0: bool,
     ) -> Self {
-        Self { clk, pc, next_pc, opcode, a, b, c, op_a_0 }
+        Self { clk, pc, next_pc, a, b, c, opcode, op_a_0 }
     }
 }
 /// `UType` Instruction Event.
@@ -197,14 +197,14 @@ pub struct UTypeEvent {
     pub clk: u64,
     /// The program counter.
     pub pc: u64,
-    /// The opcode.
-    pub opcode: Opcode,
     /// The first operand value.
     pub a: u64,
     /// The second operand value.
     pub b: u64,
     /// The third operand value.
     pub c: u64,
+    /// The opcode.
+    pub opcode: Opcode,
     /// Whether the first operand is register 0.
     pub op_a_0: bool,
 }

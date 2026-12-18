@@ -179,6 +179,7 @@ mod tests {
                         syscall_id: 0,
                         arg1: 0,
                         arg2: 0,
+                        op_a_value: 0,
                         exit_code: 0,
                         sig_return_pc_record: None,
                         trap_result: None,

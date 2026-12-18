@@ -149,11 +149,12 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
             .par_iter_mut()
             .enumerate()
             .map(|(i, rows)| {
-                let mut point_chunks = Vec::with_capacity(chunk_size * NUM_GLOBAL_COLS + 1);
+                let mut point_chunks =
+                    Vec::with_capacity(rows.len() / NUM_GLOBAL_COLS + usize::from(i == 0));
                 if i == 0 {
                     point_chunks.push(SepticCurveComplete::Affine(SepticDigest::<F>::zero().0));
                 }
-                let mut blu = Vec::new();
+                let mut blu = ();
                 rows.chunks_mut(NUM_GLOBAL_COLS).enumerate().for_each(|(j, row)| {
                     let idx = i * chunk_size + j;
                     let cols: &mut GlobalCols<F> = row.borrow_mut();

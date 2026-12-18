@@ -5,7 +5,7 @@ use slop_air::BaseAir;
 use slop_alloc::mem::CopyError;
 use slop_alloc::Buffer;
 use slop_tensor::Tensor;
-use sp1_core_executor::{events::MemoryRecordEnum, ExecutionRecord, Opcode};
+use sp1_core_executor::{events::RegisterAccessRecord, ExecutionRecord, Opcode};
 use sp1_core_machine::{
     adapter::{
         register::{alu_type::ALUTypeReader, i_type::ITypeReader, r_type::RTypeReader},
@@ -198,15 +198,9 @@ const _: () = {
 };
 
 #[inline(always)]
-fn pack_reg_ts(rec: MemoryRecordEnum) -> (u64, u64) {
-    let prev = rec.previous_record();
-    let cur = rec.current_record();
-    let prev_hi = (prev.timestamp >> 24) as u32;
-    let cur_hi = (cur.timestamp >> 24) as u32;
-    let cur_lo = (cur.timestamp & 0xFF_FFFF) as u32;
-    let old_ts = if prev_hi == cur_hi { (prev.timestamp & 0xFF_FFFF) as u32 } else { 0u32 };
-    let diff_low = cur_lo.wrapping_sub(old_ts).wrapping_sub(1) & 0xFFFF;
-    (prev.value, (old_ts as u64) | ((diff_low as u64) << 32))
+fn pack_reg_ts(rec: RegisterAccessRecord) -> (u64, u64) {
+    let diff_low = rec.diff_minus_one & 0xFFFF;
+    (rec.prev_value, (rec.prev_low as u64) | ((diff_low as u64) << 32))
 }
 
 #[inline(always)]
@@ -218,7 +212,7 @@ fn pack_u16_low_bytes(x: u64) -> u32 {
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 }
 
-#[inline]
+#[inline(always)]
 fn pack_events_into<E: Sync, P: Copy + Send>(
     events: &[E],
     dst: &mut [core::mem::MaybeUninit<F>],
@@ -236,9 +230,12 @@ fn pack_events_into<E: Sync, P: Copy + Send>(
             events.len(),
         )
     };
-    if events.len() >= 4096 {
-        events.par_iter().zip(out.par_iter_mut()).for_each(|(e, slot)| {
-            slot.write(f(e));
+    const CHUNK: usize = 4096;
+    if events.len() >= CHUNK {
+        events.par_chunks(CHUNK).zip(out.par_chunks_mut(CHUNK)).for_each(|(e_chunk, o_chunk)| {
+            for (e, slot) in e_chunk.iter().zip(o_chunk.iter_mut()) {
+                slot.write(f(e));
+            }
         });
     } else {
         for (e, slot) in events.iter().zip(out.iter_mut()) {
@@ -395,7 +392,7 @@ struct RiscvAddiGpuEvent {
 }
 const _: () = assert!(size_of::<RiscvAddiGpuEvent>() == 72);
 
-#[inline]
+#[inline(always)]
 fn pack_addi_event(
     (ev, rec): &(sp1_core_executor::events::AluEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvAddiGpuEvent {
@@ -447,7 +444,7 @@ struct RiscvAddGpuEvent {
 }
 const _: () = assert!(size_of::<RiscvAddGpuEvent>() == 88);
 
-#[inline]
+#[inline(always)]
 fn pack_add_event(
     (ev, rec): &(sp1_core_executor::events::AluEvent, sp1_core_executor::RTypeRecord),
 ) -> RiscvAddGpuEvent {
@@ -504,18 +501,17 @@ struct RiscvBitwiseGpuEvent {
 }
 const _: () = assert!(size_of::<RiscvBitwiseGpuEvent>() == 96);
 
-#[inline]
+#[inline(always)]
 fn pack_bitwise_event(
     (ev, rec): &(sp1_core_executor::events::AluEvent, sp1_core_executor::ALUTypeRecord),
 ) -> RiscvBitwiseGpuEvent {
     let (a_prev_value, a_ts_packed) = pack_reg_ts(rec.a);
     let (b_prev_value, b_ts_packed) = pack_reg_ts(rec.b);
-    let (imm_c, c_prev_value, c_ts_packed) = match rec.c {
-        Some(c_rec) => {
-            let (v, ts) = pack_reg_ts(c_rec);
-            (0u32, v, ts)
-        }
-        None => (1u32, rec.op_c, 0u64),
+    let (imm_c, c_prev_value, c_ts_packed) = if rec.is_imm {
+        (1u32, rec.op_c, 0u64)
+    } else {
+        let (v, ts) = pack_reg_ts(rec.c);
+        (0u32, v, ts)
     };
     let op_tag: u32 = match ev.opcode {
         Opcode::XOR => 0,
@@ -573,7 +569,7 @@ struct RiscvBranchGpuEvent {
 }
 const _: () = assert!(size_of::<RiscvBranchGpuEvent>() == 88);
 
-#[inline]
+#[inline(always)]
 fn pack_branch_event(
     (ev, rec): &(sp1_core_executor::events::BranchEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvBranchGpuEvent {
@@ -636,7 +632,7 @@ struct RiscvLoadStoreDoubleGpuEvent {
 }
 const _: () = assert!(size_of::<RiscvLoadStoreDoubleGpuEvent>() == 96);
 
-#[inline]
+#[inline(always)]
 fn pack_load_store_double_event(
     (ev, rec): &(sp1_core_executor::events::MemInstrEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvLoadStoreDoubleGpuEvent {
@@ -702,7 +698,7 @@ struct RiscvLoadByteGpuEvent {
 }
 const _: () = assert!(size_of::<RiscvLoadByteGpuEvent>() == 104);
 
-#[inline]
+#[inline(always)]
 fn pack_load_byte_event(
     (ev, rec): &(sp1_core_executor::events::MemInstrEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvLoadByteGpuEvent {
@@ -763,7 +759,7 @@ struct RiscvStoreByteGpuEvent {
 }
 const _: () = assert!(size_of::<RiscvStoreByteGpuEvent>() == 104);
 
-#[inline]
+#[inline(always)]
 fn pack_store_byte_event(
     (ev, rec): &(sp1_core_executor::events::MemInstrEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvStoreByteGpuEvent {
@@ -823,7 +819,12 @@ mod tests {
 
     use crate::{CudaTracegenAir, F};
 
-    fn rand_reg_read(rng: &mut StdRng, clk: u64, pos: u64, cross_high: bool) -> MemoryRecordEnum {
+    fn rand_reg_read(
+        rng: &mut StdRng,
+        clk: u64,
+        pos: u64,
+        cross_high: bool,
+    ) -> sp1_core_executor::events::RegisterAccessRecord {
         let cur_ts = clk + pos;
         let prev_ts = if cross_high && (cur_ts >> 24) > 0 {
             ((cur_ts >> 24) - 1) << 24 | (rng.gen::<u64>() & 0xFF_FFFF)
@@ -832,15 +833,22 @@ mod tests {
             let delta = 1 + (rng.gen::<u64>() % low.min(5000).max(1));
             cur_ts - delta
         };
-        MemoryRecordEnum::Read(MemoryReadRecord {
-            value: rng.gen(),
-            timestamp: cur_ts,
-            prev_timestamp: prev_ts,
-            prev_page_prot_record: None,
-        })
+        sp1_core_executor::events::RegisterAccessRecord::from_memory_record(MemoryRecordEnum::Read(
+            MemoryReadRecord {
+                value: rng.gen(),
+                timestamp: cur_ts,
+                prev_timestamp: prev_ts,
+                prev_page_prot_record: None,
+            },
+        ))
     }
 
-    fn rand_reg_write(rng: &mut StdRng, clk: u64, pos: u64, cross_high: bool) -> MemoryRecordEnum {
+    fn rand_reg_write(
+        rng: &mut StdRng,
+        clk: u64,
+        pos: u64,
+        cross_high: bool,
+    ) -> sp1_core_executor::events::RegisterAccessRecord {
         let cur_ts = clk + pos;
         let prev_ts = if cross_high && (cur_ts >> 24) > 0 {
             ((cur_ts >> 24) - 1) << 24 | (rng.gen::<u64>() & 0xFF_FFFF)
@@ -849,13 +857,15 @@ mod tests {
             let delta = 1 + (rng.gen::<u64>() % low.min(5000).max(1));
             cur_ts - delta
         };
-        MemoryRecordEnum::Write(MemoryWriteRecord {
-            value: rng.gen(),
-            timestamp: cur_ts,
-            prev_value: rng.gen(),
-            prev_timestamp: prev_ts,
-            prev_page_prot_record: None,
-        })
+        sp1_core_executor::events::RegisterAccessRecord::from_memory_record(
+            MemoryRecordEnum::Write(MemoryWriteRecord {
+                value: rng.gen(),
+                timestamp: cur_ts,
+                prev_value: rng.gen(),
+                prev_timestamp: prev_ts,
+                prev_page_prot_record: None,
+            }),
+        )
     }
 
     fn rand_mem_access(
@@ -952,8 +962,8 @@ mod tests {
             let pc = (rng.gen::<u64>() & 0x0000_FFFF_FFFF_FFFC).max(4);
             let cross = i % 3 == 0;
             let op_a = if i % 5 == 0 { 0u8 } else { (rng.gen::<u8>() % 31) + 1 };
-            let op_b = (rng.gen::<u64>() % 32) as u64;
-            let op_c_reg = (rng.gen::<u64>() % 32) as u64;
+            let op_b = rng.gen::<u8>() % 32;
+            let op_c_reg = rng.gen::<u8>() % 32;
             let is_untrusted = user_mode && (i % 2 == 0);
 
             // Addi
@@ -1017,8 +1027,12 @@ mod tests {
                     a: rand_reg_write(rng, clk, 1, cross),
                     op_b,
                     b: rand_reg_read(rng, clk, 2, cross),
-                    op_c: if is_imm { c_val } else { op_c_reg },
-                    c: if is_imm { None } else { Some(rand_reg_read(rng, clk, 3, cross)) },
+                    op_c: if is_imm { c_val } else { op_c_reg as u64 },
+                    c: if is_imm {
+                        sp1_core_executor::events::RegisterAccessRecord::default()
+                    } else {
+                        rand_reg_read(rng, clk, 3, cross)
+                    },
                     is_imm,
                     is_untrusted,
                 },

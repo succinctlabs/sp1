@@ -314,9 +314,28 @@ impl<const DENSE: bool> ByteRecord for ByteCounters<DENSE> {
 
 /// Trace generation can discard lookups after a separate dependency pass has counted them.
 impl ByteRecord for () {
-    #[inline]
+    #[inline(always)]
     fn add_byte_lookup_event(&mut self, _: ByteLookupEvent) {}
+    #[inline(always)]
     fn add_byte_lookup_events_from_maps(&mut self, _: Vec<&HashMap<ByteLookupEvent, usize>>) {}
+    #[inline(always)]
+    fn add_byte_lookup_events(&mut self, _: Vec<ByteLookupEvent>) {}
+    #[inline(always)]
+    fn add_u8_range_check(&mut self, _: u8, _: u8) {}
+    #[inline(always)]
+    fn add_u16_range_check(&mut self, _: u16) {}
+    #[inline(always)]
+    fn add_bit_range_check(&mut self, _: u16, _: u8) {}
+    #[inline(always)]
+    fn add_u8_range_checks(&mut self, _: &[u8]) {}
+    #[inline(always)]
+    fn add_u8_range_checks_field<F: PrimeField32>(&mut self, _: &[F]) {}
+    #[inline(always)]
+    fn add_u16_range_checks(&mut self, _: &[u16]) {}
+    #[inline(always)]
+    fn add_u16_range_checks_field<F: PrimeField32>(&mut self, _: &[F]) {}
+    #[inline(always)]
+    fn lookup_or(&mut self, _: u8, _: u8) {}
 }
 
 impl ByteRecord for Vec<ByteLookupEvent> {

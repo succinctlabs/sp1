@@ -164,7 +164,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for ShiftLeftChip<M> {
                 let cols: &mut ShiftLeftCols<F, M> = row.borrow_mut();
 
                 if idx < nb_rows {
-                    let mut blu = Vec::new();
+                    let mut blu = ();
                     let event = &input.shift_left_events[idx];
                     cols.adapter.populate(&mut blu, event.1);
                     self.event_to_row(&event.0, &event.1, cols, &mut blu);

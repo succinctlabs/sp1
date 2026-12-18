@@ -320,14 +320,57 @@ pub struct MemoryLocalEvent {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, DeepSizeOf, PartialEq, Eq)]
 #[repr(C)]
 pub struct PageProtRecord {
-    /// The external flag.
-    pub external_flag: bool,
     /// The timestamp.
     pub timestamp: u64,
     /// The page index.
     pub page_idx: u64,
     /// The page prot.
     pub page_prot: u8,
+    /// The external flag.
+    pub external_flag: bool,
+}
+
+/// Compact Register Access Record.
+///
+/// Registers never carry page-protection records, and trace generation only consumes the previous
+/// register value together with the low 24-bit epoch-clamped timestamp and `diff_minus_one`.
+/// Storing these pre-reduced fields shrinks each register record from 72 bytes (`MemoryRecordEnum`)
+/// down to 16 bytes and eliminates enum discriminant branches in tracegen.
+#[derive(Debug, Copy, Clone, Default, Serialize, Deserialize, PartialEq, Eq, DeepSizeOf)]
+#[repr(C)]
+pub struct RegisterAccessRecord {
+    /// The previous value stored in the register before this instruction.
+    pub prev_value: u64,
+    /// Low 24 bits of the previous timestamp if in the same high-timestamp epoch as the current
+    /// timestamp, otherwise `0`.
+    pub prev_low: u32,
+    /// Low 24 bits of the current timestamp minus `prev_low` minus 1.
+    pub diff_minus_one: u32,
+}
+
+impl RegisterAccessRecord {
+    /// Converts a [`MemoryRecordEnum`] from register access tracking into a compact 16-byte record.
+    #[must_use]
+    #[inline(always)]
+    pub const fn from_memory_record(rec: MemoryRecordEnum) -> Self {
+        let (prev_value, prev_ts, cur_ts) = match rec {
+            MemoryRecordEnum::Read(r) => (r.value, r.prev_timestamp, r.timestamp),
+            MemoryRecordEnum::Write(w) => (w.prev_value, w.prev_timestamp, w.timestamp),
+        };
+        let prev_hi = (prev_ts >> 24) as u32;
+        let cur_hi = (cur_ts >> 24) as u32;
+        let cur_lo = (cur_ts & 0xFF_FFFF) as u32;
+        let prev_low = if prev_hi == cur_hi { (prev_ts & 0xFF_FFFF) as u32 } else { 0 };
+        let diff_minus_one = cur_lo.wrapping_sub(prev_low).wrapping_sub(1);
+        Self { prev_value, prev_low, diff_minus_one }
+    }
+
+    /// Returns the previous register value.
+    #[must_use]
+    #[inline(always)]
+    pub const fn prev_value(&self) -> u64 {
+        self.prev_value
+    }
 }
 
 /// Page Prot Local Event.
