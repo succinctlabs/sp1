@@ -382,12 +382,13 @@ where
             rho_out_ptr
         );
 
-        let desired_blocks = (num_columns.div_ceil(256)).clamp(1, 64) as u32;
+        const BLOCK_X: u32 = 256;
+        let desired_blocks = (num_columns.div_ceil(BLOCK_X as usize)).clamp(1, 64) as u32;
         sp1_gpu_cudart::CudaError::result_from_ffi(
             sp1_gpu_cudart::sys::jagged::launch_fused_jagged_eval_sumcheck_coop(
                 <TaskScope as BranchingProgramKernel<F, EF, DeviceChallenger>>::fused_jagged_eval_sumcheck_kernel(),
                 desired_blocks,
-                256,
+                BLOCK_X,
                 kernel_args.as_mut_ptr(),
                 backend.handle(),
             ),
@@ -554,6 +555,28 @@ mod tests {
             KoalaBearDegree4Duplex::default_challenger(),
             vec![16, 0, 0, 32, 16, 0, 16, 16],
             16,
+            18,
+        );
+
+        // Case 4: multi-col per thread on single block (512 < num_columns <= 2048)
+        let heights_1500: Vec<_> =
+            (0..1500).map(|i| if i % 11 == 0 { 0 } else { 16 * ((i % 5) + 1) }).collect();
+        compare_fused_vs_ref::<_, DuplexChallenger<F, TaskScope>>(
+            KoalaBearDegree4Duplex::default_challenger(),
+            KoalaBearDegree4Duplex::default_challenger(),
+            heights_1500,
+            14,
+            18,
+        );
+
+        // Case 5: multi-block cooperative path (num_columns > 2048)
+        let heights_2500: Vec<_> =
+            (0..2500).map(|i| if i % 13 == 0 { 0 } else { 16 * ((i % 3) + 1) }).collect();
+        compare_fused_vs_ref::<_, DuplexChallenger<F, TaskScope>>(
+            KoalaBearDegree4Duplex::default_challenger(),
+            KoalaBearDegree4Duplex::default_challenger(),
+            heights_2500,
+            14,
             18,
         );
     }
