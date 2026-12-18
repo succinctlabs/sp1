@@ -9,6 +9,7 @@ add_library(tracegen_objs OBJECT
     recursion/prefix_sum_checks.cu
     recursion/sbox.cu
     recursion/select.cu
+    riscv/core_ops.cu
     riscv/global.cu
     riscv/keccak_permute.cu
 )

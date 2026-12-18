@@ -387,14 +387,8 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                 )
                 .unwrap();
 
-            let step_args = args!(
-                state_ptr,
-                ws.partials.as_ptr(),
-                grid_dim as u32,
-                2u32,
-                z_y2,
-                z_x2
-            );
+            let step_args =
+                args!(state_ptr, ws.partials.as_ptr(), grid_dim as u32, 2u32, z_y2, z_x2);
             backend
                 .launch_kernel(
                     step_two_round_from_state_duplex_kernel(),

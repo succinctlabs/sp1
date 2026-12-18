@@ -175,12 +175,8 @@ impl FactoredEqRow {
 
         let hi_p1_len = 64 + (1usize << (d - 9).saturating_sub(6));
         let hi_p2_len = 64 + (1usize << (d - 10).saturating_sub(6));
-        let total = eq2.len()
-            + eq_mid128.len()
-            + hi_p1_len
-            + eq_next2.len()
-            + eq_mid64.len()
-            + hi_p2_len;
+        let total =
+            eq2.len() + eq_mid128.len() + hi_p1_len + eq_next2.len() + eq_mid64.len() + hi_p2_len;
         let mut packed = Vec::with_capacity(total);
         let off_eq2 = packed.len();
         packed.extend_from_slice(&eq2);
@@ -282,14 +278,15 @@ fn two_round_sum_as_poly<'a>(
         Tensor::<Ext, TaskScope>::with_sizes_in([8, grid_size_x], backend.clone());
 
     let num_cols: u32 = poly.base.start_indices.len().saturating_sub(1) as u32;
-    let (eq_mid128, eq_hi, eq2_4) = factored.map_or(
-        (std::ptr::null(), std::ptr::null(), std::ptr::null()),
-        |f| (f.mid128_ptr(), f.hi_p1_ptr(), f.eq2_ptr()),
-    );
+    let (eq_mid128, eq_hi, eq2_4) = factored
+        .map_or((std::ptr::null(), std::ptr::null(), std::ptr::null()), |f| {
+            (f.mid128_ptr(), f.hi_p1_ptr(), f.eq2_ptr())
+        });
 
     unsafe {
         evaluations.assume_init();
-        let args = args!(evaluations.as_mut_ptr(), poly.as_ptr(), num_cols, eq_mid128, eq_hi, eq2_4);
+        let args =
+            args!(evaluations.as_mut_ptr(), poly.as_ptr(), num_cols, eq_mid128, eq_hi, eq2_4);
         backend
             .launch_kernel(jagged_two_round_sum_as_poly(), grid_size_x, BLOCK_SIZE, &args, 0)
             .unwrap();
@@ -401,10 +398,10 @@ fn two_round_sum_after_two<'a>(
         Tensor::<Ext, TaskScope>::with_sizes_in([8, grid_size_x], backend.clone());
     let eq_z_row_2_ptr = eq_z_row_2.map_or(std::ptr::null(), |b| b.as_ptr());
     let num_cols: u32 = poly.base.start_indices.len().saturating_sub(1) as u32;
-    let (eq_mid64, eq_hi, eq_next2_4, scale12) = factored.map_or(
-        (std::ptr::null(), std::ptr::null(), std::ptr::null(), Ext::zero()),
-        |f| (f.mid64_ptr(), f.hi_p2_ptr(), f.next2_ptr(), f.scale12(alpha_1, alpha_2)),
-    );
+    let (eq_mid64, eq_hi, eq_next2_4, scale12) = factored
+        .map_or((std::ptr::null(), std::ptr::null(), std::ptr::null(), Ext::zero()), |f| {
+            (f.mid64_ptr(), f.hi_p2_ptr(), f.next2_ptr(), f.scale12(alpha_1, alpha_2))
+        });
 
     unsafe {
         evaluations.assume_init();
@@ -460,13 +457,11 @@ fn fix_four_and_sum_fifth_round<'a>(
         Tensor::<Ext, TaskScope>::with_sizes_in([2, grid_size_x], backend.clone());
     let eq_z_row_4_ptr = eq_z_row_4.map_or(std::ptr::null(), |b| b.as_ptr());
     let num_cols: u32 = poly.base.start_indices.len().saturating_sub(1) as u32;
-    let (eq_mid64, eq_hi, scale1234) = factored.map_or(
-        (std::ptr::null(), std::ptr::null(), Ext::zero()),
-        |f| {
+    let (eq_mid64, eq_hi, scale1234) =
+        factored.map_or((std::ptr::null(), std::ptr::null(), Ext::zero()), |f| {
             let s12 = f.scale12(alpha_1, alpha_2);
             (f.mid64_ptr(), f.hi_p2_ptr(), f.scale1234(s12, alpha_3, alpha_4))
-        },
-    );
+        });
 
     unsafe {
         output_p.assume_init();
@@ -942,8 +937,8 @@ mod tests {
 
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use slop_algebra::AbstractField;
-    use slop_multilinear::Point;
     use slop_challenger::IopCtx;
+    use slop_multilinear::Point;
     use sp1_gpu_cudart::{run_sync_in_place, DeviceBuffer, DevicePoint};
     use sp1_gpu_utils::{config::TestGC, Ext, Felt, JaggedTraceMle, TraceDenseData};
 
@@ -965,84 +960,91 @@ mod tests {
                 assert_eq!(total_rows % (1 << log_stacking_height), 0);
                 let total_pairs = total_rows / 2;
 
-            let dense_host: Vec<Felt> = (0..total_rows).map(|_| rng.gen()).collect();
-            let mut col_index_host = Vec::with_capacity(total_pairs);
-            let mut start_indices_host = Vec::with_capacity(col_row_counts.len() + 1);
-            let mut col_heights_host = Vec::with_capacity(col_row_counts.len());
-            let mut pair_cursor = 0u32;
-            for (c, &rows) in col_row_counts.iter().enumerate() {
-                assert_eq!(rows % 2, 0);
-                start_indices_host.push(pair_cursor);
-                let pairs = (rows / 2) as u32;
-                col_heights_host.push(pairs);
-                col_index_host.extend(std::iter::repeat_n(c as u32, pairs as usize));
-                pair_cursor += pairs;
-            }
-            start_indices_host.push(pair_cursor);
-
-            let dense_dev = DeviceBuffer::from_host_slice(&dense_host, &scope).unwrap().into_inner();
-            let col_index_dev =
-                DeviceBuffer::from_host_slice(&col_index_host, &scope).unwrap().into_inner();
-            let start_indices_dev =
-                DeviceBuffer::from_host_slice(&start_indices_host, &scope).unwrap().into_inner();
-            let col_heights_dev =
-                DeviceBuffer::from_host_slice(&col_heights_host, &scope).unwrap().into_inner();
-
-            let trace_dense = TraceDenseData {
-                dense: dense_dev,
-                preprocessed_offset: 0,
-                preprocessed_cols: 0,
-                preprocessed_padding: 0,
-                main_padding: 0,
-                prep_padding_col_count: 0,
-                main_padding_col_count: 0,
-                preprocessed_table_index: BTreeMap::new(),
-                main_table_index: BTreeMap::new(),
-            };
-            let jagged =
-                JaggedTraceMle::new(trace_dense, col_index_dev, start_indices_dev, col_heights_dev);
-
-            let z_row: Point<Ext> = Point::rand(&mut rng, max_log_row_count as u32);
-            let z_col: Point<Ext> =
-                Point::rand(&mut rng, col_row_counts.len().next_power_of_two().ilog2());
-
-            let eq_z_row_host = partial_lagrange_host(&z_row.to_vec());
-            let eq_z_col_host = partial_lagrange_host(&z_col.to_vec());
-
-            // Compute exact claim on CPU.
-            let mut claim = Ext::zero();
-            let mut idx = 0usize;
-            for (c, &rows) in col_row_counts.iter().enumerate() {
-                for r in 0..rows {
-                    claim += Ext::from_base(dense_host[idx]) * eq_z_col_host[c] * eq_z_row_host[r];
-                    idx += 1;
+                let dense_host: Vec<Felt> = (0..total_rows).map(|_| rng.gen()).collect();
+                let mut col_index_host = Vec::with_capacity(total_pairs);
+                let mut start_indices_host = Vec::with_capacity(col_row_counts.len() + 1);
+                let mut col_heights_host = Vec::with_capacity(col_row_counts.len());
+                let mut pair_cursor = 0u32;
+                for (c, &rows) in col_row_counts.iter().enumerate() {
+                    assert_eq!(rows % 2, 0);
+                    start_indices_host.push(pair_cursor);
+                    let pairs = (rows / 2) as u32;
+                    col_heights_host.push(pairs);
+                    col_index_host.extend(std::iter::repeat_n(c as u32, pairs as usize));
+                    pair_cursor += pairs;
                 }
-            }
+                start_indices_host.push(pair_cursor);
 
-            let z_row_dev = DevicePoint::from_host(&z_row, &scope).unwrap();
-            let z_col_dev = DevicePoint::from_host(&z_col, &scope).unwrap();
+                let dense_dev =
+                    DeviceBuffer::from_host_slice(&dense_host, &scope).unwrap().into_inner();
+                let col_index_dev =
+                    DeviceBuffer::from_host_slice(&col_index_host, &scope).unwrap().into_inner();
+                let start_indices_dev = DeviceBuffer::from_host_slice(&start_indices_host, &scope)
+                    .unwrap()
+                    .into_inner();
+                let col_heights_dev =
+                    DeviceBuffer::from_host_slice(&col_heights_host, &scope).unwrap().into_inner();
 
-            // Run reference exact path (z_row = None).
-            let eq_col_ref = z_col_dev.partial_lagrange();
-            let eq_row_ref = z_row_dev.partial_lagrange();
-            let poly_ref = generate_jagged_sumcheck_poly(&jagged, eq_col_ref, eq_row_ref);
-            let mut ch_ref = TestGC::default_challenger();
-            let (proof_ref, evals_ref, stacked_ref) =
-                jagged_sumcheck(poly_ref, &mut ch_ref, claim, log_stacking_height);
+                let trace_dense = TraceDenseData {
+                    dense: dense_dev,
+                    preprocessed_offset: 0,
+                    preprocessed_cols: 0,
+                    preprocessed_padding: 0,
+                    main_padding: 0,
+                    prep_padding_col_count: 0,
+                    main_padding_col_count: 0,
+                    preprocessed_table_index: BTreeMap::new(),
+                    main_table_index: BTreeMap::new(),
+                };
+                let jagged = JaggedTraceMle::new(
+                    trace_dense,
+                    col_index_dev,
+                    start_indices_dev,
+                    col_heights_dev,
+                );
 
-            // Run factored path (with_z_row).
-            let eq_col_opt = z_col_dev.partial_lagrange();
-            let eq_row_opt = z_row_dev.partial_lagrange();
-            let poly_opt = generate_jagged_sumcheck_poly(&jagged, eq_col_opt, eq_row_opt)
-                .with_z_row(z_row.to_vec());
-            let mut ch_opt = TestGC::default_challenger();
-            let (proof_opt, evals_opt, stacked_opt) =
-                jagged_sumcheck(poly_opt, &mut ch_opt, claim, log_stacking_height);
+                let z_row: Point<Ext> = Point::rand(&mut rng, max_log_row_count as u32);
+                let z_col: Point<Ext> =
+                    Point::rand(&mut rng, col_row_counts.len().next_power_of_two().ilog2());
 
-            assert_eq!(proof_opt.univariate_polys, proof_ref.univariate_polys);
-            assert_eq!(proof_opt.point_and_eval, proof_ref.point_and_eval);
-            assert_eq!(evals_opt, evals_ref);
-            assert_eq!(stacked_opt.to_host().unwrap(), stacked_ref.to_host().unwrap());
+                let eq_z_row_host = partial_lagrange_host(&z_row.to_vec());
+                let eq_z_col_host = partial_lagrange_host(&z_col.to_vec());
+
+                // Compute exact claim on CPU.
+                let mut claim = Ext::zero();
+                let mut idx = 0usize;
+                for (c, &rows) in col_row_counts.iter().enumerate() {
+                    for r in 0..rows {
+                        claim +=
+                            Ext::from_base(dense_host[idx]) * eq_z_col_host[c] * eq_z_row_host[r];
+                        idx += 1;
+                    }
+                }
+
+                let z_row_dev = DevicePoint::from_host(&z_row, &scope).unwrap();
+                let z_col_dev = DevicePoint::from_host(&z_col, &scope).unwrap();
+
+                // Run reference exact path (z_row = None).
+                let eq_col_ref = z_col_dev.partial_lagrange();
+                let eq_row_ref = z_row_dev.partial_lagrange();
+                let poly_ref = generate_jagged_sumcheck_poly(&jagged, eq_col_ref, eq_row_ref);
+                let mut ch_ref = TestGC::default_challenger();
+                let (proof_ref, evals_ref, stacked_ref) =
+                    jagged_sumcheck(poly_ref, &mut ch_ref, claim, log_stacking_height);
+
+                // Run factored path (with_z_row).
+                let eq_col_opt = z_col_dev.partial_lagrange();
+                let eq_row_opt = z_row_dev.partial_lagrange();
+                let poly_opt = generate_jagged_sumcheck_poly(&jagged, eq_col_opt, eq_row_opt)
+                    .with_z_row(z_row.to_vec());
+                let mut ch_opt = TestGC::default_challenger();
+                let (proof_opt, evals_opt, stacked_opt) =
+                    jagged_sumcheck(poly_opt, &mut ch_opt, claim, log_stacking_height);
+
+                assert_eq!(proof_opt.univariate_polys, proof_ref.univariate_polys);
+                assert_eq!(proof_opt.point_and_eval, proof_ref.point_and_eval);
+                assert_eq!(evals_opt, evals_ref);
+                assert_eq!(stacked_opt.to_host().unwrap(), stacked_ref.to_host().unwrap());
             }
         });
     }

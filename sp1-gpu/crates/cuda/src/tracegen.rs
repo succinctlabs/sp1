@@ -30,6 +30,41 @@ unsafe impl TracegenRiscvKeccakPermuteKernel<SP1Field> for TaskScope {
 }
 
 /// # Safety
+pub unsafe trait TracegenRiscvCoreOpsKernel<F> {
+    fn tracegen_riscv_addi_kernel() -> KernelPtr;
+    fn tracegen_riscv_add_kernel() -> KernelPtr;
+    fn tracegen_riscv_bitwise_kernel() -> KernelPtr;
+    fn tracegen_riscv_branch_kernel() -> KernelPtr;
+    fn tracegen_riscv_load_store_double_kernel() -> KernelPtr;
+    fn tracegen_riscv_load_byte_kernel() -> KernelPtr;
+    fn tracegen_riscv_store_byte_kernel() -> KernelPtr;
+}
+
+unsafe impl TracegenRiscvCoreOpsKernel<SP1Field> for TaskScope {
+    fn tracegen_riscv_addi_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_addi_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_add_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_add_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_bitwise_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_bitwise_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_branch_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_branch_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_load_store_double_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_load_store_double_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_load_byte_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_load_byte_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_store_byte_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_store_byte_generate_trace_kernel() }
+    }
+}
+
+/// # Safety
 pub unsafe trait TracegenRecursionMemVarKernel<F> {
     fn tracegen_recursion_mem_var_kernel() -> KernelPtr;
 }

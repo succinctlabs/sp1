@@ -430,12 +430,8 @@ where
                 let num_levels = (k - fused_top).min(4);
                 let grid_dim: Dim3 = ((1u32 << top_layer) / 256u32, 1, 1).into();
                 let block_dim: Dim3 = (256u32, 1, 1).into();
-                let args = args!(
-                    hasher_device.as_raw(),
-                    tree.digests.as_mut_ptr(),
-                    top_layer,
-                    num_levels
-                );
+                let args =
+                    args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), top_layer, num_levels);
                 unsafe {
                     scope.launch_kernel(
                         K::compress_multi_levels_kernel().unwrap(),

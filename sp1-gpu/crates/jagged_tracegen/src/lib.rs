@@ -47,12 +47,26 @@ pub mod test_utils;
 pub const MAX_COLS_PER_TRACE: usize = 1 << 14;
 pub const CORE_MAX_TRACE_SIZE: u32 = (ELEMENT_THRESHOLD + (ELEMENT_THRESHOLD >> 1)) as u32;
 
+/// A single chip's host-generated trace (or compact packed GPU events) ready for H2D upload.
+pub struct HostTraceChunk<A> {
+    pub name: String,
+    pub start_pointer: usize,
+    pub height: usize,
+    pub width: usize,
+    /// Present only when the chip did not fit in the preallocated pinned buffer (8-byte aligned).
+    pub overflow: Option<Vec<MaybeUninit<u64>>>,
+    /// When `Some((air, packed_felts, nb_events))`, the slice holds `packed_felts` of compact
+    /// GPU events instead of a full row-major trace; the GPU copies only `packed_felts` and
+    /// expands directly into the column-major trace buffer.
+    pub packed_device: Option<(Arc<A>, usize, usize)>,
+}
+
 /// The output of the host phase of the tracegen.
 pub struct HostPhaseTracegen<A> {
     /// Which airs need to be generated on device.
     pub device_airs: Vec<Arc<A>>,
-    /// The real traces generated in the host phase.
-    pub host_traces: futures::channel::mpsc::UnboundedReceiver<(String, usize, usize, usize)>,
+    /// The real traces (or packed GPU events) generated in the host phase.
+    pub host_traces: futures::channel::mpsc::UnboundedReceiver<HostTraceChunk<A>>,
 }
 
 /// Information about the traces generated in the host phase.
@@ -384,6 +398,7 @@ async fn generate_jagged_traces(
 async fn host_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
     buffer_ptr: usize,
+    buffer_capacity: usize,
     program: Arc<<A as MachineAir<Felt>>::Program>,
 ) -> (HostPhaseTracegen<A>, usize) {
     // Clone chips so we can move them into spawn_blocking.
@@ -416,19 +431,45 @@ async fn host_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
                     let base_ptr = buffer_ptr as *mut MaybeUninit<Felt>;
                     if let Some(height) = height {
                         let trace_len = height * width;
-                        let slice: &mut [MaybeUninit<Felt>] = unsafe {
-                            std::slice::from_raw_parts_mut(base_ptr.add(offset), trace_len)
+                        let chunk = if offset + trace_len <= buffer_capacity {
+                            let slice: &mut [MaybeUninit<Felt>] = unsafe {
+                                std::slice::from_raw_parts_mut(base_ptr.add(offset), trace_len)
+                            };
+                            air.generate_preprocessed_trace_into(&program, slice);
+                            let start_pointer = unsafe { base_ptr.add(offset) as usize };
+                            HostTraceChunk {
+                                name: air.name().to_string(),
+                                start_pointer,
+                                height,
+                                width,
+                                overflow: None,
+                                packed_device: None,
+                            }
+                        } else {
+                            let overflow_u64s = trace_len.div_ceil(2);
+                            let mut overflow =
+                                Vec::<MaybeUninit<u64>>::with_capacity(overflow_u64s);
+                            unsafe { overflow.set_len(overflow_u64s) };
+                            let slice: &mut [MaybeUninit<Felt>] = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    overflow.as_mut_ptr() as *mut MaybeUninit<Felt>,
+                                    trace_len,
+                                )
+                            };
+                            air.generate_preprocessed_trace_into(&program, slice);
+                            let start_pointer = overflow.as_ptr() as usize;
+                            HostTraceChunk {
+                                name: air.name().to_string(),
+                                start_pointer,
+                                height,
+                                width,
+                                overflow: Some(overflow),
+                                packed_device: None,
+                            }
                         };
-                        air.generate_preprocessed_trace_into(&program, slice);
-                        let start_pointer = unsafe { base_ptr.add(offset) as usize };
                         // Since it's unbounded, it will only error if the receiver is disconnected.
                         // If the receiver dropped (task cancelled), exit gracefully instead of panicking.
-                        let _ = tx.unbounded_send((
-                            air.name().to_string(),
-                            start_pointer,
-                            height,
-                            width,
-                        ));
+                        let _ = tx.unbounded_send(chunk);
                     }
                 },
             );
@@ -453,12 +494,17 @@ async fn device_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
     let HostPhaseTracegen { device_airs, host_traces } = host_phase_tracegen;
 
     // Stream that, when polled, copies the host traces to the device.
-    let copied_host_traces =
-        pin!(host_traces.then(|(name, start_pointer, height, width)| async move {
-            let inner_name = name.clone();
-            let trace_len = height * width;
-            let mut storage: Buffer<Felt, TaskScope> =
-                Buffer::with_capacity_in(trace_len, backend.clone());
+    let copied_host_traces = pin!(host_traces.then(|chunk| async move {
+        let HostTraceChunk { name, start_pointer, height, width, overflow, packed_device: _ } =
+            chunk;
+        let trace_len = height * width;
+        let mut storage: Buffer<Felt, TaskScope> =
+            Buffer::with_capacity_in(trace_len, backend.clone());
+        if let Some(overflow) = overflow {
+            let slice =
+                unsafe { std::slice::from_raw_parts(overflow.as_ptr() as *const Felt, trace_len) };
+            storage.extend_from_host_slice(slice).unwrap();
+        } else {
             unsafe {
                 backend
                     .copy_from_pinned_host_async(
@@ -469,11 +515,12 @@ async fn device_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
                     .unwrap();
                 storage.set_len(trace_len);
             }
-            let dims: Dimensions = [height, width].try_into().unwrap();
-            let tensor = Tensor { storage, dimensions: dims };
-            let guts = DeviceTensor::from_raw(tensor).transpose().into_inner();
-            (inner_name, Mle::new(guts))
-        }));
+        }
+        let dims: Dimensions = [height, width].try_into().unwrap();
+        let tensor = Tensor { storage, dimensions: dims };
+        let guts = DeviceTensor::from_raw(tensor).transpose().into_inner();
+        (name, Mle::new(guts))
+    }));
 
     // Stream that, when polled, copies events to the device and generates traces.
     let device_traces = device_airs
@@ -967,13 +1014,13 @@ async fn copy_main_jagged_traces(
     }
 }
 
-/// Corresponds to `generate_preprocessed_traces`.
 #[instrument(skip_all, level = "debug")]
 #[allow(clippy::too_many_arguments)]
-pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
+async fn setup_tracegen_with_capacity<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
     program: Arc<<A as MachineAir<Felt>>::Program>,
     buffer_ptr: usize,
+    buffer_capacity: usize,
     max_trace_size: usize,
     log_stacking_height: u32,
     max_log_row_count: u32,
@@ -982,7 +1029,8 @@ pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
 ) -> (JaggedTraceMle<Felt, TaskScope>, ProverPermit) {
     // Generate traces on host.
     let (host_phase_tracegen, _) =
-        host_preprocessed_tracegen(machine, buffer_ptr, Arc::clone(&program)).await;
+        host_preprocessed_tracegen(machine, buffer_ptr, buffer_capacity, Arc::clone(&program))
+            .await;
 
     let permit = prover_permit.acquire().await.unwrap();
     // - Copying host traces to the device.
@@ -1005,6 +1053,33 @@ pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
     (jagged_traces, permit)
 }
 
+/// Corresponds to `generate_preprocessed_traces`.
+#[instrument(skip_all, level = "debug")]
+#[allow(clippy::too_many_arguments)]
+pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
+    machine: &Machine<Felt, A>,
+    program: Arc<<A as MachineAir<Felt>>::Program>,
+    buffer_ptr: usize,
+    max_trace_size: usize,
+    log_stacking_height: u32,
+    max_log_row_count: u32,
+    prover_permit: ProverSemaphore,
+    backend: &TaskScope,
+) -> (JaggedTraceMle<Felt, TaskScope>, ProverPermit) {
+    setup_tracegen_with_capacity(
+        machine,
+        program,
+        buffer_ptr,
+        max_trace_size,
+        max_trace_size,
+        log_stacking_height,
+        max_log_row_count,
+        prover_permit,
+        backend,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn setup_tracegen_permit<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
@@ -1016,10 +1091,11 @@ pub async fn setup_tracegen_permit<A: CudaTracegenAir<Felt>>(
     prover_permit: ProverSemaphore,
     backend: &TaskScope,
 ) -> (JaggedTraceMle<Felt, TaskScope>, ProverPermit) {
-    let (jagged_traces, permit) = setup_tracegen(
+    let (jagged_traces, permit) = setup_tracegen_with_capacity(
         machine,
         program,
         buffer.as_ptr() as usize,
+        buffer.capacity(),
         max_trace_size,
         log_stacking_height,
         max_log_row_count,
@@ -1047,6 +1123,7 @@ pub struct TraceShape {
 async fn host_main_tracegen<A>(
     machine: &Machine<Felt, A>,
     buffer_ptr: usize,
+    buffer_capacity: usize,
     start_idx: usize,
     record: Arc<<A as MachineAir<Felt>>::Record>,
 ) -> (HostPhaseTracegen<A>, HostPhaseShapeInfo<A>)
@@ -1075,34 +1152,91 @@ where
                 .map(|chip| chip.air.clone())
                 .partition(|c| c.supports_device_main_tracegen());
 
-            let mut total_size = start_idx;
+            let mut total_size = (start_idx + 1) & !1;
             let mut jobs = Vec::new();
             for air in host_airs.iter() {
-                jobs.push((air.clone(), total_size));
-                total_size += air.num_rows(&record).unwrap() * air.width();
+                let packed = air.packed_device_events_len(&record);
+                let slot_felts = match packed {
+                    Some((packed_felts, _)) => packed_felts,
+                    None => air.num_rows(&record).unwrap() * air.width(),
+                };
+                jobs.push((air.clone(), total_size, packed));
+                total_size = (total_size + slot_felts + 1) & !1;
             }
 
             // Get the smallest cluster containing our tracegen chip set.
             let shard_chips = shape.smallest_cluster(&chip_set).unwrap().clone();
 
-            // Spawn a rayon task to generate the traces on the CPU.
+            // Spawn a rayon task to generate the traces (or pack compact GPU events) on the CPU.
             // `host_traces` is a futures Stream that will immediately begin buffering traces.
             let (host_traces_tx, host_traces) = futures::channel::mpsc::unbounded();
             rayon::spawn(move || {
-                jobs.into_par_iter().for_each_with(host_traces_tx, |tx, (air, offset)| {
+                jobs.into_par_iter().for_each_with(host_traces_tx, |tx, (air, offset, packed)| {
                     tracing::trace_span!(parent: &outer_span, "chip host main tracegen", chip = %air.name()).in_scope(
                         || {
                             let base_ptr = buffer_ptr as *mut MaybeUninit<Felt>;
                             let height = air.num_rows(&record).unwrap();
                             let width = air.width();
-                            let trace_len = height * width;
-                            let slice: &mut [MaybeUninit<Felt>] = unsafe {
-                                std::slice::from_raw_parts_mut(base_ptr.add(offset), trace_len)
+                            let (slot_felts, packed_device) = match packed {
+                                Some((packed_felts, nb_events)) => {
+                                    (packed_felts, Some((air.clone(), packed_felts, nb_events)))
+                                }
+                                None => (height * width, None),
                             };
-                            air.generate_trace_into(&record, &mut A::Record::default(), slice);
-                            let start_pointer = unsafe { base_ptr.add(offset) as usize };
+                            let chunk = if offset + slot_felts <= buffer_capacity {
+                                let slice: &mut [MaybeUninit<Felt>] = unsafe {
+                                    std::slice::from_raw_parts_mut(base_ptr.add(offset), slot_felts)
+                                };
+                                if packed_device.is_some() {
+                                    air.pack_device_events_into(&record, slice);
+                                } else {
+                                    air.generate_trace_into(
+                                        &record,
+                                        &mut A::Record::default(),
+                                        slice,
+                                    );
+                                }
+                                let start_pointer = unsafe { base_ptr.add(offset) as usize };
+                                HostTraceChunk {
+                                    name: air.name().to_string(),
+                                    start_pointer,
+                                    height,
+                                    width,
+                                    overflow: None,
+                                    packed_device,
+                                }
+                            } else {
+                                let overflow_u64s = slot_felts.div_ceil(2);
+                                let mut overflow =
+                                    Vec::<MaybeUninit<u64>>::with_capacity(overflow_u64s);
+                                unsafe { overflow.set_len(overflow_u64s) };
+                                let slice: &mut [MaybeUninit<Felt>] = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        overflow.as_mut_ptr() as *mut MaybeUninit<Felt>,
+                                        slot_felts,
+                                    )
+                                };
+                                if packed_device.is_some() {
+                                    air.pack_device_events_into(&record, slice);
+                                } else {
+                                    air.generate_trace_into(
+                                        &record,
+                                        &mut A::Record::default(),
+                                        slice,
+                                    );
+                                }
+                                let start_pointer = overflow.as_ptr() as usize;
+                                HostTraceChunk {
+                                    name: air.name().to_string(),
+                                    start_pointer,
+                                    height,
+                                    width,
+                                    overflow: Some(overflow),
+                                    packed_device,
+                                }
+                            };
                             // If the receiver dropped (task cancelled), exit gracefully instead of panicking.
-                            let _ = tx.unbounded_send((air.name().to_string(), start_pointer, height, width));
+                            let _ = tx.unbounded_send(chunk);
                         },
                     );
                 });
@@ -1145,30 +1279,74 @@ async fn device_main_tracegen<A: CudaTracegenAir<Felt>>(
     let HostPhaseTracegen { device_airs, host_traces } = host_phase_tracegen;
 
     let outer_span = tracing::Span::current();
-    // Stream that, when polled, copies the host traces to the device.
-    let copied_host_traces = pin!(host_traces.then(|(name, start_pointer, height, width)| {
+    // Stream that, when polled, copies the host traces (or packed events) to the device.
+    let copied_host_traces = pin!(host_traces.then(|chunk| {
+        let HostTraceChunk { name, start_pointer, height, width, overflow, packed_device } = chunk;
         let inner_name = name.clone();
-        let trace_len = height * width;
-        let mut storage: Buffer<Felt, TaskScope> =
-            Buffer::with_capacity_in(trace_len, backend.clone());
-        unsafe {
-            backend
-                .copy_from_pinned_host_async(
-                    start_pointer as *const u8,
-                    storage.as_mut_ptr() as *mut u8,
-                    trace_len * std::mem::size_of::<Felt>(),
-                )
-                .unwrap();
-            storage.set_len(trace_len);
-        }
-        let dims: Dimensions = [height, width].try_into().unwrap();
-        let tensor = Tensor { storage, dimensions: dims };
-        let guts = DeviceTensor::from_raw(tensor).transpose().into_inner();
-        async move { (inner_name, Mle::new(guts)) }
-    }
-    .instrument(
-        tracing::trace_span!(parent: &outer_span, "copy host trace to device", chip = %name)
-    )));
+        let guts = if let Some((air, packed_felts, nb_events)) = packed_device {
+            let mut events_dev: Buffer<Felt, TaskScope> =
+                Buffer::with_capacity_in(packed_felts, backend.clone());
+            if packed_felts > 0 {
+                if let Some(overflow) = overflow {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(overflow.as_ptr() as *const Felt, packed_felts)
+                    };
+                    events_dev.extend_from_host_slice(slice).unwrap();
+                } else {
+                    unsafe {
+                        backend
+                            .copy_from_pinned_host_async(
+                                start_pointer as *const u8,
+                                events_dev.as_mut_ptr() as *mut u8,
+                                packed_felts * std::mem::size_of::<Felt>(),
+                            )
+                            .unwrap();
+                        events_dev.set_len(packed_felts);
+                    }
+                }
+            }
+            let mut trace =
+                Tensor::<Felt, TaskScope>::with_sizes_in([width, height], backend.clone());
+            unsafe {
+                trace.assume_init();
+                air.launch_packed_tracegen_device_into(
+                    trace.as_mut_ptr() as usize,
+                    height,
+                    events_dev.as_ptr() as *const u8,
+                    nb_events,
+                    backend,
+                );
+            }
+            trace
+        } else {
+            let trace_len = height * width;
+            let mut storage: Buffer<Felt, TaskScope> =
+                Buffer::with_capacity_in(trace_len, backend.clone());
+            if let Some(overflow) = overflow {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(overflow.as_ptr() as *const Felt, trace_len)
+                };
+                storage.extend_from_host_slice(slice).unwrap();
+            } else {
+                unsafe {
+                    backend
+                        .copy_from_pinned_host_async(
+                            start_pointer as *const u8,
+                            storage.as_mut_ptr() as *mut u8,
+                            trace_len * std::mem::size_of::<Felt>(),
+                        )
+                        .unwrap();
+                    storage.set_len(trace_len);
+                }
+            }
+            let dims: Dimensions = [height, width].try_into().unwrap();
+            let tensor = Tensor { storage, dimensions: dims };
+            DeviceTensor::from_raw(tensor).transpose().into_inner()
+        };
+        async move { (inner_name, Mle::new(guts)) }.instrument(
+            tracing::trace_span!(parent: &outer_span, "copy host trace to device", chip = %name),
+        )
+    }));
 
     // Stream that, when polled, copies events to the device and generates traces.
     let device_traces = device_airs
@@ -1241,7 +1419,8 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     let patch_global_lookups = global_dependencies_opt && !A::byte_lookups_deferred(&record);
     // Start generating traces on host.
     let (host_phase_tracegen, host_phase_shape_info) =
-        host_main_tracegen(machine, buffer.as_ptr() as usize, 0, record.clone()).await;
+        host_main_tracegen(machine, buffer.as_ptr() as usize, buffer.capacity(), 0, record.clone())
+            .await;
 
     let HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set } = host_phase_shape_info;
     let permit =
@@ -1318,6 +1497,7 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
         Preprocessed::Program(program),
         record,
         buffer.as_ptr() as usize,
+        buffer.capacity(),
         || (),
         max_trace_size,
         log_stacking_height,
@@ -1347,11 +1527,13 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
     let buffer_ptr = buffer.as_ptr() as usize;
+    let buffer_capacity = buffer.capacity();
     full_tracegen_permit_inner(
         machine,
         preprocessed,
         record,
         buffer_ptr,
+        buffer_capacity,
         move || drop(buffer),
         max_trace_size,
         log_stacking_height,
@@ -1383,25 +1565,74 @@ async fn device_main_tracegen_direct<A: CudaTracegenAir<Felt>>(
     let main_table_index = &jagged_mle.dense_data.main_table_index;
 
     let host_fut = async {
-        while let Some((name, start_pointer, height, width)) = host_traces.next().await {
+        while let Some(chunk) = host_traces.next().await {
+            let HostTraceChunk { name, start_pointer, height, width, overflow, packed_device } =
+                chunk;
             let offset = main_table_index.get(&name).unwrap();
             assert_eq!(offset.poly_size, height);
             assert_eq!(offset.num_polys, width);
-            let trace_len = height * width;
-            let mut storage: Buffer<Felt, TaskScope> =
-                Buffer::with_capacity_in(trace_len, backend.clone());
-            unsafe {
-                backend
-                    .copy_from_pinned_host_async(
-                        start_pointer as *const u8,
-                        storage.as_mut_ptr() as *mut u8,
-                        trace_len * std::mem::size_of::<Felt>(),
-                    )
-                    .unwrap();
-                let dst_ptr = (dense_base_addr as *mut Felt).add(offset.dense_offset.start);
-                transpose_raw_into(storage.as_ptr(), dst_ptr, height, width, backend);
-                if let Some(counts) = &counts {
-                    counts.count_raw(&name, dst_ptr, height, width);
+            let dst_ptr = unsafe { (dense_base_addr as *mut Felt).add(offset.dense_offset.start) };
+            if let Some((air, packed_felts, nb_events)) = packed_device {
+                let mut events_dev: Buffer<Felt, TaskScope> =
+                    Buffer::with_capacity_in(packed_felts, backend.clone());
+                if packed_felts > 0 {
+                    if let Some(overflow) = overflow {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                overflow.as_ptr() as *const Felt,
+                                packed_felts,
+                            )
+                        };
+                        events_dev.extend_from_host_slice(slice).unwrap();
+                    } else {
+                        unsafe {
+                            backend
+                                .copy_from_pinned_host_async(
+                                    start_pointer as *const u8,
+                                    events_dev.as_mut_ptr() as *mut u8,
+                                    packed_felts * std::mem::size_of::<Felt>(),
+                                )
+                                .unwrap();
+                        }
+                    }
+                }
+                unsafe {
+                    air.launch_packed_tracegen_device_into(
+                        dst_ptr as usize,
+                        height,
+                        events_dev.as_ptr() as *const u8,
+                        nb_events,
+                        backend,
+                    );
+                    if let Some(counts) = &counts {
+                        counts.count_raw(&name, dst_ptr, height, width);
+                    }
+                }
+            } else {
+                let trace_len = height * width;
+                let mut storage: Buffer<Felt, TaskScope> =
+                    Buffer::with_capacity_in(trace_len, backend.clone());
+                if let Some(overflow) = overflow {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(overflow.as_ptr() as *const Felt, trace_len)
+                    };
+                    storage.extend_from_host_slice(slice).unwrap();
+                } else {
+                    unsafe {
+                        backend
+                            .copy_from_pinned_host_async(
+                                start_pointer as *const u8,
+                                storage.as_mut_ptr() as *mut u8,
+                                trace_len * std::mem::size_of::<Felt>(),
+                            )
+                            .unwrap();
+                    }
+                }
+                unsafe {
+                    transpose_raw_into(storage.as_ptr(), dst_ptr, height, width, backend);
+                    if let Some(counts) = &counts {
+                        counts.count_raw(&name, dst_ptr, height, width);
+                    }
                 }
             }
         }
@@ -1490,6 +1721,7 @@ async fn full_tracegen_permit_inner<A: CudaTracegenAir<Felt>>(
     preprocessed: Preprocessed<'_, <A as MachineAir<Felt>>::Program>,
     record: Arc<<A as MachineAir<Felt>>::Record>,
     buffer_ptr: usize,
+    buffer_capacity: usize,
     on_buffer_done: impl FnOnce() + Send + 'static,
     max_trace_size: usize,
     log_stacking_height: u32,
@@ -1506,14 +1738,15 @@ async fn full_tracegen_permit_inner<A: CudaTracegenAir<Felt>>(
         Preprocessed::Setup(prefix) => Either::Left(prefix),
         Preprocessed::Program(program) => {
             let host_phase_tracegen =
-                host_preprocessed_tracegen(machine, buffer_ptr, program.clone()).await;
+                host_preprocessed_tracegen(machine, buffer_ptr, buffer_capacity, program.clone())
+                    .await;
             Either::Right((program, host_phase_tracegen))
         }
     };
     let start_idx = preprocessed.as_ref().right().map_or(0, |(_, (_, start_idx))| *start_idx);
 
     let (main_host_phase_tracegen, HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set }) =
-        host_main_tracegen(machine, buffer_ptr, start_idx, record.clone()).await;
+        host_main_tracegen(machine, buffer_ptr, buffer_capacity, start_idx, record.clone()).await;
 
     // Wait for a prover to be available.
     let permit = prover_permits

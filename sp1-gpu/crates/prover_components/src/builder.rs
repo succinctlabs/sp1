@@ -134,26 +134,29 @@ pub async fn cuda_worker_builder_with_machine(
 
     // Now that all major recursion main traces (including MemoryVar and MemoryConst) run on GPU,
     // host buffers only hold small PublicValues main traces and MemoryVar/MemoryConst preprocessed
-    // traces (< 16M Felts even in Wrap). Use 3 x 128 MiB buffers instead of 1 x 512 MiB to save
-    // 128 MiB RAM while allowing concurrent recursion shards without buffer serialization.
-    let buffers = trace_buffers(1 << 25, 3);
+    // traces (< 10M Felts in compress, with safe overflow fallback for Wrap). Use 3 x 64 MiB
+    // buffers instead of 3 x 128 MiB to save 192 MiB pinned RAM while allowing concurrent shards.
+    let buffers = trace_buffers(1 << 24, 3);
     let core_verifier = SP1CudaProverComponents::core_verifier(machine.clone());
     let core_trace_buffers = std::env::var("SP1_CORE_TRACE_BUFFERS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1)
+        .unwrap_or(2)
         .max(1);
-    let core_prover = Arc::new(
-        new_cuda_prover(
-            &core_verifier,
-            core_trace_allocation(&opts),
-            core_trace_buffers,
-            opts.recompute_gkr_trace,
-            opts.drop_ldes,
-            scope.clone(),
-        )
-        .await,
-    );
+    // With Global, KeccakPermute, and the top 8 RISC-V core chips (~80% of core cells) generated
+    // directly on GPU, each core shard only needs ~50M Felts of host trace buffer (with safe
+    // overflow fallback for atypical shards). Using 2 x ~360 MiB instead of 1 x 1,080 MiB saves
+    // 360 MiB RAM while removing single-buffer serialization between core shards.
+    let core_host_buffer_elems = core_trace_allocation(&opts) / 3;
+    let core_buffers = trace_buffers(core_host_buffer_elems, core_trace_buffers);
+    let core_prover = Arc::new(new_cuda_prover_with_buffers(
+        &core_verifier,
+        core_trace_allocation(&opts),
+        core_buffers,
+        opts.recompute_gkr_trace,
+        opts.drop_ldes,
+        scope.clone(),
+    ));
     let recursion_prover = Arc::new(new_cuda_prover_with_buffers(
         &SP1CudaProverComponents::compress_verifier(),
         RECURSION_TRACE_ALLOCATION,

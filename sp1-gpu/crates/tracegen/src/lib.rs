@@ -449,6 +449,41 @@ pub trait CudaTracegenAir<F: Field>: MachineAir<F> {
             Ok(())
         }
     }
+
+    /// If this chip supports packing compact GPU events into the pinned host trace buffer during
+    /// the background Rayon host phase (off the GPU critical path) and expanding them directly
+    /// into the column-major device trace on GPU, returns `Some((packed_felts, nb_events))`.
+    /// `packed_felts` must be an even integer (8-byte aligned).
+    fn packed_device_events_len(&self, _input: &Self::Record) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Packs compact GPU events directly into `dst` (an 8-byte-aligned pinned slice of length
+    /// `packed_felts` returned by [`Self::packed_device_events_len`]).
+    fn pack_device_events_into(
+        &self,
+        _input: &Self::Record,
+        _dst: &mut [core::mem::MaybeUninit<F>],
+    ) {
+        unimplemented!("pack_device_events_into is not implemented for this chip")
+    }
+
+    /// Launches the GPU kernel that expands `nb_events` packed events at `events_device_ptr`
+    /// directly into the column-major trace buffer at `dst_ptr` (of shape `width x height`).
+    ///
+    /// # Safety
+    /// `dst_ptr` must be a valid writable device buffer of `width * height` elements, and
+    /// `events_device_ptr` must point to `nb_events` valid packed events on `scope`.
+    unsafe fn launch_packed_tracegen_device_into(
+        &self,
+        _dst_ptr: usize,
+        _height: usize,
+        _events_device_ptr: *const u8,
+        _nb_events: usize,
+        _scope: &TaskScope,
+    ) {
+        unimplemented!("launch_packed_tracegen_device_into is not implemented for this chip")
+    }
 }
 
 #[cfg(test)]
