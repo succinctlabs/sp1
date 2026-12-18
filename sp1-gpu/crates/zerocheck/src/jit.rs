@@ -49,7 +49,7 @@ const MAX_MODULE_LIVE_NODES: usize = 1600;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v15";
+const CACHE_VERSION: &str = "zc_jit_v16";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -1253,15 +1253,9 @@ typedef long long int64_t;
 static constexpr uint32_t KB_MOD = 0x7f000001u;
 static constexpr uint32_t KB_M = 0x7effffffu;
 static constexpr uint32_t KB_MUL2_32 = 0x01fffffeu;
-static constexpr uint32_t KB_W = 3u;
-static constexpr uint32_t KB_W_X_MUL2_32 = 3u * 0x01fffffeu;
 
 struct __align__(16) Ext4 {
     uint32_t v[4];
-};
-
-struct Acc64 {
-    uint64_t s0, s1, s2, s3;
 };
 
 struct ChipLayout {
@@ -1401,96 +1395,93 @@ __device__ __forceinline__ Ext4 ext_mul_kb(Ext4 a, uint32_t b) {
     return r;
 }
 
+__device__ __forceinline__ uint32_t kb_mul3(uint32_t a) {
+    uint32_t a2 = a + a;
+    a2 = min(a2, a2 - KB_MOD);
+    uint32_t a3 = a2 + a;
+    return min(a3, a3 - KB_MOD);
+}
+
+__device__ __forceinline__ uint32_t kb_monty_reduce_4p2(uint64_t x) {
+    uint32_t lo = (uint32_t)x;
+    uint32_t hi = (uint32_t)(x >> 32);
+    hi = min(hi, hi - KB_MOD);
+    uint32_t red = lo * KB_M;
+    asm(
+        "mad.lo.cc.u32 %0, %2, %3, %0;\n\t"
+        "madc.hi.u32 %1, %2, %3, %1;\n\t"
+        : "+r"(lo), "+r"(hi)
+        : "r"(red), "r"(KB_MOD));
+    return min(hi, hi - KB_MOD);
+}
+
 __device__ __noinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
+    uint32_t x0 = a.v[0], x1 = a.v[1], x2 = a.v[2], x3 = a.v[3];
+    uint32_t y0 = b.v[0], y1 = b.v[1], y2 = b.v[2], y3 = b.v[3];
+    uint32_t w1 = kb_mul3(x1), w2 = kb_mul3(x2), w3 = kb_mul3(x3);
     Ext4 r;
-    uint64_t t;
-    t = (uint64_t)a.v[3] * b.v[1] + (uint64_t)a.v[2] * b.v[2] + (uint64_t)a.v[1] * b.v[3];
-    t = (uint64_t)a.v[0] * b.v[0]
-      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
-    r.v[0] = kb_monty_reduce_small(t);
-
-    t = (uint64_t)a.v[3] * b.v[2] + (uint64_t)a.v[2] * b.v[3];
-    t = (uint64_t)a.v[1] * b.v[0] + (uint64_t)a.v[0] * b.v[1]
-      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
-    r.v[1] = kb_monty_reduce_small(kb_fold64(t));
-
-    t = (uint64_t)a.v[3] * b.v[3];
-    t = (uint64_t)a.v[2] * b.v[0] + (uint64_t)a.v[1] * b.v[1] + (uint64_t)a.v[0] * b.v[2]
-      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
-    r.v[2] = kb_monty_reduce_small(kb_fold64(t));
-
-    t = (uint64_t)a.v[3] * b.v[0] + (uint64_t)a.v[2] * b.v[1]
-      + (uint64_t)a.v[1] * b.v[2] + (uint64_t)a.v[0] * b.v[3];
-    r.v[3] = kb_monty_reduce_small(kb_fold64(t));
+    r.v[0] = kb_monty_reduce_4p2(
+        (uint64_t)x0 * y0 + (uint64_t)w1 * y3 + (uint64_t)w2 * y2 + (uint64_t)w3 * y1);
+    r.v[1] = kb_monty_reduce_4p2(
+        (uint64_t)x0 * y1 + (uint64_t)x1 * y0 + (uint64_t)w2 * y3 + (uint64_t)w3 * y2);
+    r.v[2] = kb_monty_reduce_4p2(
+        (uint64_t)x0 * y2 + (uint64_t)x1 * y1 + (uint64_t)x2 * y0 + (uint64_t)w3 * y3);
+    r.v[3] = kb_monty_reduce_4p2(
+        (uint64_t)x0 * y3 + (uint64_t)x1 * y2 + (uint64_t)x2 * y1 + (uint64_t)x3 * y0);
     return r;
 }
 
-__device__ __noinline__ Acc64 ext_mul_acc64_ptr(
-    Acc64 acc,
+__device__ __noinline__ Ext4 ext_mul_add_ptr(
+    Ext4 acc,
     const Ext4* __restrict__ alpha_ptr,
     Ext4 b
 ) {
     Ext4 a = load_ext(alpha_ptr, 0ULL);
-    uint64_t t;
-    t = (uint64_t)a.v[3] * b.v[1] + (uint64_t)a.v[2] * b.v[2] + (uint64_t)a.v[1] * b.v[3];
-    t = (uint64_t)a.v[0] * b.v[0]
-      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
-    acc.s0 += kb_fold64(t);
-
-    t = (uint64_t)a.v[3] * b.v[2] + (uint64_t)a.v[2] * b.v[3];
-    t = (uint64_t)a.v[1] * b.v[0] + (uint64_t)a.v[0] * b.v[1]
-      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
-    acc.s1 += kb_fold64(t);
-
-    t = (uint64_t)a.v[3] * b.v[3];
-    t = (uint64_t)a.v[2] * b.v[0] + (uint64_t)a.v[1] * b.v[1] + (uint64_t)a.v[0] * b.v[2]
-      + (uint64_t)(uint32_t)t * KB_W + (uint64_t)(uint32_t)(t >> 32) * KB_W_X_MUL2_32;
-    acc.s2 += kb_fold64(t);
-
-    t = (uint64_t)a.v[3] * b.v[0] + (uint64_t)a.v[2] * b.v[1]
-      + (uint64_t)a.v[1] * b.v[2] + (uint64_t)a.v[0] * b.v[3];
-    acc.s3 += kb_fold64(t);
+    uint32_t x0 = a.v[0], x1 = a.v[1], x2 = a.v[2], x3 = a.v[3];
+    uint32_t y0 = b.v[0], y1 = b.v[1], y2 = b.v[2], y3 = b.v[3];
+    uint32_t w1 = kb_mul3(x1), w2 = kb_mul3(x2), w3 = kb_mul3(x3);
+    acc.v[0] = kb_add(acc.v[0], kb_monty_reduce_4p2(
+        (uint64_t)x0 * y0 + (uint64_t)w1 * y3 + (uint64_t)w2 * y2 + (uint64_t)w3 * y1));
+    acc.v[1] = kb_add(acc.v[1], kb_monty_reduce_4p2(
+        (uint64_t)x0 * y1 + (uint64_t)x1 * y0 + (uint64_t)w2 * y3 + (uint64_t)w3 * y2));
+    acc.v[2] = kb_add(acc.v[2], kb_monty_reduce_4p2(
+        (uint64_t)x0 * y2 + (uint64_t)x1 * y1 + (uint64_t)x2 * y0 + (uint64_t)w3 * y3));
+    acc.v[3] = kb_add(acc.v[3], kb_monty_reduce_4p2(
+        (uint64_t)x0 * y3 + (uint64_t)x1 * y2 + (uint64_t)x2 * y1 + (uint64_t)x3 * y0));
     return acc;
 }
 
-__device__ __forceinline__ Acc64 ext_mul_kb_acc64_ptr(
-    Acc64 acc,
+__device__ __forceinline__ Ext4 ext_mul_kb_add_ptr(
+    Ext4 acc,
     const Ext4* __restrict__ alpha_ptr,
     uint32_t b
 ) {
     Ext4 a = load_ext(alpha_ptr, 0ULL);
-    acc.s0 += kb_fold64((uint64_t)a.v[0] * b);
-    acc.s1 += kb_fold64((uint64_t)a.v[1] * b);
-    acc.s2 += kb_fold64((uint64_t)a.v[2] * b);
-    acc.s3 += kb_fold64((uint64_t)a.v[3] * b);
+    acc.v[0] = kb_add(acc.v[0], kb_mul(a.v[0], b));
+    acc.v[1] = kb_add(acc.v[1], kb_mul(a.v[1], b));
+    acc.v[2] = kb_add(acc.v[2], kb_mul(a.v[2], b));
+    acc.v[3] = kb_add(acc.v[3], kb_mul(a.v[3], b));
     return acc;
 }
 
-// Branchless linear interpolation of a KoalaBear pair at x = e_mul in {0, 2, 4}:
-//   returns (z + e_mul * (o - z)) mod P in [0, P).
-// Eliminates per-leaf branches so PTXAS optimizes the entire chunk as a single basic block.
-__device__ __forceinline__ uint32_t interp_kb_lin(uint32_t z, uint32_t o, uint32_t e_mul) {
-    uint32_t diff = (o - z) + KB_MOD;
-    uint64_t t = (uint64_t)z + (uint64_t)e_mul * (uint64_t)diff;
-    uint32_t q = (uint32_t)(t >> 31);
-    uint32_t u = ((uint32_t)t & 0x7fffffffu) + q * 0x00ffffffu;
-    return min(u, u - KB_MOD);
-}
-
-// Branchless linear interpolation of an Ext4 pair at x = e_mul in {0, 2, 4} (e_mul = blockIdx.z << 1).
-// p[0] and p[1] occupy a single 32-byte L1 sector so loading both incurs zero extra DRAM sectors.
-__device__ __forceinline__ Ext4 interp_pair_ext_fast(
+// Uniform-branch linear interpolation of an Ext4 pair at x = e_mul in {0, 2, 4}
+// (e_mul = blockIdx.z << 1 is warp-uniform). Kept __noinline__ to avoid per-leaf CFG bloat
+// in caller chunks while skipping p[1] loads for e_mul == 0 and eliminating all 64-bit muls.
+__device__ __noinline__ Ext4 interp_pair_ext_fast(
     const Ext4* __restrict__ p,
     uint32_t e_mul
 ) {
     Ext4 z = load_ext(p, 0ULL);
+    if (e_mul == 0u) {
+        return z;
+    }
     Ext4 o = load_ext(p, 1ULL);
-    Ext4 r;
-    r.v[0] = interp_kb_lin(z.v[0], o.v[0], e_mul);
-    r.v[1] = interp_kb_lin(z.v[1], o.v[1], e_mul);
-    r.v[2] = interp_kb_lin(z.v[2], o.v[2], e_mul);
-    r.v[3] = interp_kb_lin(z.v[3], o.v[3], e_mul);
-    return r;
+    Ext4 d = ext_sub(o, z);
+    if (e_mul == 2u) {
+        return ext_add(o, d);
+    }
+    Ext4 d2 = ext_add(d, d);
+    return ext_add(z, ext_add(d2, d2));
 }
 
 // Branchless bilinear interpolation of a KoalaBear quadruple on the 12 non-boolean nodes of
@@ -1950,28 +1941,18 @@ fn emit_ext_assert_accum(
     val_expr: &str,
     is_base: bool,
     alpha_idx: u32,
-    batched: &mut usize,
     indent: &str,
 ) {
     if is_base {
         let _ = writeln!(
             out,
-            "{indent}acc = ext_mul_kb_acc64_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
+            "{indent}acc = ext_mul_kb_add_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
         );
     } else {
         let _ = writeln!(
             out,
-            "{indent}acc = ext_mul_acc64_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
+            "{indent}acc = ext_mul_add_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
         );
-    }
-    *batched += 1;
-    // Each `ext_mul*_acc64` adds `< 2^57`, so 64 accumulations stay strictly `< 2^64`.
-    if *batched == 64 {
-        let _ = writeln!(
-            out,
-            "{indent}acc.s0 = kb_fold64(acc.s0); acc.s1 = kb_fold64(acc.s1); acc.s2 = kb_fold64(acc.s2); acc.s3 = kb_fold64(acc.s3);"
-        );
-        *batched = 0;
     }
 }
 
@@ -1999,29 +1980,21 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
 ) {{"#
     );
     emit_hoisted_publics_group(out, ssas, "    ");
-    let _ = writeln!(out, "    Acc64 acc = {{0ULL, 0ULL, 0ULL, 0ULL}};");
+    let _ = writeln!(out, "    Ext4 acc = ext_zero();");
 
     let inner = "        ";
-    let mut batched = 0usize;
 
     for ((&bc, &ssa), (steps, _)) in bcs.iter().zip(ssas.iter()).zip(plans.iter()) {
         let _ = writeln!(out, "    {{");
         for &(c, alpha_idx) in &ssa.const_asserts {
-            emit_ext_assert_accum(
-                out,
-                &format!("0x{c:08x}u"),
-                true,
-                alpha_idx,
-                &mut batched,
-                inner,
-            );
+            emit_ext_assert_accum(out, &format!("0x{c:08x}u"), true, alpha_idx, inner);
         }
         for (id, &node) in ssa.nodes.iter().enumerate() {
             if ssa.live[id] {
                 if let SsaNode::Public(pv_idx) = node {
                     let expr = format!("pub_{pv_idx}");
                     for &alpha_idx in &ssa.asserts_at[id] {
-                        emit_ext_assert_accum(out, &expr, true, alpha_idx, &mut batched, inner);
+                        emit_ext_assert_accum(out, &expr, true, alpha_idx, inner);
                     }
                 }
             }
@@ -2048,14 +2021,7 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                     if emit_asserts {
                         let expr = format!("l{id}_{ver}");
                         for &alpha_idx in &ssa.asserts_at[id] {
-                            emit_ext_assert_accum(
-                                out,
-                                &expr,
-                                false,
-                                alpha_idx,
-                                &mut batched,
-                                inner,
-                            );
+                            emit_ext_assert_accum(out, &expr, false, alpha_idx, inner);
                         }
                     }
                 }
@@ -2156,7 +2122,7 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                     }
                     let expr = format!("v{id}");
                     for &alpha_idx in &ssa.asserts_at[id] {
-                        emit_ext_assert_accum(out, &expr, is_base, alpha_idx, &mut batched, inner);
+                        emit_ext_assert_accum(out, &expr, is_base, alpha_idx, inner);
                     }
                 }
             }
@@ -2164,23 +2130,7 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
         let _ = writeln!(out, "    }}");
     }
 
-    if batched > 0 {
-        let _ = writeln!(
-            out,
-            "    acc.s0 = kb_fold64(acc.s0); acc.s1 = kb_fold64(acc.s1); acc.s2 = kb_fold64(acc.s2); acc.s3 = kb_fold64(acc.s3);"
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "    Ext4 res;\n\
-         res.v[0] = kb_monty_reduce_small(acc.s0);\n\
-         res.v[1] = kb_monty_reduce_small(acc.s1);\n\
-         res.v[2] = kb_monty_reduce_small(acc.s2);\n\
-         res.v[3] = kb_monty_reduce_small(acc.s3);\n\
-         return res;\n\
-         }}"
-    );
+    let _ = writeln!(out, "    return acc;\n}}");
 }
 
 fn emit_uni_ext_module_kernel(

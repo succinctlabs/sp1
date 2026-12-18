@@ -177,9 +177,16 @@ __device__ __forceinline__ kb31_t poseidon2_permute_warp16(kb31_t s, uint32_t la
 }
 
 // Single-thread KoalaBear16 Poseidon2 permutation using __constant__ round constants.
+// Copies `state` into a register-resident array so all 28 rounds avoid local-memory traffic.
 __device__ __noinline__ inline void poseidon2_permute_kb31_16_const(kb31_t state[16]) {
     using KB = poseidon2_kb31_16::KoalaBear;
     using namespace poseidon2_kb31_16::constants;
+
+    kb31_t st[16];
+#pragma unroll
+    for (int k = 0; k < 16; k++) {
+        st[k] = state[k];
+    }
 
     auto sbox_fast = [](kb31_t s[16]) {
 #pragma unroll
@@ -188,47 +195,53 @@ __device__ __noinline__ inline void poseidon2_permute_kb31_16_const(kb31_t state
         }
     };
 
-    KB::externalLinearLayerAddRc(state, EXTERNAL_ROUND_CONSTANTS);
-    sbox_fast(state);
+    KB::externalLinearLayerAddRc(st, EXTERNAL_ROUND_CONSTANTS);
+    sbox_fast(st);
 #pragma unroll 1
     for (int i = 1; i < 4; i++) {
-        KB::externalLinearLayerAddRc(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
-        sbox_fast(state);
+        KB::externalLinearLayerAddRc(st, EXTERNAL_ROUND_CONSTANTS + i * 16);
+        sbox_fast(st);
     }
-    KB::externalLinearLayer(state);
+    KB::externalLinearLayer(st);
 
 #pragma unroll 1
     for (int i = 0; i < ROUNDS_P; i++) {
-        KB::internalRoundLazy(state, INTERNAL_ROUND_CONSTANTS[i]);
+        KB::internalRoundLazy(st, INTERNAL_ROUND_CONSTANTS[i]);
     }
-    KB::finalizeLazyState(state);
+    KB::finalizeLazyState(st);
 
 #pragma unroll
     for (int k = 0; k < 16; k++) {
-        state[k].val = KB::kb_add32(state[k].val, EXTERNAL_ROUND_CONSTANTS[4 * 16 + k].val);
+        st[k].val = KB::kb_add32(st[k].val, EXTERNAL_ROUND_CONSTANTS[4 * 16 + k].val);
     }
-    sbox_fast(state);
+    sbox_fast(st);
 #pragma unroll 1
     for (int i = 5; i < 8; i++) {
-        KB::externalLinearLayerAddRc(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
-        sbox_fast(state);
+        KB::externalLinearLayerAddRc(st, EXTERNAL_ROUND_CONSTANTS + i * 16);
+        sbox_fast(st);
     }
-    KB::externalLinearLayer(state);
+    KB::externalLinearLayer(st);
+
+#pragma unroll
+    for (int k = 0; k < 16; k++) {
+        state[k] = st[k];
+    }
 }
 
 __device__ __forceinline__ void
 poseidon2_compress_kb31_16_const(const kb31_t left[8], const kb31_t right[8], kb31_t out[8]) {
     __align__(16) kb31_t state[16];
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-        state[i] = left[i];
-        state[8 + i] = right[i];
-    }
+    const uint4* l4 = reinterpret_cast<const uint4*>(left);
+    const uint4* r4 = reinterpret_cast<const uint4*>(right);
+    uint4* s4 = reinterpret_cast<uint4*>(state);
+    s4[0] = l4[0];
+    s4[1] = l4[1];
+    s4[2] = r4[0];
+    s4[3] = r4[1];
     poseidon2_permute_kb31_16_const(state);
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-        out[i] = state[i];
-    }
+    uint4* o4 = reinterpret_cast<uint4*>(out);
+    o4[0] = s4[0];
+    o4[1] = s4[1];
 }
 
 // Observe 16 felts (`vals[0..15]` in shared memory) and sample 1 ext_t using warp 0 lanes 0..15.

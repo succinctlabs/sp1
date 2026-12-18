@@ -459,8 +459,8 @@ static_assert(sizeof(FriTailOutput) == 1304, "FriTailOutput size mismatch");
 // Runs all remaining rounds (leaf hashing, full Merkle compression, meta-hash root compression,
 // univariate message computation, duplex challenger observe+sample, MLE/eq folding, leaf folding,
 // and final_poly) in ONE kernel launch with zero intermediate host syncs.
-// Must be launched with gridDim.x == 1, blockDim.x == 256.
-__global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
+// Must be launched with gridDim.x == 1, blockDim.x == 512.
+__global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
     FriTailRoundBufs bufs,
     const kb31_extension_t* __restrict__ init_mle,
     const kb31_extension_t* __restrict__ init_eq,
@@ -478,7 +478,7 @@ __global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
     __shared__ __align__(16) EF s_mle_b[512];
     __shared__ __align__(16) EF s_eq_a[512];
     __shared__ __align__(16) EF s_eq_b[256];
-    __shared__ __align__(16) EF s_red[8];
+    __shared__ __align__(16) EF s_red[16];
     __shared__ sp1_duplex::PackedDuplexState s_ch;
     __shared__ kb31_t s_obs[16];
     __shared__ EF s_zero_val;
@@ -496,13 +496,20 @@ __global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
             s_red[warp] = acc;
         }
         __syncthreads();
-        if (tid == 0u) {
-            EF total = s_red[0];
+        if (warp == 0u) {
+            EF v = (lane < 16u) ? s_red[lane] : EF::zero();
 #pragma unroll
-            for (int w = 1; w < 8; w++) {
-                total += s_red[w];
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                EF other;
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    other.value[k].val = __shfl_down_sync(0xffffffffu, v.value[k].val, offset);
+                }
+                v += other;
             }
-            out_val = total;
+            if (lane == 0u) {
+                out_val = v;
+            }
         }
     };
 
@@ -523,7 +530,7 @@ __global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
     // Round 0 zero_val = sum_{j < init_eq_len} init_mle[2*j] * init_eq[j].
     {
         EF init_acc = EF::zero();
-        for (uint32_t j = tid; j < init_eq_len; j += 256u) {
+        for (uint32_t j = tid; j < init_eq_len; j += 512u) {
             init_acc += EF::load(init_mle, static_cast<int>(j << 1)) *
                         EF::load(init_eq, static_cast<int>(j));
         }
@@ -539,7 +546,7 @@ __global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
         kb31_t* digests_r = bufs.digests_ptrs[r];
 
         // 1. Leaf hashing: width == 8 == RATE => 1 permutation per leaf.
-        for (uint32_t idx = tid; idx < h_r; idx += 256u) {
+        for (uint32_t idx = tid; idx < h_r; idx += 512u) {
             __align__(16) kb31_t state[16];
 #pragma unroll
             for (int k = 0; k < 8; k++) {
@@ -550,18 +557,18 @@ __global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
                 state[k].set_to_zero();
             }
             sp1_duplex::poseidon2_permute_kb31_16_const(state);
-            kb31_t* dst = digests_r + static_cast<size_t>(idx + (h_r - 1u)) * 8u;
-#pragma unroll
-            for (int k = 0; k < 8; k++) {
-                dst[k] = state[k];
-            }
+            uint4* dst4 = reinterpret_cast<uint4*>(
+                digests_r + static_cast<size_t>(idx + (h_r - 1u)) * 8u);
+            const uint4* st4 = reinterpret_cast<const uint4*>(state);
+            dst4[0] = st4[0];
+            dst4[1] = st4[1];
         }
         __syncthreads();
 
         // 2. Compress levels cur_log_h - 1 down to 1.
         for (int lvl = static_cast<int>(cur_log_h) - 1; lvl >= 1; --lvl) {
             const uint32_t layer_len = 1u << lvl;
-            for (uint32_t i = tid; i < layer_len; i += 256u) {
+            for (uint32_t i = tid; i < layer_len; i += 512u) {
                 const uint32_t node_idx = i + (layer_len - 1u);
                 const uint32_t left_idx = (node_idx << 1) + 1u;
                 const uint32_t right_idx = left_idx + 1u;
@@ -631,7 +638,7 @@ __global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
             const uint32_t out_eq_len = cur_eq_len >> 1;
 
             EF acc = EF::zero();
-            for (uint32_t k = tid; k < out_eq_len; k += 256u) {
+            for (uint32_t k = tid; k < out_eq_len; k += 512u) {
                 const uint32_t base4 = k << 2;
                 const EF m0 = mle_src[base4 + 0u];
                 const EF m1 = mle_src[base4 + 1u];
@@ -649,7 +656,7 @@ __global__ __launch_bounds__(256, 1) void basefoldFusedFriTailDuplex(
 
             kb31_t* leaves_out = bufs.leaves_ptrs[r + 1u];
             const uint32_t out_h = h_r >> 1;
-            for (uint32_t j = tid; j < out_h; j += 256u) {
+            for (uint32_t j = tid; j < out_h; j += 512u) {
                 const uint32_t e24_even = __brev(j << 1) >> 9;
                 kb31_t t0, t1, t2_ev, t2_od;
                 t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];

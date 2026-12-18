@@ -118,53 +118,49 @@ class kb31_extension_t {
         return min(r, r - MOD);
     }
 
+    // Computes (3 * a) mod MOD for canonical a < MOD.
+    static __device__ __forceinline__ uint32_t mul3_mod(uint32_t a) {
+        uint32_t a2 = a + a;
+        a2 = min(a2, a2 - MOD);
+        uint32_t a3 = a2 + a;
+        return min(a3, a3 - MOD);
+    }
+
     __device__ __forceinline__ kb31_extension_t& operator*=(const kb31_extension_t b) {
         uint32_t x0 = value[0].val, x1 = value[1].val, x2 = value[2].val, x3 = value[3].val,
                  y0 = b.value[0].val, y1 = b.value[1].val, y2 = b.value[2].val, y3 = b.value[3].val;
 
-        uint64_t a0, a1, a2, a3, a4, a5, a6;
-        uint32_t l4, l5, l6;
-        uint32_t h4, h5, h6;
+        // Pre-scale LHS limbs by W = 3 so each output column is a 4-term dot product (< 4*(MOD-1)^2)
+        // with zero 64-bit W-fold IMAD.WIDE instructions and only one live 64-bit accumulator at a
+        // time. Scaling LHS (*this) lets NVCC hoist w1..w3 out of loops for `alpha * x`.
+        uint32_t w1 = mul3_mod(x1);
+        uint32_t w2 = mul3_mod(x2);
+        uint32_t w3 = mul3_mod(x3);
 
-        // Compute and accumulate partial products
+        uint64_t acc;
+        mul_wide(acc, x0, y0);
+        mad_wide(acc, w1, y3, acc);
+        mad_wide(acc, w2, y2, acc);
+        mad_wide(acc, w3, y1, acc);
+        value[0] = monty_reduce_lt_4mod2(acc);
 
-        mul_wide(a0, x0, y0);
-        mul_wide(a1, x1, y0);
-        mul_wide(a2, x2, y0);
-        mul_wide(a3, x3, y0);
+        mul_wide(acc, x0, y1);
+        mad_wide(acc, x1, y0, acc);
+        mad_wide(acc, w2, y3, acc);
+        mad_wide(acc, w3, y2, acc);
+        value[1] = monty_reduce_lt_4mod2(acc);
 
-        mad_wide(a1, x0, y1, a1);
-        mad_wide(a2, x1, y1, a2);
-        mad_wide(a3, x2, y1, a3);
-        mul_wide(a4, x3, y1);
+        mul_wide(acc, x0, y2);
+        mad_wide(acc, x1, y1, acc);
+        mad_wide(acc, x2, y0, acc);
+        mad_wide(acc, w3, y3, acc);
+        value[2] = monty_reduce_lt_4mod2(acc);
 
-        mad_wide(a2, x0, y2, a2);
-        mad_wide(a3, x1, y2, a3);
-        mad_wide(a4, x2, y2, a4);
-        mul_wide(a5, x3, y2);
-
-        mad_wide(a3, x0, y3, a3);
-        mad_wide(a4, x1, y3, a4);
-        mad_wide(a5, x2, y3, a5);
-        mul_wide(a6, x3, y3);
-
-        // Fold the X^4 = W wrap-around into columns 0..2: a_k += W * a_{k+4} (mod MOD).
-        // Worst case (all inputs < MOD) peaks at column 3 (< 4*(MOD-1)^2 < 2^64, h < 2*MOD).
-
-        unpack(l4, h4, a4);
-        mad_wide(a0, l4, W_INT, a0);
-        mad_wide(a0, h4, W_X_MUL2_32, a0);
-        unpack(l5, h5, a5);
-        mad_wide(a1, l5, W_INT, a1);
-        mad_wide(a1, h5, W_X_MUL2_32, a1);
-        unpack(l6, h6, a6);
-        mad_wide(a2, l6, W_INT, a2);
-        mad_wide(a2, h6, W_X_MUL2_32, a2);
-
-        value[0] = monty_reduce_lt_4mod2(a0);
-        value[1] = monty_reduce_lt_4mod2(a1);
-        value[2] = monty_reduce_lt_4mod2(a2);
-        value[3] = monty_reduce_lt_4mod2(a3);
+        mul_wide(acc, x0, y3);
+        mad_wide(acc, x1, y2, acc);
+        mad_wide(acc, x2, y1, acc);
+        mad_wide(acc, x3, y0, acc);
+        value[3] = monty_reduce_lt_4mod2(acc);
 
         return *this;
     }
@@ -275,56 +271,46 @@ class kb31_extension_t {
                  y2 = one.value[2].val - zero.value[2].val,
                  y3 = one.value[3].val - zero.value[3].val;
 
-        uint64_t a0, a1, a2, a3, a4, a5, a6;
-        uint32_t l4, l5, l6;
-        uint32_t h4, h5, h6;
-
         y0 = y0 > one.value[0].val ? y0 + MOD : y0;
         y1 = y1 > one.value[1].val ? y1 + MOD : y1;
         y2 = y2 > one.value[2].val ? y2 + MOD : y2;
         y3 = y3 > one.value[3].val ? y3 + MOD : y3;
 
-        // Compute and accumulate partial products: a = alpha * (one - zero)
-        mul_wide(a0, x0, y0);
-        mul_wide(a1, x1, y0);
-        mul_wide(a2, x2, y0);
-        mul_wide(a3, x3, y0);
+        uint32_t w1 = mul3_mod(x1);
+        uint32_t w2 = mul3_mod(x2);
+        uint32_t w3 = mul3_mod(x3);
 
-        mad_wide(a1, x0, y1, a1);
-        mad_wide(a2, x1, y1, a2);
-        mad_wide(a3, x2, y1, a3);
-        mul_wide(a4, x3, y1);
-
-        mad_wide(a2, x0, y2, a2);
-        mad_wide(a3, x1, y2, a3);
-        mad_wide(a4, x2, y2, a4);
-        mul_wide(a5, x3, y2);
-
-        mad_wide(a3, x0, y3, a3);
-        mad_wide(a4, x1, y3, a4);
-        mad_wide(a5, x2, y3, a5);
-        mul_wide(a6, x3, y3);
-
-        unpack(l4, h4, a4);
-        mad_wide(a0, l4, W_INT, a0);
-        mad_wide(a0, h4, W_X_MUL2_32, a0);
-        unpack(l5, h5, a5);
-        mad_wide(a1, l5, W_INT, a1);
-        mad_wide(a1, h5, W_X_MUL2_32, a1);
-        unpack(l6, h6, a6);
-        mad_wide(a2, l6, W_INT, a2);
-        mad_wide(a2, h6, W_X_MUL2_32, a2);
-
-        x0 = monty_reduce_lt_4mod2(a0) + zero.value[0].val;
-        x1 = monty_reduce_lt_4mod2(a1) + zero.value[1].val;
-        x2 = monty_reduce_lt_4mod2(a2) + zero.value[2].val;
-        x3 = monty_reduce_lt_4mod2(a3) + zero.value[3].val;
-
+        uint64_t acc;
         kb31_extension_t retval;
-        retval.value[0].val = x0 >= MOD ? x0 - MOD : x0;
-        retval.value[1].val = x1 >= MOD ? x1 - MOD : x1;
-        retval.value[2].val = x2 >= MOD ? x2 - MOD : x2;
-        retval.value[3].val = x3 >= MOD ? x3 - MOD : x3;
+
+        mul_wide(acc, x0, y0);
+        mad_wide(acc, w1, y3, acc);
+        mad_wide(acc, w2, y2, acc);
+        mad_wide(acc, w3, y1, acc);
+        uint32_t r0 = monty_reduce_lt_4mod2(acc) + zero.value[0].val;
+        retval.value[0].val = min(r0, r0 - MOD);
+
+        mul_wide(acc, x0, y1);
+        mad_wide(acc, x1, y0, acc);
+        mad_wide(acc, w2, y3, acc);
+        mad_wide(acc, w3, y2, acc);
+        uint32_t r1 = monty_reduce_lt_4mod2(acc) + zero.value[1].val;
+        retval.value[1].val = min(r1, r1 - MOD);
+
+        mul_wide(acc, x0, y2);
+        mad_wide(acc, x1, y1, acc);
+        mad_wide(acc, x2, y0, acc);
+        mad_wide(acc, w3, y3, acc);
+        uint32_t r2 = monty_reduce_lt_4mod2(acc) + zero.value[2].val;
+        retval.value[2].val = min(r2, r2 - MOD);
+
+        mul_wide(acc, x0, y3);
+        mad_wide(acc, x1, y2, acc);
+        mad_wide(acc, x2, y1, acc);
+        mad_wide(acc, x3, y0, acc);
+        uint32_t r3 = monty_reduce_lt_4mod2(acc) + zero.value[3].val;
+        retval.value[3].val = min(r3, r3 - MOD);
+
         return retval;
     }
 

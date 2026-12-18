@@ -947,7 +947,7 @@ where
                                     .launch_kernel(
                                         basefold_fused_fri_tail_duplex_kernel(),
                                         1usize,
-                                        256usize,
+                                        512usize,
                                         &args,
                                         0,
                                     )

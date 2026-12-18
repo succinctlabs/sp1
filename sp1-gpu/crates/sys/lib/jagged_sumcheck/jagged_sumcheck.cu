@@ -34,7 +34,7 @@ __device__ __forceinline__ ext_t warpReduceSumJs(ext_t v) {
 // entry 7 holds 16*h; the host descales.
 //
 // Must be launched with blockDim.x == 256.
-__global__ void jaggedTwoRoundSumAsPoly(
+__global__ __launch_bounds__(256, 2) void jaggedTwoRoundSumAsPoly(
     ext_t* evaluations,
     const JaggedMle<JaggedSumcheckData> inputJaggedMle) {
 
@@ -445,7 +445,7 @@ __global__ __launch_bounds__(256, 2) void jaggedTwoRoundSumAfterTwo(
 // Pass 3 of the 4-round direct fold: folds (alpha1, alpha2, alpha3, alpha4) directly from the
 // base trace into (output_p, output_q) at 1/16th of the dense size, and accumulates round-5
 // univariate evaluations (evalZero, evalHalf) in registers. Must be launched with blockDim.x == 256.
-__global__ void jaggedFourRoundFixAndSum(
+__global__ __launch_bounds__(256, 3) void jaggedFourRoundFixAndSum(
     ext_t* evaluations,
     const JaggedMle<JaggedSumcheckData> inputJaggedMle,
     ext_t* __restrict__ output_p,
@@ -513,7 +513,7 @@ __global__ void jaggedFourRoundFixAndSum(
                     q_val = eqZCol * ext_t::load(eqZRow4, rowBase >> 4);
                 } else {
                     ext_t r_sum = ext_t::zero();
-#pragma unroll
+#pragma unroll 1
                     for (int m = 0; m < 16; m++) {
                         r_sum += s_W[m] * ext_t::load(inputJaggedMle.denseData.eqZRow, rowBase + m);
                     }
@@ -522,7 +522,7 @@ __global__ void jaggedFourRoundFixAndSum(
             } else {
                 const uint32_t colArr[8] = {
                     c_lo.x, c_lo.y, c_lo.z, c_lo.w, c_hi.x, c_hi.y, c_hi.z, c_hi.w};
-#pragma unroll
+#pragma unroll 1
                 for (int u = 0; u < 8; u++) {
                     const size_t colIdx = colArr[u];
                     const size_t startIdx = inputJaggedMle.startIndices[colIdx];
