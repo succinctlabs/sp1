@@ -868,7 +868,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         // Compute eq_z_row for the jagged sumcheck
         let eq_z_row = z_row_device.partial_lagrange();
 
-        let sumcheck_poly = generate_jagged_sumcheck_poly(all_mles, eq_z_col, eq_z_row);
+        let sumcheck_poly =
+            generate_jagged_sumcheck_poly(all_mles, eq_z_col, eq_z_row).with_z_row(z_row.to_vec());
 
         let log_stacking_height = self.basefold_prover.log_height as usize;
 

@@ -549,7 +549,6 @@ __global__ void fusedJaggedEvalSumcheck(
 ) {
     constexpr int MAX_LAYERS = 64;
     constexpr int MAX_COOP_BLOCKS = 64;
-    auto grid = cooperative_groups::this_grid();
 
     const int num_layers = static_cast<int>(max(z_index_length, z_row_length)) + 1;
     const int P = static_cast<int>(prefix_sum_length);
@@ -635,7 +634,7 @@ __global__ void fusedJaggedEvalSumcheck(
                 EF::store(g_block_red0, bid, blk0);
                 EF::store(g_block_red1, bid, blkHalf);
             }
-            grid.sync();
+            cooperative_groups::this_grid().sync();
         }
 
         if (bid == 0) {
@@ -703,7 +702,7 @@ __global__ void fusedJaggedEvalSumcheck(
         }
 
         if (nblocks > 1) {
-            grid.sync();
+            cooperative_groups::this_grid().sync();
             if (bid != 0 && tid == 0) {
                 const EF alpha = EF::load(g_alpha, 0);
                 s_alpha = alpha;
@@ -932,6 +931,14 @@ extern "C" rustCudaError_t launch_fused_jagged_eval_sumcheck_coop(
     unsigned int block_x,
     void** kernel_args,
     cudaStream_t stream) {
+    // For single-block launches (desired_blocks <= 1), skip cooperative launch overhead and
+    // host occupancy queries; multi-block shards (2..14 blocks) benefit from cooperative parallelism.
+    if (desired_blocks <= 1u) {
+        dim3 grid(1, 1, 1);
+        dim3 block(block_x, 1, 1);
+        CUDA_OK(cudaLaunchKernel(kernel_ptr, grid, block, kernel_args, 0, stream));
+        return CUDA_SUCCESS_CSL;
+    }
     int dev = 0;
     CUDA_OK(cudaGetDevice(&dev));
     int num_sms = 0;

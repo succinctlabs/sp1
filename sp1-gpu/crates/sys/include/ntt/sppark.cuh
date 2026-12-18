@@ -1329,14 +1329,29 @@ template __global__ void fusedNttPass2LeafHashBottom5<10u>(
 template __global__ void fusedNttPass2LeafHashBottom5<11u>(
     const fr_t* __restrict__, uint4* __restrict__, kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH], uint32_t, uint32_t, bool, bool, uint32_t);
 
+// Exact Montgomery reduction for a 4-FMA sum of KoalaBear values in [0, P):
+// 4 * (P - 1)^2 < 2^64 (no u64 wrap) and hi = (p >> 32) < 2*P, so a single
+// branchless min(hi, hi - P) restores p < P * 2^32 for monty_reduce_32.
+__device__ __forceinline__ uint32_t monty_reduce_4fma(uint64_t p) {
+    constexpr uint32_t P = 0x7f000001u;
+    const uint32_t lo = static_cast<uint32_t>(p);
+    uint32_t hi = static_cast<uint32_t>(p >> 32);
+    hi = min(hi, hi - P);
+    const uint64_t pr = (static_cast<uint64_t>(hi) << 32) | lo;
+    return poseidon2_kb31_16::KoalaBear::monty_reduce_32(pr);
+}
+
 // Factorized 64x16 pruned query Re-DFT kernel for MODE=1 (lg_blowup == 2, P_NZ in {512, 1024},
 // num_slots <= 128, Q % 32 == 0).
 // Factorizes p = M0 * p1 + p0 (M0 = P_NZ / 16 in {32, 64}, p1 in [0, 16)):
 //   Y_q[u] = sum_{p0=0}^{M0-1} omega_P^{p0 * k_u} * (sum_{p1=0}^{15} x[M0*p1 + p0] * omega_64^{p1 * (k_u & 63)})
 // Each block processes TILE_Q = 32 consecutive columns (100% coalesced 128B DRAM loads/stores)
-// across 256 threads (8 warps), using 16.25 KiB bank-conflict-free SMEM -> 100% SM occupancy.
+// across 256 threads (8 warps): each warp loads one distinct p0 ONCE (zero redundant DRAM reads),
+// steps incrementally across the 4 cosets s_sub = 0..3, and accumulates 8 p0 terms per coset via
+// 4-FMA exact Montgomery reductions over coset-grouped query slots. Dynamic SMEM sizes s_acc to
+// num_slots * 32 elements so total SMEM <= ~30 KiB -> 3 active blocks/SM on SM89/SM120.
 template <uint32_t P_NZ>
-__global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
+__global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
     fr_t* __restrict__ d_out,
     const fr_t* __restrict__ d_in,
     uint32_t lg_ext,
@@ -1349,9 +1364,13 @@ __global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
     constexpr uint32_t M0 = P_NZ >> 4; // 64 for 1024, 32 for 512
     constexpr uint32_t TILE_Q = 32u;
 
-    // 16 KiB bank-conflict-free SMEM: s_T[b][r][lane] (bank == lane for all 32 lanes).
-    __shared__ fr_t s_T[2][64][32];
+    // 16 KiB bank-conflict-free SMEM: s_T[warp][r_hi][lane] (bank == lane for all 32 lanes).
+    __shared__ fr_t s_T[8][16][32];
     __shared__ uint16_t s_slot_k[128];
+    __shared__ uint16_t s_grp_k[128];
+    __shared__ uint8_t s_grp_slot[128];
+    __shared__ uint8_t s_sub_off[5];
+    extern __shared__ fr_t s_acc_dyn[]; // [num_slots * 32], bank-conflict-free on lane
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;  // 0..7
@@ -1372,14 +1391,36 @@ __global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
             s_slot_k[slot] = static_cast<uint16_t>(__brev(u) >> (32u - R1));
         }
     }
+    for (uint32_t slot = warp; slot < num_slots; slot += 8u) {
+        s_acc_dyn[(slot << 5) | lane].val = 0u;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint8_t cnt[4] = {0, 0, 0, 0};
+        for (uint32_t slot = 0; slot < num_slots; slot++) {
+            cnt[s_slot_k[slot] & 3u]++;
+        }
+        uint8_t cur[4];
+        s_sub_off[0] = 0;
+        cur[0] = 0;
+        s_sub_off[1] = cur[1] = cnt[0];
+        s_sub_off[2] = cur[2] = cnt[0] + cnt[1];
+        s_sub_off[3] = cur[3] = cnt[0] + cnt[1] + cnt[2];
+        s_sub_off[4] = static_cast<uint8_t>(num_slots);
+        for (uint32_t slot = 0; slot < num_slots; slot++) {
+            const uint16_t k_u = s_slot_k[slot];
+            const uint32_t pos = cur[k_u & 3u]++;
+            s_grp_k[pos] = k_u;
+            s_grp_slot[pos] = static_cast<uint8_t>(slot);
+        }
+    }
     __syncthreads();
 
     const size_t N = static_cast<size_t>(P_NZ) << R2;
     const fr_t* in_poly = d_in + static_cast<size_t>(poly) * N + q;
     fr_t* out_poly = d_out + static_cast<size_t>(poly) * static_cast<size_t>(num_slots) * Q + q;
 
-    const uint32_t b_w = warp >> 2;    // 0..1
-    const uint32_t s_sub = warp & 3u;  // 0..3
     const uint32_t r1_to_12 = 12u - R1;
     const fr_t J = root4096_pos(1024u);
     const fr_t w16_1 = root4096_pos(256u);
@@ -1388,108 +1429,125 @@ __global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
     const fr_t w16_6 = root4096_pos(1536u);
     const fr_t w16_9 = root4096_pos(2304u);
 
-    fr_t acc[16];
-#pragma unroll
-    for (uint32_t i = 0; i < 16u; i++) {
-        acc[i].val = 0u;
-    }
-
 #pragma unroll 1
-    for (uint32_t p0_base = 0; p0_base < M0; p0_base += 2u) {
-        if (p0_base > 0u) {
-            __syncthreads();
-        }
-        const uint32_t p0 = p0_base + b_w;
-
-        // Load 16 coalesced inputs for (p0, q) and apply coset twiddle omega_64^{p1 * s_sub}.
-        fr_t a[16];
+    for (uint32_t p0_base = 0; p0_base < M0; p0_base += 8u) {
+        const uint32_t p0 = p0_base + warp;
+        fr_t x_in[16];
 #pragma unroll
         for (uint32_t p1 = 0; p1 < 16u; p1++) {
-            fr_t v;
-            v.val = __ldg(reinterpret_cast<const uint32_t*>(
+            x_in[p1].val = __ldg(reinterpret_cast<const uint32_t*>(
                 in_poly + static_cast<size_t>(p1 * M0 + p0) * Q));
-            if (s_sub != 0u && p1 != 0u) {
-                v *= root4096_pos((p1 * s_sub) << 6);
+        }
+
+#pragma unroll 1
+        for (uint32_t s_sub = 0; s_sub < 4u; s_sub++) {
+            if (s_sub > 0u) {
+#pragma unroll
+                for (uint32_t p1 = 1; p1 < 16u; p1++) {
+                    x_in[p1] *= root4096_pos(p1 << 6);
+                }
             }
-            a[p1] = v;
-        }
+            const uint32_t g_beg = s_sub_off[s_sub];
+            const uint32_t g_end = s_sub_off[s_sub + 1u];
+            if (g_beg == g_end) {
+                continue;
+            }
+            if (p0_base > 0u || s_sub > 0u) {
+                __syncthreads();
+            }
 
-        // 16-pt natural-order forward DFT via 4x4 Cooley-Tukey in registers.
-        fr_t u0[4], u1[4], u2[4], u3[4];
-        {
-            const fr_t t0 = a[0] + a[8], t1 = a[4] + a[12];
-            const fr_t d0 = a[0] - a[8], d1 = (a[4] - a[12]) * J;
-            u0[0] = t0 + t1; u0[1] = d0 + d1; u0[2] = t0 - t1; u0[3] = d0 - d1;
-        }
-        {
-            const fr_t t0 = a[1] + a[9], t1 = a[5] + a[13];
-            const fr_t d0 = a[1] - a[9], d1 = (a[5] - a[13]) * J;
-            u1[0] = t0 + t1;
-            u1[1] = (d0 + d1) * w16_1;
-            u1[2] = (t0 - t1) * w16_2;
-            u1[3] = (d0 - d1) * w16_3;
-        }
-        {
-            const fr_t t0 = a[2] + a[10], t1 = a[6] + a[14];
-            const fr_t d0 = a[2] - a[10], d1 = (a[6] - a[14]) * J;
-            u2[0] = t0 + t1;
-            u2[1] = (d0 + d1) * w16_2;
-            u2[2] = (t0 - t1) * J;
-            u2[3] = (d0 - d1) * w16_6;
-        }
-        {
-            const fr_t t0 = a[3] + a[11], t1 = a[7] + a[15];
-            const fr_t d0 = a[3] - a[11], d1 = (a[7] - a[15]) * J;
-            u3[0] = t0 + t1;
-            u3[1] = (d0 + d1) * w16_3;
-            u3[2] = (t0 - t1) * w16_6;
-            u3[3] = (d0 - d1) * w16_9;
-        }
+            // 16-pt natural-order forward DFT via 4x4 Cooley-Tukey in registers.
+            fr_t u0[4], u1[4], u2[4], u3[4];
+            {
+                const fr_t t0 = x_in[0] + x_in[8], t1 = x_in[4] + x_in[12];
+                const fr_t d0 = x_in[0] - x_in[8], d1 = (x_in[4] - x_in[12]) * J;
+                u0[0] = t0 + t1; u0[1] = d0 + d1; u0[2] = t0 - t1; u0[3] = d0 - d1;
+            }
+            {
+                const fr_t t0 = x_in[1] + x_in[9], t1 = x_in[5] + x_in[13];
+                const fr_t d0 = x_in[1] - x_in[9], d1 = (x_in[5] - x_in[13]) * J;
+                u1[0] = t0 + t1;
+                u1[1] = (d0 + d1) * w16_1;
+                u1[2] = (t0 - t1) * w16_2;
+                u1[3] = (d0 - d1) * w16_3;
+            }
+            {
+                const fr_t t0 = x_in[2] + x_in[10], t1 = x_in[6] + x_in[14];
+                const fr_t d0 = x_in[2] - x_in[10], d1 = (x_in[6] - x_in[14]) * J;
+                u2[0] = t0 + t1;
+                u2[1] = (d0 + d1) * w16_2;
+                u2[2] = (t0 - t1) * J;
+                u2[3] = (d0 - d1) * w16_6;
+            }
+            {
+                const fr_t t0 = x_in[3] + x_in[11], t1 = x_in[7] + x_in[15];
+                const fr_t d0 = x_in[3] - x_in[11], d1 = (x_in[7] - x_in[15]) * J;
+                u3[0] = t0 + t1;
+                u3[1] = (d0 + d1) * w16_3;
+                u3[2] = (t0 - t1) * w16_6;
+                u3[3] = (d0 - d1) * w16_9;
+            }
 
 #pragma unroll
-        for (uint32_t m0 = 0; m0 < 4u; m0++) {
-            const fr_t t0 = u0[m0] + u2[m0], t1 = u1[m0] + u3[m0];
-            const fr_t d0 = u0[m0] - u2[m0], d1 = (u1[m0] - u3[m0]) * J;
-            s_T[b_w][((0u + m0) << 2) | s_sub][lane] = t0 + t1;
-            s_T[b_w][((4u + m0) << 2) | s_sub][lane] = d0 + d1;
-            s_T[b_w][((8u + m0) << 2) | s_sub][lane] = t0 - t1;
-            s_T[b_w][((12u + m0) << 2) | s_sub][lane] = d0 - d1;
-        }
-        __syncthreads();
+            for (uint32_t m0 = 0; m0 < 4u; m0++) {
+                const fr_t t0 = u0[m0] + u2[m0], t1 = u1[m0] + u3[m0];
+                const fr_t d0 = u0[m0] - u2[m0], d1 = (u1[m0] - u3[m0]) * J;
+                s_T[warp][0u + m0][lane] = t0 + t1;
+                s_T[warp][4u + m0][lane] = d0 + d1;
+                s_T[warp][8u + m0][lane] = t0 - t1;
+                s_T[warp][12u + m0][lane] = d0 - d1;
+            }
+            __syncthreads();
 
-        // Accumulate 2 p0 terms per query slot using 1 Montgomery reduction per 2 FMAs.
-#pragma unroll
-        for (uint32_t i = 0; i < 16u; i++) {
-            const uint32_t slot = warp + (i << 3);
-            if (slot < num_slots) {
-                const uint32_t k_u = static_cast<uint32_t>(s_slot_k[slot]);
-                const uint32_t r = k_u & 63u;
-                const fr_t v0 = s_T[0][r][lane];
-                const fr_t v1 = s_T[1][r][lane];
-                const fr_t w0 = root4096_pos(((p0_base * k_u) << r1_to_12) & 4095u);
-                const fr_t w1 = root4096_pos((((p0_base + 1u) * k_u) << r1_to_12) & 4095u);
-                uint64_t prod;
-                asm("mul.wide.u32 %0, %1, %2;\n\t"
-                    "mad.wide.u32 %0, %3, %4, %0;\n\t"
-                    : "=&l"(prod)
-                    : "r"(v0.val), "r"(w0.val), "r"(v1.val), "r"(w1.val));
-                fr_t term;
-                term.val = poseidon2_kb31_16::KoalaBear::monty_reduce_32(prod);
-                acc[i] = acc[i] + term;
+            // Accumulate 8 p0 terms per matching query slot using 1 exact Montgomery reduction per 4 FMAs.
+            for (uint32_t idx = g_beg + warp; idx < g_end; idx += 8u) {
+                const uint32_t k_u = static_cast<uint32_t>(s_grp_k[idx]);
+                const uint32_t slot = static_cast<uint32_t>(s_grp_slot[idx]);
+                const uint32_t r_hi = (k_u >> 2) & 15u;
+                const uint32_t step = (k_u << r1_to_12) & 4095u;
+                uint32_t ang = ((p0_base * k_u) << r1_to_12) & 4095u;
+                uint64_t pA, pB;
+                {
+                    const fr_t v0 = s_T[0][r_hi][lane], w0 = root4096_pos(ang); ang = (ang + step) & 4095u;
+                    const fr_t v1 = s_T[1][r_hi][lane], w1 = root4096_pos(ang); ang = (ang + step) & 4095u;
+                    const fr_t v2 = s_T[2][r_hi][lane], w2 = root4096_pos(ang); ang = (ang + step) & 4095u;
+                    const fr_t v3 = s_T[3][r_hi][lane], w3 = root4096_pos(ang); ang = (ang + step) & 4095u;
+                    asm("mul.wide.u32 %0, %1, %2;\n\t"
+                        "mad.wide.u32 %0, %3, %4, %0;\n\t"
+                        "mad.wide.u32 %0, %5, %6, %0;\n\t"
+                        "mad.wide.u32 %0, %7, %8, %0;\n\t"
+                        : "=&l"(pA)
+                        : "r"(v0.val), "r"(w0.val), "r"(v1.val), "r"(w1.val),
+                          "r"(v2.val), "r"(w2.val), "r"(v3.val), "r"(w3.val));
+                }
+                {
+                    const fr_t v4 = s_T[4][r_hi][lane], w4 = root4096_pos(ang); ang = (ang + step) & 4095u;
+                    const fr_t v5 = s_T[5][r_hi][lane], w5 = root4096_pos(ang); ang = (ang + step) & 4095u;
+                    const fr_t v6 = s_T[6][r_hi][lane], w6 = root4096_pos(ang); ang = (ang + step) & 4095u;
+                    const fr_t v7 = s_T[7][r_hi][lane], w7 = root4096_pos(ang);
+                    asm("mul.wide.u32 %0, %1, %2;\n\t"
+                        "mad.wide.u32 %0, %3, %4, %0;\n\t"
+                        "mad.wide.u32 %0, %5, %6, %0;\n\t"
+                        "mad.wide.u32 %0, %7, %8, %0;\n\t"
+                        : "=&l"(pB)
+                        : "r"(v4.val), "r"(w4.val), "r"(v5.val), "r"(w5.val),
+                          "r"(v6.val), "r"(w6.val), "r"(v7.val), "r"(w7.val));
+                }
+                fr_t tA, tB;
+                tA.val = monty_reduce_4fma(pA);
+                tB.val = monty_reduce_4fma(pB);
+                s_acc_dyn[(slot << 5) | lane] = s_acc_dyn[(slot << 5) | lane] + (tA + tB);
             }
         }
     }
+    __syncthreads();
 
     const uint32_t ext_to_24 = 24u - lg_ext;
-#pragma unroll
-    for (uint32_t i = 0; i < 16u; i++) {
-        const uint32_t slot = warp + (i << 3);
-        if (slot < num_slots) {
-            const uint32_t k_u = static_cast<uint32_t>(s_slot_k[slot]);
-            const uint32_t e =
-                static_cast<uint32_t>((static_cast<uint64_t>(q) * k_u) << ext_to_24) & 0xFFFFFFu;
-            out_poly[static_cast<size_t>(slot) * Q] = acc[i] * lookup_fwd_e24(e);
-        }
+    for (uint32_t slot = warp; slot < num_slots; slot += 8u) {
+        const uint32_t k_u = static_cast<uint32_t>(s_slot_k[slot]);
+        const uint32_t e =
+            static_cast<uint32_t>((static_cast<uint64_t>(q) * k_u) << ext_to_24) & 0xFFFFFFu;
+        out_poly[static_cast<size_t>(slot) * Q] = s_acc_dyn[(slot << 5) | lane] * lookup_fwd_e24(e);
     }
 }
 
@@ -1509,9 +1567,18 @@ static inline cudaError_t launch_pass1_pruned_64(
     const int32_t* d_u_to_slot,
     uint32_t num_slots,
     const cudaStream_t stream) {
+    static std::atomic<bool> carveout_set{false};
+    if (!carveout_set.load(std::memory_order_relaxed)) {
+        cudaFuncSetAttribute(
+            zeroPaddedCosetNttPass1Pruned64<P_NZ>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        carveout_set.store(true, std::memory_order_relaxed);
+    }
     const uint32_t Q = 1u << R2;
+    const size_t dyn_smem = static_cast<size_t>(num_slots) * 32u * sizeof(fr_t);
     dim3 grid(Q / 32u, poly_count, 1u);
-    zeroPaddedCosetNttPass1Pruned64<P_NZ><<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
+    zeroPaddedCosetNttPass1Pruned64<P_NZ><<<grid, dim3(256u, 1u, 1u), dyn_smem, stream>>>(
         d_out, d_in, lg_ext, R1, R2, d_u_to_slot, num_slots);
     return cudaGetLastError();
 }

@@ -10,19 +10,40 @@ __global__ void transpose_kernel(
     size_t dimX,
     size_t dimY,
     size_t dimZ) {
-    size_t startX = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t startY = blockIdx.y * blockDim.y + threadIdx.y;
-    size_t gridStrideX = blockDim.x * gridDim.x;
-    size_t gridStrideY = blockDim.y * gridDim.y;
-    size_t startZ = blockIdx.z * blockDim.z + threadIdx.z;
-    size_t gridStrideZ = blockDim.z * gridDim.z;
+    __shared__ T tile[32][33];
 
-    for (size_t idxX = startX; idxX < dimX; idxX += gridStrideX) {
-        for (size_t idxY = startY; idxY < dimY; idxY += gridStrideY) {
-            for (size_t idxZ = startZ; idxZ < dimZ; idxZ += gridStrideZ) {
-                out[idxZ * dimX * dimY + idxY * dimX + idxX] =
-                    in[idxZ * dimX * dimY + idxX * dimY + idxY];
+    const size_t tileX = static_cast<size_t>(blockIdx.x) * 32u;
+    const size_t tileY = static_cast<size_t>(blockIdx.y) * 32u;
+    const size_t tx = threadIdx.x;
+    const size_t ty = threadIdx.y;
+    const size_t strideXY = dimX * dimY;
+
+    for (size_t z = blockIdx.z; z < dimZ; z += gridDim.z) {
+        const size_t base = z * strideXY;
+        const size_t y_in = tileY + tx;
+        if (y_in < dimY) {
+#pragma unroll
+            for (size_t k = 0; k < 32u; k += 8u) {
+                const size_t x_in = tileX + ty + k;
+                if (x_in < dimX) {
+                    tile[ty + k][tx] = in[base + x_in * dimY + y_in];
+                }
             }
+        }
+        __syncthreads();
+
+        const size_t x_out = tileX + tx;
+        if (x_out < dimX) {
+#pragma unroll
+            for (size_t k = 0; k < 32u; k += 8u) {
+                const size_t y_out = tileY + ty + k;
+                if (y_out < dimY) {
+                    out[base + y_out * dimX + x_out] = tile[tx][ty + k];
+                }
+            }
+        }
+        if (z + gridDim.z < dimZ) {
+            __syncthreads();
         }
     }
 }

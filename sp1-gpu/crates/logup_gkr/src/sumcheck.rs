@@ -337,7 +337,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
         let step_args =
             args!(state_ptr, header, ws.partials.as_ptr(), grid_dim_10 as u32, z_y, z_x);
         backend
-            .launch_kernel(step_two_round_duplex_kernel(), 1usize, 32usize, &step_args, 0)
+            .launch_kernel(step_two_round_duplex_kernel(), 1usize, 288usize, &step_args, 0)
             .unwrap();
     }
 
@@ -399,7 +399,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                 .launch_kernel(
                     step_two_round_from_state_duplex_kernel(),
                     1usize,
-                    32usize,
+                    288usize,
                     &step_args,
                     0,
                 )
@@ -447,7 +447,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                 Ext::zero()
             );
             backend
-                .launch_kernel(step_univar_duplex_kernel(), 1usize, 32usize, &step_args, 0)
+                .launch_kernel(step_univar_duplex_kernel(), 1usize, 96usize, &step_args, 0)
                 .unwrap();
             rounds_processed = 3;
         }
@@ -527,7 +527,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                     .launch_kernel(
                         step_two_round_from_state_duplex_kernel(),
                         1usize,
-                        32usize,
+                        288usize,
                         &step_args,
                         0,
                     )
@@ -574,7 +574,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                     Ext::zero()
                 );
                 backend
-                    .launch_kernel(step_univar_duplex_kernel(), 1usize, 32usize, &step_args, 0)
+                    .launch_kernel(step_univar_duplex_kernel(), 1usize, 96usize, &step_args, 0)
                     .unwrap();
                 rounds_processed += 1;
             }
@@ -651,7 +651,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                 z_prev
             );
             backend
-                .launch_kernel(step_univar_duplex_kernel(), 1usize, 32usize, &step_args, 0)
+                .launch_kernel(step_univar_duplex_kernel(), 1usize, 96usize, &step_args, 0)
                 .unwrap();
         }
 

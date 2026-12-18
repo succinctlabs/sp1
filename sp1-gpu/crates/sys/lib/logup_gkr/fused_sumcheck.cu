@@ -812,10 +812,9 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailFromState(
         s_eq_int_b);
 }
 
-// Shared single-warp (32 threads) device-side stepper for the 9-slot SMEM-factored two-round
-// lookahead grid. When `FromState == false`, initializes `state` from `init_header` at round 0;
-// when `FromState == true`, reads claim/eq_adj/pad_adj/challenger from `state` at `round_idx`
-// and scales raw SMEM-factored `u[0..8]` by `state->padding_adjustment`.
+// 9-warp (288 threads: 1 warp per partial slot k = 0..8) device-side stepper for the 9-slot
+// SMEM-factored two-round lookahead grid. All 9 partial rows are reduced in parallel across
+// 9 warps into SMEM, then warp 0 interpolates and runs the two Poseidon2 duplex steps.
 template <bool FromState>
 static __device__ __forceinline__ void step_two_round_duplex_body(
     AsyncGkrState* __restrict__ state,
@@ -827,18 +826,32 @@ static __device__ __forceinline__ void step_two_round_duplex_body(
     ext_t z_x) {
 
     const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;  // 0..8
+    const uint32_t lane = tid & 31u; // 0..31
     auto block = cg::this_thread_block();
     auto tile = cg::tiled_partition<32>(block);
+
+    __shared__ ext_t s_u[9];
+    if (warp < 9u) {
+        ext_t acc = ext_t::zero();
+        const ext_t* row = grid_partials + static_cast<size_t>(warp) * grid_dim;
+        for (uint32_t i = lane; i < grid_dim; i += 32u) {
+            acc += ext_t::load(row, i);
+        }
+        const ext_t slot_sum = cg::reduce(tile, acc, cg::plus<ext_t>());
+        if (lane == 0u) {
+            s_u[warp] = slot_sum;
+        }
+    }
+    __syncthreads();
+    if (warp != 0u) {
+        return;
+    }
 
     ext_t u[9];
 #pragma unroll
     for (uint32_t k = 0; k < 9; k++) {
-        ext_t acc = ext_t::zero();
-        const ext_t* row = grid_partials + static_cast<size_t>(k) * grid_dim;
-        for (uint32_t i = tid; i < grid_dim; i += 32u) {
-            acc += ext_t::load(row, i);
-        }
-        u[k] = cg::reduce(tile, acc, cg::plus<ext_t>());
+        u[k] = s_u[k];
     }
 
     // Compute (z_y * (1 - z_y))^{-1} on lane 0 and (z_x * (1 - z_x))^{-1} on lane 1 in parallel
@@ -1024,7 +1037,8 @@ __global__ void logupGkrStepTwoRoundFromStateDuplex(
     step_two_round_duplex_body<true>(state, nullptr, grid_partials, grid_dim, round_idx, z_y, z_x);
 }
 
-// Single-warp (32 threads) device-side stepper for a 3-slot unscaled EqSmem univariate round.
+// 3-warp (96 threads: 1 warp per partial slot k = 0..2) device-side stepper for a 3-slot
+// unscaled EqSmem univariate round.
 __global__ void logupGkrStepUnivarDuplex(
     AsyncGkrState* __restrict__ state,
     const ext_t* __restrict__ univar_partials,
@@ -1035,20 +1049,31 @@ __global__ void logupGkrStepUnivarDuplex(
     ext_t z_prev) {
 
     const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;  // 0..2
+    const uint32_t lane = tid & 31u; // 0..31
     auto block = cg::this_thread_block();
     auto tile = cg::tiled_partition<32>(block);
 
-    ext_t s0 = ext_t::zero();
-    ext_t s1 = ext_t::zero();
-    ext_t s2 = ext_t::zero();
-    for (uint32_t i = tid; i < grid_dim; i += 32u) {
-        s0 += ext_t::load(univar_partials, i);
-        s1 += ext_t::load(univar_partials, grid_dim + i);
-        s2 += ext_t::load(univar_partials, 2u * grid_dim + i);
+    __shared__ ext_t s_u[3];
+    if (warp < 3u) {
+        ext_t acc = ext_t::zero();
+        const ext_t* row = univar_partials + static_cast<size_t>(warp) * grid_dim;
+        for (uint32_t i = lane; i < grid_dim; i += 32u) {
+            acc += ext_t::load(row, i);
+        }
+        const ext_t slot_sum = cg::reduce(tile, acc, cg::plus<ext_t>());
+        if (lane == 0u) {
+            s_u[warp] = slot_sum;
+        }
     }
-    const ext_t uZero = cg::reduce(tile, s0, cg::plus<ext_t>());
-    const ext_t uHalf = cg::reduce(tile, s1, cg::plus<ext_t>());
-    const ext_t uEq = cg::reduce(tile, s2, cg::plus<ext_t>());
+    __syncthreads();
+    if (warp != 0u) {
+        return;
+    }
+
+    const ext_t uZero = s_u[0];
+    const ext_t uHalf = s_u[1];
+    const ext_t uEq = s_u[2];
 
     __shared__ PackedDuplexState s_ch;
     __shared__ ext_t s_poly[4];
