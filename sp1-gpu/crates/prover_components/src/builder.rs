@@ -132,12 +132,11 @@ pub async fn cuda_worker_builder_with_machine(
     // Get the core options.
     let opts = local_gpu_opts();
 
-    // A core shard can generate host rows while a recursive shard fills its own buffers.
-    // Compress, shrink and wrap reuse the recursion queue.
-    let buffers = trace_buffers(
-        RECURSION_TRACE_ALLOCATION.max(SHRINK_TRACE_ALLOCATION).max(WRAP_TRACE_ALLOCATION),
-        1,
-    );
+    // Now that all major recursion main traces (including MemoryVar and MemoryConst) run on GPU,
+    // host buffers only hold small PublicValues main traces and MemoryVar/MemoryConst preprocessed
+    // traces (< 16M Felts even in Wrap). Use 3 x 128 MiB buffers instead of 1 x 512 MiB to save
+    // 128 MiB RAM while allowing concurrent recursion shards without buffer serialization.
+    let buffers = trace_buffers(1 << 25, 3);
     let core_verifier = SP1CudaProverComponents::core_verifier(machine.clone());
     let core_trace_buffers = std::env::var("SP1_CORE_TRACE_BUFFERS")
         .ok()

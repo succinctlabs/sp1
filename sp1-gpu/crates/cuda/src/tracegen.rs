@@ -19,6 +19,28 @@ unsafe impl TracegenRiscvGlobalKernel<SP1Field> for TaskScope {
 }
 
 /// # Safety
+pub unsafe trait TracegenRiscvKeccakPermuteKernel<F> {
+    fn tracegen_riscv_keccak_permute_kernel() -> KernelPtr;
+}
+
+unsafe impl TracegenRiscvKeccakPermuteKernel<SP1Field> for TaskScope {
+    fn tracegen_riscv_keccak_permute_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_keccak_permute_generate_trace_kernel() }
+    }
+}
+
+/// # Safety
+pub unsafe trait TracegenRecursionMemVarKernel<F> {
+    fn tracegen_recursion_mem_var_kernel() -> KernelPtr;
+}
+
+unsafe impl TracegenRecursionMemVarKernel<SP1Field> for TaskScope {
+    fn tracegen_recursion_mem_var_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::recursion_mem_var_generate_trace_koala_bear_kernel() }
+    }
+}
+
+/// # Safety
 pub unsafe trait TracegenPreprocessedRecursionBaseAluKernel<F> {
     fn tracegen_preprocessed_recursion_base_alu_kernel() -> KernelPtr;
 }

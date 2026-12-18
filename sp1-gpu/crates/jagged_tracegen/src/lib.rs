@@ -747,8 +747,7 @@ fn init_main_jagged_layout(
                 let col_index_start = offset >> 1;
                 let start_indices_start = cols_so_far;
 
-                column_heights_host
-                    .resize(column_heights_host.len() + width, (height >> 1) as u32);
+                column_heights_host.resize(column_heights_host.len() + width, (height >> 1) as u32);
                 table_index.insert(
                     name.clone(),
                     TraceOffset { dense_offset: dense_range, poly_size: height, num_polys: width },
@@ -857,9 +856,8 @@ fn init_main_jagged_layout(
             let mut start_idx_vec = Vec::with_capacity(num_added_cols + 1);
             start_idx_vec.push((offset >> 1) as u32);
             for i in 0..num_added_cols - 1 {
-                start_idx_vec.push(
-                    (offset >> 1) as u32 + ((i + 1) * (1 << (max_log_row_count - 1))) as u32,
-                );
+                start_idx_vec
+                    .push((offset >> 1) as u32 + ((i + 1) * (1 << (max_log_row_count - 1))) as u32);
             }
             start_idx_vec.push((next_multiple >> 1) as u32);
 
@@ -1422,42 +1420,39 @@ async fn device_main_tracegen_direct<A: CudaTracegenAir<Felt>>(
             .map(|air| {
                 let record = record.as_ref();
                 let outer_span = outer_span.clone();
+                let name = air.name().to_string();
+                let offset = main_table_index.get(&name).unwrap();
+                let dst_ptr =
+                    unsafe { (dense_base_addr as *mut Felt).add(offset.dense_offset.start) }
+                        as usize;
+                let height = offset.poly_size;
+                let width = offset.num_polys;
                 async move {
-                    let trace = air
-                        .generate_trace_device(record, &mut A::Record::default(), backend)
-                        .instrument(tracing::trace_span!(
-                            parent: &outer_span,
-                            "device chip tracegen",
-                            chip = %air.name()
-                        ))
-                        .await
-                        .unwrap();
-                    let mle: Mle<Felt, TaskScope> = trace.into();
-                    (air.name().to_string(), mle)
+                    air.generate_trace_device_into(
+                        record,
+                        &mut A::Record::default(),
+                        dst_ptr,
+                        height,
+                        backend,
+                    )
+                    .instrument(tracing::trace_span!(
+                        parent: &outer_span,
+                        "device chip tracegen",
+                        chip = %air.name()
+                    ))
+                    .await
+                    .unwrap();
+                    (name, dst_ptr, height, width)
                 }
             })
             .collect::<FuturesUnordered<_>>();
 
-        while let Some((name, trace)) = device_traces.next().await {
-            let offset = main_table_index.get(&name).unwrap();
-            assert_eq!(offset.poly_size, trace.num_non_zero_entries());
-            assert_eq!(offset.num_polys, trace.num_polynomials());
-            let src_buf = trace.guts().as_buffer();
-            unsafe {
-                let dst_ptr = (dense_base_addr as *mut Felt).add(offset.dense_offset.start);
-                backend
-                    .copy_nonoverlapping(
-                        src_buf.as_ptr() as *const u8,
-                        dst_ptr as *mut u8,
-                        src_buf.len() * std::mem::size_of::<Felt>(),
-                        slop_alloc::mem::CopyDirection::DeviceToDevice,
-                    )
-                    .unwrap();
-                if let Some(counts) = &counts {
-                    counts.count_raw(&name, dst_ptr, offset.poly_size, offset.num_polys);
+        while let Some((name, dst_ptr, height, width)) = device_traces.next().await {
+            if let Some(counts) = &counts {
+                unsafe {
+                    counts.count_raw(&name, dst_ptr as *const Felt, height, width);
                 }
             }
-            drop(trace);
         }
     };
 
@@ -1573,8 +1568,8 @@ async fn full_tracegen_permit_inner<A: CudaTracegenAir<Felt>>(
                 specs.insert(name, ChipSpec::Padding(chip.width()));
             }
         }
-        let capacity =
-            prefix.dense().preprocessed_offset + main_cells.next_multiple_of(1 << log_stacking_height);
+        let capacity = prefix.dense().preprocessed_offset
+            + main_cells.next_multiple_of(1 << log_stacking_height);
         assert!(capacity <= max_trace_size, "trace exceeds the configured maximum");
 
         let mut jagged_mle = copy_program_prefix(prefix, capacity, backend);

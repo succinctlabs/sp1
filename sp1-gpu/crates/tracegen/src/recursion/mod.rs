@@ -2,6 +2,7 @@ mod alu_base;
 mod alu_ext;
 mod convert;
 mod linear_layer;
+mod mem;
 mod poseidon2_wide;
 mod prefix_sum_checks;
 mod sbox;
@@ -104,6 +105,8 @@ impl<const DEGREE: usize, const VAR_EVENTS_PER_ROW: usize> CudaTracegenAir<F>
 
     fn supports_device_main_tracegen(&self) -> bool {
         match self {
+            Self::MemoryConst(chip) => chip.supports_device_main_tracegen(),
+            Self::MemoryVar(chip) => chip.supports_device_main_tracegen(),
             Self::BaseAlu(chip) => chip.supports_device_main_tracegen(),
             Self::ExtAlu(chip) => chip.supports_device_main_tracegen(),
             Self::Poseidon2Wide(chip) => chip.supports_device_main_tracegen(),
@@ -113,8 +116,6 @@ impl<const DEGREE: usize, const VAR_EVENTS_PER_ROW: usize> CudaTracegenAir<F>
             Self::Select(chip) => chip.supports_device_main_tracegen(),
             Self::PrefixSumChecks(chip) => chip.supports_device_main_tracegen(),
             Self::PublicValues(_) => false,
-            // Other chips don't have `CudaTracegenAir` implemented yet.
-            _ => false,
         }
     }
 
@@ -125,6 +126,8 @@ impl<const DEGREE: usize, const VAR_EVENTS_PER_ROW: usize> CudaTracegenAir<F>
         scope: &TaskScope,
     ) -> Result<DeviceMle<F>, CopyError> {
         match self {
+            Self::MemoryConst(chip) => chip.generate_trace_device(input, output, scope).await,
+            Self::MemoryVar(chip) => chip.generate_trace_device(input, output, scope).await,
             Self::BaseAlu(chip) => chip.generate_trace_device(input, output, scope).await,
             Self::ExtAlu(chip) => chip.generate_trace_device(input, output, scope).await,
             Self::Poseidon2Wide(chip) => chip.generate_trace_device(input, output, scope).await,
@@ -136,8 +139,49 @@ impl<const DEGREE: usize, const VAR_EVENTS_PER_ROW: usize> CudaTracegenAir<F>
             Self::Select(chip) => chip.generate_trace_device(input, output, scope).await,
             Self::PrefixSumChecks(chip) => chip.generate_trace_device(input, output, scope).await,
             Self::PublicValues(_) => unimplemented!(),
-            // Other chips don't have `CudaTracegenAir` implemented yet.
-            _ => unimplemented!(),
+        }
+    }
+
+    async fn generate_trace_device_into(
+        &self,
+        input: &Self::Record,
+        output: &mut Self::Record,
+        dst_ptr: usize,
+        height: usize,
+        scope: &TaskScope,
+    ) -> Result<(), CopyError> {
+        match self {
+            Self::MemoryConst(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::MemoryVar(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::BaseAlu(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::ExtAlu(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::Poseidon2Wide(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::Poseidon2LinearLayer(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::Poseidon2SBox(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::ExtFeltConvert(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::Select(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::PrefixSumChecks(chip) => {
+                chip.generate_trace_device_into(input, output, dst_ptr, height, scope).await
+            }
+            Self::PublicValues(_) => unimplemented!(),
         }
     }
 }

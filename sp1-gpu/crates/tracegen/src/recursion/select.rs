@@ -73,9 +73,27 @@ impl CudaTracegenAir<F> for SelectChip {
     async fn generate_trace_device(
         &self,
         input: &Self::Record,
-        _: &mut Self::Record,
+        output: &mut Self::Record,
         scope: &TaskScope,
     ) -> Result<DeviceMle<F>, CopyError> {
+        let width = <Self as BaseAir<F>>::width(self);
+        let height = <Self as MachineAir<F>>::num_rows(self, input)
+            .expect("num_rows(...) should be Some(_)");
+        let mut trace = Tensor::<F, TaskScope>::with_sizes_in([width, height], scope.clone());
+        unsafe { trace.assume_init() };
+        self.generate_trace_device_into(input, output, trace.as_mut_ptr() as usize, height, scope)
+            .await?;
+        Ok(DeviceMle::from(trace))
+    }
+
+    async fn generate_trace_device_into(
+        &self,
+        input: &Self::Record,
+        _: &mut Self::Record,
+        dst_ptr: usize,
+        height: usize,
+        scope: &TaskScope,
+    ) -> Result<(), CopyError> {
         let events = &input.select_events;
 
         let events_device = {
@@ -85,21 +103,12 @@ impl CudaTracegenAir<F> for SelectChip {
         };
 
         let width = <Self as BaseAir<F>>::width(self);
-
-        let height = <Self as MachineAir<F>>::num_rows(self, input)
-            .expect("num_rows(...) should be Some(_)");
-
-        let mut trace = Tensor::<F, TaskScope>::zeros_in([width, height], scope.clone());
-
         unsafe {
+            use slop_alloc::mem::DeviceMemory;
+            scope.write_bytes(dst_ptr as *mut u8, 0, width * height * core::mem::size_of::<F>())?;
             const BLOCK_DIM: usize = 64;
             let grid_dim = height.div_ceil(BLOCK_DIM);
-            // args:
-            // T *trace,
-            // uintptr_t trace_height,
-            // const sp1_gpu_sys::SelectEvent<T> *events,
-            // uintptr_t nb_events
-            let args = args!(trace.as_mut_ptr(), height, events_device.as_ptr(), events.len());
+            let args = args!(dst_ptr as *mut F, height, events_device.as_ptr(), events.len());
             scope
                 .launch_kernel(
                     TaskScope::tracegen_recursion_select_kernel(),
@@ -111,7 +120,7 @@ impl CudaTracegenAir<F> for SelectChip {
                 .unwrap();
         }
 
-        Ok(DeviceMle::from(trace))
+        Ok(())
     }
 }
 

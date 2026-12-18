@@ -53,9 +53,132 @@ unsafe fn hierarchical_curve_scan(
     }
 }
 
+async fn launch_global_into(
+    input: &sp1_core_executor::ExecutionRecord,
+    output: &mut sp1_core_executor::ExecutionRecord,
+    dst_ptr: usize,
+    height: usize,
+    zero_first: bool,
+    scope: &TaskScope,
+) -> Result<(), CopyError> {
+    let events = &input.global_interaction_events;
+    let events_len = events.len();
+
+    let events_device = {
+        let mut buf = Buffer::try_with_capacity_in(events.len(), scope.clone()).unwrap();
+        buf.extend_from_host_slice(events)?;
+        buf
+    };
+
+    const NUM_GLOBAL_COLS: usize = size_of::<GlobalCols<u8>>();
+
+    if zero_first {
+        unsafe {
+            use slop_alloc::mem::DeviceMemory;
+            scope.write_bytes(dst_ptr as *mut u8, 0, NUM_GLOBAL_COLS * height * size_of::<F>())?;
+        }
+    }
+
+    // The curve is over a degree 7 extension of the base field F.
+    const CURVE_FIELD_EXT_DEGREE: usize = 7;
+    assert_eq!(CURVE_FIELD_EXT_DEGREE * mem::size_of::<F>(), mem::size_of::<SepticBlock<F>>());
+    // A point on the curve is described by two coordinates.
+    const CURVE_POINT_WIDTH: usize = 2 * CURVE_FIELD_EXT_DEGREE;
+    assert_eq!(mem::size_of::<[SepticBlock<F>; 2]>(), CURVE_POINT_WIDTH * mem::size_of::<F>());
+    assert_eq!(mem::size_of::<SepticCurve<F>>(), CURVE_POINT_WIDTH * mem::size_of::<F>());
+
+    // Row-major initial digests written directly by decompress for the parallel prefix scan.
+    let mut accumulation_initial_digest_row_major =
+        Buffer::<SepticCurve<F>, _>::with_capacity_in(height, scope.clone());
+
+    // "Round 1": call the decompress kernel.
+    unsafe {
+        const BLOCK_DIM: usize = 256;
+        let grid_dim = height.div_ceil(BLOCK_DIM);
+        let tracegen_riscv_global_args = args!(
+            dst_ptr as *mut F,
+            height,
+            events_device.as_ptr(),
+            events.len(),
+            accumulation_initial_digest_row_major.as_mut_ptr()
+        );
+        scope
+            .launch_kernel(
+                TaskScope::tracegen_riscv_global_decompress_kernel(),
+                grid_dim,
+                BLOCK_DIM,
+                &tracegen_riscv_global_args,
+                0,
+            )
+            .unwrap();
+    }
+
+    // "Round 2": call the parallel prefix scan kernel.
+    let mut cumulative_sums = Buffer::<SepticCurve<F>, _>::with_capacity_in(height, scope.clone());
+
+    unsafe {
+        hierarchical_curve_scan(
+            cumulative_sums.as_mut_ptr(),
+            accumulation_initial_digest_row_major.as_ptr(),
+            height,
+            scope,
+        );
+    }
+    // This row-major buffer was only needed for the scan operation.
+    drop(accumulation_initial_digest_row_major);
+
+    // "Round 3": call the finalize kernel.
+    unsafe {
+        const BLOCK_DIM: usize = 256;
+        let grid_dim = height.div_ceil(BLOCK_DIM);
+        let tracegen_riscv_global_args =
+            args!(dst_ptr as *mut F, height, cumulative_sums.as_ptr(), events.len());
+        scope
+            .launch_kernel(
+                TaskScope::tracegen_riscv_global_finalize_kernel(),
+                grid_dim,
+                BLOCK_DIM,
+                &tracegen_riscv_global_args,
+                0,
+            )
+            .unwrap();
+    }
+
+    // Modify the records passed as arguments.
+    output.global_interaction_event_count =
+        events.len().try_into().expect("number of Global events should fit in a u32");
+
+    let global_sum = if events.is_empty() {
+        SepticDigest(SepticCurve::convert(SepticDigest::<F>::zero().0, |x| F::as_canonical_u32(&x)))
+    } else {
+        // Copy the final cumulative sum point directly from `cumulative_sums[events_len - 1]`
+        // in a single 56-byte D2H transfer (identical to the last row of `cumulative_sum`).
+        let final_curve = unsafe {
+            cumulative_sums.set_len(height);
+            cumulative_sums.owned_unchecked()[events_len - 1].copy_into_host(scope)
+        };
+        SepticDigest(SepticCurve::convert(final_curve, |x| x.as_canonical_u32()))
+    };
+
+    *input.global_cumulative_sum.lock().unwrap() = global_sum;
+
+    Ok(())
+}
+
 impl CudaTracegenAir<F> for GlobalChip {
     fn supports_device_main_tracegen(&self) -> bool {
         true
+    }
+
+    async fn generate_trace_device_into(
+        &self,
+        input: &Self::Record,
+        output: &mut Self::Record,
+        dst_ptr: usize,
+        height: usize,
+        scope: &TaskScope,
+    ) -> Result<(), CopyError> {
+        launch_global_into(input, output, dst_ptr, height, true, scope).await
     }
 
     async fn generate_trace_device(
@@ -64,119 +187,12 @@ impl CudaTracegenAir<F> for GlobalChip {
         output: &mut Self::Record,
         scope: &TaskScope,
     ) -> Result<DeviceMle<F>, CopyError> {
-        let events = &input.global_interaction_events;
-        let events_len = events.len();
-
-        let events_device = {
-            let mut buf = Buffer::try_with_capacity_in(events.len(), scope.clone()).unwrap();
-            buf.extend_from_host_slice(events)?;
-            buf
-        };
-
         const NUM_GLOBAL_COLS: usize = size_of::<GlobalCols<u8>>();
-
         let height = <Self as MachineAir<F>>::num_rows(self, input)
             .expect("num_rows(...) should be Some(_)");
-
         let mut trace = Tensor::<F, TaskScope>::zeros_in([NUM_GLOBAL_COLS, height], scope.clone());
-
-        // The curve is over a degree 7 extension of the base field F.
-        const CURVE_FIELD_EXT_DEGREE: usize = 7;
-        assert_eq!(CURVE_FIELD_EXT_DEGREE * mem::size_of::<F>(), mem::size_of::<SepticBlock<F>>());
-        // A point on the curve is described by two coordinates.
-        const CURVE_POINT_WIDTH: usize = 2 * CURVE_FIELD_EXT_DEGREE;
-        assert_eq!(mem::size_of::<[SepticBlock<F>; 2]>(), CURVE_POINT_WIDTH * mem::size_of::<F>());
-        assert_eq!(mem::size_of::<SepticCurve<F>>(), CURVE_POINT_WIDTH * mem::size_of::<F>());
-
-        // Row-major initial digests written directly by decompress for the parallel prefix scan.
-        let mut accumulation_initial_digest_row_major =
-            Buffer::<SepticCurve<F>, _>::with_capacity_in(height, scope.clone());
-
-        // "Round 1": call the decompress kernel.
-        unsafe {
-            const BLOCK_DIM: usize = 256;
-            let grid_dim = height.div_ceil(BLOCK_DIM);
-            // args:
-            // kb31_t *trace,
-            // uintptr_t trace_height,
-            // const sp1_gpu_sys::GlobalInteractionEvent *events,
-            // uintptr_t nb_events,
-            // bb31_septic_curve_t *initial_digests
-            let tracegen_riscv_global_args = args!(
-                trace.as_mut_ptr(),
-                height,
-                events_device.as_ptr(),
-                events.len(),
-                accumulation_initial_digest_row_major.as_mut_ptr()
-            );
-            scope
-                .launch_kernel(
-                    TaskScope::tracegen_riscv_global_decompress_kernel(),
-                    grid_dim,
-                    BLOCK_DIM,
-                    &tracegen_riscv_global_args,
-                    0,
-                )
-                .unwrap();
-        }
-
-        // "Round 2": call the parallel prefix scan kernel.
-        let mut cumulative_sums =
-            Buffer::<SepticCurve<F>, _>::with_capacity_in(height, scope.clone());
-
-        unsafe {
-            hierarchical_curve_scan(
-                cumulative_sums.as_mut_ptr(),
-                accumulation_initial_digest_row_major.as_ptr(),
-                height,
-                scope,
-            );
-        }
-        // This row-major buffer was only needed for the scan operation.
-        drop(accumulation_initial_digest_row_major);
-
-        // "Round 3": call the finalize kernel.
-        unsafe {
-            const BLOCK_DIM: usize = 256;
-            let grid_dim = height.div_ceil(BLOCK_DIM);
-            // args:
-            // kb31_t *trace,
-            // uintptr_t trace_height,
-            // const bb31_septic_curve_t *cumulative_sums,
-            // uintptr_t nb_events
-            let tracegen_riscv_global_args =
-                args!(trace.as_mut_ptr(), height, cumulative_sums.as_ptr(), events.len());
-            scope
-                .launch_kernel(
-                    TaskScope::tracegen_riscv_global_finalize_kernel(),
-                    grid_dim,
-                    BLOCK_DIM,
-                    &tracegen_riscv_global_args,
-                    0,
-                )
-                .unwrap();
-        }
-
-        // Modify the records passed as arguments.
-        output.global_interaction_event_count =
-            events.len().try_into().expect("number of Global events should fit in a u32");
-
-        let global_sum = if events.is_empty() {
-            SepticDigest(SepticCurve::convert(SepticDigest::<F>::zero().0, |x| {
-                F::as_canonical_u32(&x)
-            }))
-        } else {
-            // Copy the final cumulative sum point directly from `cumulative_sums[events_len - 1]`
-            // in a single 56-byte D2H transfer (identical to the last row of `cumulative_sum`).
-            let final_curve = unsafe {
-                cumulative_sums.set_len(height);
-                cumulative_sums.owned_unchecked()[events_len - 1].copy_into_host(scope)
-            };
-            SepticDigest(SepticCurve::convert(final_curve, |x| x.as_canonical_u32()))
-        };
-
-        *input.global_cumulative_sum.lock().unwrap() = global_sum;
-
+        let dst_ptr = trace.as_mut_ptr() as usize;
+        launch_global_into(input, output, dst_ptr, height, false, scope).await?;
         Ok(DeviceMle::from(trace))
     }
 }

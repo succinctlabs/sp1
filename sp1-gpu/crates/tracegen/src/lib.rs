@@ -417,6 +417,38 @@ pub trait CudaTracegenAir<F: Field>: MachineAir<F> {
         #[allow(unreachable_code)]
         ready(unimplemented!())
     }
+
+    /// Generate the main trace directly into a caller-allocated column-major device buffer
+    /// `dst_ptr` of `width * height` elements, avoiding an intermediate allocation and D2D copy.
+    ///
+    /// # Safety
+    /// `dst_ptr` must be a valid device pointer writable on `scope` for at least `width * height`
+    /// elements, where `height == self.num_rows(input).unwrap()` and `width == self.width()`.
+    fn generate_trace_device_into(
+        &self,
+        input: &Self::Record,
+        output: &mut Self::Record,
+        dst_ptr: usize,
+        height: usize,
+        scope: &TaskScope,
+    ) -> impl Future<Output = Result<(), CopyError>> + Send {
+        async move {
+            let trace = self.generate_trace_device(input, output, scope).await?;
+            let mle: slop_multilinear::Mle<F, TaskScope> = trace.into();
+            debug_assert_eq!(mle.num_non_zero_entries(), height);
+            let src_buf = mle.guts().as_buffer();
+            unsafe {
+                use slop_alloc::mem::DeviceMemory;
+                scope.copy_nonoverlapping(
+                    src_buf.as_ptr() as *const u8,
+                    dst_ptr as *mut u8,
+                    src_buf.len() * core::mem::size_of::<F>(),
+                    slop_alloc::mem::CopyDirection::DeviceToDevice,
+                )?;
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
