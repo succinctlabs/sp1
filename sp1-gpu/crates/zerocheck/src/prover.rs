@@ -2269,19 +2269,27 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     };
 
     // ---- Sequential chunks over row QUADRUPLES: module-level JIT + interpreter fallback ----
-    // `(chip_idx, biv_fn, n_groups, quad_count, n_tiles)`
-    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32, u32)> = Vec::new();
+    // `(chip_idx, biv_fn, n_groups, chip_height, quad_count, n_tiles)`
+    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32, u32, u32)> = Vec::new();
     let mut chip_jit_handled = vec![false; poly.compiled.len()];
     for chip in poly.compiled.iter() {
         let chip_idx = chip.chip_idx;
-        let quad_count = poly.layout_tracker.chip_height_elements(chip_idx as usize).div_ceil(4);
+        let chip_height = poly.layout_tracker.chip_height_elements(chip_idx as usize);
+        let quad_count = chip_height.div_ceil(4);
         if quad_count == 0 {
             continue;
         }
         if let Some(modules) = chip.jit.as_ref().and_then(|j| j.get_groups()) {
             let n_tiles = quad_count.div_ceil(crate::jit::JIT_BLOCK_SIZE);
             for m in modules {
-                jit_launches.push((chip_idx, m.biv_kb, m.n_groups, quad_count, n_tiles));
+                jit_launches.push((
+                    chip_idx,
+                    m.biv_kb,
+                    m.n_groups,
+                    chip_height,
+                    quad_count,
+                    n_tiles,
+                ));
             }
             chip_jit_handled[chip_idx as usize] = true;
         }
@@ -2310,7 +2318,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
             }
         }
     }
-    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.4 * a.2));
+    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.5 * a.2));
 
     // ---- 1D GKR pre-collapse + corner-reduction sizing ----
     const GKR_BUILD_BLOCK: u32 = 128;
@@ -2334,7 +2342,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     let mut tier_slot: [usize; 2] = [0, 0];
     let mut jit_slots: Vec<usize> = Vec::with_capacity(jit_launches.len());
     let mut node_slots: usize = 0;
-    for &(_, _, n_groups, _, n_tiles) in &jit_launches {
+    for &(_, _, n_groups, _, _, n_tiles) in &jit_launches {
         jit_slots.push(node_slots);
         node_slots += (n_tiles as usize) * (n_groups as usize) * NUM_NODES;
     }
@@ -2366,7 +2374,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     if !jit_launches.is_empty() {
         let raw_stream = backend.raw_stream();
         let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
-            let (chip_idx, func, n_groups, quad_count, n_tiles) = jit_launches[i];
+            let (chip_idx, func, n_groups, chip_height, quad_count, n_tiles) = jit_launches[i];
             let out_ptr = unsafe { node_partials_ptr.add(jit_slots[i]) };
             unsafe {
                 crate::jit::launch_jit_biv(
@@ -2383,6 +2391,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
                         powers_of_lambda: poly.powers_of_lambda.as_ptr(),
                         chip_idx,
                         chip_alpha_offset: poly.chip_alpha_offset[chip_idx as usize],
+                        chip_height,
                         quad_count,
                         rest_point_dim,
                         partials: out_ptr,

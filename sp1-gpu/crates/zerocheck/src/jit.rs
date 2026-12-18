@@ -49,7 +49,7 @@ const MAX_MODULE_LIVE_NODES: usize = 1600;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v16";
+const CACHE_VERSION: &str = "zc_jit_v17";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -378,6 +378,7 @@ pub(crate) struct BivLaunchArgs {
     pub powers_of_lambda: *const Ext,
     pub chip_idx: u32,
     pub chip_alpha_offset: u32,
+    pub chip_height: u32,
     pub quad_count: u32,
     pub rest_point_dim: u32,
     pub partials: *mut Ext,
@@ -391,7 +392,9 @@ pub(crate) fn adaptive_uni_tile_rows(_row_count: u32) -> u32 {
     JIT_BLOCK_SIZE
 }
 
-/// Launch a JIT univariate module kernel (`grid = (n_blocks, n_groups, 3)`) on `stream`.
+/// Launch a JIT univariate module kernel (`grid = (n_blocks * 3, n_groups, 1)`) on `stream`.
+/// Packing the 3 evaluation points (`e_idx = blockIdx.x % 3`) into the innermost grid dimension
+/// keeps blocks for the same tile co-resident in L2 instead of streaming `trace_data` 3x from DRAM.
 pub(crate) unsafe fn launch_jit_uni(
     func: CuFunction,
     n_blocks: u32,
@@ -423,9 +426,9 @@ pub(crate) unsafe fn launch_jit_uni(
     };
     let rc = (api.cu_launch_kernel)(
         func,
-        n_blocks,
+        n_blocks * 3,
         n_groups,
-        3,
+        1,
         block_x,
         1,
         1,
@@ -446,7 +449,7 @@ pub(crate) unsafe fn launch_jit_biv(
     mut a: BivLaunchArgs,
 ) {
     let api = jit_api().expect("CUDA JIT API must be initialized when launching JIT kernel");
-    let mut params: [*mut c_void; 11] = [
+    let mut params: [*mut c_void; 12] = [
         (&mut a.chip_layouts as *mut *const ChipLayoutC).cast(),
         (&mut a.trace_data as *mut *const Felt).cast(),
         (&mut a.public_values as *mut *const Felt).cast(),
@@ -455,6 +458,7 @@ pub(crate) unsafe fn launch_jit_biv(
         (&mut a.powers_of_lambda as *mut *const Ext).cast(),
         (&mut a.chip_idx as *mut u32).cast(),
         (&mut a.chip_alpha_offset as *mut u32).cast(),
+        (&mut a.chip_height as *mut u32).cast(),
         (&mut a.quad_count as *mut u32).cast(),
         (&mut a.rest_point_dim as *mut u32).cast(),
         (&mut a.partials as *mut *mut Ext).cast(),
@@ -1334,6 +1338,44 @@ __device__ __forceinline__ uint32_t load_u32_nc(const uint32_t* __restrict__ ptr
     return x;
 }
 
+struct __align__(8) U32x2 {
+    uint32_t x;
+    uint32_t y;
+};
+
+__device__ __forceinline__ U32x2 load_u32x2_nc(const uint32_t* __restrict__ ptr) {
+    U32x2 r;
+    asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(ptr));
+    return r;
+}
+
+struct Acc64 {
+    uint64_t s[4];
+};
+
+__device__ __forceinline__ Acc64 acc64_zero() {
+    Acc64 r;
+    r.s[0] = 0ULL; r.s[1] = 0ULL; r.s[2] = 0ULL; r.s[3] = 0ULL;
+    return r;
+}
+
+__device__ __forceinline__ Acc64 acc64_fold(Acc64 a) {
+    a.s[0] = kb_fold64(a.s[0]);
+    a.s[1] = kb_fold64(a.s[1]);
+    a.s[2] = kb_fold64(a.s[2]);
+    a.s[3] = kb_fold64(a.s[3]);
+    return a;
+}
+
+__device__ __forceinline__ Ext4 acc64_finalize(Acc64 a) {
+    Ext4 r;
+    r.v[0] = kb_monty_reduce_small(a.s[0]);
+    r.v[1] = kb_monty_reduce_small(a.s[1]);
+    r.v[2] = kb_monty_reduce_small(a.s[2]);
+    r.v[3] = kb_monty_reduce_small(a.s[3]);
+    return r;
+}
+
 __device__ __forceinline__ void store_ext(Ext4* __restrict__ ptr, uint64_t idx, Ext4 val) {
     uint4 u;
     u.x = val.v[0]; u.y = val.v[1]; u.z = val.v[2]; u.w = val.v[3];
@@ -1395,11 +1437,35 @@ __device__ __forceinline__ Ext4 ext_mul_kb(Ext4 a, uint32_t b) {
     return r;
 }
 
+// Force ALU IADD instead of ptxas strength-reducing `a + a` into FMA-Heavy `IMAD.SHL.U32`.
+__device__ __forceinline__ uint32_t kb_double(uint32_t a) {
+    uint32_t s;
+    asm("add.u32 %0, %1, %1;" : "=r"(s) : "r"(a));
+    return min(s, s - KB_MOD);
+}
+
+__device__ __forceinline__ Ext4 ext_double(Ext4 a) {
+    Ext4 r;
+    r.v[0] = kb_double(a.v[0]);
+    r.v[1] = kb_double(a.v[1]);
+    r.v[2] = kb_double(a.v[2]);
+    r.v[3] = kb_double(a.v[3]);
+    return r;
+}
+
 __device__ __forceinline__ uint32_t kb_mul3(uint32_t a) {
-    uint32_t a2 = a + a;
-    a2 = min(a2, a2 - KB_MOD);
+    uint32_t a2 = kb_double(a);
     uint32_t a3 = a2 + a;
     return min(a3, a3 - KB_MOD);
+}
+
+__device__ __forceinline__ Ext4 ext_mul3(Ext4 a) {
+    Ext4 r;
+    r.v[0] = kb_mul3(a.v[0]);
+    r.v[1] = kb_mul3(a.v[1]);
+    r.v[2] = kb_mul3(a.v[2]);
+    r.v[3] = kb_mul3(a.v[3]);
+    return r;
 }
 
 __device__ __forceinline__ uint32_t kb_monty_reduce_4p2(uint64_t x) {
@@ -1431,8 +1497,10 @@ __device__ __noinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
     return r;
 }
 
-__device__ __noinline__ Ext4 ext_mul_add_ptr(
-    Ext4 acc,
+// Accumulate `alpha * b` into folded 64-bit limbs (< 1.45e17 each): 4 products + folded limb
+// <= 18.30e18 < 2^64, then one kb_fold64 (1 IMAD.WIDE) replaces kb_monty_reduce_4p2 + kb_add.
+__device__ __noinline__ Acc64 ext_mul_add64_ptr(
+    Acc64 acc,
     const Ext4* __restrict__ alpha_ptr,
     Ext4 b
 ) {
@@ -1440,33 +1508,19 @@ __device__ __noinline__ Ext4 ext_mul_add_ptr(
     uint32_t x0 = a.v[0], x1 = a.v[1], x2 = a.v[2], x3 = a.v[3];
     uint32_t y0 = b.v[0], y1 = b.v[1], y2 = b.v[2], y3 = b.v[3];
     uint32_t w1 = kb_mul3(x1), w2 = kb_mul3(x2), w3 = kb_mul3(x3);
-    acc.v[0] = kb_add(acc.v[0], kb_monty_reduce_4p2(
-        (uint64_t)x0 * y0 + (uint64_t)w1 * y3 + (uint64_t)w2 * y2 + (uint64_t)w3 * y1));
-    acc.v[1] = kb_add(acc.v[1], kb_monty_reduce_4p2(
-        (uint64_t)x0 * y1 + (uint64_t)x1 * y0 + (uint64_t)w2 * y3 + (uint64_t)w3 * y2));
-    acc.v[2] = kb_add(acc.v[2], kb_monty_reduce_4p2(
-        (uint64_t)x0 * y2 + (uint64_t)x1 * y1 + (uint64_t)x2 * y0 + (uint64_t)w3 * y3));
-    acc.v[3] = kb_add(acc.v[3], kb_monty_reduce_4p2(
-        (uint64_t)x0 * y3 + (uint64_t)x1 * y2 + (uint64_t)x2 * y1 + (uint64_t)x3 * y0));
-    return acc;
-}
-
-__device__ __forceinline__ Ext4 ext_mul_kb_add_ptr(
-    Ext4 acc,
-    const Ext4* __restrict__ alpha_ptr,
-    uint32_t b
-) {
-    Ext4 a = load_ext(alpha_ptr, 0ULL);
-    acc.v[0] = kb_add(acc.v[0], kb_mul(a.v[0], b));
-    acc.v[1] = kb_add(acc.v[1], kb_mul(a.v[1], b));
-    acc.v[2] = kb_add(acc.v[2], kb_mul(a.v[2], b));
-    acc.v[3] = kb_add(acc.v[3], kb_mul(a.v[3], b));
+    acc.s[0] = kb_fold64(
+        acc.s[0] + (uint64_t)x0 * y0 + (uint64_t)w1 * y3 + (uint64_t)w2 * y2 + (uint64_t)w3 * y1);
+    acc.s[1] = kb_fold64(
+        acc.s[1] + (uint64_t)x0 * y1 + (uint64_t)x1 * y0 + (uint64_t)w2 * y3 + (uint64_t)w3 * y2);
+    acc.s[2] = kb_fold64(
+        acc.s[2] + (uint64_t)x0 * y2 + (uint64_t)x1 * y1 + (uint64_t)x2 * y0 + (uint64_t)w3 * y3);
+    acc.s[3] = kb_fold64(
+        acc.s[3] + (uint64_t)x0 * y3 + (uint64_t)x1 * y2 + (uint64_t)x2 * y1 + (uint64_t)x3 * y0);
     return acc;
 }
 
 // Uniform-branch linear interpolation of an Ext4 pair at x = e_mul in {0, 2, 4}
-// (e_mul = blockIdx.z << 1 is warp-uniform). Kept __noinline__ to avoid per-leaf CFG bloat
-// in caller chunks while skipping p[1] loads for e_mul == 0 and eliminating all 64-bit muls.
+// (e_mul is block-uniform). Kept __noinline__ so wide chips avoid CFG explosion in NVRTC.
 __device__ __noinline__ Ext4 interp_pair_ext_fast(
     const Ext4* __restrict__ p,
     uint32_t e_mul
@@ -1480,13 +1534,14 @@ __device__ __noinline__ Ext4 interp_pair_ext_fast(
     if (e_mul == 2u) {
         return ext_add(o, d);
     }
-    Ext4 d2 = ext_add(d, d);
-    return ext_add(z, ext_add(d2, d2));
+    Ext4 d2 = ext_double(d);
+    return ext_add(z, ext_double(d2));
 }
 
 // Branchless bilinear interpolation of a KoalaBear quadruple on the 12 non-boolean nodes of
-// {0, 1, 2, 4}^2. All 4 elements reside in a single 16-byte span within one 32-byte L1 sector,
-// and unconditional loads eliminate 4 CFG branches per leaf for straight-line PTXAS scheduling.
+// {0, 1, 2, 4}^2 using two 64-bit loads (every column start and height is even) and the
+// LOP3-free `lo + q * (0u - KB_MOD)` reduction identity. Straight-line (0 CFG branches) for
+// fast NVRTC compilation and optimal PTXAS scheduling.
 __device__ __forceinline__ uint32_t interp_quad_kb_fast(
     const uint32_t* __restrict__ p,
     uint32_t hi_off,
@@ -1496,13 +1551,15 @@ __device__ __forceinline__ uint32_t interp_quad_kb_fast(
     int w11,
     int64_t w_bias
 ) {
+    U32x2 q0 = load_u32x2_nc(p);
+    U32x2 q1 = load_u32x2_nc(p + hi_off);
     int64_t s = w_bias
-        + (int64_t)w00 * (int64_t)load_u32_nc(p)
-        + (int64_t)w01 * (int64_t)load_u32_nc(p + 1u)
-        + (int64_t)w10 * (int64_t)load_u32_nc(p + hi_off)
-        + (int64_t)w11 * (int64_t)load_u32_nc(p + hi_off + 1u);
+        + (int64_t)w00 * (int64_t)q0.x
+        + (int64_t)w01 * (int64_t)q0.y
+        + (int64_t)w10 * (int64_t)q1.x
+        + (int64_t)w11 * (int64_t)q1.y;
     uint32_t q = (uint32_t)((uint64_t)s >> 31);
-    uint32_t u = ((uint32_t)s & 0x7fffffffu) + q * 0x00ffffffu;
+    uint32_t u = (uint32_t)s + q * (0u - KB_MOD);
     return min(u, u - KB_MOD);
 }
 
@@ -1912,6 +1969,52 @@ fn val_ref_expr(v: ValRef) -> String {
     }
 }
 
+/// Strength-reduce `kb_mul(x, c)` for small KoalaBear Montgomery constants onto pure ALU ops
+/// (zero `IMAD`), offloading work from the saturated FMA-Heavy pipe onto the underutilized ALU pipe.
+fn kb_mul_const_expr(x: &str, c_mont: u32) -> Option<String> {
+    match c_mont {
+        0x0000_0000 => Some("0u".to_string()),
+        0x01ff_fffe => Some(x.to_string()),             // 1
+        0x03ff_fffc => Some(format!("kb_double({x})")), // 2
+        0x05ff_fffa => Some(format!("kb_mul3({x})")),   // 3
+        0x07ff_fff8 => Some(format!("kb_double(kb_double({x}))")), // 4
+        0x0fff_fff0 => Some(format!("kb_double(kb_double(kb_double({x})))")), // 8
+        0x7d00_0003 => Some(format!("kb_neg({x})")),    // -1
+        0x7b00_0005 => Some(format!("kb_neg(kb_double({x}))")), // -2
+        _ => None,
+    }
+}
+
+fn kb_mul_expr(op_a: ValRef, op_b: ValRef, ea: &str, eb: &str) -> String {
+    if let ValRef::Const(c) = op_b {
+        if let Some(s) = kb_mul_const_expr(ea, c) {
+            return s;
+        }
+    }
+    if let ValRef::Const(c) = op_a {
+        if let Some(s) = kb_mul_const_expr(eb, c) {
+            return s;
+        }
+    }
+    format!("kb_mul({ea}, {eb})")
+}
+
+fn ext_mul_kb_expr(ext_expr: &str, kb_op: ValRef, kb_expr: &str) -> String {
+    if let ValRef::Const(c) = kb_op {
+        match c {
+            0x0000_0000 => return "ext_zero()".to_string(),
+            0x01ff_fffe => return ext_expr.to_string(),
+            0x03ff_fffc => return format!("ext_double({ext_expr})"),
+            0x05ff_fffa => return format!("ext_mul3({ext_expr})"),
+            0x07ff_fff8 => return format!("ext_double(ext_double({ext_expr}))"),
+            0x7d00_0003 => return format!("ext_neg({ext_expr})"),
+            0x7b00_0005 => return format!("ext_neg(ext_double({ext_expr}))"),
+            _ => {}
+        }
+    }
+    format!("ext_mul_kb({ext_expr}, {kb_expr})")
+}
+
 fn emit_kb_assert_accum(
     out: &mut String,
     val_expr: &str,
@@ -1941,17 +2044,30 @@ fn emit_ext_assert_accum(
     val_expr: &str,
     is_base: bool,
     alpha_idx: u32,
+    batched_base: &mut usize,
     indent: &str,
 ) {
     if is_base {
         let _ = writeln!(
             out,
-            "{indent}acc = ext_mul_kb_add_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
+            "{indent}{{ Ext4 _a = load_ext(powers_of_alpha, chip_alpha_offset + {alpha_idx}u); \
+             uint32_t _r = {val_expr}; \
+             acc.s[0] += (uint64_t)_a.v[0] * _r; acc.s[1] += (uint64_t)_a.v[1] * _r; \
+             acc.s[2] += (uint64_t)_a.v[2] * _r; acc.s[3] += (uint64_t)_a.v[3] * _r; }}"
         );
+        *batched_base += 1;
+        if *batched_base == 4 {
+            let _ = writeln!(out, "{indent}acc = acc64_fold(acc);");
+            *batched_base = 0;
+        }
     } else {
+        if *batched_base > 0 {
+            let _ = writeln!(out, "{indent}acc = acc64_fold(acc);");
+            *batched_base = 0;
+        }
         let _ = writeln!(
             out,
-            "{indent}acc = ext_mul_add_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
+            "{indent}acc = ext_mul_add64_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
         );
     }
 }
@@ -1980,21 +2096,36 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
 ) {{"#
     );
     emit_hoisted_publics_group(out, ssas, "    ");
-    let _ = writeln!(out, "    Ext4 acc = ext_zero();");
+    let _ = writeln!(out, "    Acc64 acc = acc64_zero();");
 
     let inner = "        ";
+    let mut batched_base = 0usize;
 
     for ((&bc, &ssa), (steps, _)) in bcs.iter().zip(ssas.iter()).zip(plans.iter()) {
         let _ = writeln!(out, "    {{");
         for &(c, alpha_idx) in &ssa.const_asserts {
-            emit_ext_assert_accum(out, &format!("0x{c:08x}u"), true, alpha_idx, inner);
+            emit_ext_assert_accum(
+                out,
+                &format!("0x{c:08x}u"),
+                true,
+                alpha_idx,
+                &mut batched_base,
+                inner,
+            );
         }
         for (id, &node) in ssa.nodes.iter().enumerate() {
             if ssa.live[id] {
                 if let SsaNode::Public(pv_idx) = node {
                     let expr = format!("pub_{pv_idx}");
                     for &alpha_idx in &ssa.asserts_at[id] {
-                        emit_ext_assert_accum(out, &expr, true, alpha_idx, inner);
+                        emit_ext_assert_accum(
+                            out,
+                            &expr,
+                            true,
+                            alpha_idx,
+                            &mut batched_base,
+                            inner,
+                        );
                     }
                 }
             }
@@ -2021,7 +2152,14 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                     if emit_asserts {
                         let expr = format!("l{id}_{ver}");
                         for &alpha_idx in &ssa.asserts_at[id] {
-                            emit_ext_assert_accum(out, &expr, false, alpha_idx, inner);
+                            emit_ext_assert_accum(
+                                out,
+                                &expr,
+                                false,
+                                alpha_idx,
+                                &mut batched_base,
+                                inner,
+                            );
                         }
                     }
                 }
@@ -2034,10 +2172,17 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                             let eb = val_ref_expr(op_b.unwrap());
                             match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
                                 (true, true) => {
-                                    let _ = writeln!(
-                                        out,
-                                        "{inner}uint32_t v{id} = kb_add({ea}, {eb});"
-                                    );
+                                    if ea == eb {
+                                        let _ = writeln!(
+                                            out,
+                                            "{inner}uint32_t v{id} = kb_double({ea});"
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "{inner}uint32_t v{id} = kb_add({ea}, {eb});"
+                                        );
+                                    }
                                 }
                                 (false, true) => {
                                     let _ = writeln!(
@@ -2052,8 +2197,15 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                                     );
                                 }
                                 (false, false) => {
-                                    let _ =
-                                        writeln!(out, "{inner}Ext4 v{id} = ext_add({ea}, {eb});");
+                                    if ea == eb {
+                                        let _ =
+                                            writeln!(out, "{inner}Ext4 v{id} = ext_double({ea});");
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "{inner}Ext4 v{id} = ext_add({ea}, {eb});"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2085,25 +2237,20 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                             }
                         }
                         SsaNode::Mul(a, b) => {
-                            let eb = val_ref_expr(op_b.unwrap());
+                            let rb = op_b.unwrap();
+                            let eb = val_ref_expr(rb);
                             match (ssa.is_base_in_ext[a], ssa.is_base_in_ext[b]) {
                                 (true, true) => {
-                                    let _ = writeln!(
-                                        out,
-                                        "{inner}uint32_t v{id} = kb_mul({ea}, {eb});"
-                                    );
+                                    let expr = kb_mul_expr(op_a, rb, &ea, &eb);
+                                    let _ = writeln!(out, "{inner}uint32_t v{id} = {expr};");
                                 }
                                 (false, true) => {
-                                    let _ = writeln!(
-                                        out,
-                                        "{inner}Ext4 v{id} = ext_mul_kb({ea}, {eb});"
-                                    );
+                                    let expr = ext_mul_kb_expr(&ea, rb, &eb);
+                                    let _ = writeln!(out, "{inner}Ext4 v{id} = {expr};");
                                 }
                                 (true, false) => {
-                                    let _ = writeln!(
-                                        out,
-                                        "{inner}Ext4 v{id} = ext_mul_kb({eb}, {ea});"
-                                    );
+                                    let expr = ext_mul_kb_expr(&eb, op_a, &ea);
+                                    let _ = writeln!(out, "{inner}Ext4 v{id} = {expr};");
                                 }
                                 (false, false) => {
                                     let _ =
@@ -2122,7 +2269,14 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                     }
                     let expr = format!("v{id}");
                     for &alpha_idx in &ssa.asserts_at[id] {
-                        emit_ext_assert_accum(out, &expr, is_base, alpha_idx, inner);
+                        emit_ext_assert_accum(
+                            out,
+                            &expr,
+                            is_base,
+                            alpha_idx,
+                            &mut batched_base,
+                            inner,
+                        );
                     }
                 }
             }
@@ -2130,7 +2284,10 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
         let _ = writeln!(out, "    }}");
     }
 
-    let _ = writeln!(out, "    return acc;\n}}");
+    if batched_base > 0 {
+        let _ = writeln!(out, "    acc = acc64_fold(acc);");
+    }
+    let _ = writeln!(out, "    return acc64_finalize(acc);\n}}");
 }
 
 fn emit_uni_ext_module_kernel(
@@ -2163,14 +2320,16 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
     Ext4* __restrict__ partials
 ) {{
     (void)tile_rows;
-    const uint32_t row_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t tile_idx = blockIdx.x / 3u;
+    const uint32_t e_idx = blockIdx.x % 3u;
+    const uint32_t row_idx = tile_idx * blockDim.x + threadIdx.x;
     const uint32_t row_limit = 1u << rest_point_dim;
     const bool active = (row_idx < row_count) && (row_idx < row_limit);
     Ext4 thread_acc = ext_zero();
     if (active) {{
         const ChipLayout lay = chip_layouts[chip_idx];
-        const uint64_t h64 = (uint64_t)lay.height;
-        const uint32_t e_mul = blockIdx.z << 1;
+        const uint64_t h64 = (uint64_t)row_count << 1;
+        const uint32_t e_mul = e_idx << 1;
         const Ext4* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1);
         const Ext4* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1);
         Ext4 acc = ext_zero();"#
@@ -2200,8 +2359,9 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
     Ext4 block_sum = block_reduce_ext(thread_acc);
     if (threadIdx.x == 0u) {{
         Ext4 lambda = load_ext(powers_of_lambda, chip_idx);
-        const uint64_t out_block = (uint64_t)blockIdx.y * (uint64_t)gridDim.x + (uint64_t)blockIdx.x;
-        store_ext(partials, out_block * 3ULL + (uint64_t)blockIdx.z, ext_mul(block_sum, lambda));
+        const uint64_t n_tiles = (uint64_t)(gridDim.x / 3u);
+        const uint64_t out_block = (uint64_t)blockIdx.y * n_tiles + (uint64_t)tile_idx;
+        store_ext(partials, out_block * 3ULL + (uint64_t)e_idx, ext_mul(block_sum, lambda));
     }}
 }}"#
     );
@@ -2286,15 +2446,22 @@ __device__ {qual} Ext4 zc_biv_group_{group_idx}(
                     match ssa.nodes[id] {
                         SsaNode::Add(_, _) => {
                             let eb = val_ref_expr(op_b.unwrap());
-                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_add({ea}, {eb});");
+                            if ea == eb {
+                                let _ = writeln!(out, "{inner}uint32_t v{id} = kb_double({ea});");
+                            } else {
+                                let _ =
+                                    writeln!(out, "{inner}uint32_t v{id} = kb_add({ea}, {eb});");
+                            }
                         }
                         SsaNode::Sub(_, _) => {
                             let eb = val_ref_expr(op_b.unwrap());
                             let _ = writeln!(out, "{inner}uint32_t v{id} = kb_sub({ea}, {eb});");
                         }
                         SsaNode::Mul(_, _) => {
-                            let eb = val_ref_expr(op_b.unwrap());
-                            let _ = writeln!(out, "{inner}uint32_t v{id} = kb_mul({ea}, {eb});");
+                            let rb = op_b.unwrap();
+                            let eb = val_ref_expr(rb);
+                            let expr = kb_mul_expr(op_a, rb, &ea, &eb);
+                            let _ = writeln!(out, "{inner}uint32_t v{id} = {expr};");
                         }
                         SsaNode::Neg(_) => {
                             let _ = writeln!(out, "{inner}uint32_t v{id} = kb_neg({ea});");
@@ -2354,18 +2521,18 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_biv_kb
     const Ext4* __restrict__ powers_of_lambda,
     uint32_t chip_idx,
     uint32_t chip_alpha_offset,
+    uint32_t chip_height,
     uint32_t quad_count,
     uint32_t rest_point_dim,
     Ext4* __restrict__ partials
 ) {{
     const uint32_t tile_idx = blockIdx.x / 12u;
     const int e = (int)(blockIdx.x % 12u);
-    const ChipLayout lay = chip_layouts[chip_idx];
-    const uint64_t h64 = (uint64_t)lay.height;
+    const uint64_t h64 = (uint64_t)chip_height;
     const uint32_t quad_idx = tile_idx * blockDim.x + threadIdx.x;
     const uint32_t row_limit = 1u << rest_point_dim;
     const bool active = (quad_idx < quad_count) && (quad_idx < row_limit);
-    const bool full_quad = ((quad_idx << 2) | 3u) < lay.height;
+    const bool full_quad = ((quad_idx << 2) | 3u) < chip_height;
     const uint32_t hi_off = full_quad ? 2u : 0u;
     int ax0, ax1, ay0, ay1;
     switch (e) {{
@@ -2391,6 +2558,7 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_biv_kb
     const int64_t w_bias = (int64_t)neg_sum * (int64_t)KB_MOD;
     Ext4 thread_acc = ext_zero();
     if (active) {{
+        const ChipLayout lay = chip_layouts[chip_idx];
         const uint32_t* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)quad_idx << 2);
         const uint32_t* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)quad_idx << 2);
         Ext4 acc = ext_zero();"#
