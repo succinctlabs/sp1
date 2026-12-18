@@ -71,110 +71,198 @@ __global__ void leafHashPacked(
     }
 }
 
-// Fused leaf hashing + bottom-5 Merkle compression for KoalaBear16.
-// Processes 4 chunks of 256 leaves (= 1024 leaves -> 32 stored level-5 digests) per block so every
-// single one of the 5 compression levels runs on full warps (128, 64, 32, 64, 32 threads) with
-// zero intra-warp divergence, zero full-tree global allocation, and zero bottom-5 DRAM traffic.
-// Must be launched with blockDim.x == 256 and gridDim.x == (1 << stored_height) / 32
-// (requires stored_height >= 5, i.e., tree_height >= 10).
-template <typename Hasher_t, typename HashParams>
-__global__ __launch_bounds__(256, 4) void leafHashAndCompressBottom5(
-    Hasher_t hasher,
+// Fused leaf hashing + bottom-5 Merkle compression for KoalaBear16 (1 chunk = 256 leaves -> 8 stored
+// digests per block). Cuts sequential Poseidon2 depth 3x (6 perms vs 18), increases grid parallelism 4x,
+// uses 8 KiB SMEM for 100% SM occupancy, and specializes the common FRI width==8 case.
+// Must be launched with blockDim.x == 256 and gridDim.x == (1 << stored_height) / 8 (height >= 10).
+template <typename Hasher_t, typename HashParams, bool WIDTH_IS_8>
+__global__ __launch_bounds__(256, 6) void leafHashAndCompressBottom5_256(
+    Hasher_t /*hasher*/,
     const typename HashParams::F_t* __restrict__ input,
     typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
     size_t widths,
     size_t tree_height) {
     using F_t = typename HashParams::F_t;
-    using FDW_t = poseidon2::FDW_t<HashParams>;
     constexpr int WIDTH = HashParams::WIDTH;
     constexpr int RATE = HashParams::RATE;
     constexpr size_t BOTTOM = 5;
 
-    // 12 KiB SMEM per block (256 threads): in-place s_buf[256] + 128 accumulated level-2 nodes.
-    __shared__ FDW_t s_buf[256];
-    __shared__ FDW_t s_l2[128];
+    // 8 KiB 16-byte-aligned SMEM: 256 digests x 2 uint4s.
+    __shared__ uint4 s_dig4[512];
 
-    const size_t matrixHeight = (size_t)1 << tree_height;
+    const size_t matrixHeight = static_cast<size_t>(1) << tree_height;
     const size_t storedHeight = tree_height - BOTTOM;
-    const size_t storedLeafBase = ((size_t)1 << storedHeight) - 1;
+    const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1;
 
-    const int tid = threadIdx.x;
-    const size_t baseLeaf = static_cast<size_t>(blockIdx.x) * 1024;
+    const uint32_t tid = threadIdx.x;
+    const size_t leafIdx = static_cast<size_t>(blockIdx.x) * 256u + tid;
 
-#pragma unroll 1
-    for (int chunk = 0; chunk < 4; chunk++) {
-        const size_t leafIdx = baseLeaf + static_cast<size_t>(chunk) * 256 + tid;
-
-        __align__(16) F_t state[WIDTH];
+    F_t state[WIDTH];
+    if constexpr (WIDTH_IS_8) {
+        const F_t* column = input + leafIdx;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            state[k].val = __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
+        }
+#pragma unroll
+        for (int i = 8; i < WIDTH; i++) {
+            state[i].set_to_zero();
+        }
+        Hasher_t::permute_inline(state);
+    } else {
 #pragma unroll
         for (int i = 0; i < WIDTH; i++) {
             state[i].set_to_zero();
         }
-
         const F_t* column = input + leafIdx;
 #pragma unroll 1
         for (size_t j = 0; j < widths; j += RATE) {
-            const size_t n = (widths - j < (size_t)RATE) ? (widths - j) : (size_t)RATE;
-            if (n == (size_t)RATE) {
+            const size_t n = (widths - j < static_cast<size_t>(RATE)) ? (widths - j)
+                                                                      : static_cast<size_t>(RATE);
+            if (n == static_cast<size_t>(RATE)) {
 #pragma unroll
                 for (int k = 0; k < RATE; k++) {
-                    state[k] =
-                        F_t(__ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight)));
+                    state[k].val =
+                        __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
                 }
             } else {
 #pragma unroll
                 for (int k = 0; k < RATE; k++) {
-                    if ((size_t)k < n) {
-                        state[k] = F_t(
-                            __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight)));
+                    if (static_cast<size_t>(k) < n) {
+                        state[k].val =
+                            __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
                     }
                 }
             }
             column += RATE * matrixHeight;
             Hasher_t::permute_inline(state);
         }
-
-#pragma unroll
-        for (int k = 0; k < 8; k++) {
-            s_buf[tid].v[k] = state[k];
-        }
-        __syncthreads();
-
-        // Levels 0, 1, 2: 256 -> 128 (4 full warps) -> 64 (2 full warps) -> 32 (1 full warp).
-        // Each level reads both children into registers before syncing and writing in-place.
-        FDW_t* l2_dst = s_l2 + chunk * 32;
-#pragma unroll 1
-        for (int lvl = 0; lvl < 3; lvl++) {
-            const int half = 128 >> lvl;
-            FDW_t out_val;
-            if (tid < half) {
-                Hasher_t::compress(s_buf[2 * tid].v, s_buf[2 * tid + 1].v, out_val.v);
-            }
-            __syncthreads();
-            if (tid < half) {
-                if (lvl == 2) {
-                    l2_dst[tid] = out_val;
-                } else {
-                    s_buf[tid] = out_val;
-                }
-            }
-            __syncthreads();
-        }
     }
 
-    // Level 3: 128 -> 64 (2 full warps) and Level 4: 64 -> 32 (1 full warp) directly to digests.
-    FDW_t* out_dst =
-        reinterpret_cast<FDW_t*>(digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 32]);
+    s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+    s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+    __syncthreads();
+
+    // Levels 0 and 1: 256 -> 128 (4 warps) -> 64 (2 warps).
 #pragma unroll 1
     for (int lvl = 0; lvl < 2; lvl++) {
-        const int half = 64 >> lvl;
-        FDW_t* src = (lvl == 0) ? s_l2 : s_buf;
-        FDW_t* dst = (lvl == 0) ? s_buf : out_dst;
+        const uint32_t half = 128u >> lvl;
         if (tid < half) {
-            Hasher_t::compress(src[2 * tid].v, src[2 * tid + 1].v, dst[tid].v);
+            const uint4 a0 = s_dig4[4u * tid + 0u];
+            const uint4 a1 = s_dig4[4u * tid + 1u];
+            const uint4 b0 = s_dig4[4u * tid + 2u];
+            const uint4 b1 = s_dig4[4u * tid + 3u];
+            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+            Hasher_t::permute_inline(state);
         }
-        if (lvl == 0) {
-            __syncthreads();
+        __syncthreads();
+        if (tid < half) {
+            s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+            s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+        }
+        __syncthreads();
+    }
+
+    // Levels 2, 3, 4: 64 -> 32 -> 16 -> 8 entirely inside Warp 0 with __syncwarp().
+    if (tid < 32u) {
+#pragma unroll 1
+        for (int lvl = 0; lvl < 3; lvl++) {
+            const uint32_t half = 32u >> lvl;
+            if (tid < half) {
+                const uint4 a0 = s_dig4[4u * tid + 0u];
+                const uint4 a1 = s_dig4[4u * tid + 1u];
+                const uint4 b0 = s_dig4[4u * tid + 2u];
+                const uint4 b1 = s_dig4[4u * tid + 3u];
+                state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+                state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+                state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+                state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+                Hasher_t::permute_inline(state);
+            }
+            __syncwarp();
+            if (tid < half) {
+                s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+            }
+            __syncwarp();
+        }
+        if (tid < 16u) {
+            uint4* out_dst4 = reinterpret_cast<uint4*>(
+                digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 8u]);
+            out_dst4[tid] = s_dig4[tid];
+        }
+    }
+}
+
+// High-parallelism 64-leaf-per-block variant for small/medium FRI trees (height 10..16, width == 8).
+// Exposes 16x more blocks than 1024-leaf blocks to saturate all 170 SMs on RTX 5090, uses 2 KiB
+// SMEM, and needs only a single __syncthreads() (all 5 compress levels run inside Warp 0).
+// Must be launched with blockDim.x == 64 and gridDim.x == (1 << stored_height) / 2.
+template <typename Hasher_t, typename HashParams>
+__global__ __launch_bounds__(64, 16) void leafHashAndCompressBottom5_64_w8(
+    Hasher_t /*hasher*/,
+    const typename HashParams::F_t* __restrict__ input,
+    typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
+    size_t /*widths*/,
+    size_t tree_height) {
+    using F_t = typename HashParams::F_t;
+    constexpr int WIDTH = HashParams::WIDTH;
+    constexpr size_t BOTTOM = 5;
+
+    __shared__ uint4 s_dig4[128];
+
+    const size_t matrixHeight = static_cast<size_t>(1) << tree_height;
+    const size_t storedHeight = tree_height - BOTTOM;
+    const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1;
+
+    const uint32_t tid = threadIdx.x;
+    const size_t leafIdx = static_cast<size_t>(blockIdx.x) * 64u + tid;
+
+    F_t state[WIDTH];
+    const F_t* column = input + leafIdx;
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        state[k].val = __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
+    }
+#pragma unroll
+    for (int i = 8; i < WIDTH; i++) {
+        state[i].set_to_zero();
+    }
+    Hasher_t::permute_inline(state);
+
+    s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+    s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+    __syncthreads();
+
+    if (tid < 32u) {
+#pragma unroll 1
+        for (int lvl = 0; lvl < 5; lvl++) {
+            const uint32_t half = 32u >> lvl;
+            if (tid < half) {
+                const uint4 a0 = s_dig4[4u * tid + 0u];
+                const uint4 a1 = s_dig4[4u * tid + 1u];
+                const uint4 b0 = s_dig4[4u * tid + 2u];
+                const uint4 b1 = s_dig4[4u * tid + 3u];
+                state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+                state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+                state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+                state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+                Hasher_t::permute_inline(state);
+            }
+            __syncwarp();
+            if (tid < half) {
+                s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+            }
+            __syncwarp();
+        }
+        if (tid < 4u) {
+            uint4* out_dst4 = reinterpret_cast<uint4*>(
+                digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 2u]);
+            out_dst4[tid] = s_dig4[tid];
         }
     }
 }
@@ -254,13 +342,184 @@ __global__ void compressTopLevels(
     }
 }
 
+// SMEM-cached, uint4-vectorized top-levels compression for KoalaBear16 (start_layer <= 9).
+// Reads children from global memory only once at start_layer, caches intermediate levels in 24 KiB
+// ping-pong SMEM (zero global re-reads), and uses __syncwarp() once active threads <= 32.
+template <typename Hasher_t, typename HashParams>
+__global__ __launch_bounds__(512, 1) void compressTopLevelsKb16(
+    Hasher_t /*hasher*/,
+    typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
+    size_t start_layer) {
+    using F_t = typename HashParams::F_t;
+    constexpr int WIDTH = HashParams::WIDTH;
+
+    __shared__ uint4 s_a[1024]; // up to 512 digests
+    __shared__ uint4 s_b[512];  // up to 256 digests
+
+    const uint32_t tid = threadIdx.x;
+    const int k0 = static_cast<int>(start_layer);
+
+    {
+        const size_t layerLen = static_cast<size_t>(1) << k0;
+        if (tid < layerLen) {
+            const size_t nodeIdx = tid + (layerLen - 1);
+            const uint4* src = reinterpret_cast<const uint4*>(digests[(nodeIdx << 1) + 1]);
+            const uint4 a0 = __ldg(src + 0);
+            const uint4 a1 = __ldg(src + 1);
+            const uint4 b0 = __ldg(src + 2);
+            const uint4 b1 = __ldg(src + 3);
+            F_t state[WIDTH];
+            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+            Hasher_t::permute_inline(state);
+            const uint4 o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+            const uint4 o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+            uint4* dst = reinterpret_cast<uint4*>(digests[nodeIdx]);
+            dst[0] = o0;
+            dst[1] = o1;
+            s_a[2u * tid + 0u] = o0;
+            s_a[2u * tid + 1u] = o1;
+        }
+        __syncthreads();
+    }
+
+    int step = 0;
+    for (int k = k0 - 1; k >= 0; k--, step++) {
+        const uint32_t layerLen = 1u << k;
+        uint4* src = (step & 1) ? s_b : s_a;
+        uint4* dst_s = (step & 1) ? s_a : s_b;
+        if (k <= 4 && tid >= 32u) {
+            return;
+        }
+        if (tid < layerLen) {
+            const uint4 a0 = src[4u * tid + 0u];
+            const uint4 a1 = src[4u * tid + 1u];
+            const uint4 b0 = src[4u * tid + 2u];
+            const uint4 b1 = src[4u * tid + 3u];
+            F_t state[WIDTH];
+            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+            Hasher_t::permute_inline(state);
+            const uint4 o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+            const uint4 o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+            const size_t nodeIdx = tid + (static_cast<size_t>(layerLen) - 1);
+            uint4* dst = reinterpret_cast<uint4*>(digests[nodeIdx]);
+            dst[0] = o0;
+            dst[1] = o1;
+            dst_s[2u * tid + 0u] = o0;
+            dst_s[2u * tid + 1u] = o1;
+        }
+        if (k > 5) {
+            __syncthreads();
+        } else if (k == 5) {
+            __syncthreads();
+        } else if (k > 0) {
+            __syncwarp();
+        }
+    }
+}
+
+// Fused multi-level Merkle compression for KoalaBear16: compresses `num_levels` (1..=4) consecutive
+// tree layers starting at `top_layer` (where `top_layer >= 8`) using 256 threads per block and
+// 12 KiB ping-pong SMEM. Eliminates intermediate global reads and cuts kernel launches up to 4x.
+// Launched with blockDim.x == 256, gridDim.x == (1 << top_layer) / 256.
+template <typename Hasher_t, typename HashParams>
+__global__ __launch_bounds__(256, 4) void compressMultiLevelsKb16(
+    Hasher_t /*hasher*/,
+    typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
+    size_t top_layer,
+    size_t num_levels) {
+    using F_t = typename HashParams::F_t;
+    constexpr int WIDTH = HashParams::WIDTH;
+
+    __shared__ uint4 s_a[512]; // 256 digests
+    __shared__ uint4 s_b[256]; // 128 digests
+
+    const uint32_t tid = threadIdx.x;
+    {
+        const size_t layerLen = static_cast<size_t>(1) << top_layer;
+        const size_t pos = static_cast<size_t>(blockIdx.x) * 256u + tid;
+        const size_t nodeIdx = pos + (layerLen - 1);
+        const uint4* src = reinterpret_cast<const uint4*>(digests[(nodeIdx << 1) + 1]);
+        const uint4 a0 = __ldg(src + 0);
+        const uint4 a1 = __ldg(src + 1);
+        const uint4 b0 = __ldg(src + 2);
+        const uint4 b1 = __ldg(src + 3);
+        F_t state[WIDTH];
+        state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+        state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+        state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+        state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+        Hasher_t::permute_inline(state);
+        const uint4 o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        const uint4 o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+        uint4* dst = reinterpret_cast<uint4*>(digests[nodeIdx]);
+        dst[0] = o0;
+        dst[1] = o1;
+        if (num_levels > 1) {
+            s_a[2u * tid + 0u] = o0;
+            s_a[2u * tid + 1u] = o1;
+        }
+    }
+
+    for (size_t lvl = 1; lvl < num_levels; lvl++) {
+        __syncthreads();
+        const uint32_t count = 256u >> lvl;
+        uint4* src = (lvl & 1) ? s_a : s_b;
+        uint4* dst_s = (lvl & 1) ? s_b : s_a;
+        if (tid < count) {
+            const uint4 a0 = src[4u * tid + 0u];
+            const uint4 a1 = src[4u * tid + 1u];
+            const uint4 b0 = src[4u * tid + 2u];
+            const uint4 b1 = src[4u * tid + 3u];
+            F_t state[WIDTH];
+            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+            Hasher_t::permute_inline(state);
+            const uint4 o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+            const uint4 o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+            const size_t layerLen = static_cast<size_t>(1) << (top_layer - lvl);
+            const size_t pos = static_cast<size_t>(blockIdx.x) * count + tid;
+            const size_t nodeIdx = pos + (layerLen - 1);
+            uint4* dst = reinterpret_cast<uint4*>(digests[nodeIdx]);
+            dst[0] = o0;
+            dst[1] = o1;
+            if (lvl + 1 < num_levels) {
+                dst_s[2u * tid + 0u] = o0;
+                dst_s[2u * tid + 1u] = o1;
+            }
+        }
+    }
+}
+
 extern "C" void* leaf_hash_merkle_tree_koala_bear_16_kernel() {
     return (void*)leafHashPacked<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
 }
 
 extern "C" void* leaf_hash_compress_bottom5_koala_bear_16_kernel() {
-    return (void*)
-        leafHashAndCompressBottom5<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
+    return (void*)leafHashAndCompressBottom5_256<
+        poseidon2::KoalaBearHasher,
+        poseidon2_kb31_16::KoalaBear,
+        false>;
+}
+
+extern "C" void* leaf_hash_compress_bottom5_w8_256_koala_bear_16_kernel() {
+    return (void*)leafHashAndCompressBottom5_256<
+        poseidon2::KoalaBearHasher,
+        poseidon2_kb31_16::KoalaBear,
+        true>;
+}
+
+extern "C" void* leaf_hash_compress_bottom5_w8_64_koala_bear_16_kernel() {
+    return (void*)leafHashAndCompressBottom5_64_w8<
+        poseidon2::KoalaBearHasher,
+        poseidon2_kb31_16::KoalaBear>;
 }
 
 extern "C" void* leaf_hash_compress_full_koala_bear_16_kernel() {
@@ -269,7 +528,13 @@ extern "C" void* leaf_hash_compress_full_koala_bear_16_kernel() {
 }
 
 extern "C" void* compress_top_levels_koala_bear_16_kernel() {
-    return (void*)compressTopLevels<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
+    return (void*)
+        compressTopLevelsKb16<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
+}
+
+extern "C" void* compress_multi_levels_koala_bear_16_kernel() {
+    return (void*)
+        compressMultiLevelsKb16<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
 }
 
 extern "C" void* compress_top_levels_bn254_kernel() {
@@ -296,11 +561,36 @@ __global__ void compress(
     }
 }
 
+template <typename Hasher_t, typename HashParams>
+__global__ __launch_bounds__(256, 4) void compressKb16(
+    Hasher_t /*hasher*/,
+    typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
+    size_t layer_height) {
+    using F_t = typename HashParams::F_t;
+    constexpr int WIDTH = HashParams::WIDTH;
+    const size_t layerLength = static_cast<size_t>(1) << layer_height;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < layerLength;
+         i += static_cast<size_t>(blockDim.x) * gridDim.x) {
+        const size_t idx = i + (layerLength - 1);
+        const uint4* src = reinterpret_cast<const uint4*>(digests[(idx << 1) + 1]);
+        const uint4 a0 = __ldg(src + 0);
+        const uint4 a1 = __ldg(src + 1);
+        const uint4 b0 = __ldg(src + 2);
+        const uint4 b1 = __ldg(src + 3);
+        F_t state[WIDTH];
+        state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+        state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+        state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+        state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+        Hasher_t::permute_inline(state);
+        uint4* dst = reinterpret_cast<uint4*>(digests[idx]);
+        dst[0] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        dst[1] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+    }
+}
+
 extern "C" void* compress_merkle_tree_koala_bear_16_kernel() {
-    return (void*)compress<
-        poseidon2::KoalaBearHasher,
-        poseidon2_kb31_16::KoalaBear,
-        poseidon2::KoalaBearHasherState>;
+    return (void*)compressKb16<poseidon2::KoalaBearHasher, poseidon2_kb31_16::KoalaBear>;
 }
 
 extern "C" void* compress_merkle_tree_bn254_kernel() {

@@ -400,8 +400,8 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumLayerEqSmem(
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
-    constexpr size_t EMPTY_COL = ~static_cast<size_t>(0);
-    constexpr size_t MIXED_COL = EMPTY_COL - 1u;
+    constexpr uint32_t EMPTY_COL = ~0u;
+    constexpr uint32_t MIXED_COL = EMPTY_COL - 1u;
 
     __shared__ ext_t s_eq_lo[256];
     __shared__ ext_t s_eq_mid[256];
@@ -425,7 +425,7 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumLayerEqSmem(
     ext_t accB = ext_t::zero();
     ext_t accEq = ext_t::zero();
 
-    auto flush_acc = [&](size_t col) {
+    auto flush_acc = [&](uint32_t col) {
         if (col == EMPTY_COL) {
             return;
         }
@@ -463,27 +463,27 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumLayerEqSmem(
         __syncthreads();
     };
 
-    const size_t numQuads = inputJaggedMle.denseData.height >> 1;
-    const size_t totalTiles = (numQuads + 63u) >> 6;
-    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
-    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
+    const uint32_t numQuads = static_cast<uint32_t>(inputJaggedMle.denseData.height >> 1);
+    const uint32_t totalTiles = (numQuads + 63u) >> 6;
+    const uint32_t tileStart = (blockIdx.x * totalTiles) / gridDim.x;
+    const uint32_t tileEnd = ((blockIdx.x + 1u) * totalTiles) / gridDim.x;
 
-    size_t curCol = EMPTY_COL;
+    uint32_t curCol = EMPTY_COL;
 
-    for (size_t t = tileStart; t < tileEnd; t++) {
-        const size_t qBase = t << 6;
-        const size_t qLimit = (qBase + 64u < numQuads) ? (qBase + 64u) : numQuads;
-        const size_t colFirst = inputJaggedMle.colIndex[qBase << 1];
-        const size_t colLast = inputJaggedMle.colIndex[(qLimit - 1u) << 1];
+    for (uint32_t t = tileStart; t < tileEnd; t++) {
+        const uint32_t qBase = t << 6;
+        const uint32_t qLimit = (qBase + 64u < numQuads) ? (qBase + 64u) : numQuads;
+        const uint32_t colFirst = inputJaggedMle.colIndex[qBase << 1];
+        const uint32_t colLast = inputJaggedMle.colIndex[(qLimit - 1u) << 1];
         const bool uniformTile = (colFirst == colLast);
-        const size_t targetCol = uniformTile ? colFirst : MIXED_COL;
+        const uint32_t targetCol = uniformTile ? colFirst : MIXED_COL;
         if (curCol != targetCol) {
             flush_acc(curCol);
             curCol = targetCol;
         }
 
-        const size_t uniformStartIdx = uniformTile ? inputJaggedMle.startIndices[colFirst] : 0u;
-        const size_t q = qBase + (tid >> 2);
+        const uint32_t uniformStartIdx = uniformTile ? inputJaggedMle.startIndices[colFirst] : 0u;
+        const uint32_t q = qBase + (tid >> 2);
         const bool valid = (q < qLimit);
 
         ScaledGkrVal s{};
@@ -491,11 +491,11 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumLayerEqSmem(
         if (valid) {
             s = ScaledGkrVal::loadScaled(inputJaggedMle.denseData, (q << 2) | sub, lambda);
             if (sub == 0u) {
-                const size_t pairIdx = q << 1;
-                const size_t colIdx = uniformTile ? colFirst : inputJaggedMle.colIndex[pairIdx];
-                const size_t startIdx =
+                const uint32_t pairIdx = q << 1;
+                const uint32_t colIdx = uniformTile ? colFirst : inputJaggedMle.colIndex[pairIdx];
+                const uint32_t startIdx =
                     uniformTile ? uniformStartIdx : inputJaggedMle.startIndices[colIdx];
-                const uint32_t r = static_cast<uint32_t>((pairIdx - startIdx) >> 1);
+                const uint32_t r = (pairIdx - startIdx) >> 1;
                 e_hi = eval_eq_smem(r, eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
                 if (!uniformTile) {
                     e_hi = e_hi * ext_t::load(eqInteraction, colIdx);
@@ -531,20 +531,23 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundFixAndTwoRoundSumLayer
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
-    constexpr size_t EMPTY_COL = ~static_cast<size_t>(0);
-    constexpr size_t MIXED_COL = EMPTY_COL - 1u;
+    constexpr uint32_t EMPTY_COL = ~0u;
+    constexpr uint32_t MIXED_COL = EMPTY_COL - 1u;
 
     __shared__ ext_t s_eq_lo[256];
     __shared__ ext_t s_eq_mid[256];
     __shared__ ext_t s_eq_hi[64];
     __shared__ ext_t s_red[9][8];
     __shared__ ext_t s_tot[9];
+    __shared__ ext_t s_alpha[2];
 
     const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        s_alpha[0] = ext_t::load(alpha1_ptr, 0);
+    } else if (tid == 1u) {
+        s_alpha[1] = ext_t::load(alpha2_ptr, 0);
+    }
     build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
-
-    const ext_t alpha1 = ext_t::load(alpha1_ptr, 0);
-    const ext_t alpha2 = ext_t::load(alpha2_ptr, 0);
 
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
@@ -559,7 +562,7 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundFixAndTwoRoundSumLayer
     ext_t accB = ext_t::zero();
     ext_t accEq = ext_t::zero();
 
-    auto flush_acc = [&](size_t col) {
+    auto flush_acc = [&](uint32_t col) {
         if (col == EMPTY_COL) {
             return;
         }
@@ -597,55 +600,56 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundFixAndTwoRoundSumLayer
         __syncthreads();
     };
 
-    const size_t outNumQuads = outputJaggedMle.denseData.height >> 1;
-    const size_t totalTiles = (outNumQuads + 63u) >> 6;
-    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
-    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
+    const uint32_t outNumQuads = static_cast<uint32_t>(outputJaggedMle.denseData.height >> 1);
+    const uint32_t totalTiles = (outNumQuads + 63u) >> 6;
+    const uint32_t tileStart = (blockIdx.x * totalTiles) / gridDim.x;
+    const uint32_t tileEnd = ((blockIdx.x + 1u) * totalTiles) / gridDim.x;
 
-    size_t curCol = EMPTY_COL;
+    uint32_t curCol = EMPTY_COL;
 
-    for (size_t t = tileStart; t < tileEnd; t++) {
-        const size_t qBase = t << 6;
-        const size_t qLimit = (qBase + 64u < outNumQuads) ? (qBase + 64u) : outNumQuads;
-        const size_t colFirst = outputJaggedMle.colIndex[qBase << 1];
-        const size_t colLast = outputJaggedMle.colIndex[(qLimit - 1u) << 1];
+    for (uint32_t t = tileStart; t < tileEnd; t++) {
+        const uint32_t qBase = t << 6;
+        const uint32_t qLimit = (qBase + 64u < outNumQuads) ? (qBase + 64u) : outNumQuads;
+        const uint32_t colFirst = outputJaggedMle.colIndex[qBase << 1];
+        const uint32_t colLast = outputJaggedMle.colIndex[(qLimit - 1u) << 1];
         const bool uniformTile = (colFirst == colLast);
-        const size_t targetCol = uniformTile ? colFirst : MIXED_COL;
+        const uint32_t targetCol = uniformTile ? colFirst : MIXED_COL;
         if (curCol != targetCol) {
             flush_acc(curCol);
             curCol = targetCol;
         }
 
-        size_t uOutStartPairs = 0u;
-        size_t uInStartPairs = 0u;
-        size_t uRealOutElems = 0u;
+        uint32_t uOutStartPairs = 0u;
+        uint32_t uInStartPairs = 0u;
+        uint32_t uRealOutElems = 0u;
         if (uniformTile) {
             uOutStartPairs = outputJaggedMle.startIndices[colFirst];
             uInStartPairs = inputJaggedMle.startIndices[colFirst];
             uRealOutElems = (inputJaggedMle.startIndices[colFirst + 1u] - uInStartPairs) >> 1;
         }
 
-        const size_t q = qBase + (tid >> 2);
+        const uint32_t q = qBase + (tid >> 2);
         const bool valid = (q < qLimit);
 
         ScaledGkrVal s{};
         ext_t e_hi = ext_t::zero();
         if (valid) {
-            const size_t elemOut = (q << 2) | sub;
-            const size_t colIdx = uniformTile ? colFirst : outputJaggedMle.colIndex[q << 1];
-            const size_t outStartPairs =
-                uniformTile ? uOutStartPairs : static_cast<size_t>(outputJaggedMle.startIndices[colIdx]);
-            const size_t inStartPairs =
-                uniformTile ? uInStartPairs : static_cast<size_t>(inputJaggedMle.startIndices[colIdx]);
-            const size_t realOutElems = uniformTile
+            const uint32_t elemOut = (q << 2) | sub;
+            const uint32_t colIdx = uniformTile ? colFirst : outputJaggedMle.colIndex[q << 1];
+            const uint32_t outStartPairs =
+                uniformTile ? uOutStartPairs : outputJaggedMle.startIndices[colIdx];
+            const uint32_t inStartPairs =
+                uniformTile ? uInStartPairs : inputJaggedMle.startIndices[colIdx];
+            const uint32_t realOutElems = uniformTile
                 ? uRealOutElems
-                : ((static_cast<size_t>(inputJaggedMle.startIndices[colIdx + 1u]) - inStartPairs) >> 1);
-            const size_t outRow = elemOut - (outStartPairs << 1);
+                : ((inputJaggedMle.startIndices[colIdx + 1u] - inStartPairs) >> 1);
+            const uint32_t outRow = elemOut - (outStartPairs << 1);
 
             CircuitValues myVal;
             if (outRow < realOutElems) {
-                const size_t inElemBase = (inStartPairs << 1) + (outRow << 2);
-                myVal = twoRoundFoldQuad(inputJaggedMle.denseData, inElemBase, alpha1, alpha2);
+                const uint32_t inElemBase = (inStartPairs << 1) + (outRow << 2);
+                myVal = twoRoundFoldQuad(
+                    inputJaggedMle.denseData, inElemBase, s_alpha[0], s_alpha[1]);
             } else {
                 myVal = CircuitValues::paddingValues();
             }
@@ -657,7 +661,7 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundFixAndTwoRoundSumLayer
             s = scaleCircuitValues(myVal, lambda);
 
             if (sub == 0u) {
-                const uint32_t r = static_cast<uint32_t>(outRow >> 2);
+                const uint32_t r = outRow >> 2;
                 e_hi = eval_eq_smem(r, eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
                 if (!uniformTile) {
                     e_hi = e_hi * ext_t::load(eqInteraction, colIdx);
@@ -696,8 +700,8 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
 
-    constexpr size_t EMPTY_COL = ~static_cast<size_t>(0);
-    constexpr size_t MIXED_COL = EMPTY_COL - 1u;
+    constexpr uint32_t EMPTY_COL = ~0u;
+    constexpr uint32_t MIXED_COL = EMPTY_COL - 1u;
 
     __shared__ CircuitValues s_warp_head[2][8];
     __shared__ ext_t s_red[3][8];
@@ -717,7 +721,7 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
     ext_t evalHalf = ext_t::zero();
     ext_t eqSum = ext_t::zero();
 
-    auto flush_acc = [&](size_t col) {
+    auto flush_acc = [&](uint32_t col) {
         if (col == EMPTY_COL) {
             return;
         }
@@ -746,19 +750,19 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
         __syncthreads();
     };
 
-    const size_t numQuads = inputJaggedMle.denseData.height >> 1;
-    const size_t totalTiles = (numQuads + 255u) >> 8;
-    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
-    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
+    const uint32_t numQuads = static_cast<uint32_t>(inputJaggedMle.denseData.height >> 1);
+    const uint32_t totalTiles = (numQuads + 255u) >> 8;
+    const uint32_t tileStart = (blockIdx.x * totalTiles) / gridDim.x;
+    const uint32_t tileEnd = ((blockIdx.x + 1u) * totalTiles) / gridDim.x;
     const bool writeColIdx = (outputJaggedMle.colIndex != nullptr);
     uint32_t buf = 0u;
-    size_t curCol = EMPTY_COL;
+    uint32_t curCol = EMPTY_COL;
 
-    for (size_t t = tileStart; t < tileEnd; t++) {
-        const size_t base = t << 8;
-        const size_t qLimit = (base + 256u < numQuads) ? (base + 256u) : numQuads;
-        const size_t colFirst = inputJaggedMle.colIndex[base << 1];
-        const size_t colLast = inputJaggedMle.colIndex[(qLimit - 1u) << 1];
+    for (uint32_t t = tileStart; t < tileEnd; t++) {
+        const uint32_t base = t << 8;
+        const uint32_t qLimit = (base + 256u < numQuads) ? (base + 256u) : numQuads;
+        const uint32_t colFirst = inputJaggedMle.colIndex[base << 1];
+        const uint32_t colLast = inputJaggedMle.colIndex[(qLimit - 1u) << 1];
         const bool uniformTile = (colFirst == colLast);
 
         if (uniformTile) {
@@ -773,28 +777,27 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
             }
         }
 
-        const size_t q = base + tid;
+        const uint32_t q = base + tid;
         const bool valid = (q < qLimit);
-        size_t colIdx = colFirst;
-        size_t quadRow = 0;
-        size_t realQuads = 0;
-        size_t uniformStartIdx = 0;
+        uint32_t colIdx = colFirst;
+        uint32_t quadRow = 0;
+        uint32_t realQuads = 0;
+        uint32_t uniformStartIdx = 0;
         CircuitValues myVal = CircuitValues::paddingValues();
 
         if (uniformTile) {
-            const size_t startIdx = inputJaggedMle.startIndices[colFirst];
+            const uint32_t startIdx = inputJaggedMle.startIndices[colFirst];
             uniformStartIdx = startIdx;
-            const size_t interactionHeight = inputJaggedMle.startIndices[colFirst + 1u] - startIdx;
+            const uint32_t interactionHeight = inputJaggedMle.startIndices[colFirst + 1u] - startIdx;
             if (interactionHeight & 1u) {
                 __trap();
             }
             realQuads = interactionHeight >> 1;
-            const size_t outStartElems =
-                static_cast<size_t>(outputJaggedMle.startIndices[colFirst]) << 1;
+            const uint32_t outStartElems = outputJaggedMle.startIndices[colFirst] << 1;
 
             if (valid) {
                 quadRow = ((q << 1) - startIdx) >> 1;
-                const size_t restrictedIndex = outStartElems + quadRow;
+                const uint32_t restrictedIndex = outStartElems + quadRow;
 
                 myVal = twoRoundFoldQuad(inputJaggedMle.denseData, q << 2, alpha1, alpha2);
                 myVal.store(
@@ -807,10 +810,10 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
                 }
 
                 if (quadRow == realQuads - 1u) {
-                    const size_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
-                    const size_t hp2 = ((hp1 + 3u) >> 2) << 1;
-                    const size_t totalElems = hp2 << 1;
-                    for (size_t k = realQuads; k < totalElems; k++) {
+                    const uint32_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
+                    const uint32_t hp2 = ((hp1 + 3u) >> 2) << 1;
+                    const uint32_t totalElems = hp2 << 1;
+                    for (uint32_t k = realQuads; k < totalElems; k++) {
                         inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + k);
                         if (writeColIdx && ((outStartElems + k) & 1u)) {
                             outputJaggedMle.colIndex[(outStartElems + k) >> 1] = colFirst;
@@ -819,19 +822,18 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
                 }
             }
         } else if (valid) {
-            const size_t pairIdx = q << 1;
+            const uint32_t pairIdx = q << 1;
             colIdx = inputJaggedMle.colIndex[pairIdx];
-            const size_t startIdx = inputJaggedMle.startIndices[colIdx];
-            const size_t interactionHeight = inputJaggedMle.startIndices[colIdx + 1u] - startIdx;
+            const uint32_t startIdx = inputJaggedMle.startIndices[colIdx];
+            const uint32_t interactionHeight = inputJaggedMle.startIndices[colIdx + 1u] - startIdx;
             if (interactionHeight & 1u) {
                 __trap();
             }
 
             quadRow = (pairIdx - startIdx) >> 1;
             realQuads = interactionHeight >> 1;
-            const size_t outStartElems =
-                static_cast<size_t>(outputJaggedMle.startIndices[colIdx]) << 1;
-            const size_t restrictedIndex = outStartElems + quadRow;
+            const uint32_t outStartElems = outputJaggedMle.startIndices[colIdx] << 1;
+            const uint32_t restrictedIndex = outStartElems + quadRow;
 
             myVal = twoRoundFoldQuad(inputJaggedMle.denseData, q << 2, alpha1, alpha2);
             myVal.store(
@@ -844,10 +846,10 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
             }
 
             if (quadRow == realQuads - 1u) {
-                const size_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
-                const size_t hp2 = ((hp1 + 3u) >> 2) << 1;
-                const size_t totalElems = hp2 << 1;
-                for (size_t k = realQuads; k < totalElems; k++) {
+                const uint32_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
+                const uint32_t hp2 = ((hp1 + 3u) >> 2) << 1;
+                const uint32_t totalElems = hp2 << 1;
+                for (uint32_t k = realQuads; k < totalElems; k++) {
                     inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + k);
                     if (writeColIdx && ((outStartElems + k) & 1u)) {
                         outputJaggedMle.colIndex[(outStartElems + k) >> 1] = colIdx;
@@ -896,7 +898,7 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
             CircuitValues valuesHalf = addValues(myVal, valuesOne);
             if constexpr (UseEqSmem) {
                 ext_t eqValueHalf =
-                    eval_eq_smem(static_cast<uint32_t>(quadRow >> 1), eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
+                    eval_eq_smem(quadRow >> 1, eq_m, s_eq_lo, s_eq_mid, s_eq_hi);
                 if (!uniformTile) {
                     eqValueHalf = eqValueHalf * ext_t::load(eqInteraction, colIdx);
                 }

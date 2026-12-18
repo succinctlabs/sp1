@@ -1310,6 +1310,8 @@ mod tests {
                 (14, 2, 5, 4, 40),
                 (16, 2, 5, 3, 50),
                 (17, 3, 5, 2, 60),
+                (19, 2, 5, 2, 85),
+                (20, 2, 5, 2, 100),
             ] {
                 let domain_size = 1usize << log_height;
                 let codeword_size = 1usize << (log_height + log_blowup);

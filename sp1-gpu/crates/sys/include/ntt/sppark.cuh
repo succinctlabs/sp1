@@ -1204,6 +1204,193 @@ template __global__ void fusedNttPass2LeafHashBottom5<10u>(
 template __global__ void fusedNttPass2LeafHashBottom5<11u>(
     const fr_t* __restrict__, uint4* __restrict__, kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH], uint32_t, uint32_t, bool, bool);
 
+// Factorized 64x16 pruned query Re-DFT kernel for MODE=1 (lg_blowup == 2, P_NZ in {512, 1024},
+// num_slots <= 128, Q % 32 == 0).
+// Factorizes p = M0 * p1 + p0 (M0 = P_NZ / 16 in {32, 64}, p1 in [0, 16)):
+//   Y_q[u] = sum_{p0=0}^{M0-1} omega_P^{p0 * k_u} * (sum_{p1=0}^{15} x[M0*p1 + p0] * omega_64^{p1 * (k_u & 63)})
+// Each block processes TILE_Q = 32 consecutive columns (100% coalesced 128B DRAM loads/stores)
+// across 256 threads (8 warps), using 16.25 KiB bank-conflict-free SMEM -> 100% SM occupancy.
+template <uint32_t P_NZ>
+__global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
+    fr_t* __restrict__ d_out,
+    const fr_t* __restrict__ d_in,
+    uint32_t lg_ext,
+    uint32_t R1,
+    uint32_t R2,
+    const int32_t* __restrict__ d_u_to_slot,
+    uint32_t num_slots) {
+    static_assert(P_NZ == 512u || P_NZ == 1024u, "P_NZ must be 512 or 1024");
+    constexpr uint32_t R1_nz = (P_NZ == 1024u) ? 10u : 9u;
+    constexpr uint32_t M0 = P_NZ >> 4; // 64 for 1024, 32 for 512
+    constexpr uint32_t TILE_Q = 32u;
+
+    // 16 KiB bank-conflict-free SMEM: s_T[b][r][lane] (bank == lane for all 32 lanes).
+    __shared__ fr_t s_T[2][64][32];
+    __shared__ uint16_t s_slot_k[128];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;  // 0..7
+    const uint32_t lane = tid & 31u; // 0..31
+    const uint32_t poly = blockIdx.y;
+    const uint32_t Q = 1u << R2;
+    const uint32_t q = blockIdx.x * TILE_Q + lane;
+
+    const uint32_t* q_meta = reinterpret_cast<const uint32_t*>(d_u_to_slot + (1u << R1));
+    if (tid < 128u) {
+        const uint32_t s = tid >> 5; // 0..3 (B == 4)
+        const uint32_t beg = __ldg(q_meta + 16u + s);
+        const uint32_t end = __ldg(q_meta + 16u + s + 1u);
+        for (uint32_t idx = beg + (tid & 31u); idx < end; idx += 32u) {
+            const uint32_t packed = __ldg(q_meta + 33u + idx);
+            const uint32_t u = (s << R1_nz) | (packed >> 16);
+            const uint32_t slot = packed & 0xffffu;
+            s_slot_k[slot] = static_cast<uint16_t>(__brev(u) >> (32u - R1));
+        }
+    }
+    __syncthreads();
+
+    const size_t N = static_cast<size_t>(P_NZ) << R2;
+    const fr_t* in_poly = d_in + static_cast<size_t>(poly) * N + q;
+    fr_t* out_poly = d_out + static_cast<size_t>(poly) * static_cast<size_t>(num_slots) * Q + q;
+
+    const uint32_t b_w = warp >> 2;    // 0..1
+    const uint32_t s_sub = warp & 3u;  // 0..3
+    const uint32_t r1_to_12 = 12u - R1;
+    const fr_t J = root4096_pos(1024u);
+    const fr_t w16_1 = root4096_pos(256u);
+    const fr_t w16_2 = root4096_pos(512u);
+    const fr_t w16_3 = root4096_pos(768u);
+    const fr_t w16_6 = root4096_pos(1536u);
+    const fr_t w16_9 = root4096_pos(2304u);
+
+    fr_t acc[16];
+#pragma unroll
+    for (uint32_t i = 0; i < 16u; i++) {
+        acc[i].val = 0u;
+    }
+
+#pragma unroll 1
+    for (uint32_t p0_base = 0; p0_base < M0; p0_base += 2u) {
+        if (p0_base > 0u) {
+            __syncthreads();
+        }
+        const uint32_t p0 = p0_base + b_w;
+
+        // Load 16 coalesced inputs for (p0, q) and apply coset twiddle omega_64^{p1 * s_sub}.
+        fr_t a[16];
+#pragma unroll
+        for (uint32_t p1 = 0; p1 < 16u; p1++) {
+            fr_t v;
+            v.val = __ldg(reinterpret_cast<const uint32_t*>(
+                in_poly + static_cast<size_t>(p1 * M0 + p0) * Q));
+            if (s_sub != 0u && p1 != 0u) {
+                v *= root4096_pos((p1 * s_sub) << 6);
+            }
+            a[p1] = v;
+        }
+
+        // 16-pt natural-order forward DFT via 4x4 Cooley-Tukey in registers.
+        fr_t u0[4], u1[4], u2[4], u3[4];
+        {
+            const fr_t t0 = a[0] + a[8], t1 = a[4] + a[12];
+            const fr_t d0 = a[0] - a[8], d1 = (a[4] - a[12]) * J;
+            u0[0] = t0 + t1; u0[1] = d0 + d1; u0[2] = t0 - t1; u0[3] = d0 - d1;
+        }
+        {
+            const fr_t t0 = a[1] + a[9], t1 = a[5] + a[13];
+            const fr_t d0 = a[1] - a[9], d1 = (a[5] - a[13]) * J;
+            u1[0] = t0 + t1;
+            u1[1] = (d0 + d1) * w16_1;
+            u1[2] = (t0 - t1) * w16_2;
+            u1[3] = (d0 - d1) * w16_3;
+        }
+        {
+            const fr_t t0 = a[2] + a[10], t1 = a[6] + a[14];
+            const fr_t d0 = a[2] - a[10], d1 = (a[6] - a[14]) * J;
+            u2[0] = t0 + t1;
+            u2[1] = (d0 + d1) * w16_2;
+            u2[2] = (t0 - t1) * J;
+            u2[3] = (d0 - d1) * w16_6;
+        }
+        {
+            const fr_t t0 = a[3] + a[11], t1 = a[7] + a[15];
+            const fr_t d0 = a[3] - a[11], d1 = (a[7] - a[15]) * J;
+            u3[0] = t0 + t1;
+            u3[1] = (d0 + d1) * w16_3;
+            u3[2] = (t0 - t1) * w16_6;
+            u3[3] = (d0 - d1) * w16_9;
+        }
+
+#pragma unroll
+        for (uint32_t m0 = 0; m0 < 4u; m0++) {
+            const fr_t t0 = u0[m0] + u2[m0], t1 = u1[m0] + u3[m0];
+            const fr_t d0 = u0[m0] - u2[m0], d1 = (u1[m0] - u3[m0]) * J;
+            s_T[b_w][((0u + m0) << 2) | s_sub][lane] = t0 + t1;
+            s_T[b_w][((4u + m0) << 2) | s_sub][lane] = d0 + d1;
+            s_T[b_w][((8u + m0) << 2) | s_sub][lane] = t0 - t1;
+            s_T[b_w][((12u + m0) << 2) | s_sub][lane] = d0 - d1;
+        }
+        __syncthreads();
+
+        // Accumulate 2 p0 terms per query slot using 1 Montgomery reduction per 2 FMAs.
+#pragma unroll
+        for (uint32_t i = 0; i < 16u; i++) {
+            const uint32_t slot = warp + (i << 3);
+            if (slot < num_slots) {
+                const uint32_t k_u = static_cast<uint32_t>(s_slot_k[slot]);
+                const uint32_t r = k_u & 63u;
+                const fr_t v0 = s_T[0][r][lane];
+                const fr_t v1 = s_T[1][r][lane];
+                const fr_t w0 = root4096_pos(((p0_base * k_u) << r1_to_12) & 4095u);
+                const fr_t w1 = root4096_pos((((p0_base + 1u) * k_u) << r1_to_12) & 4095u);
+                uint64_t prod;
+                asm("mul.wide.u32 %0, %1, %2;\n\t"
+                    "mad.wide.u32 %0, %3, %4, %0;\n\t"
+                    : "=&l"(prod)
+                    : "r"(v0.val), "r"(w0.val), "r"(v1.val), "r"(w1.val));
+                fr_t term;
+                term.val = poseidon2_kb31_16::KoalaBear::monty_reduce_32(prod);
+                acc[i] = acc[i] + term;
+            }
+        }
+    }
+
+    const uint32_t ext_to_24 = 24u - lg_ext;
+#pragma unroll
+    for (uint32_t i = 0; i < 16u; i++) {
+        const uint32_t slot = warp + (i << 3);
+        if (slot < num_slots) {
+            const uint32_t k_u = static_cast<uint32_t>(s_slot_k[slot]);
+            const uint32_t e =
+                static_cast<uint32_t>((static_cast<uint64_t>(q) * k_u) << ext_to_24) & 0xFFFFFFu;
+            out_poly[static_cast<size_t>(slot) * Q] = acc[i] * lookup_fwd_e24(e);
+        }
+    }
+}
+
+template __global__ void zeroPaddedCosetNttPass1Pruned64<512u>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, const int32_t* __restrict__, uint32_t);
+template __global__ void zeroPaddedCosetNttPass1Pruned64<1024u>(
+    fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, const int32_t* __restrict__, uint32_t);
+
+template <uint32_t P_NZ>
+static inline cudaError_t launch_pass1_pruned_64(
+    fr_t* d_out,
+    const fr_t* d_in,
+    uint32_t lg_ext,
+    uint32_t R1,
+    uint32_t R2,
+    uint32_t poly_count,
+    const int32_t* d_u_to_slot,
+    uint32_t num_slots,
+    const cudaStream_t stream) {
+    const uint32_t Q = 1u << R2;
+    dim3 grid(Q / 32u, poly_count, 1u);
+    zeroPaddedCosetNttPass1Pruned64<P_NZ><<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
+        d_out, d_in, lg_ext, R1, R2, d_u_to_slot, num_slots);
+    return cudaGetLastError();
+}
+
 template <uint32_t P_NZ, int MODE>
 static inline cudaError_t launch_pass1_1024(
     fr_t* d_out,
@@ -1724,7 +1911,10 @@ extern "C" rustCudaError_t batch_dft_query_subtrees(
             d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, false, dummy_shift, d_u_to_slot, num_slots);
         break;
     case 16u:
-        if (lg_blowup <= 4u) {
+        if (lg_blowup == 2u && num_slots <= 128u && (Q & 31u) == 0u) {
+            CUDA_OK((kb31_fast_ntt::launch_pass1_pruned_64<512u>(
+                d_sel_scratch, d_in, lg_ext, R1, R2, poly_count, d_u_to_slot, num_slots, stream)));
+        } else if (lg_blowup <= 4u) {
             CUDA_OK((kb31_fast_ntt::launch_pass1_1024<512u, 1>(
                 d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, poly_count, false, dummy_shift, d_u_to_slot, num_slots, 0u, stream)));
         } else {
@@ -1733,7 +1923,10 @@ extern "C" rustCudaError_t batch_dft_query_subtrees(
         }
         break;
     default:
-        if (lg_blowup <= 4u) {
+        if (lg_blowup == 2u && num_slots <= 128u && (Q & 31u) == 0u) {
+            CUDA_OK((kb31_fast_ntt::launch_pass1_pruned_64<1024u>(
+                d_sel_scratch, d_in, lg_ext, R1, R2, poly_count, d_u_to_slot, num_slots, stream)));
+        } else if (lg_blowup <= 4u) {
             CUDA_OK((kb31_fast_ntt::launch_pass1_1024<1024u, 1>(
                 d_sel_scratch, d_in, lg_ext, lg_blowup, R1, R2, poly_count, false, dummy_shift, d_u_to_slot, num_slots, 0u, stream)));
         } else {
