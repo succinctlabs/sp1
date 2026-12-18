@@ -97,6 +97,24 @@ impl ProverPermit {
         self.permit.merge(more);
         true
     }
+
+    /// Release excess permits once a proof's remaining workspace peak drops to `bytes`.
+    pub fn shrink_to(&mut self, bytes: usize) {
+        if !self.shares_device() {
+            return;
+        }
+        let device = &self.proof.device;
+        let target = bytes.div_ceil(self.proof.budget).clamp(1, device.permits);
+        let current = self.permit.num_permits();
+        if target < current {
+            if let Some(excess) = self.permit.split(current - target) {
+                drop(excess);
+            }
+        }
+        if target <= device.permits / 3 {
+            self._turn = None;
+        }
+    }
 }
 
 impl Drop for ProverPermit {
@@ -366,6 +384,23 @@ mod tests {
         let second = second.await.unwrap().unwrap();
         assert_eq!(free(&permits), 11);
         drop((second, small));
+        assert_eq!(free(&permits), 24);
+    }
+
+    #[tokio::test]
+    async fn shrinking_a_large_trace_releases_excess_permits_and_its_turn() {
+        let permits = ProverSemaphore::with_trace_budget(24, hundred_bytes_a_permit);
+        let mut first = permits.clone().acquire_for_trace(|| 1000).await.unwrap();
+        assert_eq!(free(&permits), 14);
+        let second = tokio::spawn(permits.clone().acquire_for_trace(|| 1000));
+        let_ready_tasks_run().await;
+        assert!(!second.is_finished());
+
+        first.shrink_to(400);
+        assert_eq!(free(&permits), 20);
+        let second = second.await.unwrap().unwrap();
+        assert_eq!(free(&permits), 10);
+        drop((first, second));
         assert_eq!(free(&permits), 24);
     }
 }

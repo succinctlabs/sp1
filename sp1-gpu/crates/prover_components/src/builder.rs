@@ -122,8 +122,11 @@ pub async fn cuda_worker_builder_with_machine(
         // the pool: count the pool's reusable pages and what is still free on the device. What a
         // proof takes is an estimate, so an eighth of that stays out of the budget.
         ProverSemaphore::with_trace_budget(DEVICE_PERMITS, || {
-            cuda_pool_available_memory()
-                .map_or(0, |available| (available - available / 8) / DEVICE_PERMITS as usize)
+            cuda_pool_available_memory().map_or(0, |available| {
+                let reserve =
+                    if available >= 26usize << 30 { 2usize << 30 } else { available / 8 };
+                available.saturating_sub(reserve) / DEVICE_PERMITS as usize
+            })
         })
     } else {
         ProverSemaphore::new(1)

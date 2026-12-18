@@ -511,9 +511,19 @@ impl ShardWorkspace {
         if codeword {
             self.codeword + logup.max(self.openings)
         } else {
-            // The commit holds the codeword and its Merkle tree briefly, then drops it before
-            // LogUp, zerocheck, and FRI openings (which evaluate query subtrees directly).
-            (self.codeword + 3 * SCRATCH_BYTES).max(logup).max(self.zerocheck).max(self.openings)
+            // The commit holds `d_chunk` + `d_sponge` (already counted in `self.codeword`) and
+            // the truncated Merkle tree (~16 MiB), then drops them before LogUp, zerocheck, and
+            // FRI openings (which evaluate query subtrees directly).
+            (self.codeword + SCRATCH_BYTES).max(logup).max(self.zerocheck).max(self.openings)
+        }
+    }
+
+    /// Peak workspace remaining after `prove_logup_gkr` drops its materialized layers.
+    fn post_logup_peak(&self, has_codeword: bool) -> usize {
+        if has_codeword {
+            self.codeword + self.openings.max(self.zerocheck)
+        } else {
+            self.zerocheck.max(self.openings)
         }
     }
 }
@@ -1105,6 +1115,18 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                 &mut challenger,
             )
         });
+        if permit.shares_device() {
+            let cells = traces.dense().dense.len();
+            let codeword_bytes = main_data
+                .pcs_prover_data
+                .codeword_mle
+                .as_ref()
+                .map_or(0, |codeword| codeword.total_len() * size_of::<Felt>());
+            let parts = ShardWorkspace::new(codeword_bytes, cells, 0);
+            permit.shrink_to(
+                6 * cells + parts.post_logup_peak(main_data.pcs_prover_data.codeword_mle.is_some()),
+            );
+        }
         // Get the challenge for batching constraints.
         let batching_challenge = challenger.sample_ext_element::<GC::EF>();
         // Get the challenge for batching the evaluations from the GKR proof.

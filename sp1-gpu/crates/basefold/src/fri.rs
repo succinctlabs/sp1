@@ -506,7 +506,7 @@ pub fn fused_commit_chunk_budget_bytes() -> usize {
         }
         let total_vram = sp1_gpu_cudart::cuda_memory_info().map_or(0, |(_, total)| total);
         if total_vram >= 30usize << 30 {
-            4096 << 20
+            6144 << 20
         } else {
             FUSED_COMMIT_CHUNK_BUDGET_BYTES
         }
