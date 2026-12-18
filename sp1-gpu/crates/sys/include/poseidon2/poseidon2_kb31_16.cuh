@@ -234,24 +234,59 @@ class KoalaBear {
         x2 = kb_add32(t01233, t23);
     }
 
-    // Compile-time immediate (v << K) + sum64 using PTX "n" immediates so ptxas folds it into a
-    // single IMAD.WIDE.U32 instead of loading INTERNAL_DIAG_SHIFTS from __constant__ memory.
+    // True-ALU left shift via shf.l.clamp so ptxas keeps shifts off the FMA-Heavy pipe.
+    template <int K>
+    __device__ __forceinline__ static uint32_t alu_shl(uint32_t x) {
+        uint32_t y;
+        asm("shf.l.clamp.b32 %0, 0, %1, %2;" : "=r"(y) : "r"(x), "n"(K));
+        return y;
+    }
+
+    // Opaque shift-by-7 prevents ptxas folding b - (b << 7) into IMAD while preserving IADD3 fusion.
+    __device__ __forceinline__ static uint32_t opaque_shl7(uint32_t x) {
+        uint32_t y;
+        asm("shf.l.clamp.b32 %0, 0, %1, 7;" : "=r"(y) : "r"(x));
+        return y;
+    }
+
+    // Compile-time immediate (v << K) + sum64 on the ALU pipe (shf + shr + add.cc/addc)
+    // so ptxas does not fold it into FMA-Heavy IMAD.WIDE.
     template <int K>
     __device__ __forceinline__ static uint64_t
     shl_add64(uint32_t v, uint32_t sum_lo, uint32_t sum_hi) {
         uint32_t vlo, vhi, rlo, rhi;
-        asm("shl.b32 %0, %4, %6;\n\t"
+        asm("shf.l.clamp.b32 %0, 0, %4, %6;\n\t"
             "shr.u32 %1, %4, %7;\n\t"
             "add.cc.u32 %2, %0, %5;\n\t"
             "addc.u32   %3, %1, %8;\n\t"
-            : "=r"(vlo), "=r"(vhi), "=r"(rlo), "=r"(rhi)
+            : "=&r"(vlo), "=&r"(vhi), "=r"(rlo), "=r"(rhi)
             : "r"(v), "r"(sum_lo), "n"(K), "n"(32 - K), "r"(sum_hi));
         return (static_cast<uint64_t>(rhi) << 32) | rlo;
     }
 
+    // Exact ALU-only (sum_red + (v << K) * 2^-32) mod P for K in {8..15}:
+    // Write v << K = a * 2^32 + b * 2^8 with a = v >> (32-K) < 16384, b = (v << (K-8)) & 0xffffff.
+    // Since P = 127 * 2^24 + 1, 2^-24 === -127 = 1 - 2^7 (mod P), so
+    //   sum_red + a + b - (b << 7) in [-(P - 128), P + 16382],
+    // and min(s, s + P) lands in [0, P + 16256] using zero FMA-Heavy instructions.
+    template <int K>
+    __device__ __forceinline__ static uint32_t
+    lane_hi_k_iadd3(uint32_t v, uint32_t sum_red) {
+        uint32_t b;
+        if constexpr (K == 8) {
+            b = v & 0x00ffffffu;
+        } else {
+            b = alu_shl<K - 8>(v) & 0x00ffffffu;
+        }
+        const uint32_t a = v >> (32 - K);
+        const uint32_t b7 = opaque_shl7(b);
+        const uint32_t s = (sum_red + a + b) - b7;
+        return min(s, s + kb31_t::MOD);
+    }
+
     // Internal linear layer keeping lanes 1..15 in [0, MOD + 16264] without final_sub across
-    // all 20 internal rounds. Uses a 32-bit carry-chain sum and compile-time immediate shifts
-    // so ptxas emits single-instruction IMAD.WIDE.U32 and stays at ~40 regs/thread.
+    // all 20 internal rounds. Splits work across FMA-Heavy (lanes 1..8) and ALU (lanes 9..15
+    // via 2^-24 === 1 - 2^7 mod P), eliminating 560 FMA-Heavy ops per permutation.
     __device__ __forceinline__ static void internalRoundLazy(F_t state[WIDTH], F_t rc) {
         // Each state[i] <= MOD + 16264 < 2^31, so pairwise sums fit in uint32_t without carry.
         const uint32_t p0 = state[1].val + state[2].val;
@@ -301,6 +336,7 @@ class KoalaBear {
             : "=r"(s0_lo), "=r"(s0_hi)
             : "r"(lo), "r"(neg_v0), "r"(hi));
         state[0].val = monty_reduce_32((static_cast<uint64_t>(s0_hi) << 32) | s0_lo);
+        const uint32_t sum_red = monty_reduce_32((static_cast<uint64_t>(sum_hi) << 32) | sum_lo);
 
         // Lane 1 has shift multiplier 1: avoid IMAD.WIDE.
         uint32_t s1_lo, s1_hi;
@@ -317,13 +353,13 @@ class KoalaBear {
         state[6].val = monty_reduce_unreduced(shl_add64<5>(state[6].val, sum_lo, sum_hi));
         state[7].val = monty_reduce_unreduced(shl_add64<6>(state[7].val, sum_lo, sum_hi));
         state[8].val = monty_reduce_unreduced(shl_add64<7>(state[8].val, sum_lo, sum_hi));
-        state[9].val = monty_reduce_unreduced(shl_add64<8>(state[9].val, sum_lo, sum_hi));
-        state[10].val = monty_reduce_unreduced(shl_add64<9>(state[10].val, sum_lo, sum_hi));
-        state[11].val = monty_reduce_unreduced(shl_add64<10>(state[11].val, sum_lo, sum_hi));
-        state[12].val = monty_reduce_unreduced(shl_add64<11>(state[12].val, sum_lo, sum_hi));
-        state[13].val = monty_reduce_unreduced(shl_add64<12>(state[13].val, sum_lo, sum_hi));
-        state[14].val = monty_reduce_unreduced(shl_add64<13>(state[14].val, sum_lo, sum_hi));
-        state[15].val = monty_reduce_unreduced(shl_add64<15>(state[15].val, sum_lo, sum_hi));
+        state[9].val = lane_hi_k_iadd3<8>(state[9].val, sum_red);
+        state[10].val = lane_hi_k_iadd3<9>(state[10].val, sum_red);
+        state[11].val = lane_hi_k_iadd3<10>(state[11].val, sum_red);
+        state[12].val = lane_hi_k_iadd3<11>(state[12].val, sum_red);
+        state[13].val = lane_hi_k_iadd3<12>(state[13].val, sum_red);
+        state[14].val = lane_hi_k_iadd3<13>(state[14].val, sum_red);
+        state[15].val = lane_hi_k_iadd3<15>(state[15].val, sum_red);
     }
 
     __device__ static void internalLinearLayerLazy(F_t state[WIDTH]) {
@@ -351,6 +387,7 @@ class KoalaBear {
             : "=r"(s0_lo), "=r"(s0_hi)
             : "r"(lo), "r"(neg_v0), "r"(hi));
         state[0].val = monty_reduce_32((static_cast<uint64_t>(s0_hi) << 32) | s0_lo);
+        const uint32_t sum_red = monty_reduce_32((static_cast<uint64_t>(sum_hi) << 32) | sum_lo);
 
         uint32_t s1_lo, s1_hi;
         asm("add.cc.u32 %0, %2, %3;\n\t"
@@ -366,13 +403,13 @@ class KoalaBear {
         state[6].val = monty_reduce_unreduced(shl_add64<5>(state[6].val, sum_lo, sum_hi));
         state[7].val = monty_reduce_unreduced(shl_add64<6>(state[7].val, sum_lo, sum_hi));
         state[8].val = monty_reduce_unreduced(shl_add64<7>(state[8].val, sum_lo, sum_hi));
-        state[9].val = monty_reduce_unreduced(shl_add64<8>(state[9].val, sum_lo, sum_hi));
-        state[10].val = monty_reduce_unreduced(shl_add64<9>(state[10].val, sum_lo, sum_hi));
-        state[11].val = monty_reduce_unreduced(shl_add64<10>(state[11].val, sum_lo, sum_hi));
-        state[12].val = monty_reduce_unreduced(shl_add64<11>(state[12].val, sum_lo, sum_hi));
-        state[13].val = monty_reduce_unreduced(shl_add64<12>(state[13].val, sum_lo, sum_hi));
-        state[14].val = monty_reduce_unreduced(shl_add64<13>(state[14].val, sum_lo, sum_hi));
-        state[15].val = monty_reduce_unreduced(shl_add64<15>(state[15].val, sum_lo, sum_hi));
+        state[9].val = lane_hi_k_iadd3<8>(state[9].val, sum_red);
+        state[10].val = lane_hi_k_iadd3<9>(state[10].val, sum_red);
+        state[11].val = lane_hi_k_iadd3<10>(state[11].val, sum_red);
+        state[12].val = lane_hi_k_iadd3<11>(state[12].val, sum_red);
+        state[13].val = lane_hi_k_iadd3<12>(state[13].val, sum_red);
+        state[14].val = lane_hi_k_iadd3<13>(state[14].val, sum_red);
+        state[15].val = lane_hi_k_iadd3<15>(state[15].val, sum_red);
     }
 
     __device__ __forceinline__ static void finalizeLazyState(F_t state[WIDTH]) {
