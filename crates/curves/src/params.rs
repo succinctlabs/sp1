@@ -66,7 +66,13 @@ pub trait FieldParameters:
 
     /// Convert a BigUint to Limbs<F, Self::Limbs>.
     fn to_limbs_field<E: From<F>, F: Field>(x: &BigUint) -> Limbs<E, Self::Limbs> {
-        limbs_from_vec(Self::to_limbs_field_vec(x))
+        if Self::NB_LIMBS <= 64 {
+            let mut bytes = [0u8; 64];
+            crate::utils::biguint_to_le_bytes_into(x, &mut bytes[..Self::NB_LIMBS]);
+            Limbs(GenericArray::<E, Self::Limbs>::generate(|i| F::from_canonical_u8(bytes[i]).into()))
+        } else {
+            limbs_from_vec(Self::to_limbs_field_vec(x))
+        }
     }
 }
 

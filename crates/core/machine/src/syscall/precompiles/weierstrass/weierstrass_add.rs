@@ -95,7 +95,7 @@ impl<E: EllipticCurve, M: TrustMode> WeierstrassAddAssignChip<E, M> {
 
     #[allow(clippy::too_many_arguments)]
     fn populate_field_ops<F: PrimeField32>(
-        blu_events: &mut Vec<ByteLookupEvent>,
+        blu_events: &mut impl ByteRecord,
         cols: &mut WeierstrassAddAssignCols<F, E::BaseField, M>,
         p_x: BigUint,
         p_y: BigUint,
@@ -289,15 +289,16 @@ impl<F: PrimeField32, E: EllipticCurve + WeierstrassParameters, M: TrustMode> Ma
         let zero = BigUint::zero();
         let one = BigUint::one();
         let dummy_memory_record_enum = MemoryRecordEnum::Read(dummy_memory_record);
-        cols.q_access[0].populate(dummy_memory_record_enum, &mut vec![]);
-        cols.q_access[num_words_field_element].populate(dummy_memory_record_enum, &mut vec![]);
-        Self::populate_field_ops(&mut vec![], cols, zero.clone(), zero, one.clone(), one);
+        let mut dummy_blu = ();
+        cols.q_access[0].populate(dummy_memory_record_enum, &mut dummy_blu);
+        cols.q_access[num_words_field_element].populate(dummy_memory_record_enum, &mut dummy_blu);
+        Self::populate_field_ops(&mut dummy_blu, cols, zero.clone(), zero, one.clone(), one);
 
         values.par_chunks_mut(chunk_size * num_cols).enumerate().for_each(|(i, rows)| {
             rows.chunks_mut(num_cols).enumerate().for_each(|(j, row)| {
                 let idx = i * chunk_size + j;
                 if idx < events.len() {
-                    let mut new_byte_lookup_events = Vec::new();
+                    let mut new_byte_lookup_events = ();
                     let cols: &mut WeierstrassAddAssignCols<F, E::BaseField, M> = row.borrow_mut();
                     match &events[idx].1 {
                         PrecompileEvent::Secp256k1Add(event)
@@ -607,7 +608,7 @@ impl<E: EllipticCurve, M: TrustMode> WeierstrassAddAssignChip<E, M> {
     pub fn populate_row<F: PrimeField32>(
         event: &EllipticCurveAddEvent,
         cols: &mut WeierstrassAddAssignCols<F, E::BaseField, M>,
-        new_byte_lookup_events: &mut Vec<ByteLookupEvent>,
+        new_byte_lookup_events: &mut impl ByteRecord,
     ) {
         // Decode affine points.
         let p = &event.p;

@@ -1,12 +1,13 @@
 use std::fmt::Debug;
 
 use crate::air::WordAirBuilder;
-use num::{BigUint, Zero};
+use num::{BigUint, Integer, Zero};
 
 use slop_air::AirBuilder;
 use slop_algebra::PrimeField32;
 
 use sp1_core_executor::events::{ByteRecord, FieldOperation};
+use sp1_curves::utils::{biguint_to_le_bytes_into, fast_mod_inv};
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::air::SP1AirBuilder;
 use sp1_primitives::polynomial::Polynomial;
@@ -36,6 +37,9 @@ pub struct FieldOpCols<T, P: FieldParameters> {
     pub(crate) witness: Limbs<T, P::Witness>,
 }
 
+const MAX_STACK_LIMBS: usize = 64;
+const MAX_STACK_WITNESS: usize = 128;
+
 impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
     #[allow(clippy::too_many_arguments)]
     /// Populate result and carry columns from the equation (a*b + c) % modulus
@@ -47,44 +51,49 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
         c: &BigUint,
         modulus: &BigUint,
     ) -> (BigUint, BigUint) {
-        let mut p_a: Vec<u8> = a.to_bytes_le();
-        p_a.resize(P::NB_LIMBS, 0);
-        let mut p_b: Vec<u8> = b.to_bytes_le();
-        p_b.resize(P::NB_LIMBS, 0);
-        let mut p_c: Vec<u8> = c.to_bytes_le();
-        p_c.resize(P::NB_LIMBS, 0);
+        assert!(
+            P::NB_LIMBS <= MAX_STACK_LIMBS
+                && P::MODULUS_LIMBS <= MAX_STACK_LIMBS
+                && P::NB_WITNESS_LIMBS < MAX_STACK_WITNESS
+        );
+        let mut p_a = [0u8; MAX_STACK_LIMBS];
+        let mut p_b = [0u8; MAX_STACK_LIMBS];
+        let mut p_c = [0u8; MAX_STACK_LIMBS];
+        biguint_to_le_bytes_into(a, &mut p_a[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(b, &mut p_b[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(c, &mut p_c[..P::NB_LIMBS]);
 
         let mul_add = a * b + c;
-        let result = &mul_add % modulus;
-        let carry = (mul_add - &result) / modulus;
+        let (carry, result) = mul_add.div_rem(modulus);
         debug_assert!(&result < modulus);
         debug_assert!(&carry < modulus);
         debug_assert_eq!(&carry * modulus, a * b + c - &result);
 
-        let mut p_modulus: Vec<u8> = modulus.to_bytes_le();
-        p_modulus.resize(P::MODULUS_LIMBS, 0);
-        let mut p_result: Vec<u8> = result.to_bytes_le();
-        p_result.resize(P::NB_LIMBS, 0);
-        let mut p_carry: Vec<u8> = carry.to_bytes_le();
-        p_carry.resize(P::NB_LIMBS, 0);
-
-        let mut p_vanishing_limbs = vec![0i32; P::NB_WITNESS_LIMBS + 1];
-        for i in 0..P::NB_LIMBS {
-            for j in 0..P::NB_LIMBS {
-                p_vanishing_limbs[i + j] += (p_a[i] as u16 * p_b[j] as u16) as i32;
-            }
-        }
-        for i in 0..P::NB_LIMBS {
-            p_vanishing_limbs[i] += (p_c[i] as u16) as i32;
-            p_vanishing_limbs[i] -= (p_result[i] as u16) as i32;
-        }
-        for i in 0..P::NB_LIMBS {
-            for j in 0..P::MODULUS_LIMBS {
-                p_vanishing_limbs[i + j] -= (p_carry[i] as u16 * p_modulus[j] as u16) as i32;
-            }
-        }
+        let mut p_modulus = [0u8; MAX_STACK_LIMBS];
+        let mut p_result = [0u8; MAX_STACK_LIMBS];
+        let mut p_carry = [0u8; MAX_STACK_LIMBS];
+        biguint_to_le_bytes_into(modulus, &mut p_modulus[..P::MODULUS_LIMBS]);
+        biguint_to_le_bytes_into(&result, &mut p_result[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(&carry, &mut p_carry[..P::NB_LIMBS]);
 
         let len = P::NB_WITNESS_LIMBS + 1;
+        let mut p_vanishing_limbs = [0i32; MAX_STACK_WITNESS];
+        for i in 0..P::NB_LIMBS {
+            let ai = p_a[i] as i32;
+            for j in 0..P::NB_LIMBS {
+                p_vanishing_limbs[i + j] += ai * (p_b[j] as i32);
+            }
+        }
+        for i in 0..P::NB_LIMBS {
+            p_vanishing_limbs[i] += p_c[i] as i32 - p_result[i] as i32;
+        }
+        for i in 0..P::NB_LIMBS {
+            let ci = p_carry[i] as i32;
+            for j in 0..P::MODULUS_LIMBS {
+                p_vanishing_limbs[i + j] -= ci * (p_modulus[j] as i32);
+            }
+        }
+
         let mut pol_carry = p_vanishing_limbs[len - 1];
         for i in (0..len - 1).rev() {
             let ai = p_vanishing_limbs[i];
@@ -123,60 +132,65 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
         is_add: bool,
         _is_mul: bool,
     ) -> (BigUint, BigUint) {
-        let mut p_a: Vec<u8> = a.to_bytes_le();
-        p_a.resize(P::NB_LIMBS, 0);
-        let mut p_b: Vec<u8> = b.to_bytes_le();
-        p_b.resize(P::NB_LIMBS, 0);
-        let mut p_c: Vec<u8> = c.to_bytes_le();
-        p_c.resize(P::NB_LIMBS, 0);
+        assert!(
+            P::NB_LIMBS <= MAX_STACK_LIMBS
+                && P::MODULUS_LIMBS <= MAX_STACK_LIMBS
+                && P::NB_WITNESS_LIMBS < MAX_STACK_WITNESS
+        );
+        let mut p_a = [0u8; MAX_STACK_LIMBS];
+        let mut p_b = [0u8; MAX_STACK_LIMBS];
+        let mut p_c = [0u8; MAX_STACK_LIMBS];
+        biguint_to_le_bytes_into(a, &mut p_a[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(b, &mut p_b[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(c, &mut p_c[..P::NB_LIMBS]);
 
         // Compute (is_add * (a + b) + is_mul * (a * b) + c)
         let intermediate = if is_add { a + b + c } else { a * b + c };
-
-        let result = &intermediate % modulus;
-        let carry = (&intermediate - &result) / modulus;
+        let (carry, result) = intermediate.div_rem(modulus);
         debug_assert!(&result < modulus);
         debug_assert!(&carry < modulus);
         debug_assert_eq!(&carry * modulus, &intermediate - &result);
 
-        let mut p_modulus: Vec<u8> = modulus.to_bytes_le();
-        p_modulus.resize(P::MODULUS_LIMBS, 0);
-        let mut p_result: Vec<u8> = result.to_bytes_le();
-        p_result.resize(P::NB_LIMBS, 0);
-        let mut p_carry: Vec<u8> = carry.to_bytes_le();
-        p_carry.resize(P::NB_LIMBS, 0);
+        let mut p_modulus = [0u8; MAX_STACK_LIMBS];
+        let mut p_result = [0u8; MAX_STACK_LIMBS];
+        let mut p_carry = [0u8; MAX_STACK_LIMBS];
+        biguint_to_le_bytes_into(modulus, &mut p_modulus[..P::MODULUS_LIMBS]);
+        biguint_to_le_bytes_into(&result, &mut p_result[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(&carry, &mut p_carry[..P::NB_LIMBS]);
 
-        let mut p_vanishing_limbs = vec![0i32; P::NB_WITNESS_LIMBS + 1];
+        let len = P::NB_WITNESS_LIMBS + 1;
+        let mut p_vanishing_limbs = [0i32; MAX_STACK_WITNESS];
 
         // Compute the vanishing polynomial based on the operation
         if is_add {
             // For ADD: (a + b + c) - result - carry * modulus = 0
             for i in 0..P::NB_LIMBS {
-                p_vanishing_limbs[i] += (p_a[i] as u16 + p_b[i] as u16 + p_c[i] as u16) as i32;
+                p_vanishing_limbs[i] += p_a[i] as i32 + p_b[i] as i32 + p_c[i] as i32;
             }
         } else {
             // For MUL: (a * b + c) - result - carry * modulus = 0
             for i in 0..P::NB_LIMBS {
+                let ai = p_a[i] as i32;
                 for j in 0..P::NB_LIMBS {
-                    p_vanishing_limbs[i + j] += (p_a[i] as u16 * p_b[j] as u16) as i32;
+                    p_vanishing_limbs[i + j] += ai * (p_b[j] as i32);
                 }
             }
             for i in 0..P::NB_LIMBS {
-                p_vanishing_limbs[i] += (p_c[i] as u16) as i32;
+                p_vanishing_limbs[i] += p_c[i] as i32;
             }
         }
 
         // Subtract result and carry * modulus
         for i in 0..P::NB_LIMBS {
-            p_vanishing_limbs[i] -= (p_result[i] as u16) as i32;
+            p_vanishing_limbs[i] -= p_result[i] as i32;
         }
         for i in 0..P::NB_LIMBS {
+            let ci = p_carry[i] as i32;
             for j in 0..P::MODULUS_LIMBS {
-                p_vanishing_limbs[i + j] -= (p_carry[i] as u16 * p_modulus[j] as u16) as i32;
+                p_vanishing_limbs[i + j] -= ci * (p_modulus[j] as i32);
             }
         }
 
-        let len = P::NB_WITNESS_LIMBS + 1;
         let mut pol_carry = p_vanishing_limbs[len - 1];
         for i in (0..len - 1).rev() {
             let ai = p_vanishing_limbs[i];
@@ -208,13 +222,19 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
         op: FieldOperation,
         modulus: &BigUint,
     ) -> BigUint {
-        let mut p_a: Vec<u8> = a.to_bytes_le();
-        p_a.resize(P::NB_LIMBS, 0);
-        let mut p_b: Vec<u8> = b.to_bytes_le();
-        p_b.resize(P::NB_LIMBS, 0);
-        let (result, carry) = match op {
-            FieldOperation::Add => ((a + b) % modulus, (a + b - (a + b) % modulus) / modulus),
-            FieldOperation::Mul => ((a * b) % modulus, (a * b - (a * b) % modulus) / modulus),
+        assert!(
+            P::NB_LIMBS <= MAX_STACK_LIMBS
+                && P::MODULUS_LIMBS <= MAX_STACK_LIMBS
+                && P::NB_WITNESS_LIMBS < MAX_STACK_WITNESS
+        );
+        let mut p_a = [0u8; MAX_STACK_LIMBS];
+        let mut p_b = [0u8; MAX_STACK_LIMBS];
+        biguint_to_le_bytes_into(a, &mut p_a[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(b, &mut p_b[..P::NB_LIMBS]);
+
+        let (carry, result) = match op {
+            FieldOperation::Add => (a + b).div_rem(modulus),
+            FieldOperation::Mul => (a * b).div_rem(modulus),
             FieldOperation::Sub | FieldOperation::Div => unreachable!(),
         };
         debug_assert!(&result < modulus);
@@ -227,24 +247,26 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
 
         // Here we have special logic for p_modulus because to_limbs_field only works for numbers in
         // the field, but modulus can == the field modulus so it can have 1 extra limb (uint256).
-        let mut p_modulus: Vec<u8> = modulus.to_bytes_le();
-        p_modulus.resize(P::MODULUS_LIMBS, 0);
-        let mut p_result: Vec<u8> = result.to_bytes_le();
-        p_result.resize(P::NB_LIMBS, 0);
-        let mut p_carry: Vec<u8> = carry.to_bytes_le();
-        p_carry.resize(P::NB_LIMBS, 0);
+        let mut p_modulus = [0u8; MAX_STACK_LIMBS];
+        let mut p_result = [0u8; MAX_STACK_LIMBS];
+        let mut p_carry = [0u8; MAX_STACK_LIMBS];
+        biguint_to_le_bytes_into(modulus, &mut p_modulus[..P::MODULUS_LIMBS]);
+        biguint_to_le_bytes_into(&result, &mut p_result[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(&carry, &mut p_carry[..P::NB_LIMBS]);
 
-        let mut p_vanishing = vec![0i32; P::NB_WITNESS_LIMBS + 1];
+        let len = P::NB_WITNESS_LIMBS + 1;
+        let mut p_vanishing = [0i32; MAX_STACK_WITNESS];
         match op {
             FieldOperation::Add => {
                 for i in 0..P::NB_LIMBS {
-                    p_vanishing[i] += (p_a[i] as u16 + p_b[i] as u16) as i32;
+                    p_vanishing[i] += p_a[i] as i32 + p_b[i] as i32;
                 }
             }
             FieldOperation::Mul => {
                 for i in 0..P::NB_LIMBS {
+                    let ai = p_a[i] as i32;
                     for j in 0..P::NB_LIMBS {
-                        p_vanishing[i + j] += (p_a[i] as u16 * p_b[j] as u16) as i32;
+                        p_vanishing[i + j] += ai * (p_b[j] as i32);
                     }
                 }
             }
@@ -253,19 +275,19 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
 
         for i in 0..P::NB_LIMBS {
             p_vanishing[i] -= p_result[i] as i32;
+            let ci = p_carry[i] as i32;
             for j in 0..P::MODULUS_LIMBS {
-                p_vanishing[i + j] -= (p_carry[i] as u16 * p_modulus[j] as u16) as i32;
+                p_vanishing[i + j] -= ci * (p_modulus[j] as i32);
             }
         }
 
-        let len = P::NB_WITNESS_LIMBS + 1;
-        let mut carry = p_vanishing[len - 1];
+        let mut pol_carry = p_vanishing[len - 1];
         for i in (0..len - 1).rev() {
             let ai = p_vanishing[i];
-            p_vanishing[i] = carry;
-            carry = ai + carry * 256;
+            p_vanishing[i] = pol_carry;
+            pol_carry = ai + pol_carry * 256;
         }
-        debug_assert_eq!(carry, 0);
+        debug_assert_eq!(pol_carry, 0);
 
         for i in 0..P::NB_LIMBS {
             self.result[i] = F::from_canonical_u8(p_result[i]);
@@ -298,7 +320,7 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
         let result = match op {
             // If doing the subtraction operation, a - b = result, equivalent to a = result + b.
             FieldOperation::Sub => {
-                let result = (modulus.clone() + a - b) % modulus;
+                let result = (modulus + a - b) % modulus;
                 // We populate the carry, witness_low, witness_high as if we were doing an addition
                 // with result + b. But we populate `result` with the actual result
                 // of the subtraction because those columns are expected to contain
@@ -310,8 +332,6 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
             }
             // a / b = result is equivalent to a = result * b.
             FieldOperation::Div => {
-                // As modulus is prime, we can use Fermat's little theorem to compute the
-                // inverse.
                 cfg_if::cfg_if! {
                     if #[cfg(feature = "bigint-rug")] {
                         use sp1_curves::utils::{biguint_to_rug, rug_to_biguint};
@@ -323,8 +343,8 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
                             % rug_modulus.clone();
                         let result = rug_to_biguint(&rug_result);
                     } else {
-                        let result =
-                            (a * b.modpow(&(modulus.clone() - 2u32), &modulus.clone())) % modulus.clone();
+                        let b_inv = fast_mod_inv(b, modulus);
+                        let result = (a * b_inv) % modulus;
                     }
                 }
                 // We populate the carry, witness_low, witness_high as if we were doing a

@@ -87,7 +87,7 @@ impl<E: EllipticCurve + WeierstrassParameters, M: TrustMode> WeierstrassDoubleAs
     }
 
     fn populate_field_ops<F: PrimeField32>(
-        blu_events: &mut Vec<ByteLookupEvent>,
+        blu_events: &mut impl ByteRecord,
         cols: &mut WeierstrassDoubleAssignCols<F, E::BaseField, M>,
         p_x: BigUint,
         p_y: BigUint,
@@ -296,14 +296,15 @@ impl<F: PrimeField32, E: EllipticCurve + WeierstrassParameters, M: TrustMode> Ma
         let zero = BigUint::zero();
         let one = BigUint::one();
         let dummy_record_enum = MemoryRecordEnum::Write(dummy_memory_record);
-        cols.p_access[num_words_field_element].populate(dummy_record_enum, &mut vec![]);
-        Self::populate_field_ops(&mut vec![], cols, zero, one);
+        let mut dummy_blu = ();
+        cols.p_access[num_words_field_element].populate(dummy_record_enum, &mut dummy_blu);
+        Self::populate_field_ops(&mut dummy_blu, cols, zero, one);
 
         values.par_chunks_mut(chunk_size * num_cols).enumerate().for_each(|(i, rows)| {
             rows.chunks_mut(num_cols).enumerate().for_each(|(j, row)| {
                 let idx = i * chunk_size + j;
                 if idx < events.len() {
-                    let mut new_byte_lookup_events = Vec::new();
+                    let mut new_byte_lookup_events = ();
                     let cols: &mut WeierstrassDoubleAssignCols<F, E::BaseField, M> =
                         row.borrow_mut();
                     match &events[idx].1 {
@@ -350,7 +351,7 @@ impl<E: EllipticCurve + WeierstrassParameters, M: TrustMode> WeierstrassDoubleAs
     pub fn populate_row<F: PrimeField32>(
         event: &EllipticCurveDoubleEvent,
         cols: &mut WeierstrassDoubleAssignCols<F, E::BaseField, M>,
-        new_byte_lookup_events: &mut Vec<ByteLookupEvent>,
+        new_byte_lookup_events: &mut impl ByteRecord,
     ) {
         // Decode affine points.
         let p = &event.p;

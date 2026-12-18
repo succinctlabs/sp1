@@ -162,7 +162,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Poseidon2Chip<M> {
                 let cols: &mut Poseidon2Cols2<F, M> = row.borrow_mut();
 
                 if idx < events.len() {
-                    let mut byte_lookup_events = Vec::new();
+                    let mut byte_lookup_events = ();
                     let event = if let PrecompileEvent::POSEIDON2(event) = &events[idx].1 {
                         event
                     } else {

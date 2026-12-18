@@ -4,7 +4,10 @@ use num::BigUint;
 use slop_air::AirBuilder;
 use slop_algebra::PrimeField32;
 use sp1_core_executor::events::ByteRecord;
-use sp1_curves::params::{FieldParameters, Limbs};
+use sp1_curves::{
+    params::{FieldParameters, Limbs},
+    utils::{biguint_to_le_bytes_into, fast_mod_inv},
+};
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::air::SP1AirBuilder;
 use sp1_primitives::polynomial::Polynomial;
@@ -28,6 +31,9 @@ pub struct FieldDenCols<T, P: FieldParameters> {
     pub(crate) witness: Limbs<T, P::Witness>,
 }
 
+const MAX_STACK_LIMBS: usize = 64;
+const MAX_STACK_WITNESS: usize = 128;
+
 impl<F: PrimeField32, P: FieldParameters> FieldDenCols<F, P> {
     pub fn populate(
         &mut self,
@@ -36,59 +42,62 @@ impl<F: PrimeField32, P: FieldParameters> FieldDenCols<F, P> {
         b: &BigUint,
         sign: bool,
     ) -> BigUint {
+        assert!(
+            P::NB_LIMBS <= MAX_STACK_LIMBS
+                && P::MODULUS_LIMBS <= MAX_STACK_LIMBS
+                && P::NB_WITNESS_LIMBS < MAX_STACK_WITNESS
+        );
         let p = P::modulus();
-        let minus_b_int = &p - b;
-        let b_signed = if sign { b.clone() } else { minus_b_int };
-        let denominator = (b_signed + 1u32) % &(p.clone());
-        let den_inv = denominator.modpow(&(&p - 2u32), &p);
+        let denominator = if sign { (b + 1u32) % &p } else { (&p - b + 1u32) % &p };
+        let den_inv = fast_mod_inv(&denominator, &p);
         let result = (a * &den_inv) % &p;
         debug_assert_eq!(&den_inv * &denominator % &p, BigUint::from(1u32));
         debug_assert!(result < p);
 
         let equation_lhs = if sign { b * &result + &result } else { b * &result + a };
-        let equation_rhs = if sign { a.clone() } else { result.clone() };
-        let carry = (&equation_lhs - &equation_rhs) / &p;
+        let equation_rhs = if sign { a } else { &result };
+        let carry = (&equation_lhs - equation_rhs) / &p;
         debug_assert!(carry < p);
-        debug_assert_eq!(&carry * &p, &equation_lhs - &equation_rhs);
+        debug_assert_eq!(&carry * &p, &equation_lhs - equation_rhs);
 
-        let mut p_a: Vec<u8> = a.to_bytes_le();
-        p_a.resize(P::NB_LIMBS, 0);
-        let mut p_b: Vec<u8> = b.to_bytes_le();
-        p_b.resize(P::NB_LIMBS, 0);
-        let mut p_p: Vec<u8> = p.to_bytes_le();
-        p_p.resize(P::MODULUS_LIMBS, 0);
-        let mut p_result: Vec<u8> = result.to_bytes_le();
-        p_result.resize(P::NB_LIMBS, 0);
-        let mut p_carry: Vec<u8> = carry.to_bytes_le();
-        p_carry.resize(P::NB_LIMBS, 0);
+        let mut p_a = [0u8; MAX_STACK_LIMBS];
+        let mut p_b = [0u8; MAX_STACK_LIMBS];
+        let mut p_p = [0u8; MAX_STACK_LIMBS];
+        let mut p_result = [0u8; MAX_STACK_LIMBS];
+        let mut p_carry = [0u8; MAX_STACK_LIMBS];
+        biguint_to_le_bytes_into(a, &mut p_a[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(b, &mut p_b[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(&p, &mut p_p[..P::MODULUS_LIMBS]);
+        biguint_to_le_bytes_into(&result, &mut p_result[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(&carry, &mut p_carry[..P::NB_LIMBS]);
 
-        let mut p_vanishing_limbs = vec![0; P::NB_WITNESS_LIMBS + 1];
+        let len = P::NB_WITNESS_LIMBS + 1;
+        let mut p_vanishing_limbs = [0i32; MAX_STACK_WITNESS];
 
         for i in 0..P::NB_LIMBS {
+            let bi = p_b[i] as i32;
             for j in 0..P::NB_LIMBS {
-                p_vanishing_limbs[i + j] += (p_b[i] as u16 * p_result[j] as u16) as i32;
+                p_vanishing_limbs[i + j] += bi * (p_result[j] as i32);
             }
         }
 
         for i in 0..P::NB_LIMBS {
+            let ci = p_carry[i] as i32;
             for j in 0..P::MODULUS_LIMBS {
-                p_vanishing_limbs[i + j] -= (p_carry[i] as u16 * p_p[j] as u16) as i32;
+                p_vanishing_limbs[i + j] -= ci * (p_p[j] as i32);
             }
         }
 
         if sign {
             for i in 0..P::NB_LIMBS {
-                p_vanishing_limbs[i] += p_result[i] as i32;
-                p_vanishing_limbs[i] -= p_a[i] as i32;
+                p_vanishing_limbs[i] += p_result[i] as i32 - p_a[i] as i32;
             }
         } else {
             for i in 0..P::NB_LIMBS {
-                p_vanishing_limbs[i] -= p_result[i] as i32;
-                p_vanishing_limbs[i] += p_a[i] as i32;
+                p_vanishing_limbs[i] += p_a[i] as i32 - p_result[i] as i32;
             }
         }
 
-        let len = P::NB_WITNESS_LIMBS + 1;
         let mut pol_carry = p_vanishing_limbs[len - 1];
 
         for i in (0..len - 1).rev() {
