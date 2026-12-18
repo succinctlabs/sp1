@@ -11,6 +11,18 @@ struct DenseBuffer {
     /// data
     F* data;
 
+    __forceinline__ __device__ static uint32_t monty_reduce_4p2(uint64_t x) {
+        uint32_t lo = static_cast<uint32_t>(x);
+        uint32_t hi = static_cast<uint32_t>(x >> 32);
+        hi = min(hi, hi - felt_t::MOD);
+        const uint32_t red = lo * 0x7effffffu;
+        asm("mad.lo.cc.u32 %0, %2, %3, %0;\n\t"
+            "madc.hi.u32 %1, %2, %3, %1;\n\t"
+            : "+r"(lo), "+r"(hi)
+            : "r"(red), "r"(felt_t::MOD));
+        return min(hi, hi - felt_t::MOD);
+    }
+
     __forceinline__ __device__ void fixLastVariable(
         DenseBuffer<ext_t>& other,
         size_t restrictedIdx,
@@ -18,11 +30,19 @@ struct DenseBuffer {
         size_t oneIdx,
         ext_t alpha) const {
 
-        F valuesZero = F::load(data, zeroIdx);
-        F valuesOne = F::load(data, oneIdx);
+        if constexpr (sizeof(F) == sizeof(uint32_t)) {
+            uint2 v = __ldg(reinterpret_cast<const uint2*>(data + zeroIdx));
+            felt_t valuesZero(v.x);
+            felt_t valuesOne(v.y);
+            ext_t result = alpha * (valuesOne - valuesZero) + valuesZero;
+            ext_t::store(other.data, restrictedIdx, result);
+        } else {
+            F valuesZero = F::load(data, zeroIdx);
+            F valuesOne = F::load(data, oneIdx);
 
-        ext_t result = alpha * (valuesOne - valuesZero) + valuesZero;
-        ext_t::store(other.data, restrictedIdx, result);
+            ext_t result = alpha * (valuesOne - valuesZero) + valuesZero;
+            ext_t::store(other.data, restrictedIdx, result);
+        }
     }
 
     __forceinline__ __device__ void pad(DenseBuffer<ext_t>& other, size_t restrictedIdx) const {
@@ -33,7 +53,7 @@ struct DenseBuffer {
     /// w00=(1-a1)(1-a2), w01=a1(1-a2), w10=(1-a1)a2, w11=a1*a2.
     /// For base-field `felt_t` inputs, performs a single 128-bit `uint4` load and
     /// accumulates all 4 products per extension lane into a single `uint64_t`
-    /// before one Montgomery reduction — zero `ext * ext` multiplies!
+    /// before one 4p2 Montgomery reduction — zero `ext * ext` multiplies!
     __forceinline__ __device__ void fixLastTwoVariablesWeighted(
         DenseBuffer<ext_t>& other,
         size_t restrictedIdx,
@@ -51,10 +71,8 @@ struct DenseBuffer {
                                (uint64_t)w01.value[k].val * v.y +
                                (uint64_t)w10.value[k].val * v.z +
                                (uint64_t)w11.value[k].val * v.w;
-                // acc < 4 * MOD^2 < 2^64; fold hi32 into 57 bits then monty_reduce.
-                uint64_t folded = (uint64_t)(uint32_t)acc +
-                                  (uint64_t)(uint32_t)(acc >> 32) * (uint64_t)ext_t::MUL2_32;
-                result.value[k] = felt_t(felt_t::monty_reduce(folded));
+                // acc < 4 * MOD^2 < 2^64 (hi < 2 * MOD), so one direct 4p2 reduction suffices.
+                result.value[k] = felt_t(monty_reduce_4p2(acc));
             }
             ext_t::store(other.data, restrictedIdx, result);
         } else {

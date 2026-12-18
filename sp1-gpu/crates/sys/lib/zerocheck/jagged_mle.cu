@@ -2,6 +2,36 @@
 #include "tracegen/jagged_tracegen/jagged.cuh"
 #include "zerocheck/jagged_mle.cuh"
 
+namespace {
+__device__ __forceinline__ ext_t jm_shfl_xor_ext(ext_t v, int mask) {
+    ext_t out;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        out.value[k].val = __shfl_xor_sync(0xffffffffu, v.value[k].val, mask);
+    }
+    return out;
+}
+
+__device__ __forceinline__ ext_t jm_shfl_idx_ext(ext_t v, int srcLane) {
+    ext_t out;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        out.value[k].val = __shfl_sync(0xffffffffu, v.value[k].val, srcLane);
+    }
+    return out;
+}
+
+__device__ __forceinline__ ext_t jm_load_ext_ldg(const ext_t* ptr, size_t idx) {
+    uint4 v = __ldg(reinterpret_cast<const uint4*>(ptr + idx));
+    ext_t out;
+    out.value[0].val = v.x;
+    out.value[1].val = v.y;
+    out.value[2].val = v.z;
+    out.value[3].val = v.w;
+    return out;
+}
+} // namespace
+
 template <typename F>
 __global__ void fixLastVariableJagged(
     const JaggedMle<DenseBuffer<F>> inputJaggedMle,
@@ -48,9 +78,37 @@ __global__ void fixLastVariableJagged(
         const uint32_t out_start = sh_meta[4];
         const size_t out_base = ((size_t)out_start << 1) - (size_t)in_start;
 
-        for (size_t i = g0 + threadIdx.x; i < g1; i += blockDim.x) {
-            inputJaggedMle.denseData.fixLastVariable(
-                outputJaggedMle.denseData, out_base + i, i << 1, (i << 1) | 1, alpha);
+        if constexpr (sizeof(F) == sizeof(ext_t)) {
+            const uint32_t lane = threadIdx.x & 31u;
+            const uint32_t warp_off = threadIdx.x & ~31u;
+            const int dst_src_lane = (int)(((lane & 15u) << 1) | (lane >> 4));
+            const ext_t* __restrict__ in_ptr = inputJaggedMle.denseData.data;
+            ext_t* __restrict__ out_ptr = outputJaggedMle.denseData.data;
+
+            for (size_t base = g0 + warp_off; base < g1; base += blockDim.x) {
+                if (base + 32 <= g1) {
+                    const size_t in_base = base << 1;
+                    const ext_t a = jm_load_ext_ldg(in_ptr, in_base + lane);
+                    const ext_t b = jm_load_ext_ldg(in_ptr, in_base + 32 + lane);
+                    const ext_t peer = jm_shfl_xor_ext((lane & 1u) ? a : b, 1);
+                    const ext_t v0 = (lane & 1u) ? peer : a;
+                    const ext_t v1 = (lane & 1u) ? b : peer;
+                    const ext_t res = v0 + alpha * (v1 - v0);
+                    const ext_t out_val = jm_shfl_idx_ext(res, dst_src_lane);
+                    ext_t::store(out_ptr, out_base + base + lane, out_val);
+                } else {
+                    const size_t i = base + lane;
+                    if (i < g1) {
+                        inputJaggedMle.denseData.fixLastVariable(
+                            outputJaggedMle.denseData, out_base + i, i << 1, (i << 1) | 1, alpha);
+                    }
+                }
+            }
+        } else {
+            for (size_t i = g0 + threadIdx.x; i < g1; i += blockDim.x) {
+                inputJaggedMle.denseData.fixLastVariable(
+                    outputJaggedMle.denseData, out_base + i, i << 1, (i << 1) | 1, alpha);
+            }
         }
         if (threadIdx.x == 0 && g1 == (size_t)in_end && (((in_end - in_start) & 3u) != 0u)) {
             inputJaggedMle.denseData.pad(outputJaggedMle.denseData, out_base + in_end);

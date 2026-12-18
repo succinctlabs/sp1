@@ -13,6 +13,7 @@ extern "C" {
     pub fn partial_dot_koala_bear_kernel() -> KernelPtr;
     pub fn partial_dot_koala_bear_extension_kernel() -> KernelPtr;
     pub fn partial_dot_koala_bear_base_extension_kernel() -> KernelPtr;
+    pub fn partial_dot_koala_bear_base_extension_tiled4_kernel() -> KernelPtr;
 
     pub fn dot_along_short_dimension_kernel_koala_bear_base_base() -> KernelPtr;
     pub fn dot_along_short_dimension_kernel_koala_bear_base_extension() -> KernelPtr;

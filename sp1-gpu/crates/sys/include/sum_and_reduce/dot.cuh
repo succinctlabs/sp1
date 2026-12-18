@@ -16,6 +16,8 @@ extern "C" void* partial_dot_koala_bear_extension_kernel();
 
 extern "C" void* partial_dot_koala_bear_base_extension_kernel();
 
+extern "C" void* partial_dot_koala_bear_base_extension_tiled4_kernel();
+
 extern "C" void* dot_along_short_dimension_kernel_koala_bear_base_base();
 
 extern "C" void* dot_along_short_dimension_kernel_koala_bear_base_extension();

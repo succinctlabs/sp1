@@ -4,14 +4,19 @@ use sp1_gpu_sys::{
         dot_along_short_dimension_kernel_koala_bear_base_base,
         dot_along_short_dimension_kernel_koala_bear_base_extension,
         dot_along_short_dimension_kernel_koala_bear_extension_extension,
-        partial_dot_koala_bear_base_extension_kernel, partial_dot_koala_bear_extension_kernel,
-        partial_dot_koala_bear_kernel,
+        partial_dot_koala_bear_base_extension_kernel,
+        partial_dot_koala_bear_base_extension_tiled4_kernel,
+        partial_dot_koala_bear_extension_kernel, partial_dot_koala_bear_kernel,
     },
-    runtime::KernelPtr,
+    runtime::{Dim3, KernelPtr},
 };
 use sp1_primitives::{SP1ExtensionField, SP1Field};
 
-use crate::{args, reduce::partial_sum_reduction_into, DeviceCopy, DeviceTensor, TaskScope};
+use crate::{
+    args,
+    reduce::{partial_sum_reduction_into, reduce_partial_sums_into},
+    DeviceCopy, DeviceTensor, TaskScope,
+};
 
 use super::reduce::DeviceSumKernel;
 
@@ -19,6 +24,10 @@ use super::reduce::DeviceSumKernel;
 ///
 pub unsafe trait DotKernel<T: DeviceCopy, U: DeviceCopy>: DeviceSumKernel<U> {
     fn partial_dot_kernel_last_dim() -> KernelPtr;
+
+    fn partial_dot_kernel_last_dim_tiled4() -> Option<KernelPtr> {
+        None
+    }
 
     fn dot_along_short_dimension_kernel() -> KernelPtr;
 }
@@ -54,21 +63,76 @@ where
             let height = src.sizes()[dim];
             let width = src.total_len() / height;
 
-            let null_ptr = std::ptr::null::<std::ffi::c_void>();
-            let partial_args = args!(null_ptr, src.as_ptr(), scalars.as_ptr(), width, height);
             const BLOCK_SIZE: usize = 256;
             const INTIAL_STRIDE: usize = 4;
-            dst.storage.write_bytes(0, dst.total_len() * std::mem::size_of::<U>()).unwrap();
-            unsafe {
-                partial_sum_reduction_into::<U, BLOCK_SIZE, INTIAL_STRIDE, 5>(
-                    dst.as_view_mut(),
-                    TaskScope::partial_dot_kernel_last_dim(),
-                    partial_args,
-                    0,
-                    src.shape(),
-                    dim,
-                    src.backend(),
-                );
+            if let Some(tiled4_kernel) = TaskScope::partial_dot_kernel_last_dim_tiled4() {
+                if height == 0 || width == 0 {
+                    dst.storage.write_bytes(0, dst.total_len() * std::mem::size_of::<U>()).unwrap();
+                } else {
+                    let gy = width.div_ceil(4);
+                    let stride = if gy >= 16 {
+                        16
+                    } else if gy >= 4 {
+                        8
+                    } else {
+                        4
+                    };
+                    let num_reduce_blocks = height.div_ceil(BLOCK_SIZE * stride);
+                    let grid_dim: Dim3 = (num_reduce_blocks, gy, 1).into();
+                    let block_dim: Dim3 = BLOCK_SIZE.into();
+                    if num_reduce_blocks == 1 {
+                        let args =
+                            args!(dst.as_mut_ptr(), src.as_ptr(), scalars.as_ptr(), width, height);
+                        unsafe {
+                            dst.assume_init();
+                            src.backend()
+                                .launch_kernel(tiled4_kernel, grid_dim, block_dim, &args, 0)
+                                .unwrap();
+                        }
+                    } else {
+                        let mut partial_sizes = src.sizes().to_vec();
+                        partial_sizes[dim] = num_reduce_blocks;
+                        let mut partial_sums =
+                            Tensor::<U, _>::with_sizes_in(partial_sizes, src.backend().clone());
+                        let args = args!(
+                            partial_sums.as_mut_ptr(),
+                            src.as_ptr(),
+                            scalars.as_ptr(),
+                            width,
+                            height
+                        );
+                        dst.storage
+                            .write_bytes(0, dst.total_len() * std::mem::size_of::<U>())
+                            .unwrap();
+                        unsafe {
+                            partial_sums.assume_init();
+                            src.backend()
+                                .launch_kernel(tiled4_kernel, grid_dim, block_dim, &args, 0)
+                                .unwrap();
+                            reduce_partial_sums_into::<U, BLOCK_SIZE, INTIAL_STRIDE>(
+                                partial_sums,
+                                dst.as_view_mut(),
+                                dim,
+                                src.backend(),
+                            );
+                        }
+                    }
+                }
+            } else {
+                let null_ptr = std::ptr::null::<std::ffi::c_void>();
+                let partial_args = args!(null_ptr, src.as_ptr(), scalars.as_ptr(), width, height);
+                dst.storage.write_bytes(0, dst.total_len() * std::mem::size_of::<U>()).unwrap();
+                unsafe {
+                    partial_sum_reduction_into::<U, BLOCK_SIZE, INTIAL_STRIDE, 5>(
+                        dst.as_view_mut(),
+                        TaskScope::partial_dot_kernel_last_dim(),
+                        partial_args,
+                        0,
+                        src.shape(),
+                        dim,
+                        src.backend(),
+                    );
+                }
             }
         }
         0 => {
@@ -137,6 +201,10 @@ unsafe impl DotKernel<SP1ExtensionField, SP1ExtensionField> for TaskScope {
 unsafe impl DotKernel<SP1Field, SP1ExtensionField> for TaskScope {
     fn partial_dot_kernel_last_dim() -> KernelPtr {
         unsafe { partial_dot_koala_bear_base_extension_kernel() }
+    }
+
+    fn partial_dot_kernel_last_dim_tiled4() -> Option<KernelPtr> {
+        Some(unsafe { partial_dot_koala_bear_base_extension_tiled4_kernel() })
     }
 
     fn dot_along_short_dimension_kernel() -> KernelPtr {

@@ -362,8 +362,8 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
             let real_height = input_data.main_poly_height(name).unwrap();
             if num_interactions > 0 {
                 let is_padding = real_height == 0;
-                let num_quads = if is_padding { 1 } else { real_height >> 2 };
-                let blocks_x = num_quads.div_ceil(BLOCK_SIZE) as u32;
+                let num_pairs = if is_padding { 1 } else { real_height >> 1 };
+                let blocks_x = num_pairs.div_ceil(BLOCK_SIZE) as u32;
                 let chip_blocks = blocks_x * (num_interactions as u32);
                 let (preprocessed, main) =
                     unsafe { (input_data.preprocessed_ptr(name), input_data.main_ptr(name)) };

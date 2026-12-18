@@ -1219,8 +1219,66 @@ __global__ void paddedHadamardFixAndSum(
     ext_t evalZero = ext_t::zero();
     ext_t evalHalf = ext_t::zero();
 
-    for (size_t i = blockDim.x * blockIdx.x + threadIdx.x; i < halfOutputHeight;
-         i += blockDim.x * gridDim.x) {
+    size_t remStartPair = 0;
+    if ((blockDim.x & 31u) == 0u) {
+        const size_t fullWarpChunks = inputHeight >> 6;  // 64 inputs -> 32 outputs -> 16 pairs
+        const uint32_t lane = threadIdx.x & 31u;
+        const int dstSrcLane = static_cast<int>(((lane & 15u) << 1) | (lane >> 4));
+        const size_t warpId =
+            (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+        const size_t numWarps = (static_cast<size_t>(gridDim.x) * blockDim.x) >> 5;
+
+        auto loadExtLdg = [](const ext_t* __restrict__ ptr, size_t idx) -> ext_t {
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(ptr + idx));
+            ext_t r;
+            r.value[0].val = v.x;
+            r.value[1].val = v.y;
+            r.value[2].val = v.z;
+            r.value[3].val = v.w;
+            return r;
+        };
+
+        for (size_t chunk = warpId; chunk < fullWarpChunks; chunk += numWarps) {
+            const size_t inBase = chunk << 6;
+            const size_t outBase = chunk << 5;
+
+            const ext_t ba = loadExtLdg(base_input, inBase + lane);
+            const ext_t bb = loadExtLdg(base_input, inBase + 32 + lane);
+            const ext_t bPeer = shflXorExtJs((lane & 1u) ? ba : bb, 1);
+            const ext_t b0 = (lane & 1u) ? bPeer : ba;
+            const ext_t b1 = (lane & 1u) ? bb : bPeer;
+            const ext_t pRaw = b0 + alpha * (b1 - b0);
+            const ext_t p = shflIdxExtJs(pRaw, dstSrcLane);
+            ext_t::store(base_output, outBase + lane, p);
+
+            const ext_t ea = loadExtLdg(ext_input, inBase + lane);
+            const ext_t eb = loadExtLdg(ext_input, inBase + 32 + lane);
+            const ext_t ePeer = shflXorExtJs((lane & 1u) ? ea : eb, 1);
+            const ext_t e0 = (lane & 1u) ? ePeer : ea;
+            const ext_t e1 = (lane & 1u) ? eb : ePeer;
+            const ext_t qRaw = e0 + alpha * (e1 - e0);
+            const ext_t q = shflIdxExtJs(qRaw, dstSrcLane);
+            ext_t::store(ext_output, outBase + lane, q);
+
+            // Even lanes compute pair1.p * pair1.q -> evalZero;
+            // odd lanes compute (pair1.p + pair2.p) * (pair1.q + pair2.q) -> evalHalf.
+            const ext_t pPeer = shflXorExtJs(p, 1);
+            const ext_t qPeer = shflXorExtJs(q, 1);
+            const ext_t lhs = (lane & 1u) ? (pPeer + p) : p;
+            const ext_t rhs = (lane & 1u) ? (qPeer + q) : q;
+            const ext_t prod = lhs * rhs;
+            if (lane & 1u) {
+                evalHalf += prod;
+            } else {
+                evalZero += prod;
+            }
+        }
+        remStartPair = fullWarpChunks << 4;
+    }
+
+    for (size_t i = remStartPair + static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x;
+         i < halfOutputHeight;
+         i += static_cast<size_t>(blockDim.x) * gridDim.x) {
         const size_t firstIdx = i << 1;
         const size_t secondIdx = firstIdx + 1;
 
