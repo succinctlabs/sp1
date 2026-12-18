@@ -593,11 +593,11 @@ __global__ void gatherDftQuerySubtreesKernel(
     }
 }
 
-// High-occupancy 1024-thread (2 warps/column, TILE_Q=16 for 64B coalesced loads/stores, 16
-// regs/thread for P_NZ=1024 or 8 regs/thread for P_NZ=512) Pass 1 of 2-pass batched zero-padded
-// coset DIF NTT. Uses precomputed host c64_mask & compact (p, slot) list in MODE == 1.
+// High-occupancy 512-thread (2 warps/column, TILE_Q=8 for 32B sector-aligned loads/stores, 16
+// regs/thread for P_NZ=1024 or 8 regs/thread for P_NZ=512, 32/16 KiB SMEM -> 3 blocks/SM = 100%
+// occupancy) Pass 1 of 2-pass batched zero-padded coset DIF NTT.
 template <uint32_t P_NZ, int MODE = 0>
-__global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
+__global__ __launch_bounds__(512, 3) void zeroPaddedCosetNttPass1_512(
     fr_t* __restrict__ d_out,
     const fr_t* __restrict__ d_in,
     uint32_t lg_ext,
@@ -610,22 +610,22 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
     uint32_t num_slots = 0u,
     uint32_t poly_start = 0u) {
     static_assert(P_NZ == 512u || P_NZ == 1024u, "P_NZ must be 512 or 1024");
-    constexpr uint32_t TILE_Q = 16u;
+    constexpr uint32_t TILE_Q = 8u;
     constexpr uint32_t R1_nz = (P_NZ == 1024u) ? 10u : 9u;
     constexpr uint32_t IN_PER_THR = P_NZ >> 6; // 16 for 1024, 8 for 512
 
     extern __shared__ fr_t s_work[];
-    auto swiz = [](uint32_t p, uint32_t q) { return (p << 4) | (q ^ ((p >> 1) & 15u)); };
+    auto swiz = [](uint32_t p, uint32_t q) { return (p << 3) | (q ^ ((p >> 2) & 7u)); };
 
     const uint32_t poly = blockIdx.y;
     const uint32_t chunk_polys = gridDim.y;
     const uint32_t tid = threadIdx.x;
-    const uint32_t g_q_loc = tid & 15u;
-    const uint32_t g_p_tid = tid >> 4; // 0..63
+    const uint32_t g_q_loc = tid & 7u;
+    const uint32_t g_p_tid = tid >> 3; // 0..63
     const uint32_t q_g = blockIdx.x * TILE_Q + g_q_loc;
 
-    const uint32_t warp = tid >> 5; // 0..31
-    const uint32_t w_q = warp >> 1; // 0..15
+    const uint32_t warp = tid >> 5; // 0..15
+    const uint32_t w_q = warp >> 1; // 0..7
     const uint32_t sub_w = warp & 1u;
     const uint32_t lane = tid & 31u;
     const uint32_t q_w = blockIdx.x * TILE_Q + w_q;
@@ -1598,14 +1598,14 @@ static inline cudaError_t launch_pass1_1024(
     uint32_t num_slots,
     uint32_t poly_start,
     const cudaStream_t stream) {
-    constexpr size_t smem = static_cast<size_t>(P_NZ) * 16u * sizeof(fr_t);
-    if constexpr (smem > 48u * 1024u) {
+    constexpr size_t smem = static_cast<size_t>(P_NZ) * 8u * sizeof(fr_t);
+    if constexpr (smem >= 32u * 1024u) {
         static std::atomic<bool> attr_set{false};
         if (!attr_set.load(std::memory_order_acquire)) {
             cudaError_t err = cudaFuncSetAttribute(
                 zeroPaddedCosetNttPass1_512<P_NZ, MODE>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(smem));
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                100);
             if (err != cudaSuccess) {
                 return err;
             }
@@ -1613,8 +1613,8 @@ static inline cudaError_t launch_pass1_1024(
         }
     }
     const uint32_t Q = 1u << R2;
-    dim3 grid(Q / 16u, poly_count, 1u);
-    zeroPaddedCosetNttPass1_512<P_NZ, MODE><<<grid, dim3(1024u, 1u, 1u), smem, stream>>>(
+    dim3 grid(Q / 8u, poly_count, 1u);
+    zeroPaddedCosetNttPass1_512<P_NZ, MODE><<<grid, dim3(512u, 1u, 1u), smem, stream>>>(
         d_out,
         d_in,
         lg_ext,

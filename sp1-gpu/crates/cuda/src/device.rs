@@ -5,7 +5,7 @@ use std::{
 
 use crate::{CudaError, TaskScope};
 use slop_alloc::{mem::CopyError, CopyIntoBackend, CopyToBackend, CpuBackend};
-use sp1_gpu_sys::runtime::{cuda_get_device_name, cuda_mem_get_info};
+use sp1_gpu_sys::runtime::{cuda_get_device_name, cuda_get_sm_count, cuda_mem_get_info};
 
 pub trait DeviceCopy: Copy + 'static + Sized {}
 
@@ -26,6 +26,20 @@ pub fn cuda_pool_available_memory() -> Result<usize, CudaError> {
         sp1_gpu_sys::runtime::cuda_pool_available_memory(&mut available)
     })?;
     Ok(available)
+}
+
+/// Returns the number of streaming multiprocessors (SMs) on the current CUDA device.
+///
+/// Cached for the lifetime of the process on first success.
+pub fn cuda_sm_count() -> Result<usize, CudaError> {
+    static SM_COUNT: OnceLock<usize> = OnceLock::new();
+    if let Some(&count) = SM_COUNT.get() {
+        return Ok(count);
+    }
+    let mut sm_count: std::ffi::c_int = 0;
+    CudaError::result_from_ffi(unsafe { cuda_get_sm_count(&mut sm_count) })?;
+    let count = usize::try_from(sm_count).unwrap_or(1).max(1);
+    Ok(*SM_COUNT.get_or_init(|| count))
 }
 
 /// Returns the name of the CUDA device the calling thread is bound to, e.g. `"NVIDIA L4"`.

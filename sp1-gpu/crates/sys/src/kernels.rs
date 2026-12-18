@@ -191,6 +191,7 @@ extern "C" {
 
     // LogUp GKR kernels - Execution operations
     pub fn logup_gkr_circuit_transition() -> KernelPtr;
+    pub fn logup_gkr_circuit_transition_2() -> KernelPtr;
     pub fn logup_gkr_populate_last_circuit_layer() -> KernelPtr;
     pub fn logup_gkr_populate_last_circuit_layer_batched() -> KernelPtr;
     pub fn logup_gkr_populate_first_and_transition() -> KernelPtr;
@@ -229,8 +230,10 @@ extern "C" {
 
     // ******** Jagged sumcheck kernels ********
     pub fn jagged_two_round_sum_as_poly() -> KernelPtr;
+    pub fn jagged_two_round_sum_as_poly_factored() -> KernelPtr;
     pub fn jagged_two_round_fix_and_sum() -> KernelPtr;
     pub fn jagged_two_round_sum_after_two() -> KernelPtr;
+    pub fn jagged_two_round_sum_after_two_factored() -> KernelPtr;
     pub fn jagged_four_round_fix_and_sum() -> KernelPtr;
     pub fn jagged_fold_eq_z_row_2() -> KernelPtr;
     pub fn jagged_sumcheck_fused_tail_duplex() -> KernelPtr;

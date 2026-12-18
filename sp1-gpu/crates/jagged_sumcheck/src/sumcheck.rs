@@ -2,14 +2,21 @@ use std::any::Any;
 
 use sp1_gpu_challenger::KoalaBearDuplexChallenger;
 use sp1_gpu_cudart::{
-    args,
+    args, cuda_sm_count,
     sys::kernels::{
         jagged_fold_eq_z_row_2, jagged_four_round_fix_and_sum, jagged_sumcheck_fused_tail_duplex,
-        jagged_two_round_fix_and_sum, jagged_two_round_sum_after_two, jagged_two_round_sum_as_poly,
+        jagged_two_round_fix_and_sum, jagged_two_round_sum_after_two,
+        jagged_two_round_sum_after_two_factored, jagged_two_round_sum_as_poly,
+        jagged_two_round_sum_as_poly_factored,
         mle_fix_last_variable_koala_bear_ext_ext_zero_padding, padded_hadamard_fix_and_sum,
     },
     DeviceBuffer, DeviceMle, DeviceTensor, TaskScope,
 };
+
+#[inline]
+fn sm_wave_grid_cap(blocks_per_sm: usize) -> usize {
+    cuda_sm_count().unwrap_or(128).saturating_mul(blocks_per_sm).max(1)
+}
 
 use itertools::Itertools;
 use slop_algebra::{
@@ -273,23 +280,34 @@ fn two_round_sum_as_poly<'a>(
 
     const BLOCK_SIZE: usize = 256;
     let half_height = height >> 1;
-    let grid_size_x = half_height.div_ceil(BLOCK_SIZE * 2).clamp(1, 512);
+    let grid_size_x = half_height.div_ceil(BLOCK_SIZE * 2).clamp(1, sm_wave_grid_cap(4));
     let mut evaluations =
         Tensor::<Ext, TaskScope>::with_sizes_in([8, grid_size_x], backend.clone());
 
     let num_cols: u32 = poly.base.start_indices.len().saturating_sub(1) as u32;
-    let (eq_mid128, eq_hi, eq2_4) = factored
-        .map_or((std::ptr::null(), std::ptr::null(), std::ptr::null()), |f| {
-            (f.mid128_ptr(), f.hi_p1_ptr(), f.eq2_ptr())
-        });
-
     unsafe {
         evaluations.assume_init();
-        let args =
-            args!(evaluations.as_mut_ptr(), poly.as_ptr(), num_cols, eq_mid128, eq_hi, eq2_4);
-        backend
-            .launch_kernel(jagged_two_round_sum_as_poly(), grid_size_x, BLOCK_SIZE, &args, 0)
-            .unwrap();
+        if let Some(f) = factored.filter(|_| num_cols > 0) {
+            let eq_mid128 = f.mid128_ptr();
+            let eq_hi = f.hi_p1_ptr();
+            let eq2_4 = f.eq2_ptr();
+            let args =
+                args!(evaluations.as_mut_ptr(), poly.as_ptr(), num_cols, eq_mid128, eq_hi, eq2_4);
+            backend
+                .launch_kernel(
+                    jagged_two_round_sum_as_poly_factored(),
+                    grid_size_x,
+                    BLOCK_SIZE,
+                    &args,
+                    0,
+                )
+                .unwrap();
+        } else {
+            let args = args!(evaluations.as_mut_ptr(), poly.as_ptr());
+            backend
+                .launch_kernel(jagged_two_round_sum_as_poly(), grid_size_x, BLOCK_SIZE, &args, 0)
+                .unwrap();
+        }
     }
 
     // Copy the <= 512 per-block partial sums per grid point directly to host and reduce on CPU,
@@ -393,33 +411,45 @@ fn two_round_sum_after_two<'a>(
 
     const BLOCK_SIZE: usize = 256;
     let num_blocks_16 = height >> 3;
-    let grid_size_x = num_blocks_16.div_ceil(BLOCK_SIZE * 2).clamp(1, 512);
+    let grid_size_x = num_blocks_16.div_ceil(BLOCK_SIZE * 2).clamp(1, sm_wave_grid_cap(4));
     let mut evaluations =
         Tensor::<Ext, TaskScope>::with_sizes_in([8, grid_size_x], backend.clone());
-    let eq_z_row_2_ptr = eq_z_row_2.map_or(std::ptr::null(), |b| b.as_ptr());
     let num_cols: u32 = poly.base.start_indices.len().saturating_sub(1) as u32;
-    let (eq_mid64, eq_hi, eq_next2_4, scale12) = factored
-        .map_or((std::ptr::null(), std::ptr::null(), std::ptr::null(), Ext::zero()), |f| {
-            (f.mid64_ptr(), f.hi_p2_ptr(), f.next2_ptr(), f.scale12(alpha_1, alpha_2))
-        });
-
     unsafe {
         evaluations.assume_init();
-        let args = args!(
-            evaluations.as_mut_ptr(),
-            poly.as_ptr(),
-            alpha_1,
-            alpha_2,
-            eq_z_row_2_ptr,
-            num_cols,
-            eq_mid64,
-            eq_hi,
-            eq_next2_4,
-            scale12
-        );
-        backend
-            .launch_kernel(jagged_two_round_sum_after_two(), grid_size_x, BLOCK_SIZE, &args, 0)
-            .unwrap();
+        if let Some(f) = factored.filter(|_| num_cols > 0) {
+            let eq_mid64 = f.mid64_ptr();
+            let eq_hi = f.hi_p2_ptr();
+            let eq_next2_4 = f.next2_ptr();
+            let scale12 = f.scale12(alpha_1, alpha_2);
+            let args = args!(
+                evaluations.as_mut_ptr(),
+                poly.as_ptr(),
+                alpha_1,
+                alpha_2,
+                num_cols,
+                eq_mid64,
+                eq_hi,
+                eq_next2_4,
+                scale12
+            );
+            backend
+                .launch_kernel(
+                    jagged_two_round_sum_after_two_factored(),
+                    grid_size_x,
+                    BLOCK_SIZE,
+                    &args,
+                    0,
+                )
+                .unwrap();
+        } else {
+            let eq_z_row_2_ptr = eq_z_row_2.map_or(std::ptr::null(), |b| b.as_ptr());
+            let args =
+                args!(evaluations.as_mut_ptr(), poly.as_ptr(), alpha_1, alpha_2, eq_z_row_2_ptr);
+            backend
+                .launch_kernel(jagged_two_round_sum_after_two(), grid_size_x, BLOCK_SIZE, &args, 0)
+                .unwrap();
+        }
     }
 
     let host_evals = unsafe { evaluations.storage.copy_into_host_vec() };
@@ -452,7 +482,7 @@ fn fix_four_and_sum_fifth_round<'a>(
 
     const BLOCK_SIZE: usize = 256;
     let total_iters = height >> 4;
-    let grid_size_x = total_iters.div_ceil(BLOCK_SIZE * 2).clamp(1, 512);
+    let grid_size_x = total_iters.div_ceil(BLOCK_SIZE * 2).clamp(1, sm_wave_grid_cap(4));
     let mut evaluations =
         Tensor::<Ext, TaskScope>::with_sizes_in([2, grid_size_x], backend.clone());
     let eq_z_row_4_ptr = eq_z_row_4.map_or(std::ptr::null(), |b| b.as_ptr());
@@ -528,7 +558,7 @@ fn fix_two_and_sum_first_rounds<'a>(
     // populate the new layer
     const BLOCK_SIZE: usize = 256;
     let total_iters = height >> 2;
-    let grid_size_x = total_iters.div_ceil(BLOCK_SIZE * 4).clamp(1, 256);
+    let grid_size_x = total_iters.div_ceil(BLOCK_SIZE * 4).clamp(1, sm_wave_grid_cap(4));
     let mut evaluations =
         Tensor::<Ext, TaskScope>::with_sizes_in([2, grid_size_x], backend.clone());
 
@@ -592,7 +622,7 @@ fn padded_hadamard_fix_and_sum_round(
         Tensor::with_sizes_in([1, output_height], backend.clone());
 
     const BLOCK_SIZE: usize = 256;
-    let grid_size_x = half_output_height.div_ceil(BLOCK_SIZE * 4).clamp(1, 256);
+    let grid_size_x = half_output_height.div_ceil(BLOCK_SIZE * 4).clamp(1, sm_wave_grid_cap(4));
     let num_tiles = BLOCK_SIZE / 32;
     let shared_mem = num_tiles * std::mem::size_of::<Ext>();
 
@@ -1046,6 +1076,7 @@ mod tests {
                 assert_eq!(evals_opt, evals_ref);
                 assert_eq!(stacked_opt.to_host().unwrap(), stacked_ref.to_host().unwrap());
             }
-        });
+        })
+        .unwrap();
     }
 }

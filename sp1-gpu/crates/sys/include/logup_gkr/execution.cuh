@@ -3,6 +3,7 @@
 #include "tracegen/jagged_tracegen/jagged.cuh"
 
 extern "C" void* logup_gkr_circuit_transition();
+extern "C" void* logup_gkr_circuit_transition_2();
 extern "C" void* logup_gkr_populate_last_circuit_layer();
 extern "C" void* logup_gkr_populate_last_circuit_layer_batched();
 extern "C" void* logup_gkr_populate_first_and_transition();

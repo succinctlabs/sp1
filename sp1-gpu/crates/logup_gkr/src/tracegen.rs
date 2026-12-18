@@ -23,7 +23,8 @@ use tracing::instrument;
 
 use crate::{
     execution::{
-        first_layer_transition_with_meta, layer_transition_with_meta, DeviceLogUpGkrOutput,
+        first_layer_transition_with_meta, layer_transition2_with_meta, layer_transition_with_meta,
+        DeviceLogUpGkrOutput, LayerMeta,
     },
     extract_outputs,
     interactions::{Interactions, InteractionsRaw},
@@ -152,9 +153,8 @@ fn generate_first_layer_with_counts<'a>(
             let half_height = matrix_height.div_ceil(2);
             let blocks_x = half_height.div_ceil(BLOCK_SIZE) as u32;
             let chip_blocks = blocks_x * (num_interactions as u32);
-            let (preprocessed, main) = unsafe {
-                (input_data.preprocessed_ptr(name), input_data.main_ptr(name))
-            };
+            let (preprocessed, main) =
+                unsafe { (input_data.preprocessed_ptr(name), input_data.main_ptr(name)) };
             descs.push(BatchedTracegenChipDesc {
                 interactions: interactions.as_raw(),
                 preprocessed,
@@ -365,9 +365,8 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
                 let num_quads = if is_padding { 1 } else { real_height >> 2 };
                 let blocks_x = num_quads.div_ceil(BLOCK_SIZE) as u32;
                 let chip_blocks = blocks_x * (num_interactions as u32);
-                let (preprocessed, main) = unsafe {
-                    (input_data.preprocessed_ptr(name), input_data.main_ptr(name))
-                };
+                let (preprocessed, main) =
+                    unsafe { (input_data.preprocessed_ptr(name), input_data.main_ptr(name)) };
                 descs.push(BatchedTracegenChipDesc {
                     interactions: interactions.as_raw(),
                     preprocessed,
@@ -508,8 +507,33 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
         materialized_layers.push(layer);
         (num_row_variables, num_interaction_variables)
     };
-    for i in 0..num_row_variables - 2 {
-        let (si, sli, ci, cli, out_height) = layer_specs[i as usize + 2];
+    let num_transitions = (num_row_variables - 2) as usize;
+    let mut i = 0usize;
+    while i + 1 < num_transitions {
+        let (s1, sl1, c1, cl1, h1) = layer_specs[i + 2];
+        let (s2, sl2, c2, cl2, h2) = layer_specs[i + 3];
+        let mid_meta = LayerMeta {
+            start_indices: async_d2d_slice(&flat_dev, s1, sl1, &backend),
+            row_counts: async_d2d_slice(&flat_dev, c1, cl1, &backend),
+            height: h1,
+        };
+        let out_meta = LayerMeta {
+            start_indices: async_d2d_slice(&flat_dev, s2, sl2, &backend),
+            row_counts: async_d2d_slice(&flat_dev, c2, cl2, &backend),
+            height: h2,
+        };
+        let prev = match materialized_layers.last().unwrap() {
+            GkrCircuitLayer::Materialized(l) => l,
+            _ => unreachable!(),
+        };
+        let (mid_layer, out_layer) = tracing::trace_span!("gkr transition2", layer = i)
+            .in_scope(|| layer_transition2_with_meta(prev, mid_meta, out_meta));
+        materialized_layers.push(GkrCircuitLayer::Materialized(mid_layer));
+        materialized_layers.push(GkrCircuitLayer::Materialized(out_layer));
+        i += 2;
+    }
+    if i < num_transitions {
+        let (si, sli, ci, cli, out_height) = layer_specs[i + 2];
         let start_dev = async_d2d_slice(&flat_dev, si, sli, &backend);
         let counts_dev = async_d2d_slice(&flat_dev, ci, cli, &backend);
         let prev = match materialized_layers.last().unwrap() {

@@ -96,8 +96,103 @@ __global__ void extractOutput(
     }
 }
 
+__global__ __launch_bounds__(256, 3) void logUpCircuitTransition2(
+    const JaggedMle<JaggedGkrLayer> inputJaggedMle,
+    JaggedMle<JaggedGkrLayer> midJaggedMle,
+    JaggedMle<JaggedGkrLayer> outJaggedMle) {
+
+    const size_t height = inputJaggedMle.denseData.height;
+    const size_t totalTiles = (height + 255u) >> 8;
+    const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
+    const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
+    const uint32_t tid = threadIdx.x;
+
+    const ext_t* __restrict__ inLayer = inputJaggedMle.denseData.layer;
+    ext_t* __restrict__ midLayer = midJaggedMle.denseData.layer;
+    ext_t* __restrict__ outLayer = outJaggedMle.denseData.layer;
+    const size_t midHeight = midJaggedMle.denseData.height;
+    const size_t outHeight = outJaggedMle.denseData.height;
+
+    for (size_t t = tileStart; t < tileEnd; t++) {
+        const size_t base = t << 8;
+        const size_t limit = (base + 256u < height) ? (base + 256u) : height;
+        const size_t colFirst = inputJaggedMle.colIndex[base];
+        const size_t colLast = inputJaggedMle.colIndex[limit - 1u];
+        const size_t i = base + tid;
+        if (i >= limit) {
+            continue;
+        }
+        const size_t col = (colFirst == colLast) ? colFirst : inputJaggedMle.colIndex[i];
+        const size_t start0 = inputJaggedMle.startIndices[col];
+        const size_t h0 = inputJaggedMle.startIndices[col + 1u] - start0;
+        const size_t rowIdx = i - start0;
+        const size_t zeroIdx = i << 1;
+
+        const size_t r1 = (static_cast<size_t>(midJaggedMle.startIndices[col]) << 1) + rowIdx;
+        const size_t r2 =
+            (static_cast<size_t>(outJaggedMle.startIndices[col]) << 1) + (rowIdx >> 1);
+
+        ext_t n0, d0, n1, d1;
+        {
+            const CircuitValues v0 = CircuitValues::load(inLayer, zeroIdx, height);
+            n0 = v0.denominatorOne * v0.numeratorZero + v0.denominatorZero * v0.numeratorOne;
+            d0 = v0.denominatorOne * v0.denominatorZero;
+            ext_t::store(midLayer, r1, n0);
+            ext_t::store(midLayer, 4 * midHeight + r1, d0);
+        }
+        {
+            const CircuitValues v1 = CircuitValues::load(inLayer, zeroIdx + 1u, height);
+            n1 = v1.denominatorOne * v1.numeratorZero + v1.denominatorZero * v1.numeratorOne;
+            d1 = v1.denominatorOne * v1.denominatorZero;
+            ext_t::store(midLayer, 2 * midHeight + r1, n1);
+            ext_t::store(midLayer, 6 * midHeight + r1, d1);
+        }
+
+        // Immediately fuse L1 -> L2 in registers (zero shuffles, zero SMEM):
+        // even rowIdx writes L2 channels (0, 4); odd rowIdx writes L2 channels (2, 6).
+        const ext_t n2 = d1 * n0 + d0 * n1;
+        const ext_t d2 = d1 * d0;
+        if ((rowIdx & 1u) == 0u) {
+            ext_t::store(outLayer, r2, n2);
+            ext_t::store(outLayer, 4 * outHeight + r2, d2);
+        } else {
+            ext_t::store(outLayer, 2 * outHeight + r2, n2);
+            ext_t::store(outLayer, 6 * outHeight + r2, d2);
+            midJaggedMle.colIndex[r1 >> 1] = col;
+            if ((rowIdx & 3u) == 3u) {
+                outJaggedMle.colIndex[r2 >> 1] = col;
+            }
+        }
+
+        if (rowIdx == h0 - 1u) {
+            const size_t h1 = midJaggedMle.startIndices[col + 1u] - midJaggedMle.startIndices[col];
+            if (h0 & 3u) {
+                inputJaggedMle.denseData.pad(midJaggedMle.denseData, r1 + 1u);
+                inputJaggedMle.denseData.pad(midJaggedMle.denseData, r1 + 2u);
+                midJaggedMle.colIndex[(r1 >> 1) + 1u] = col;
+
+                inputJaggedMle.denseData.pad(outJaggedMle.denseData, r2 + 1u);
+                outJaggedMle.colIndex[r2 >> 1] = col;
+                if (h1 & 3u) {
+                    inputJaggedMle.denseData.pad(outJaggedMle.denseData, r2 + 2u);
+                    inputJaggedMle.denseData.pad(outJaggedMle.denseData, r2 + 3u);
+                    outJaggedMle.colIndex[(r2 >> 1) + 1u] = col;
+                }
+            } else if (h1 & 3u) {
+                inputJaggedMle.denseData.pad(outJaggedMle.denseData, r2 + 1u);
+                inputJaggedMle.denseData.pad(outJaggedMle.denseData, r2 + 2u);
+                outJaggedMle.colIndex[(r2 >> 1) + 1u] = col;
+            }
+        }
+    }
+}
+
 extern "C" void* logup_gkr_circuit_transition() {
     return (void*)logUpCircuitTransition;
+}
+
+extern "C" void* logup_gkr_circuit_transition_2() {
+    return (void*)logUpCircuitTransition2;
 }
 
 extern "C" void* logup_gkr_extract_output() { return (void*)extractOutput; }

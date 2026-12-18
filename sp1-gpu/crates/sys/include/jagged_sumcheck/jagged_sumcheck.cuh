@@ -4,8 +4,10 @@
 #include <stdio.h>
 
 extern "C" void* jagged_two_round_sum_as_poly();
+extern "C" void* jagged_two_round_sum_as_poly_factored();
 extern "C" void* jagged_two_round_fix_and_sum();
 extern "C" void* jagged_two_round_sum_after_two();
+extern "C" void* jagged_two_round_sum_after_two_factored();
 extern "C" void* jagged_four_round_fix_and_sum();
 extern "C" void* jagged_fold_eq_z_row_2();
 extern "C" void* jagged_sumcheck_fused_tail_duplex();

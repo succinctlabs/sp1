@@ -2,7 +2,8 @@ use slop_alloc::{Buffer, HasBackend};
 use sp1_gpu_cudart::{
     args,
     sys::kernels::{
-        logup_gkr_circuit_transition, logup_gkr_extract_output, logup_gkr_first_layer_transition,
+        logup_gkr_circuit_transition, logup_gkr_circuit_transition_2, logup_gkr_extract_output,
+        logup_gkr_first_layer_transition,
     },
     DeviceMle,
 };
@@ -77,6 +78,75 @@ pub(crate) fn layer_transition_with_meta(
         num_row_variables: layer.num_row_variables - 1,
         num_interaction_variables: layer.num_interaction_variables,
     }
+}
+
+pub(crate) struct LayerMeta {
+    pub start_indices: Buffer<u32, sp1_gpu_cudart::TaskScope>,
+    pub row_counts: Buffer<u32, sp1_gpu_cudart::TaskScope>,
+    pub height: usize,
+}
+
+/// Fused 2-layer transition: computes both `L1` and `L2` in a single pass over `L0`, eliminating
+/// the DRAM read of `L1` and halving kernel launches.
+pub(crate) fn layer_transition2_with_meta(
+    layer: &GkrLayer,
+    mid_meta: LayerMeta,
+    out_meta: LayerMeta,
+) -> (GkrLayer, GkrLayer) {
+    let backend = layer.jagged_mle.backend();
+    let height = layer.jagged_mle.dense_data.height;
+
+    let mid_layer: Tensor<Ext, _> =
+        Tensor::with_sizes_in([4, 1, mid_meta.height * 2], backend.clone());
+    let mid_col_index: Buffer<u32, _> = Buffer::with_capacity_in(mid_meta.height, backend.clone());
+    let mut mid_jagged_mle = JaggedMle::new(
+        JaggedGkrLayer::new(mid_layer, mid_meta.height),
+        mid_col_index,
+        mid_meta.start_indices,
+        mid_meta.row_counts,
+    );
+
+    let out_layer: Tensor<Ext, _> =
+        Tensor::with_sizes_in([4, 1, out_meta.height * 2], backend.clone());
+    let out_col_index: Buffer<u32, _> = Buffer::with_capacity_in(out_meta.height, backend.clone());
+    let mut out_jagged_mle = JaggedMle::new(
+        JaggedGkrLayer::new(out_layer, out_meta.height),
+        out_col_index,
+        out_meta.start_indices,
+        out_meta.row_counts,
+    );
+
+    const BLOCK_SIZE: usize = 256;
+    let grid_size_x = height.div_ceil(BLOCK_SIZE * 2).clamp(1, 2048);
+    let grid_size = (grid_size_x, 1, 1);
+    let block_dim = BLOCK_SIZE;
+
+    unsafe {
+        mid_jagged_mle.dense_data.assume_init();
+        mid_jagged_mle.col_index.assume_init();
+        out_jagged_mle.dense_data.assume_init();
+        out_jagged_mle.col_index.assume_init();
+        let args = args!(
+            layer.jagged_mle.as_raw(),
+            mid_jagged_mle.as_mut_raw(),
+            out_jagged_mle.as_mut_raw()
+        );
+        backend
+            .launch_kernel(logup_gkr_circuit_transition_2(), grid_size, block_dim, &args, 0)
+            .unwrap();
+    }
+
+    let mid = GkrLayer {
+        jagged_mle: mid_jagged_mle,
+        num_row_variables: layer.num_row_variables - 1,
+        num_interaction_variables: layer.num_interaction_variables,
+    };
+    let out = GkrLayer {
+        jagged_mle: out_jagged_mle,
+        num_row_variables: layer.num_row_variables - 2,
+        num_interaction_variables: layer.num_interaction_variables,
+    };
+    (mid, out)
 }
 
 /// Combines numerator and denominator polynomials into the next gkr layer.

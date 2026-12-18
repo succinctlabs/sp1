@@ -50,7 +50,8 @@ fn run_jagged_sumcheck<R: Rng>(
             |(z_row_device, z_col_device)| {
                 let eq_z_row = DevicePoint::new(z_row_device).partial_lagrange();
                 let eq_z_col = DevicePoint::new(z_col_device).partial_lagrange();
-                let poly = generate_jagged_sumcheck_poly(device_mle, eq_z_col, eq_z_row);
+                let poly = generate_jagged_sumcheck_poly(device_mle, eq_z_col, eq_z_row)
+                    .with_z_row(z_row_host.to_vec());
                 let result =
                     jagged_sumcheck(poly, &mut challenger, claim, LOG_STACKING_HEIGHT as usize);
                 // Wait for any GPU work left enqueued before stopping the timer.
