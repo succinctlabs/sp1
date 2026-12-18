@@ -64,62 +64,96 @@ __device__ __forceinline__ bb31_septic_curve_t populate_global_interaction_direc
     const kb31_t offset_step = kb31_t::from_canonical_u32(1u << 16);
     kb31_t m7_cur = m_base[7];
 
-#pragma unroll(1)
-    for (uint32_t offset = 0; offset < 256; ++offset) {
-        kb31_t m_trial[POSEIDON2_WIDTH];
+    uint32_t offset = 0;
+    uint32_t found_offset = 0;
+    kb31_t found_m7 = m7_cur;
+    kb31_septic_extension_t found_x;
+    kb31_septic_extension_t found_y_sq;
+    kb31_t found_y_sq_pow_r;
+    kb31_septic_extension_t y;
+
+    // Decouple the geometric offset search (~E[max_32] ≈ 6.1 iters) from the heavy
+    // sqrt() and 220-column trace writes so all 32 lanes converge before sqrt() and
+    // perform coalesced trace writes in lockstep.
+    for (;;) {
+        bool found = false;
+#pragma unroll 1
+        for (; offset < 256; ++offset) {
+            kb31_t state[POSEIDON2_WIDTH];
 #pragma unroll
-        for (int k = 0; k < 7; k++) {
-            m_trial[k] = m_base[k];
+            for (int k = 0; k < 7; k++) {
+                state[k] = m_base[k];
+            }
+            state[7] = m7_cur;
+#pragma unroll
+            for (int k = 8; k < 16; k++) {
+                state[k] = kb31_t::zero();
+            }
+
+            poseidon2::KoalaBearHasher::permute_inline(state);
+
+            kb31_septic_extension_t x_trial;
+#pragma unroll
+            for (uint32_t k = 0; k < 7; k++) {
+                x_trial.value[k] = state[k];
+            }
+
+            kb31_septic_extension_t y_sq = x_trial.curve_formula();
+            kb31_t y_sq_pow_r = y_sq.pow_r();
+            if (kb31_septic_extension_t::pow_half_mod_m1(y_sq_pow_r) == kb31_t::one()) {
+                found_offset = offset;
+                found_m7 = m7_cur;
+                found_x = x_trial;
+                found_y_sq = y_sq;
+                found_y_sq_pow_r = y_sq_pow_r;
+                found = true;
+                break;
+            }
+            m7_cur += offset_step;
         }
-        m_trial[7] = m7_cur;
-#pragma unroll
-        for (int k = 8; k < 16; k++) {
-            m_trial[k] = kb31_t::zero();
+        if (!found) {
+            return bb31_septic_curve_t();
         }
-
-        kb31_t m_hash[POSEIDON2_WIDTH];
-        poseidon2::KoalaBearHasher::permute(m_trial, m_hash);
-
-        kb31_septic_extension_t x_trial;
-#pragma unroll
-        for (uint32_t k = 0; k < 7; k++) {
-            x_trial.value[k] = m_hash[k];
-        }
-
-        kb31_septic_extension_t y_sq = x_trial.curve_formula();
-        kb31_t y_sq_pow_r = y_sq.pow_r();
-        kb31_t is_square = y_sq_pow_r ^ HALF_MOD_LOW;
-        if (is_square == kb31_t::one()) {
-            kb31_septic_extension_t y = y_sq.sqrt(y_sq_pow_r);
-            if (y.is_exception()) {
-                m7_cur += offset_step;
-                continue;
-            }
-            if (y.is_receive() != event.is_receive) {
-                y = kb31_septic_extension_t::zero() - y;
-            }
-            trace[row_idx + COL_OFFSET * trace_height] = kb31_t::from_canonical_u32(offset);
-#pragma unroll
-            for (uintptr_t k = 0; k < 7; k++) {
-                trace[row_idx + (COL_X_COORD + k) * trace_height] = x_trial.value[k];
-                trace[row_idx + (COL_Y_COORD + k) * trace_height] = y.value[k];
-            }
-            const uint32_t y6_canon = y.value[6].as_canonical_u32();
-            const uint32_t range_check_value =
-                event.is_receive ? (y6_canon - 1u) : (kb31_t::MOD - y6_canon - 1u);
-#pragma unroll
-            for (uint32_t idx = 0; idx < 4; idx++) {
-                trace[row_idx + (COL_Y6_BYTES + idx) * trace_height] =
-                    kb31_t::from_canonical_u32((range_check_value >> (idx * 8)) & 0xFFu);
-            }
-            poseidon2_wide::event_to_row_direct(
-                m_trial, trace + COL_PERM * trace_height, row_idx, trace_height);
-
-            return bb31_septic_curve_t(x_trial, y);
+        y = found_y_sq.sqrt(found_y_sq_pow_r);
+        if (!y.is_exception()) {
+            break;
         }
         m7_cur += offset_step;
+        ++offset;
     }
-    return bb31_septic_curve_t();
+
+    if (y.is_receive() != event.is_receive) {
+        y = kb31_septic_extension_t::zero() - y;
+    }
+    trace[row_idx + COL_OFFSET * trace_height] = kb31_t::from_canonical_u32(found_offset);
+#pragma unroll
+    for (uintptr_t k = 0; k < 7; k++) {
+        trace[row_idx + (COL_X_COORD + k) * trace_height] = found_x.value[k];
+        trace[row_idx + (COL_Y_COORD + k) * trace_height] = y.value[k];
+    }
+    const uint32_t y6_canon = y.value[6].as_canonical_u32();
+    const uint32_t range_check_value =
+        event.is_receive ? (y6_canon - 1u) : (kb31_t::MOD - y6_canon - 1u);
+#pragma unroll
+    for (uint32_t idx = 0; idx < 4; idx++) {
+        trace[row_idx + (COL_Y6_BYTES + idx) * trace_height] =
+            kb31_t::from_canonical_u32((range_check_value >> (idx * 8)) & 0xFFu);
+    }
+
+    kb31_t m_final[POSEIDON2_WIDTH];
+#pragma unroll
+    for (int k = 0; k < 7; k++) {
+        m_final[k] = m_base[k];
+    }
+    m_final[7] = found_m7;
+#pragma unroll
+    for (int k = 8; k < 16; k++) {
+        m_final[k] = kb31_t::zero();
+    }
+    poseidon2_wide::event_to_row_direct(
+        m_final, trace + COL_PERM * trace_height, row_idx, trace_height);
+
+    return bb31_septic_curve_t(found_x, y);
 }
 } // namespace
 
@@ -202,22 +236,18 @@ __global__ void riscv_global_generate_trace_finalize_kernel(
          i < trace_height;
          i += static_cast<uintptr_t>(blockDim.x) * gridDim.x) {
         if (i < nb_events) {
-            bb31_septic_curve_t sum = cumulative_sums[i];
-            kb31_septic_extension_t point_x;
-            kb31_septic_extension_t point_y;
+            // `cumulative_sums` is the inclusive prefix sum of `initial_digests` where
+            // `initial_digests[0] = s_start + point[0]` and `initial_digests[k] = point[k]`.
+            // Hence `cumulative_sums[i] - point[i]` is algebraically `s_start` for `i == 0`
+            // and `cumulative_sums[i - 1]` for `i > 0`, avoiding an affine EC subtraction per row.
+            const bb31_septic_curve_t sum = cumulative_sums[i];
+            const bb31_septic_curve_t init_digest = (i == 0) ? s_start : cumulative_sums[i - 1];
 #pragma unroll
             for (int k = 0; k < 7; k++) {
-                point_x.value[k] = trace[i + (COL_X_COORD + k) * trace_height];
-                point_y.value[k] = kb31_t::zero() - trace[i + (COL_Y_COORD + k) * trace_height];
                 trace[i + (COL_CUM_SUM_X + k) * trace_height] = sum.x.value[k];
                 trace[i + (COL_CUM_SUM_Y + k) * trace_height] = sum.y.value[k];
-            }
-            bb31_septic_curve_t point(point_x, point_y);
-            sum += point;
-#pragma unroll
-            for (int k = 0; k < 7; k++) {
-                trace[i + (COL_INIT_DIGEST_X + k) * trace_height] = sum.x.value[k];
-                trace[i + (COL_INIT_DIGEST_Y + k) * trace_height] = sum.y.value[k];
+                trace[i + (COL_INIT_DIGEST_X + k) * trace_height] = init_digest.x.value[k];
+                trace[i + (COL_INIT_DIGEST_Y + k) * trace_height] = init_digest.y.value[k];
             }
         } else {
 #pragma unroll
