@@ -40,6 +40,9 @@ const DEFAULT_NUM_TASKS: usize = 64;
 const H2D_STAGING_HALF_BYTES: usize = 64 * 1024;
 const LARGE_H2D_STAGING_HALF_BYTES: usize = 2 * 1024 * 1024;
 const NUM_LARGE_H2D_RINGS: usize = 4;
+const D2H_STAGING_BYTES: usize = 64 * 1024;
+const LARGE_D2H_STAGING_HALF_BYTES: usize = 2 * 1024 * 1024;
+const NUM_LARGE_D2H_RINGS: usize = 4;
 
 static GLOBAL_TASK_POOL: OnceLock<Arc<TaskPool>> = OnceLock::new();
 
@@ -209,7 +212,9 @@ impl TaskPoolBuilder {
             let end_event = CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?;
             let h2d_staging =
                 Mutex::new(H2dStagingRing::new().map_err(TaskPoolBuildError::EventCreationFailed)?);
-            tasks.push(Task { owner_id: id, id: i, stream, end_event, h2d_staging });
+            let d2h_staging =
+                Mutex::new(D2hStaging::new().map_err(TaskPoolBuildError::EventCreationFailed)?);
+            tasks.push(Task { owner_id: id, id: i, stream, end_event, h2d_staging, d2h_staging });
         }
         let inner = Arc::new(WorkerQueue::new(tasks));
 
@@ -731,6 +736,125 @@ unsafe fn stage_and_copy_large_h2d(
     ring.stage_and_copy_chunked(stream, src, dst, size)
 }
 
+struct D2hStaging {
+    buf: PinnedBuffer<u8>,
+    event: CudaEvent,
+}
+
+impl std::fmt::Debug for D2hStaging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("D2hStaging").finish()
+    }
+}
+
+impl D2hStaging {
+    fn new() -> Result<Self, CudaError> {
+        Ok(Self {
+            buf: PinnedBuffer::with_capacity(D2H_STAGING_BYTES),
+            event: CudaEvent::create()?,
+        })
+    }
+
+    #[inline]
+    unsafe fn copy_and_unstage(
+        &mut self,
+        stream: &CudaStream,
+        src: *const u8,
+        dst: *mut u8,
+        size: usize,
+    ) -> Result<(), CopyError> {
+        let staged = self.buf.as_mut_ptr();
+        stream.copy_nonoverlapping(src, staged, size, CopyDirection::DeviceToHost)?;
+        stream.record_unchecked(&self.event).map_err(|_| CopyError)?;
+        self.event.synchronize().map_err(|_| CopyError)?;
+        ptr::copy_nonoverlapping(staged, dst, size);
+        Ok(())
+    }
+}
+
+struct LargeD2hStagingRing {
+    buf: PinnedBuffer<u8>,
+    half_events: [CudaEvent; 2],
+}
+
+impl LargeD2hStagingRing {
+    fn new() -> Result<Self, CudaError> {
+        Ok(Self {
+            buf: PinnedBuffer::with_capacity(2 * LARGE_D2H_STAGING_HALF_BYTES),
+            half_events: [CudaEvent::create()?, CudaEvent::create()?],
+        })
+    }
+
+    #[inline]
+    unsafe fn copy_and_unstage_chunked(
+        &mut self,
+        stream: &CudaStream,
+        src: *const u8,
+        dst: *mut u8,
+        size: usize,
+    ) -> Result<(), CopyError> {
+        let mut prev: Option<(usize, usize, usize)> = None;
+        let mut cur_half = 0usize;
+        let mut off = 0usize;
+        while off < size {
+            let chunk = (size - off).min(LARGE_D2H_STAGING_HALF_BYTES);
+            let h = cur_half;
+            let staged = self.buf.as_mut_ptr().add(h * LARGE_D2H_STAGING_HALF_BYTES);
+            stream.copy_nonoverlapping(
+                src.add(off),
+                staged,
+                chunk,
+                CopyDirection::DeviceToHost,
+            )?;
+            stream.record_unchecked(&self.half_events[h]).map_err(|_| CopyError)?;
+            if let Some((prev_h, prev_off, prev_chunk)) = prev {
+                self.half_events[prev_h].synchronize().map_err(|_| CopyError)?;
+                let prev_staged = self.buf.as_mut_ptr().add(prev_h * LARGE_D2H_STAGING_HALF_BYTES);
+                ptr::copy_nonoverlapping(prev_staged, dst.add(prev_off), prev_chunk);
+            }
+            prev = Some((h, off, chunk));
+            cur_half ^= 1;
+            off += chunk;
+        }
+        if let Some((prev_h, prev_off, prev_chunk)) = prev {
+            self.half_events[prev_h].synchronize().map_err(|_| CopyError)?;
+            let prev_staged = self.buf.as_mut_ptr().add(prev_h * LARGE_D2H_STAGING_HALF_BYTES);
+            ptr::copy_nonoverlapping(prev_staged, dst.add(prev_off), prev_chunk);
+        }
+        Ok(())
+    }
+}
+
+static LARGE_D2H_POOL: OnceLock<[Mutex<LargeD2hStagingRing>; NUM_LARGE_D2H_RINGS]> =
+    OnceLock::new();
+static LARGE_D2H_RR: AtomicUsize = AtomicUsize::new(0);
+
+fn large_d2h_pool() -> &'static [Mutex<LargeD2hStagingRing>; NUM_LARGE_D2H_RINGS] {
+    LARGE_D2H_POOL.get_or_init(|| {
+        std::array::from_fn(|_| {
+            Mutex::new(LargeD2hStagingRing::new().expect("failed to init large D2H staging ring"))
+        })
+    })
+}
+
+#[inline]
+unsafe fn stage_and_copy_large_d2h(
+    stream: &CudaStream,
+    src: *const u8,
+    dst: *mut u8,
+    size: usize,
+) -> Result<(), CopyError> {
+    let pool = large_d2h_pool();
+    let start = LARGE_D2H_RR.fetch_add(1, Ordering::Relaxed) % NUM_LARGE_D2H_RINGS;
+    for i in 0..NUM_LARGE_D2H_RINGS {
+        if let Ok(mut ring) = pool[(start + i) % NUM_LARGE_D2H_RINGS].try_lock() {
+            return ring.copy_and_unstage_chunked(stream, src, dst, size);
+        }
+    }
+    let mut ring = pool[start].lock().unwrap_or_else(|e| e.into_inner());
+    ring.copy_and_unstage_chunked(stream, src, dst, size)
+}
+
 #[derive(Debug)]
 pub struct Task {
     pub(crate) owner_id: usize,
@@ -738,6 +862,7 @@ pub struct Task {
     pub(crate) stream: CudaStream,
     end_event: CudaEvent,
     h2d_staging: Mutex<H2dStagingRing>,
+    d2h_staging: Mutex<D2hStaging>,
 }
 
 impl PartialEq for Task {
@@ -804,6 +929,13 @@ impl DeviceMemory for TaskScope {
                 return ring.stage_and_copy(&self.stream, src, dst, size);
             }
             return stage_and_copy_large_h2d(&self.stream, src, dst, size);
+        }
+        if direction == CopyDirection::DeviceToHost {
+            if size <= D2H_STAGING_BYTES {
+                let mut staging = self.d2h_staging.lock().unwrap_or_else(|e| e.into_inner());
+                return staging.copy_and_unstage(&self.stream, src, dst, size);
+            }
+            return stage_and_copy_large_d2h(&self.stream, src, dst, size);
         }
         self.stream.copy_nonoverlapping(src, dst, size, direction)?;
         // Buffer and Tensor expose their host data immediately after this call. A
