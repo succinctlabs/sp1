@@ -611,11 +611,11 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
     uint32_t poly_start = 0u) {
     static_assert(P_NZ == 512u || P_NZ == 1024u, "P_NZ must be 512 or 1024");
     constexpr uint32_t TILE_Q = 16u;
-    constexpr uint32_t STRIDE_Q = 17u;
     constexpr uint32_t R1_nz = (P_NZ == 1024u) ? 10u : 9u;
     constexpr uint32_t IN_PER_THR = P_NZ >> 6; // 16 for 1024, 8 for 512
 
     extern __shared__ fr_t s_work[];
+    auto swiz = [](uint32_t p, uint32_t q) { return (p << 4) | (q ^ ((p >> 1) & 15u)); };
 
     const uint32_t poly = blockIdx.y;
     const uint32_t chunk_polys = gridDim.y;
@@ -667,7 +667,7 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
             }
         }
         in_vals[idx] = val;
-        s_work[p * STRIDE_Q + g_q_loc] = val;
+        s_work[swiz(p, g_q_loc)] = val;
     }
     __syncthreads();
 
@@ -714,7 +714,7 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
 #pragma unroll
             for (uint32_t idx = 0; idx < IN_PER_THR; idx++) {
                 const uint32_t p = g_p_tid + (idx << 6);
-                s_work[p * STRIDE_Q + g_q_loc] =
+                s_work[swiz(p, g_q_loc)] =
                     in_vals[idx] * root4096_mod((p * s_rev) << r1_to_12);
             }
             __syncthreads();
@@ -725,10 +725,10 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
 #pragma unroll
             for (uint32_t it = 0; it < 4u; it++) {
                 const uint32_t j = (sub_w << 7) + (it << 5) + lane;
-                const fr_t x0 = s_work[j * STRIDE_Q + w_q];
-                const fr_t x1 = s_work[(j + 256u) * STRIDE_Q + w_q];
-                const fr_t x2 = s_work[(j + 512u) * STRIDE_Q + w_q];
-                const fr_t x3 = s_work[(j + 768u) * STRIDE_Q + w_q];
+                const fr_t x0 = s_work[swiz(j, w_q)];
+                const fr_t x1 = s_work[swiz(j + 256u, w_q)];
+                const fr_t x2 = s_work[swiz(j + 512u, w_q)];
+                const fr_t x3 = s_work[swiz(j + 768u, w_q)];
                 const fr_t t0 = x0 + x2;
                 const fr_t t1 = x1 + x3;
                 const fr_t d0 = x0 - x2;
@@ -736,10 +736,10 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                 const fr_t w1 = root4096_pos(j << 2);
                 const fr_t w2 = root4096_pos(j << 3);
                 const fr_t w3 = root4096_pos(j * 12u);
-                s_work[j * STRIDE_Q + w_q] = t0 + t1;
-                s_work[(j + 256u) * STRIDE_Q + w_q] = (t0 - t1) * w2;
-                s_work[(j + 512u) * STRIDE_Q + w_q] = (d0 + d1) * w1;
-                s_work[(j + 768u) * STRIDE_Q + w_q] = (d0 - d1) * w3;
+                s_work[swiz(j, w_q)] = t0 + t1;
+                s_work[swiz(j + 256u, w_q)] = (t0 - t1) * w2;
+                s_work[swiz(j + 512u, w_q)] = (d0 + d1) * w1;
+                s_work[swiz(j + 768u, w_q)] = (d0 - d1) * w3;
             }
             __syncthreads();
 
@@ -756,10 +756,10 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                 for (uint32_t it = 0; it < 2u; it++) {
                     const uint32_t j = (it << 5) + lane;
                     const uint32_t i0 = (blk << 8) + j;
-                    const fr_t x0 = s_work[i0 * STRIDE_Q + w_q];
-                    const fr_t x1 = s_work[(i0 + 64u) * STRIDE_Q + w_q];
-                    const fr_t x2 = s_work[(i0 + 128u) * STRIDE_Q + w_q];
-                    const fr_t x3 = s_work[(i0 + 192u) * STRIDE_Q + w_q];
+                    const fr_t x0 = s_work[swiz(i0, w_q)];
+                    const fr_t x1 = s_work[swiz(i0 + 64u, w_q)];
+                    const fr_t x2 = s_work[swiz(i0 + 128u, w_q)];
+                    const fr_t x3 = s_work[swiz(i0 + 192u, w_q)];
                     const fr_t t0 = x0 + x2;
                     const fr_t t1 = x1 + x3;
                     const fr_t d0 = x0 - x2;
@@ -767,10 +767,10 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                     const fr_t w1 = root4096_pos(j << 4);
                     const fr_t w2 = root4096_pos(j << 5);
                     const fr_t w3 = root4096_pos(j * 48u);
-                    s_work[i0 * STRIDE_Q + w_q] = t0 + t1;
-                    s_work[(i0 + 64u) * STRIDE_Q + w_q] = (t0 - t1) * w2;
-                    s_work[(i0 + 128u) * STRIDE_Q + w_q] = (d0 + d1) * w1;
-                    s_work[(i0 + 192u) * STRIDE_Q + w_q] = (d0 - d1) * w3;
+                    s_work[swiz(i0, w_q)] = t0 + t1;
+                    s_work[swiz(i0 + 64u, w_q)] = (t0 - t1) * w2;
+                    s_work[swiz(i0 + 128u, w_q)] = (d0 + d1) * w1;
+                    s_work[swiz(i0 + 192u, w_q)] = (d0 - d1) * w3;
                 }
                 __syncwarp();
 #pragma unroll
@@ -785,16 +785,16 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                     const uint32_t c1 = c0 | 1u;
                     const uint32_t p0 = (c0 << 5) + lane;
                     const uint32_t p1 = (c1 << 5) + lane;
-                    const fr_t v0 = s_work[p0 * STRIDE_Q + w_q];
-                    const fr_t v1 = s_work[p1 * STRIDE_Q + w_q];
+                    const fr_t v0 = s_work[swiz(p0, w_q)];
+                    const fr_t v1 = s_work[swiz(p1, w_q)];
                     fr_t u = v0 + v1;
                     fr_t w = (v0 - v1) * w32;
                     warp_dif_5_stages_pair(u, w, lane);
                     fr_t wc0, wc1;
                     wc0.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c0));
                     wc1.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c1));
-                    s_work[p0 * STRIDE_Q + w_q] = (u * w_lane_s) * wc0;
-                    s_work[p1 * STRIDE_Q + w_q] = (w * w_lane_s) * wc1;
+                    s_work[swiz(p0, w_q)] = (u * w_lane_s) * wc0;
+                    s_work[swiz(p1, w_q)] = (w * w_lane_s) * wc1;
                 }
             }
         } else {
@@ -802,10 +802,10 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
 #pragma unroll
             for (uint32_t it = 0; it < 2u; it++) {
                 const uint32_t j = (sub_w << 6) + (it << 5) + lane;
-                const fr_t x0 = s_work[j * STRIDE_Q + w_q];
-                const fr_t x1 = s_work[(j + 128u) * STRIDE_Q + w_q];
-                const fr_t x2 = s_work[(j + 256u) * STRIDE_Q + w_q];
-                const fr_t x3 = s_work[(j + 384u) * STRIDE_Q + w_q];
+                const fr_t x0 = s_work[swiz(j, w_q)];
+                const fr_t x1 = s_work[swiz(j + 128u, w_q)];
+                const fr_t x2 = s_work[swiz(j + 256u, w_q)];
+                const fr_t x3 = s_work[swiz(j + 384u, w_q)];
                 const fr_t t0 = x0 + x2;
                 const fr_t t1 = x1 + x3;
                 const fr_t d0 = x0 - x2;
@@ -813,10 +813,10 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                 const fr_t w1 = root4096_pos(j << 3);
                 const fr_t w2 = root4096_pos(j << 4);
                 const fr_t w3 = root4096_pos(j * 24u);
-                s_work[j * STRIDE_Q + w_q] = t0 + t1;
-                s_work[(j + 128u) * STRIDE_Q + w_q] = (t0 - t1) * w2;
-                s_work[(j + 256u) * STRIDE_Q + w_q] = (d0 + d1) * w1;
-                s_work[(j + 384u) * STRIDE_Q + w_q] = (d0 - d1) * w3;
+                s_work[swiz(j, w_q)] = t0 + t1;
+                s_work[swiz(j + 128u, w_q)] = (t0 - t1) * w2;
+                s_work[swiz(j + 256u, w_q)] = (d0 + d1) * w1;
+                s_work[swiz(j + 384u, w_q)] = (d0 - d1) * w3;
             }
             __syncthreads();
 
@@ -833,10 +833,10 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                     }
                 }
                 const uint32_t i0 = (blk << 7) + lane;
-                const fr_t x0 = s_work[i0 * STRIDE_Q + w_q];
-                const fr_t x1 = s_work[(i0 + 32u) * STRIDE_Q + w_q];
-                const fr_t x2 = s_work[(i0 + 64u) * STRIDE_Q + w_q];
-                const fr_t x3 = s_work[(i0 + 96u) * STRIDE_Q + w_q];
+                const fr_t x0 = s_work[swiz(i0, w_q)];
+                const fr_t x1 = s_work[swiz(i0 + 32u, w_q)];
+                const fr_t x2 = s_work[swiz(i0 + 64u, w_q)];
+                const fr_t x3 = s_work[swiz(i0 + 96u, w_q)];
                 const fr_t t0 = x0 + x2;
                 const fr_t t1 = x1 + x3;
                 const fr_t d0 = x0 - x2;
@@ -849,8 +849,8 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                     fr_t wc0, wc1;
                     wc0.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c0));
                     wc1.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c0 + 1u));
-                    s_work[i0 * STRIDE_Q + w_q] = (y0 * w_lane_s) * wc0;
-                    s_work[(i0 + 32u) * STRIDE_Q + w_q] = (y1 * w_lane_s) * wc1;
+                    s_work[swiz(i0, w_q)] = (y0 * w_lane_s) * wc0;
+                    s_work[swiz(i0 + 32u, w_q)] = (y1 * w_lane_s) * wc1;
                 }
                 if (MODE != 1 || (c64_mask & (1u << ((blk << 1) | 1u))) != 0u) {
                     fr_t y2 = (d0 + d1) * w1_s2;
@@ -859,8 +859,8 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                     fr_t wc2, wc3;
                     wc2.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c0 + 2u));
                     wc3.val = __shfl_sync(0xffffffffu, my_w_chunk.val, static_cast<int>(c0 + 3u));
-                    s_work[(i0 + 64u) * STRIDE_Q + w_q] = (y2 * w_lane_s) * wc2;
-                    s_work[(i0 + 96u) * STRIDE_Q + w_q] = (y3 * w_lane_s) * wc3;
+                    s_work[swiz(i0 + 64u, w_q)] = (y2 * w_lane_s) * wc2;
+                    s_work[swiz(i0 + 96u, w_q)] = (y3 * w_lane_s) * wc3;
                 }
             }
         }
@@ -874,7 +874,7 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                 const uint32_t packed = __ldg(q_meta + 33u + beg + k);
                 const uint32_t p = packed >> 16;
                 const uint32_t slot = packed & 0xffffu;
-                out_poly[static_cast<size_t>(slot) * Q + q_g] = s_work[p * STRIDE_Q + g_q_loc];
+                out_poly[static_cast<size_t>(slot) * Q + q_g] = s_work[swiz(p, g_q_loc)];
             }
         } else {
 #pragma unroll
@@ -883,9 +883,9 @@ __global__ __launch_bounds__(1024, 1) void zeroPaddedCosetNttPass1_512(
                 const uint32_t u_idx = (s << R1_nz) + p;
                 if constexpr (MODE == 2) {
                     out_poly[(static_cast<size_t>(u_idx) * chunk_polys + poly) * Q + q_g] =
-                        s_work[p * STRIDE_Q + g_q_loc];
+                        s_work[swiz(p, g_q_loc)];
                 } else {
-                    out_poly[static_cast<size_t>(u_idx) * Q + q_g] = s_work[p * STRIDE_Q + g_q_loc];
+                    out_poly[static_cast<size_t>(u_idx) * Q + q_g] = s_work[swiz(p, g_q_loc)];
                 }
             }
         }
@@ -1598,7 +1598,7 @@ static inline cudaError_t launch_pass1_1024(
     uint32_t num_slots,
     uint32_t poly_start,
     const cudaStream_t stream) {
-    constexpr size_t smem = static_cast<size_t>(P_NZ) * 17u * sizeof(fr_t);
+    constexpr size_t smem = static_cast<size_t>(P_NZ) * 16u * sizeof(fr_t);
     if constexpr (smem > 48u * 1024u) {
         static std::atomic<bool> attr_set{false};
         if (!attr_set.load(std::memory_order_acquire)) {

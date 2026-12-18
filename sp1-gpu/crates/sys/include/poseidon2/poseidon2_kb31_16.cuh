@@ -117,11 +117,13 @@ class KoalaBear {
 
     // Reduces x < 16 * MOD to [0, 2^31 + 15 * (2^24 - 1)) < 1.127 * MOD without final_sub.
     // Safe to feed directly into sbox3_u32 (proved exact for all inputs <= 1.12 * MOD).
+    // Note: lo + q * (2^32 - MOD) == (lo & 0x7fffffff) + q * 0x00ffffff (mod 2^32) because
+    // bit 31 of lo equals bit 0 of q, so (lo_31 + b*2^31) + (2*hi + b)*2^31 === lo_31 (mod 2^32).
     __device__ __forceinline__ static uint32_t reduce_lazy_lt_16mod(uint64_t x) {
         const uint32_t lo = static_cast<uint32_t>(x);
         const uint32_t hi = static_cast<uint32_t>(x >> 32);
         const uint32_t q = __funnelshift_r(lo, hi, 31);
-        return (lo & 0x7fffffffu) + q * 0x00ffffffu;
+        return lo + q * (0u - kb31_t::MOD);
     }
 
     __device__ __forceinline__ static uint32_t reduce_lt_36mod(uint64_t x) {
@@ -212,7 +214,7 @@ class KoalaBear {
             : "=r"(lo), "=r"(hi)
             : "r"(p0), "r"(p1));
         const uint32_t q = __funnelshift_r(lo, hi, 31);
-        const uint32_t r = (lo & 0x7fffffffu) + q * 0x00ffffffu;
+        const uint32_t r = lo + q * (0u - kb31_t::MOD);
         return min(r, r - kb31_t::MOD);
     }
 

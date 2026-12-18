@@ -388,7 +388,7 @@ __device__ __forceinline__ void load_felt_quad(
 // optionally stores `first_layer` (when `numeratorValues0 != nullptr`), and directly computes
 // and stores `layer_1` from registers — eliminating `LogUpFirstLayerTransitionKernel` and
 // saving ~150+ MiB peak VRAM when `recompute_first_layer` is enabled.
-__global__ void populateFirstAndTransition(
+__global__ __launch_bounds__(256, 3) void populateFirstAndTransition(
     Interactions<felt_t> interactions,
     const uint32_t* __restrict__ startIndices0,
     uint32_t* __restrict__ colIndex0,
@@ -413,7 +413,14 @@ __global__ void populateFirstAndTransition(
     const size_t rowStride = static_cast<size_t>(blockDim.x) * gridDim.x;
     const bool aligned16 =
         ((reinterpret_cast<uintptr_t>(preprocessed) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(main) & 15u) == 0u);
+        ((reinterpret_cast<uintptr_t>(main) & 15u) == 0u) &&
+        ((traceHeight & 3u) == 0u);
+
+    __shared__ const felt_t* s_val_col[MAX_SMEM_VAL_TERMS];
+    __shared__ ext_t s_val_coeff[MAX_SMEM_VAL_TERMS];
+    __shared__ const felt_t* s_mult_col[MAX_SMEM_MULT_TERMS];
+    __shared__ felt_t s_mult_weight[MAX_SMEM_MULT_TERMS];
+    __shared__ ext_t s_base_denom;
 
     for (size_t j = static_cast<size_t>(blockIdx.y) * blockDim.y + threadIdx.y; j < numInteractions;
          j += static_cast<size_t>(blockDim.y) * gridDim.y) {
@@ -453,27 +460,215 @@ __global__ void populateFirstAndTransition(
         const bool isSend = interactions.is_send[j];
         const felt_t multConst = interactions.mult_constants[j];
 
-        const size_t numVals = valEnd - valStart;
-        __shared__ ext_t s_beta[64];
-        const bool useSharedBeta = (numVals + 1u <= 64u);
-        if (useSharedBeta) {
-            for (size_t b = threadIdx.x; b <= numVals; b += blockDim.x) {
-                s_beta[b] = beta[b];
+        const size_t startPair0 = writeFirst ? static_cast<size_t>(startIndices0[colIdx]) : 0u;
+        const size_t startIdx0 = startPair0 << 1;
+
+        const size_t totalValTerms = (valStart < valEnd)
+            ? (interactions.values_col_weights_ptr[valEnd] -
+               interactions.values_col_weights_ptr[valStart])
+            : 0u;
+        const size_t numMultTerms = multEnd - multStart;
+        const bool useFast = (blockDim.y == 1u) && (totalValTerms <= MAX_SMEM_VAL_TERMS) &&
+                             (numMultTerms <= MAX_SMEM_MULT_TERMS);
+
+        if (useFast) {
+            if (threadIdx.x == 0u) {
+                ext_t bd = alpha + beta[0] * interactions.arg_indices[j];
+                uint32_t out_t = 0u;
+                for (size_t k = valStart; k < valEnd; k++) {
+                    const ext_t bk = beta[k - valStart + 1];
+                    const felt_t vc = interactions.values_constants[k];
+                    if (vc.val != 0u) {
+                        bd += bk * vc;
+                    }
+                    const size_t cwStart = interactions.values_col_weights_ptr[k];
+                    const size_t cwEnd = interactions.values_col_weights_ptr[k + 1];
+                    for (size_t l = cwStart; l < cwEnd; l++) {
+                        const PairCol<felt_t> pc = interactions.values_col_weights[l];
+                        s_val_col[out_t] =
+                            (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
+                        s_val_coeff[out_t] =
+                            (pc.weight == kb31_t::one()) ? bk : (bk * pc.weight);
+                        out_t++;
+                    }
+                }
+                s_base_denom = bd;
+                for (size_t m = 0u; m < numMultTerms; m++) {
+                    const PairCol<felt_t> pc = interactions.mult_col_weights[multStart + m];
+                    s_mult_col[m] =
+                        (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
+                    s_mult_weight[m] = isSend ? pc.weight : (felt_t::zero() - pc.weight);
+                }
             }
             __syncthreads();
-        }
-        const ext_t* betaSrc = useSharedBeta ? s_beta : beta;
 
-        ext_t baseDenom = alpha + betaSrc[0] * interactions.arg_indices[j];
+            const ext_t baseDenom = s_base_denom;
+            const felt_t multConstSigned = isSend ? multConst : (felt_t::zero() - multConst);
+            const uint32_t nVal = static_cast<uint32_t>(totalValTerms);
+            const uint32_t nMult = static_cast<uint32_t>(numMultTerms);
+
+            for (size_t q = rowStart; q < numQuads; q += rowStride) {
+                ext_t denom0 = baseDenom;
+                ext_t denom1 = baseDenom;
+                ext_t denom2 = baseDenom;
+                ext_t denom3 = baseDenom;
+
+                uint32_t t = 0u;
+                for (; t + 3u < nVal; t += 4u) {
+                    uint64_t a0[4] = {0, 0, 0, 0};
+                    uint64_t a1[4] = {0, 0, 0, 0};
+                    uint64_t a2[4] = {0, 0, 0, 0};
+                    uint64_t a3[4] = {0, 0, 0, 0};
+#pragma unroll
+                    for (uint32_t u = 0u; u < 4u; u++) {
+                        felt_t v0, v1, v2, v3;
+                        load_felt_quad(s_val_col[t + u], q, aligned16, v0, v1, v2, v3);
+                        const ext_t c = s_val_coeff[t + u];
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            const uint64_t ck = c.value[k].val;
+                            a0[k] += static_cast<uint64_t>(v0.val) * ck;
+                            a1[k] += static_cast<uint64_t>(v1.val) * ck;
+                            a2[k] += static_cast<uint64_t>(v2.val) * ck;
+                            a3[k] += static_cast<uint64_t>(v3.val) * ck;
+                        }
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        felt_t r0, r1, r2, r3;
+                        r0.val = tg_monty_reduce_4p2(a0[k]);
+                        r1.val = tg_monty_reduce_4p2(a1[k]);
+                        r2.val = tg_monty_reduce_4p2(a2[k]);
+                        r3.val = tg_monty_reduce_4p2(a3[k]);
+                        denom0.value[k] += r0;
+                        denom1.value[k] += r1;
+                        denom2.value[k] += r2;
+                        denom3.value[k] += r3;
+                    }
+                }
+                if (t < nVal) {
+                    uint64_t a0[4] = {0, 0, 0, 0};
+                    uint64_t a1[4] = {0, 0, 0, 0};
+                    uint64_t a2[4] = {0, 0, 0, 0};
+                    uint64_t a3[4] = {0, 0, 0, 0};
+                    for (; t < nVal; t++) {
+                        felt_t v0, v1, v2, v3;
+                        load_felt_quad(s_val_col[t], q, aligned16, v0, v1, v2, v3);
+                        const ext_t c = s_val_coeff[t];
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            const uint64_t ck = c.value[k].val;
+                            a0[k] += static_cast<uint64_t>(v0.val) * ck;
+                            a1[k] += static_cast<uint64_t>(v1.val) * ck;
+                            a2[k] += static_cast<uint64_t>(v2.val) * ck;
+                            a3[k] += static_cast<uint64_t>(v3.val) * ck;
+                        }
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        felt_t r0, r1, r2, r3;
+                        r0.val = tg_monty_reduce_4p2(a0[k]);
+                        r1.val = tg_monty_reduce_4p2(a1[k]);
+                        r2.val = tg_monty_reduce_4p2(a2[k]);
+                        r3.val = tg_monty_reduce_4p2(a3[k]);
+                        denom0.value[k] += r0;
+                        denom1.value[k] += r1;
+                        denom2.value[k] += r2;
+                        denom3.value[k] += r3;
+                    }
+                }
+
+                felt_t mult0 = multConstSigned;
+                felt_t mult1 = multConstSigned;
+                felt_t mult2 = multConstSigned;
+                felt_t mult3 = multConstSigned;
+                if (nMult > 0u) {
+                    uint32_t m = 0u;
+                    for (; m + 3u < nMult; m += 4u) {
+                        uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#pragma unroll
+                        for (uint32_t u = 0u; u < 4u; u++) {
+                            felt_t v0, v1, v2, v3;
+                            load_felt_quad(s_mult_col[m + u], q, aligned16, v0, v1, v2, v3);
+                            const uint64_t w = s_mult_weight[m + u].val;
+                            s0 += static_cast<uint64_t>(v0.val) * w;
+                            s1 += static_cast<uint64_t>(v1.val) * w;
+                            s2 += static_cast<uint64_t>(v2.val) * w;
+                            s3 += static_cast<uint64_t>(v3.val) * w;
+                        }
+                        felt_t r0, r1, r2, r3;
+                        r0.val = tg_monty_reduce_4p2(s0);
+                        r1.val = tg_monty_reduce_4p2(s1);
+                        r2.val = tg_monty_reduce_4p2(s2);
+                        r3.val = tg_monty_reduce_4p2(s3);
+                        mult0 += r0;
+                        mult1 += r1;
+                        mult2 += r2;
+                        mult3 += r3;
+                    }
+                    if (m < nMult) {
+                        uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                        for (; m < nMult; m++) {
+                            felt_t v0, v1, v2, v3;
+                            load_felt_quad(s_mult_col[m], q, aligned16, v0, v1, v2, v3);
+                            const uint64_t w = s_mult_weight[m].val;
+                            s0 += static_cast<uint64_t>(v0.val) * w;
+                            s1 += static_cast<uint64_t>(v1.val) * w;
+                            s2 += static_cast<uint64_t>(v2.val) * w;
+                            s3 += static_cast<uint64_t>(v3.val) * w;
+                        }
+                        felt_t r0, r1, r2, r3;
+                        r0.val = tg_monty_reduce_4p2(s0);
+                        r1.val = tg_monty_reduce_4p2(s1);
+                        r2.val = tg_monty_reduce_4p2(s2);
+                        r3.val = tg_monty_reduce_4p2(s3);
+                        mult0 += r0;
+                        mult1 += r1;
+                        mult2 += r2;
+                        mult3 += r3;
+                    }
+                }
+
+                if (writeFirst) {
+                    const size_t idx0 = startIdx0 + (q << 1);
+                    FirstLayerCircuitValues f0{mult0, mult1, denom0, denom1};
+                    FirstLayerCircuitValues f1{mult2, mult3, denom2, denom3};
+                    f0.store(numeratorValues0, denominatorValues0, idx0, outputHeight0);
+                    f1.store(numeratorValues0, denominatorValues0, idx0 + 1u, outputHeight0);
+                    colIndex0[startPair0 + q] = colIdx;
+                }
+
+                CircuitValues out1;
+                out1.numeratorZero = denom1 * mult0 + denom0 * mult1;
+                out1.denominatorZero = denom0 * denom1;
+                out1.numeratorOne = denom3 * mult2 + denom2 * mult3;
+                out1.denominatorOne = denom2 * denom3;
+
+                const size_t restricted1 = startIdx1 + q;
+                out1.store(outLayer1, restricted1, outputHeight1);
+
+                if ((numQuads & 3u) && (q == numQuads - 1u)) {
+                    CircuitValues pad = CircuitValues::paddingValues();
+                    pad.store(outLayer1, restricted1 + 1u, outputHeight1);
+                    pad.store(outLayer1, restricted1 + 2u, outputHeight1);
+                    colIndex1[(restricted1 >> 1) + 1u] = colIdx;
+                }
+                if (q & 1u) {
+                    colIndex1[restricted1 >> 1] = colIdx;
+                }
+            }
+            __syncthreads();
+            continue;
+        }
+
+        // Generic fallback for > 64 value terms or > 32 mult terms.
+        ext_t baseDenom = alpha + beta[0] * interactions.arg_indices[j];
         for (size_t k = valStart; k < valEnd; k++) {
             const felt_t vc = interactions.values_constants[k];
             if (vc.val != 0u) {
-                baseDenom += betaSrc[k - valStart + 1] * vc;
+                baseDenom += beta[k - valStart + 1] * vc;
             }
         }
-
-        const size_t startPair0 = writeFirst ? static_cast<size_t>(startIndices0[colIdx]) : 0u;
-        const size_t startIdx0 = startPair0 << 1;
 
         for (size_t q = rowStart; q < numQuads; q += rowStride) {
             ext_t denom0 = baseDenom;
@@ -506,7 +701,7 @@ __global__ void populateFirstAndTransition(
                         acc2 += v2;
                         acc3 += v3;
                     }
-                    const ext_t bk = betaSrc[k - valStart + 1];
+                    const ext_t bk = beta[k - valStart + 1];
                     denom0 += bk * acc0;
                     denom1 += bk * acc1;
                     denom2 += bk * acc2;
@@ -569,9 +764,6 @@ __global__ void populateFirstAndTransition(
             if (q & 1u) {
                 colIndex1[restricted1 >> 1] = colIdx;
             }
-        }
-        if (useSharedBeta) {
-            __syncthreads();
         }
     }
 }
