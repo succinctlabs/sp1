@@ -55,7 +55,7 @@ impl<'a> ProveRequest<'a, EnvProver> for EnvProveRequest<'a> {
                 }
                 _ => panic!("Invalid proving key type for Light prover"),
             },
-            #[cfg(feature = "network")]
+            #[cfg(feature = "network-core")]
             EnvProver::Network(prover) => match self.base.pk {
                 EnvProvingKey::Network { pk, .. } => {
                     let mut req = prover.prove(pk, stdin);
