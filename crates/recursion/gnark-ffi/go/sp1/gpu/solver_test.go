@@ -9,12 +9,18 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/consensys/gnark-crypto/ecc"
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/consensys/gnark/constraint"
 	cs "github.com/consensys/gnark/constraint/bn254"
+	"github.com/consensys/gnark/frontend"
+	"github.com/consensys/gnark/frontend/cs/r1cs"
+	"github.com/consensys/gnark/frontend/cs/scs"
 )
 
 func TestSolveWithoutAsyncPreemption(t *testing.T) {
@@ -28,16 +34,7 @@ func TestSolveWithoutAsyncPreemption(t *testing.T) {
 		}
 		return
 	}
-	s := &levelSolver{
-		SparseR1CS: cs.NewR1CS(0), values: []fr.Element{fr.One()}, nbWorkers: 4,
-		terms: []byte{4, 5, 6, 0, 0, 0, 0, 0, 0, 0}, termStart: []uint32{0, 3}, termWidth: 1, termMask: 0xff, cBits: 3,
-		coeffKind: []uint8{constraint.CoeffIdOne: coeffOne},
-	}
-	level := make([]uint32, 2048)
-	for range 256 {
-		s.Levels = append(s.Levels, level)
-	}
-	s.schedule()
+	s := independentChecks(256)
 	collected := make(chan struct{})
 	go func() {
 		for range 100 {
@@ -98,4 +95,141 @@ func TestLazySum(t *testing.T) {
 			t.Fatalf("round %d: got %s, want %s", round, got.String(), want.String())
 		}
 	}
+}
+
+func TestSolveOnOneProcessor(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	s := independentChecks(1024)
+	start := time.Now()
+	if err := s.run(); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the solver waited %v for workers that had no processor", took)
+	}
+}
+
+func TestSolveReturnsTheErrorOfATask(t *testing.T) {
+	s := independentChecks(8)
+	s.order[len(s.order)-1] = 1
+	for range 100 {
+		if err := s.run(); err == nil {
+			t.Fatal("solved 1 ⋅ 1 = 0")
+		}
+	}
+}
+
+func independentChecks(nbLevels int) *levelSolver {
+	s := &levelSolver{
+		SparseR1CS: cs.NewR1CS(0), values: []fr.Element{fr.One()}, nbWires: 1, nbWorkers: 4,
+		terms: []byte{4, 5, 6, 4, 5, 2, 0, 0, 0, 0, 0, 0, 0}, termStart: []uint32{0, 3, 6}, termWidth: 1, termMask: 0xff, cBits: 3,
+		coeffKind: []uint8{constraint.CoeffIdOne: coeffOne},
+	}
+	level := make([]uint32, 2048)
+	for range nbLevels {
+		s.Levels = append(s.Levels, level)
+	}
+	s.schedule()
+	return s
+}
+
+func TestR1CSSolverMatchesGnark(t *testing.T) {
+	for _, procs := range []int{2, 8, runtime.NumCPU()} {
+		t.Run(strconv.Itoa(procs), func(t *testing.T) {
+			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
+			system, witness, solution := compileLanes(t, r1cs.NewBuilder)
+			s, err := newR1CSSolver(system, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.free()
+			if s.nbWorkers >= 4 && len(s.tasks)-1 < 32 {
+				t.Fatalf("four rounds of eight chains got %d tasks", len(s.tasks)-1)
+			}
+			if err := s.solve(witness, nil); err != nil {
+				t.Fatal(err)
+			}
+			for i, want := range solution.(*cs.R1CSSolution).W {
+				if !s.values[i].Equal(&want) {
+					t.Fatalf("wire %d: got %s, want %s", i, s.values[i].String(), want.String())
+				}
+			}
+		})
+	}
+}
+
+func TestPlonkSolverMatchesGnark(t *testing.T) {
+	for _, procs := range []int{2, 8, runtime.NumCPU()} {
+		t.Run(strconv.Itoa(procs), func(t *testing.T) {
+			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
+			system, witness, solution := compileLanes(t, scs.NewBuilder)
+			n := int(ecc.NextPowerOfTwo(uint64(system.GetNbConstraints() + len(system.Public))))
+			s, err := newSolver(system, n, func() ([]uint32, [5]selector, error) { return newTrace(system, n) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.free()
+			if s.nbWorkers >= 4 && len(s.tasks)-1 < 32 {
+				t.Fatalf("four rounds of eight chains got %d tasks", len(s.tasks)-1)
+			}
+			if err := s.solve(witness, nil); err != nil {
+				t.Fatal(err)
+			}
+			lro := solution.(*cs.SparseR1CSSolution)
+			for k, column := range []fr.Vector{lro.L, lro.R, lro.O} {
+				for j, want := range column {
+					if got := s.values[s.wires[k*n+j]]; !got.Equal(&want) {
+						t.Fatalf("column %d, row %d: got %s, want %s", k, j, got.String(), want.String())
+					}
+				}
+			}
+		})
+	}
+}
+
+func compileLanes(t *testing.T, builder frontend.NewBuilder) (*cs.SparseR1CS, fr.Vector, any) {
+	system, err := frontend.Compile(ecc.BN254.ScalarField(), builder, &lanes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var assignment lanes
+	for k := range assignment.X {
+		assignment.X[k] = k + 2
+	}
+	witness, err := frontend.NewWitness(&assignment, ecc.BN254.ScalarField())
+	if err != nil {
+		t.Fatal(err)
+	}
+	solution, err := system.Solve(witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return system.(*cs.SparseR1CS), witness.Vector().(fr.Vector), solution
+}
+
+type lanes struct {
+	X [8]frontend.Variable
+}
+
+func (c *lanes) Define(api frontend.API) error {
+	x := slices.Clone(c.X[:])
+	x[0] = api.Add(x[0], api.ToBinary(api.Div(x[0], x[1]))[0])
+	for round := range 4 {
+		sum := frontend.Variable(0)
+		for k := range x {
+			for range 1000 * (k + 1) {
+				x[k] = api.Add(api.Mul(x[k], x[k]), 1)
+			}
+			x[k] = api.Div(x[k], api.Add(api.ToBinary(x[k])[0], 1))
+			sum = api.Add(sum, x[k])
+		}
+		for k, v := range slices.Clone(x) {
+			if round == 2 {
+				x[k] = api.Mul(v, sum)
+			} else {
+				x[k] = api.Mul(v, x[(k+1)%len(x)])
+			}
+		}
+	}
+	return nil
 }
