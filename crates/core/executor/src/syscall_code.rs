@@ -181,6 +181,9 @@ pub enum SyscallCode {
     /// Executes the `HINT_MPROTECT_FLUSH` syscall.
     HINT_MPROTECT_FLUSH = 0x00_00_00_35,
 
+    /// Executes the `KECCAK_PERMUTE_12` precompile: the last 12 rounds of `KECCAK_PERMUTE`.
+    KECCAK_PERMUTE_12 = 0x00_00_01_36,
+
     /// Executes the `DUMP_ELF` syscall (debug).
     DUMP_ELF = 0x00_00_00_40,
 
@@ -243,6 +246,7 @@ impl SyscallCode {
             #[allow(clippy::mistyped_literal_suffixes)]
             0x00_00_01_34 => SyscallCode::SIG_RETURN,
             0x00_00_00_35 => SyscallCode::HINT_MPROTECT_FLUSH,
+            0x00_00_01_36 => SyscallCode::KECCAK_PERMUTE_12,
             0x00_00_00_40 => SyscallCode::DUMP_ELF,
             0x00_00_00_41 => SyscallCode::INSERT_PROFILER_SYMBOLS,
             0x00_00_00_42 => SyscallCode::DELETE_PROFILER_SYMBOLS,
@@ -325,7 +329,9 @@ impl SyscallCode {
             SyscallCode::SHA_COMPRESS => RiscvAirId::ShaCompress,
             SyscallCode::ED_ADD => RiscvAirId::EdAddAssign,
             SyscallCode::ED_DECOMPRESS => RiscvAirId::EdDecompress,
-            SyscallCode::KECCAK_PERMUTE => RiscvAirId::KeccakPermute,
+            SyscallCode::KECCAK_PERMUTE | SyscallCode::KECCAK_PERMUTE_12 => {
+                RiscvAirId::KeccakPermute
+            }
             SyscallCode::SECP256K1_ADD => RiscvAirId::Secp256k1AddAssign,
             SyscallCode::SECP256K1_DOUBLE => RiscvAirId::Secp256k1DoubleAssign,
             SyscallCode::BN254_ADD => RiscvAirId::Bn254AddAssign,
@@ -383,7 +389,9 @@ impl SyscallCode {
             SyscallCode::SHA_COMPRESS => RiscvAirId::ShaCompress,
             SyscallCode::ED_ADD => RiscvAirId::EdAddAssignUser,
             SyscallCode::ED_DECOMPRESS => RiscvAirId::EdDecompressUser,
-            SyscallCode::KECCAK_PERMUTE => RiscvAirId::KeccakPermute,
+            SyscallCode::KECCAK_PERMUTE | SyscallCode::KECCAK_PERMUTE_12 => {
+                RiscvAirId::KeccakPermute
+            }
             SyscallCode::SECP256K1_ADD => RiscvAirId::Secp256k1AddAssignUser,
             SyscallCode::SECP256K1_DOUBLE => RiscvAirId::Secp256k1DoubleAssignUser,
             SyscallCode::BN254_ADD => RiscvAirId::Bn254AddAssignUser,
@@ -433,6 +441,15 @@ impl SyscallCode {
         })
     }
 
+    /// The number of rows that each call adds to the AIR of the syscall.
+    #[must_use]
+    pub fn rows_per_event(self) -> usize {
+        match self {
+            SyscallCode::KECCAK_PERMUTE_12 => 12,
+            _ => self.as_air_id().map_or(0, |air_id| air_id.rows_per_event()),
+        }
+    }
+
     /// The maximum number of touched words for each syscall code.
     #[must_use]
     #[allow(clippy::match_same_arms)]
@@ -443,7 +460,7 @@ impl SyscallCode {
         match self {
             SyscallCode::SHA_EXTEND => 64,
             SyscallCode::SHA_COMPRESS => 72,
-            SyscallCode::KECCAK_PERMUTE => 25,
+            SyscallCode::KECCAK_PERMUTE | SyscallCode::KECCAK_PERMUTE_12 => 25,
             SyscallCode::BLS12381_ADD
             | SyscallCode::BLS12381_FP2_ADD
             | SyscallCode::BLS12381_FP2_SUB
@@ -488,7 +505,7 @@ impl SyscallCode {
         match self {
             SyscallCode::SHA_EXTEND => 2 * 2,
             SyscallCode::SHA_COMPRESS => 3 * 2,
-            SyscallCode::KECCAK_PERMUTE => 2 * 2,
+            SyscallCode::KECCAK_PERMUTE | SyscallCode::KECCAK_PERMUTE_12 => 2 * 2,
             SyscallCode::BLS12381_ADD
             | SyscallCode::SECP256K1_ADD
             | SyscallCode::SECP256R1_ADD
