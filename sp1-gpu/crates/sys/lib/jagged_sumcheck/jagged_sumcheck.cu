@@ -501,7 +501,7 @@ __global__ __launch_bounds__(256, 2) void jaggedTwoRoundSumAsPoly(
 // indexing the 4 quads and `lane >> 2` indexing the 8 blocks, so every `base4[(base << 2) + lane]` load
 // is a coalesced 512B LDG.128. Both fast path and short-column/boundary fallback are 100% warp-parallel.
 // Must be launched with blockDim.x == 256.
-__global__ __launch_bounds__(256, 4) void jaggedTwoRoundSumAfterTwoFactored(
+__global__ __launch_bounds__(256, 3) void jaggedTwoRoundSumAfterTwoFactored(
     ext_t* evaluations,
     const JaggedMle<JaggedSumcheckData> inputJaggedMle,
     ext_t alpha1,

@@ -657,7 +657,7 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumLayerEqSmem(
 // and runs the 2-shuffle 4-lane-per-quad two-round lookahead directly from registers.
 // `outputJaggedMle.colIndex` and `outputJaggedMle.startIndices` are precomputed read-only metadata.
 template <typename DenseData>
-__global__ __launch_bounds__(256, 3) void logupGkrTwoRoundFixAndTwoRoundSumLayerDevAlphaEqSmem(
+__global__ __launch_bounds__(256, 2) void logupGkrTwoRoundFixAndTwoRoundSumLayerDevAlphaEqSmem(
     ext_t* __restrict__ result,
     const JaggedMle<DenseData> inputJaggedMle,
     JaggedMle<JaggedGkrLayer> outputJaggedMle,
