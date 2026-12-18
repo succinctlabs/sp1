@@ -13,6 +13,7 @@ pub struct PairColDevice<F> {
     weight: F,
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct InteractionsRaw<F> {
     pub values_ptr: *const usize,

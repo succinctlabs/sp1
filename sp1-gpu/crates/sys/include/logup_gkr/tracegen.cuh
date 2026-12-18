@@ -33,3 +33,16 @@ struct Interactions {
 
     size_t num_interactions;
 };
+
+template <typename F>
+struct BatchedTracegenChipDesc {
+    Interactions<F> interactions;
+    const F* preprocessed;
+    const F* main;
+    size_t interaction_offset;
+    size_t trace_height;
+    uint32_t first_block;
+    uint32_t blocks_x;
+    uint32_t num_interactions;
+    uint32_t is_padding;
+};

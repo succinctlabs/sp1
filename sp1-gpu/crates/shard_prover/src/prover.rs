@@ -173,10 +173,11 @@ type ProgramSetup<GC> = (
 );
 
 /// Cached preprocessed setup keyed by the stable `Arc<Program>` allocation address.
-/// Retaining `_program` keeps the address unique for the entry's lifetime.
+/// Retaining a `Weak` keeps the allocation address unique while letting the program's
+/// heap payload drop immediately once `SP1NormalizeCache` evicts it.
 pub(crate) struct CachedProgramSetup<GC: IopCtx, PC: CudaShardProverComponents<GC>> {
     pub program_ptr: usize,
-    pub _program: Arc<<PC::Air as MachineAir<GC::F>>::Program>,
+    pub _program: std::sync::Weak<<PC::Air as MachineAir<GC::F>>::Program>,
     pub setup: ProgramSetup<GC>,
 }
 
@@ -345,6 +346,7 @@ where
                 .filter(|(setup_vk, _, _)| vk.as_ref() == Some(setup_vk))
         } else if self.inner.max_program_setups > 0 {
             let mut cache = self.inner.program_setups.lock().unwrap();
+            cache.retain(|e| e._program.strong_count() > 0);
             if let Some(pos) = cache.iter().position(|e| e.program_ptr == program_ptr) {
                 let entry = cache.remove(pos);
                 let setup = entry.setup.clone();
@@ -669,6 +671,7 @@ where
                         if cache_program {
                             let program_ptr = Arc::as_ptr(&program) as usize;
                             let mut cache = self.inner.program_setups.lock().unwrap();
+                            cache.retain(|e| e._program.strong_count() > 0);
                             if let Some(pos) =
                                 cache.iter().position(|e| e.program_ptr == program_ptr)
                             {
@@ -676,7 +679,7 @@ where
                             }
                             cache.push(CachedProgramSetup {
                                 program_ptr,
-                                _program: program,
+                                _program: Arc::downgrade(&program),
                                 setup: saved,
                             });
                             while cache.len() > self.inner.max_program_setups {

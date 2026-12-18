@@ -194,10 +194,13 @@ pub async fn cuda_worker_builder_with_machine(
             // keeping host memory strictly under 16 GiB.
             let core = &mut config.prover_config.core_prover_config;
             if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
-                core.num_core_workers = 8;
+                core.num_core_workers = 12;
             }
             if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
-                core.num_record_slots = 3;
+                core.num_record_slots = 4;
+            }
+            if std::env::var_os("SP1_WORKER_NORMALIZE_PROGRAM_CACHE_SIZE").is_none() {
+                core.normalize_program_cache_size = 8;
             }
 
             let recursion = &mut config.prover_config.recursion_prover_config;

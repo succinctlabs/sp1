@@ -503,7 +503,8 @@ where
                 }
                 MemAccessKind::Write => memory.mw_unchecked(addr, val),
             },
-            Instruction::ExtFelt(ExtFeltInstr { addrs, mults: _, ext2felt }) => {
+            Instruction::ExtFelt(ref instr) => {
+                let ExtFeltInstr { addrs, mults: _, ext2felt } = *instr.as_ref();
                 if ext2felt {
                     let in_val = memory.mr_unchecked(addrs[0]).val;
                     for (addr, value) in addrs[1..].iter().zip_eq(in_val.0) {
@@ -624,7 +625,8 @@ where
                     in2,
                 });
             }
-            Instruction::HintBits(HintBitsInstr { ref output_addrs_mults, input_addr }) => {
+            Instruction::HintBits(ref instr) => {
+                let HintBitsInstr { ref output_addrs_mults, input_addr } = *instr.as_ref();
                 let num = memory.mr_unchecked(input_addr).val[0].as_canonical_u32();
                 // Decompose the num into LE bits.
                 let bits = (0..output_addrs_mults.len())
@@ -744,7 +746,8 @@ where
                 }
             }
             .map_err(RuntimeError::DebugPrint)?,
-            Instruction::HintExt2Felts(HintExt2FeltsInstr { output_addrs_mults, input_addr }) => {
+            Instruction::HintExt2Felts(ref instr) => {
+                let HintExt2FeltsInstr { output_addrs_mults, input_addr } = *instr.as_ref();
                 let fs = memory.mr_unchecked(input_addr).val;
                 // Write the bits to the array at dst.
                 for (i, (f, (addr, _mult))) in fs.into_iter().zip(output_addrs_mults).enumerate() {
@@ -777,7 +780,7 @@ where
             Instruction::DebugBacktrace(ref backtrace) => {
                 cfg_if! {
                     if #[cfg(feature = "debug")] {
-                        state.last_trace = Some(backtrace.clone());
+                        state.last_trace = Some(backtrace.as_ref().clone());
                     } else {
                         // Ignore.
                         let _ = backtrace;

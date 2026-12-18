@@ -264,7 +264,7 @@ where
 
     #[inline(always)]
     fn ext2felt_chip(&mut self, dst: [impl Reg; D], src: impl Reg) -> Instruction<SP1Field> {
-        Instruction::ExtFelt(ExtFeltInstr {
+        Instruction::ExtFelt(Box::new(ExtFeltInstr {
             addrs: [
                 src.read(self),
                 dst[0].write(self),
@@ -274,12 +274,12 @@ where
             ],
             mults: [SP1Field::zero(); D + 1],
             ext2felt: true,
-        })
+        }))
     }
 
     #[inline(always)]
     fn felt2ext_chip(&mut self, dst: impl Reg, src: [impl Reg; D]) -> Instruction<SP1Field> {
-        Instruction::ExtFelt(ExtFeltInstr {
+        Instruction::ExtFelt(Box::new(ExtFeltInstr {
             addrs: [
                 dst.write(self),
                 src[0].read(self),
@@ -289,7 +289,7 @@ where
             ],
             mults: [SP1Field::zero(); D + 1],
             ext2felt: false,
-        })
+        }))
     }
 
     #[inline(always)]
@@ -384,13 +384,13 @@ where
         value: impl Reg,
         output: impl IntoIterator<Item = impl Reg>,
     ) -> Instruction<SP1Field> {
-        Instruction::HintBits(HintBitsInstr {
+        Instruction::HintBits(Box::new(HintBitsInstr {
             output_addrs_mults: output
                 .into_iter()
                 .map(|r| (r.write(self), SP1Field::zero()))
                 .collect(),
             input_addr: value.read_ghost(self),
-        })
+        }))
     }
 
     fn add_curve(
@@ -486,10 +486,10 @@ where
     }
 
     fn ext2felts(&mut self, felts: [impl Reg; D], ext: impl Reg) -> Instruction<SP1Field> {
-        Instruction::HintExt2Felts(HintExt2FeltsInstr {
+        Instruction::HintExt2Felts(Box::new(HintExt2FeltsInstr {
             output_addrs_mults: felts.map(|r| (r.write(self), SP1Field::zero())),
             input_addr: ext.read_ghost(self),
-        })
+        }))
     }
 
     fn hint(&mut self, output: impl Reg, len: usize) -> Instruction<SP1Field> {
@@ -614,7 +614,7 @@ where
             DslIr::PrintV(dst) => f(self.print_f(dst)),
             DslIr::PrintF(dst) => f(self.print_f(dst)),
             DslIr::PrintE(dst) => f(self.print_e(dst)),
-            DslIr::DebugBacktrace(trace) => f(Instruction::DebugBacktrace(trace)),
+            DslIr::DebugBacktrace(trace) => f(Instruction::DebugBacktrace(Box::new(trace))),
             DslIr::CircuitV2HintFelts(output, len) => f(self.hint(output, len)),
             DslIr::CircuitV2HintExts(output, len) => f(self.hint(output, len)),
             DslIr::CircuitExt2Felt(felts, ext) => f(self.ext2felts(felts, ext)),
@@ -720,7 +720,8 @@ where
                     kind: MemAccessKind::Write,
                     ..
                 }) => backfill((mult, addr)),
-                Instruction::ExtFelt(ExtFeltInstr { addrs, mults, ext2felt }) => {
+                Instruction::ExtFelt(instr) => {
+                    let ExtFeltInstr { addrs, mults, ext2felt } = instr.as_mut();
                     if *ext2felt {
                         backfill((&mut mults[1], &addrs[1]));
                         backfill((&mut mults[2], &addrs[2]));
@@ -758,8 +759,11 @@ where
                     backfill((mult1, addr1));
                     backfill((mult2, addr2));
                 }
-                Instruction::HintBits(HintBitsInstr { output_addrs_mults, .. })
-                | Instruction::Hint(HintInstr { output_addrs_mults, .. }) => {
+                Instruction::HintBits(instr) => {
+                    let HintBitsInstr { output_addrs_mults, .. } = instr.as_mut();
+                    output_addrs_mults.iter_mut().for_each(|(addr, mult)| backfill((mult, addr)));
+                }
+                Instruction::Hint(HintInstr { output_addrs_mults, .. }) => {
                     output_addrs_mults.iter_mut().for_each(|(addr, mult)| backfill((mult, addr)));
                 }
                 Instruction::PrefixSumChecks(instr) => {
@@ -774,7 +778,8 @@ where
                         .zip(field_accs)
                         .for_each(|(mult, addr)| backfill((mult, addr)));
                 }
-                Instruction::HintExt2Felts(HintExt2FeltsInstr { output_addrs_mults, .. }) => {
+                Instruction::HintExt2Felts(instr) => {
+                    let HintExt2FeltsInstr { output_addrs_mults, .. } = instr.as_mut();
                     output_addrs_mults.iter_mut().for_each(|(addr, mult)| backfill((mult, addr)));
                 }
                 Instruction::HintAddCurve(instr) => {

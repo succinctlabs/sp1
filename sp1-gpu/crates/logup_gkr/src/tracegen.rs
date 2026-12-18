@@ -13,7 +13,8 @@ use slop_tensor::Tensor;
 use sp1_gpu_cudart::{
     args,
     sys::kernels::{
-        logup_gkr_populate_first_and_transition, logup_gkr_populate_last_circuit_layer,
+        logup_gkr_populate_first_and_transition_batched,
+        logup_gkr_populate_last_circuit_layer_batched,
     },
     DeviceBuffer, DevicePoint, TaskScope,
 };
@@ -25,12 +26,29 @@ use crate::{
         first_layer_transition_with_meta, layer_transition_with_meta, DeviceLogUpGkrOutput,
     },
     extract_outputs,
-    interactions::Interactions,
+    interactions::{Interactions, InteractionsRaw},
     layer::{JaggedFirstGkrLayer, JaggedGkrLayer},
     utils::{FirstGkrLayer, GkrCircuitLayer, GkrInputData, GkrLayer, LogUpCudaCircuit},
 };
 use sp1_gpu_utils::{traces::JaggedTraceMle, JaggedMle};
 use sp1_gpu_utils::{Ext, Felt};
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BatchedTracegenChipDesc {
+    interactions: InteractionsRaw<Felt>,
+    preprocessed: *const Felt,
+    main: *const Felt,
+    interaction_offset: usize,
+    trace_height: usize,
+    first_block: u32,
+    blocks_x: u32,
+    num_interactions: u32,
+    is_padding: u32,
+}
+
+unsafe impl Send for BatchedTracegenChipDesc {}
+unsafe impl Sync for BatchedTracegenChipDesc {}
 
 pub struct CudaLogUpGkrOptions {
     pub recompute_first_layer: bool,
@@ -116,68 +134,68 @@ fn generate_first_layer_with_counts<'a>(
     let beta = DevicePoint::from_host(&beta, backend).unwrap().into_inner();
     let betas = DevicePoint::new(beta).partial_lagrange();
 
-    // Generate traces per chip, sorted by chip name.
-    let mut interaction_offset = 0;
+    // Generate traces for all chips in a single batched launch.
+    const BLOCK_SIZE: usize = 256;
+    let mut interaction_offset = 0usize;
+    let mut total_blocks = 0u32;
+    let mut descs = Vec::new();
     for (name, interactions) in
         input_data.all_interactions.iter().filter(|(name, _)| input_data.chip_set.contains(*name))
     {
-        let alpha = input_data.alpha;
-        let interactions = interactions.clone();
         let num_interactions = interactions.num_interactions;
-        let interaction_start_indices = unsafe { interaction_start_indices.owned_unchecked() };
-        let mut interaction_data = unsafe { interaction_data.owned_unchecked() };
-        let mut numerator = unsafe { numerator.owned_unchecked() };
-        let mut denominator = unsafe { denominator.owned_unchecked() };
         let real_height = input_data.main_poly_height(name).unwrap();
-
-        const BLOCK_SIZE: usize = 256;
-        const ROW_STRIDE: usize = 1;
-        const INTERACTION_STRIDE: usize = 1;
         // To fit the padding requirement, each trace must have even height.
         assert_eq!(real_height % 2, 0);
-        let is_padding = real_height == 0;
+        if num_interactions > 0 {
+            let is_padding = real_height == 0;
+            let matrix_height = std::cmp::max(real_height, 2);
+            let half_height = matrix_height.div_ceil(2);
+            let blocks_x = half_height.div_ceil(BLOCK_SIZE) as u32;
+            let chip_blocks = blocks_x * (num_interactions as u32);
+            let (preprocessed, main) = unsafe {
+                (input_data.preprocessed_ptr(name), input_data.main_ptr(name))
+            };
+            descs.push(BatchedTracegenChipDesc {
+                interactions: interactions.as_raw(),
+                preprocessed,
+                main,
+                interaction_offset,
+                trace_height: real_height,
+                first_block: total_blocks,
+                blocks_x,
+                num_interactions: num_interactions as u32,
+                is_padding: u32::from(is_padding),
+            });
+            total_blocks += chip_blocks;
+        }
+        interaction_offset += num_interactions;
+    }
 
-        // half_height is max(1, ceil(real_height / 2))
-        let matrix_height = std::cmp::max(real_height, 2);
-        let half_height = matrix_height.div_ceil(2);
-
-        let block_dim = BLOCK_SIZE;
-        let grid_size = (
-            half_height.div_ceil(BLOCK_SIZE * ROW_STRIDE),
-            num_interactions.div_ceil(INTERACTION_STRIDE),
-            1,
-        );
+    if total_blocks > 0 {
+        let num_chips = descs.len() as u32;
+        let descs_dev = DeviceBuffer::from_host_slice(&descs, backend).unwrap().into_inner();
         unsafe {
-            let preprocessed_ptr = input_data.preprocessed_ptr(name);
-            let main_ptr = input_data.main_ptr(name);
-
             let args = args!(
-                interactions.as_raw(),
+                descs_dev.as_ptr(),
+                num_chips,
                 interaction_start_indices.as_ptr(),
                 interaction_data.as_mut_ptr(),
                 numerator.as_mut_ptr(),
                 denominator.as_mut_ptr(),
-                preprocessed_ptr,
-                main_ptr,
-                alpha,
+                input_data.alpha,
                 betas.guts().as_ptr(),
-                interaction_offset,
-                real_height,
-                height,
-                is_padding
+                height
             );
             backend
                 .launch_kernel(
-                    logup_gkr_populate_last_circuit_layer(),
-                    grid_size,
-                    block_dim,
+                    logup_gkr_populate_last_circuit_layer_batched(),
+                    (total_blocks as usize, 1, 1),
+                    BLOCK_SIZE,
                     &args,
                     0,
                 )
                 .unwrap();
         }
-
-        interaction_offset += num_interactions;
     }
 
     unsafe {
@@ -331,7 +349,10 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
         let beta = DevicePoint::from_host(&input_data.beta_seed, &backend).unwrap().into_inner();
         let betas = DevicePoint::new(beta).partial_lagrange();
 
+        const BLOCK_SIZE: usize = 256;
         let mut interaction_offset = 0usize;
+        let mut total_blocks = 0u32;
+        let mut descs = Vec::new();
         for (name, interactions) in input_data
             .all_interactions
             .iter()
@@ -339,18 +360,33 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
         {
             let num_interactions = interactions.num_interactions;
             let real_height = input_data.main_poly_height(name).unwrap();
-            let is_padding = real_height == 0;
-            let num_quads = if is_padding { 1 } else { real_height >> 2 };
+            if num_interactions > 0 {
+                let is_padding = real_height == 0;
+                let num_quads = if is_padding { 1 } else { real_height >> 2 };
+                let blocks_x = num_quads.div_ceil(BLOCK_SIZE) as u32;
+                let chip_blocks = blocks_x * (num_interactions as u32);
+                let (preprocessed, main) = unsafe {
+                    (input_data.preprocessed_ptr(name), input_data.main_ptr(name))
+                };
+                descs.push(BatchedTracegenChipDesc {
+                    interactions: interactions.as_raw(),
+                    preprocessed,
+                    main,
+                    interaction_offset,
+                    trace_height: real_height,
+                    first_block: total_blocks,
+                    blocks_x,
+                    num_interactions: num_interactions as u32,
+                    is_padding: u32::from(is_padding),
+                });
+                total_blocks += chip_blocks;
+            }
+            interaction_offset += num_interactions;
+        }
 
-            const BLOCK_SIZE: usize = 256;
-            const QUAD_STRIDE: usize = 1;
-            const INTERACTION_STRIDE: usize = 1;
-            let grid_size = (
-                num_quads.div_ceil(BLOCK_SIZE * QUAD_STRIDE),
-                num_interactions.div_ceil(INTERACTION_STRIDE),
-                1,
-            );
-
+        if total_blocks > 0 {
+            let num_chips = descs.len() as u32;
+            let descs_dev = DeviceBuffer::from_host_slice(&descs, &backend).unwrap().into_inner();
             let (start0_ptr, col0_ptr, num0_ptr, den0_ptr) = match first_bufs.as_mut() {
                 Some((s0_buf, _, c0_buf, n0_buf, d0_buf)) => {
                     (s0_buf.as_ptr(), c0_buf.as_mut_ptr(), n0_buf.as_mut_ptr(), d0_buf.as_mut_ptr())
@@ -362,12 +398,10 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
                     std::ptr::null_mut(),
                 ),
             };
-
             unsafe {
-                let preprocessed_ptr = input_data.preprocessed_ptr(name);
-                let main_ptr = input_data.main_ptr(name);
                 let args = args!(
-                    interactions.as_raw(),
+                    descs_dev.as_ptr(),
+                    num_chips,
                     start0_ptr,
                     col0_ptr,
                     num0_ptr,
@@ -375,28 +409,21 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
                     start_dev_1.as_ptr(),
                     col_index_1.as_mut_ptr(),
                     out_layer_1.as_mut_ptr(),
-                    preprocessed_ptr,
-                    main_ptr,
                     input_data.alpha,
                     betas.guts().as_ptr(),
-                    interaction_offset,
-                    real_height,
                     h0,
-                    h1,
-                    is_padding
+                    h1
                 );
                 backend
                     .launch_kernel(
-                        logup_gkr_populate_first_and_transition(),
-                        grid_size,
+                        logup_gkr_populate_first_and_transition_batched(),
+                        (total_blocks as usize, 1, 1),
                         BLOCK_SIZE,
                         &args,
                         0,
                     )
                     .unwrap();
             }
-
-            interaction_offset += num_interactions;
         }
 
         let num_interaction_variables = interaction_offset.next_power_of_two().ilog2();

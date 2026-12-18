@@ -102,7 +102,7 @@ impl<F: PrimeField32 + BinomiallyExtendable<D>> MachineAir<F> for ConvertChip {
             .inner
             .iter()
             .filter_map(|instruction| match instruction.inner() {
-                Instruction::ExtFelt(x) => Some(x),
+                Instruction::ExtFelt(x) => Some(x.as_ref()),
                 _ => None,
             })
             .collect::<Vec<_>>();

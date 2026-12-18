@@ -11,7 +11,7 @@ use slop_algebra::{AbstractField, Field, PrimeField32};
 use sp1_hypercube::{air::SP1AirBuilder, InteractionKind, MachineRecord, PROOF_MAX_NUM_PVS};
 
 use crate::{
-    instruction::{HintBitsInstr, HintExt2FeltsInstr, HintInstr},
+    instruction::HintInstr,
     public_values::RecursionPublicValues,
     ExtFeltEvent, Instruction, Poseidon2LinearLayerEvent, Poseidon2SBoxEvent, PrefixSumChecksEvent,
 };
@@ -234,15 +234,15 @@ impl<F> AddAssign<&Instruction<F>> for RecursionAirEventCount {
             Instruction::Poseidon2LinearLayer(_) => self.poseidon2_linear_layer_events += 1,
             Instruction::Poseidon2SBox(_) => self.poseidon2_sbox_events += 1,
             Instruction::Select(_) => self.select_events += 1,
-            Instruction::Hint(HintInstr { output_addrs_mults })
-            | Instruction::HintBits(HintBitsInstr {
-                output_addrs_mults,
-                input_addr: _, // No receive interaction for the hint operation
-            }) => self.mem_var_events += output_addrs_mults.len(),
-            Instruction::HintExt2Felts(HintExt2FeltsInstr {
-                output_addrs_mults,
-                input_addr: _, // No receive interaction for the hint operation
-            }) => self.mem_var_events += output_addrs_mults.len(),
+            Instruction::Hint(HintInstr { output_addrs_mults }) => {
+                self.mem_var_events += output_addrs_mults.len()
+            }
+            Instruction::HintBits(instr) => {
+                self.mem_var_events += instr.output_addrs_mults.len()
+            }
+            Instruction::HintExt2Felts(instr) => {
+                self.mem_var_events += instr.output_addrs_mults.len()
+            }
             Instruction::PrefixSumChecks(instr) => {
                 self.prefix_sum_checks_events += instr.addrs.x1.len()
             }
