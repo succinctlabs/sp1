@@ -1812,10 +1812,15 @@ where
         for chip in poly.compiled.iter() {
             let chip_idx = chip.chip_idx;
             let row_count = poly.layout_tracker.chip_height_elements(chip_idx as usize) / 2;
-            if row_count == 0 || row_count < jit_min_rows {
+            if row_count == 0 {
                 continue;
             }
-            if let Some(modules) = chip.jit.as_ref().and_then(|j| j.get_groups()) {
+            let modules = if row_count >= jit_min_rows {
+                chip.jit.as_ref().and_then(|j| j.get_groups())
+            } else {
+                chip.jit.as_ref().and_then(|j| j.get_groups_if_loaded())
+            };
+            if let Some(modules) = modules {
                 let tile_rows = crate::jit::adaptive_uni_tile_rows(row_count);
                 let n_blocks = row_count.div_ceil(tile_rows);
                 for m in modules {

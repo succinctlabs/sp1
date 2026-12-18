@@ -280,8 +280,11 @@ __device__ __forceinline__ void run_fused_tail_body(
     uint32_t cur_point_len = init_num_row_vars + init_num_int_vars;
 
     // Constant 1/8 in KoalaBear (8^{-1} mod (2^31 - 2^24 + 1) = 1864368129).
-    const ext_t inv_eight = ext_t(kb31_t::from_canonical_u32(1864368129u));
-    const ext_t four = ext_t(kb31_t::from_canonical_u32(4u));
+    const kb31_t inv_eight_kb = kb31_t::from_canonical_u32(1864368129u);
+    auto ext_mul4 = [](const ext_t& x) -> ext_t {
+        const ext_t x2 = x + x;
+        return x2 + x2;
+    };
     const ext_t one = ext_t::one();
     const bool pending = AlwaysPendingAlpha || (has_pending_alpha != 0u);
 
@@ -624,7 +627,7 @@ __device__ __forceinline__ void run_fused_tail_body(
             const ext_t ez = (cur_row_vars >= 1u)
                 ? ((blkZero + eq_corr) * (one - z_last) * s_eq_adj)
                 : ((blkZero + eq_corr * (one - z_last)) * s_eq_adj);
-            const ext_t eh = (blkHalf + eq_corr * four) * inv_eight * s_eq_adj;
+            const ext_t eh = ((blkHalf + ext_mul4(eq_corr)) * inv_eight_kb) * s_eq_adj;
             const ext_t e1 = s_claim - ez;
 
             ext_t c0, c1, c2, c3;
@@ -832,6 +835,15 @@ static __device__ __forceinline__ void step_two_round_duplex_body(
     auto tile = cg::tiled_partition<32>(block);
 
     __shared__ ext_t s_u[9];
+    __shared__ ext_t s_g[8];
+    __shared__ ext_t s_fac[3];
+    __shared__ ext_t s_inv[2];
+    __shared__ ext_t s_hdr[3]; // 0: eq_adj, 1: pad_adj, 2: claim
+    __shared__ ext_t s_fold[2]; // 0: folded_ez, 1: folded_eh
+    __shared__ PackedDuplexState s_ch;
+    __shared__ ext_t s_poly[4];
+    __shared__ ext_t s_alpha;
+
     if (warp < 9u) {
         ext_t acc = ext_t::zero();
         const ext_t* row = grid_partials + static_cast<size_t>(warp) * grid_dim;
@@ -848,29 +860,71 @@ static __device__ __forceinline__ void step_two_round_duplex_body(
         return;
     }
 
-    ext_t u[9];
-#pragma unroll
-    for (uint32_t k = 0; k < 9; k++) {
-        u[k] = s_u[k];
-    }
-
-    // Compute (z_y * (1 - z_y))^{-1} on lane 0 and (z_x * (1 - z_x))^{-1} on lane 1 in parallel
-    // (reused across all 3 z_y interpolations instead of computing 3 identical reciprocals).
     const ext_t zero = ext_t::zero();
     const ext_t one = ext_t::one();
-    const ext_t z_mine = (tid == 0u) ? z_y : z_x;
-    const ext_t a_mine = one - z_mine;
-    const ext_t two_z_mine = z_mine + z_mine;
-    const bool factored_mine = (z_mine != zero && z_mine != one && two_z_mine != one);
-    ext_t inv_mine = zero;
-    if (tid < 2u && factored_mine) {
-        inv_mine = (z_mine * a_mine).reciprocal();
+    const kb31_t inv_eight_kb = kb31_t::from_canonical_u32(1864368129u);
+    auto ext_mul4 = [](const ext_t& x) -> ext_t {
+        const ext_t x2 = x + x;
+        return x2 + x2;
+    };
+    const ext_t omzy = one - z_y;
+    const ext_t omzx = one - z_x;
+
+    // Load state header on lane 0, compute (z*(1-z))^{-1} on lanes 0..1, and compute the 3
+    // cross-products (omzx*omzy, omzx*z_y, z_x*omzy) on lanes 2..4 in parallel.
+    if (tid == 0u) {
+        if constexpr (FromState) {
+            s_ch = state->challenger;
+            s_hdr[0] = state->eq_adjustment;
+            s_hdr[1] = state->padding_adjustment;
+            s_hdr[2] = state->claim;
+        } else {
+            s_ch = init_header->challenger;
+            s_hdr[0] = init_header->eq_adjustment;
+            s_hdr[1] = init_header->padding_adjustment;
+            s_hdr[2] = init_header->claim;
+            state->eq_adjustment = init_header->eq_adjustment;
+        }
     }
-    ext_t inv_zx;
-#pragma unroll
-    for (int c = 0; c < 4; c++) {
-        inv_zx.value[c].val = __shfl_sync(0xffffffffu, inv_mine.value[c].val, 1);
+    if (tid < 2u) {
+        const ext_t z_mine = (tid == 0u) ? z_y : z_x;
+        const ext_t a_mine = one - z_mine;
+        const ext_t two_z_mine = z_mine + z_mine;
+        s_inv[tid] = (z_mine != zero && z_mine != one && two_z_mine != one)
+            ? (z_mine * a_mine).reciprocal()
+            : zero;
+    } else if (tid < 5u) {
+        const ext_t lhs = (tid < 4u) ? omzx : z_x;
+        const ext_t rhs = (tid == 3u) ? z_y : omzy;
+        s_fac[tid - 2u] = lhs * rhs;
     }
+    __syncwarp();
+
+    // Scale all 9 partial sums by pad_adj (if FromState) in parallel across lanes 0..8,
+    // then multiply lanes 0..6 by their eq-weight factors in parallel to produce s_g[0..7].
+    if (tid < 9u) {
+        ext_t u_mine = s_u[tid];
+        if constexpr (FromState) {
+            u_mine = u_mine * s_hdr[1];
+            s_u[tid] = u_mine;
+        }
+        if (tid < 7u) {
+            ext_t fac;
+            switch (tid) {
+                case 0u: fac = s_fac[0]; break;
+                case 1u: fac = s_fac[1]; break;
+                case 2u: fac = omzx; break;
+                case 3u: fac = s_fac[2]; break;
+                case 4u: fac = z_x; break;
+                case 5u: fac = omzy; break;
+                default: fac = z_y; break;
+            }
+            s_g[tid] = u_mine * fac;
+        } else if (tid == 7u) {
+            s_g[7] = u_mine;
+        }
+    }
+    __syncwarp();
 
     auto interp_with_inv = [&](const ext_t& z,
                                const ext_t& inv_za,
@@ -906,113 +960,86 @@ static __device__ __forceinline__ void step_two_round_duplex_body(
         }
     };
 
-    __shared__ PackedDuplexState s_ch;
-    __shared__ ext_t s_poly[4];
-    __shared__ ext_t s_alpha;
-    ext_t eq_adj, pad_adj, claim, claim_2;
-    ext_t g0, g1, g2, g3, g4, g5, g6, g7;
-    const ext_t inv_eight = ext_t(kb31_t::from_canonical_u32(1864368129u));
-    const ext_t four = ext_t(kb31_t::from_canonical_u32(4u));
-    const ext_t omzy = one - z_y;
-    const ext_t omzx = one - z_x;
+    kb31_t sponge_lane = (tid < 16u) ? s_ch.sponge_state[tid] : kb31_t::zero();
+    ext_t eq_adj = s_hdr[0];
+    ext_t pad_adj = s_hdr[1];
+    ext_t claim = s_hdr[2];
+    ext_t pad_adj_1 = zero;
+    ext_t alpha_1 = zero;
 
-    if (tid == 0u) {
-        if constexpr (FromState) {
-            s_ch = state->challenger;
-            eq_adj = state->eq_adjustment;
-            pad_adj = state->padding_adjustment;
-            claim = state->claim;
-#pragma unroll
-            for (int k = 0; k < 9; k++) {
-                u[k] = u[k] * pad_adj;
+#pragma unroll 1
+    for (uint32_t step = 0u; step < 2u; ++step) {
+        if (step == 1u) {
+            // Compute folded_ez (lane 0) and folded_eh (lane 1) in parallel!
+            if (tid < 2u) {
+                const ext_t y0 = (tid == 0u) ? s_g[0] : s_g[5];
+                const ext_t y1 = (tid == 0u) ? s_g[1] : s_g[6];
+                const ext_t yh = ((tid == 0u) ? s_g[2] : s_g[7]) * inv_eight_kb;
+                ext_t c0, c1, c2, c3;
+                interp_with_inv(z_y, s_inv[0], y0, y1, yh, c0, c1, c2, c3);
+                s_fold[tid] = eval_cubic_device(c0, c1, c2, c3, s_alpha);
             }
-        } else {
-            s_ch = init_header->challenger;
-            eq_adj = init_header->eq_adjustment;
-            pad_adj = init_header->padding_adjustment;
-            claim = init_header->claim;
-            state->eq_adjustment = eq_adj;
+            __syncwarp();
         }
 
-        g0 = u[0] * (omzx * omzy);
-        g1 = u[1] * (omzx * z_y);
-        g2 = u[2] * omzx;
-        g3 = u[3] * (z_x * omzy);
-        g4 = u[4] * z_x;
-        g5 = u[5] * omzy;
-        g6 = u[6] * z_y;
-        g7 = u[7];
+        if (tid == 0u) {
+            ext_t ez, eh, z_cur, inv_cur;
+            if (step == 0u) {
+                const ext_t eq_corr = pad_adj - s_u[8];
+                ez = (s_g[0] + s_g[3] + eq_corr * omzy) * eq_adj;
+                eh = ((s_g[2] + s_g[4] + ext_mul4(eq_corr)) * inv_eight_kb) * eq_adj;
+                z_cur = z_y;
+                inv_cur = s_inv[0];
+            } else {
+                const ext_t eq_y_a1 = z_y * alpha_1 + omzy * (one - alpha_1);
+                pad_adj_1 = pad_adj * eq_y_a1;
+                const ext_t eq_corr2 = pad_adj_1 - s_u[8] * eq_y_a1;
+                ez = (s_fold[0] + eq_corr2 * omzx) * eq_adj;
+                eh = ((s_fold[1] + ext_mul4(eq_corr2)) * inv_eight_kb) * eq_adj;
+                z_cur = z_x;
+                inv_cur = s_inv[1];
+            }
+            const ext_t e1 = claim - ez;
+            ext_t c0, c1, c2, c3;
+            interp_with_inv(z_cur, inv_cur, ez, e1, eh, c0, c1, c2, c3);
+            s_poly[0] = c0;
+            s_poly[1] = c1;
+            s_poly[2] = c2;
+            s_poly[3] = c3;
+            const uint32_t p_off = (round_idx + step) * 4u;
+            state->polys[p_off + 0u] = c0;
+            state->polys[p_off + 1u] = c1;
+            state->polys[p_off + 2u] = c2;
+            state->polys[p_off + 3u] = c3;
+        }
+        __syncwarp();
 
-        const ext_t eq_corr = pad_adj - u[8];
-        const ext_t ez = (g0 + g3 + eq_corr * omzy) * eq_adj;
-        const ext_t eh = (g2 + g4 + eq_corr * four) * inv_eight * eq_adj;
-        const ext_t e1 = claim - ez;
+        if (tid < 16u) {
+            duplex_observe_poly4_and_sample_warp16(sponge_lane, s_ch, s_poly, s_alpha, tid);
+        }
+        __syncwarp();
 
-        ext_t c0, c1, c2, c3;
-        interp_with_inv(z_y, inv_mine, ez, e1, eh, c0, c1, c2, c3);
-        s_poly[0] = c0;
-        s_poly[1] = c1;
-        s_poly[2] = c2;
-        s_poly[3] = c3;
-        const uint32_t p0 = round_idx * 4u;
-        state->polys[p0 + 0u] = c0;
-        state->polys[p0 + 1u] = c1;
-        state->polys[p0 + 2u] = c2;
-        state->polys[p0 + 3u] = c3;
+        if (tid == 0u) {
+            const ext_t alpha = s_alpha;
+            state->alphas[round_idx + step] = alpha;
+            claim = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha);
+            if (step == 0u) {
+                alpha_1 = alpha;
+            } else {
+                state->prev_alpha = alpha_1;
+                state->cur_alpha = alpha;
+                state->claim = claim;
+                state->padding_adjustment = pad_adj_1 * (z_x * alpha + omzx * (one - alpha));
+            }
+        }
+        __syncwarp();
     }
-    __syncwarp();
-    kb31_t sponge_lane = (tid < 16u) ? s_ch.sponge_state[tid] : kb31_t::zero();
+
     if (tid < 16u) {
-        duplex_observe_poly4_and_sample_warp16(sponge_lane, s_ch, s_poly, s_alpha, tid);
-    }
-    __syncwarp();
-
-    ext_t pad_adj_1;
-    ext_t alpha_1;
-    if (tid == 0u) {
-        alpha_1 = s_alpha;
-        state->alphas[round_idx] = alpha_1;
-        claim_2 = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha_1);
-
-        ext_t c0, c1, c2, c3;
-        interp_with_inv(z_y, inv_mine, g0, g1, g2 * inv_eight, c0, c1, c2, c3);
-        const ext_t folded_ez = eval_cubic_device(c0, c1, c2, c3, alpha_1);
-
-        interp_with_inv(z_y, inv_mine, g5, g6, g7 * inv_eight, c0, c1, c2, c3);
-        const ext_t folded_eh = eval_cubic_device(c0, c1, c2, c3, alpha_1);
-
-        const ext_t eq_y_a1 = z_y * alpha_1 + omzy * (one - alpha_1);
-        pad_adj_1 = pad_adj * eq_y_a1;
-        const ext_t eq_sum = u[8] * eq_y_a1;
-        const ext_t eq_corr2 = pad_adj_1 - eq_sum;
-        const ext_t ez2 = (folded_ez + eq_corr2 * omzx) * eq_adj;
-        const ext_t eh2 = (folded_eh + eq_corr2 * four) * inv_eight * eq_adj;
-        const ext_t e1_2 = claim_2 - ez2;
-
-        interp_with_inv(z_x, inv_zx, ez2, e1_2, eh2, c0, c1, c2, c3);
-        s_poly[0] = c0;
-        s_poly[1] = c1;
-        s_poly[2] = c2;
-        s_poly[3] = c3;
-        const uint32_t p1 = (round_idx + 1u) * 4u;
-        state->polys[p1 + 0u] = c0;
-        state->polys[p1 + 1u] = c1;
-        state->polys[p1 + 2u] = c2;
-        state->polys[p1 + 3u] = c3;
-    }
-    __syncwarp();
-    if (tid < 16u) {
-        duplex_observe_poly4_and_sample_warp16(sponge_lane, s_ch, s_poly, s_alpha, tid);
         s_ch.sponge_state[tid] = sponge_lane;
     }
     __syncwarp();
     if (tid == 0u) {
-        const ext_t alpha_2 = s_alpha;
-        state->alphas[round_idx + 1u] = alpha_2;
-        state->prev_alpha = alpha_1;
-        state->cur_alpha = alpha_2;
-        state->claim = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha_2);
-        state->padding_adjustment = pad_adj_1 * (z_x * alpha_2 + omzx * (one - alpha_2));
         state->challenger = s_ch;
     }
 }

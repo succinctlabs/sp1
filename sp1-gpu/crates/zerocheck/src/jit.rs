@@ -49,7 +49,7 @@ const MAX_MODULE_LIVE_NODES: usize = 1600;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v17";
+const CACHE_VERSION: &str = "zc_jit_v18";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -547,6 +547,11 @@ impl LazyChipJit {
     pub(crate) fn get_groups(&self) -> Option<&[JitChunkKernels]> {
         let loaded = self.loaded.get_or_init(|| self.compile_and_load());
         loaded.as_ref().map(|l| l.groups.as_slice())
+    }
+
+    /// Returns already-loaded JIT kernels without triggering compilation.
+    pub(crate) fn get_groups_if_loaded(&self) -> Option<&[JitChunkKernels]> {
+        self.loaded.get()?.as_ref().map(|l| l.groups.as_slice())
     }
 
     fn compile_and_load(&self) -> Option<LoadedChipJit> {
@@ -1519,23 +1524,28 @@ __device__ __noinline__ Acc64 ext_mul_add64_ptr(
     return acc;
 }
 
-// Uniform-branch linear interpolation of an Ext4 pair at x = e_mul in {0, 2, 4}
-// (e_mul is block-uniform). Kept __noinline__ so wide chips avoid CFG explosion in NVRTC.
-__device__ __noinline__ Ext4 interp_pair_ext_fast(
+// Branchless linear interpolation of an Ext4 pair at e_idx in {0, 1, 2} (e in {0, 2, 4}) using
+// block-uniform weights (w0, w1, w_bias) = (1, 0, 0), (-1, 2, p), (-3, 4, 3p).
+// Straight-line (0 CFG branches) and __forceinline__ so ptxas overlaps all leaf LDG.128 loads
+// across the SSA DAG (full MLP) without CALL.ABS ABI register-save overhead or NVRTC CFG blowup.
+// Both p[0] and p[1] reside in the same 32-byte L2/DRAM sector (`row_idx << 1`).
+__device__ __forceinline__ Ext4 interp_pair_ext_fast(
     const Ext4* __restrict__ p,
-    uint32_t e_mul
+    int w0,
+    int w1,
+    int64_t w_bias
 ) {
     Ext4 z = load_ext(p, 0ULL);
-    if (e_mul == 0u) {
-        return z;
-    }
     Ext4 o = load_ext(p, 1ULL);
-    Ext4 d = ext_sub(o, z);
-    if (e_mul == 2u) {
-        return ext_add(o, d);
+    Ext4 r;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int64_t s = w_bias + (int64_t)w0 * (int64_t)z.v[i] + (int64_t)w1 * (int64_t)o.v[i];
+        uint32_t q = (uint32_t)((uint64_t)s >> 31);
+        uint32_t u = (uint32_t)s + q * (0u - KB_MOD);
+        r.v[i] = min(u, u - KB_MOD);
     }
-    Ext4 d2 = ext_double(d);
-    return ext_add(z, ext_double(d2));
+    return r;
 }
 
 // Branchless bilinear interpolation of a KoalaBear quadruple on the 12 non-boolean nodes of
@@ -2092,7 +2102,9 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
     const Ext4* __restrict__ powers_of_alpha,
     uint64_t h64,
     uint32_t chip_alpha_offset,
-    uint32_t e_mul
+    int w0,
+    int w1,
+    int64_t w_bias
 ) {{"#
     );
     emit_hoisted_publics_group(out, ssas, "    ");
@@ -2146,7 +2158,7 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                     };
                     let _ = writeln!(
                         out,
-                        "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, e_mul);",
+                        "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, w0, w1, w_bias);",
                         leaf.col
                     );
                     if emit_asserts {
@@ -2329,7 +2341,9 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
     if (active) {{
         const ChipLayout lay = chip_layouts[chip_idx];
         const uint64_t h64 = (uint64_t)row_count << 1;
-        const uint32_t e_mul = e_idx << 1;
+        const int w0 = 1 - 2 * (int)e_idx;
+        const int w1 = 2 * (int)e_idx;
+        const int64_t w_bias = (int64_t)(w0 < 0 ? -w0 : 0) * (int64_t)KB_MOD;
         const Ext4* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1);
         const Ext4* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1);
         Ext4 acc = ext_zero();"#
@@ -2338,14 +2352,14 @@ extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_uni_ex
     if mod_groups.len() == 1 {
         let _ = writeln!(
             out,
-            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, e_mul);"
+            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, w0, w1, w_bias);"
         );
     } else {
         let _ = writeln!(out, "        switch (blockIdx.y) {{");
         for local_g in 0..mod_groups.len() {
             let _ = writeln!(
                 out,
-                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, e_mul); break;"
+                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, w0, w1, w_bias); break;"
             );
         }
         let _ = writeln!(out, "        default: break;\n        }}");

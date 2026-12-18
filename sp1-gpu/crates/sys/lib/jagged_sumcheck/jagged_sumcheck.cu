@@ -976,6 +976,8 @@ __global__ __launch_bounds__(256, 3) void jaggedFourRoundFixAndSum(
     size_t curColEnd = 0;
     ext_t curEqZCol = ext_t::zero();
     ext_t curEqZColScaled = ext_t::zero();
+    size_t curHi = ~0ull;
+    ext_t curColHi = ext_t::zero();
 
     for (size_t base = w_start; base < w_end; base += 32) {
         const size_t last_i = min(base + 31, w_end - 1);
@@ -993,6 +995,7 @@ __global__ __launch_bounds__(256, 3) void jaggedFourRoundFixAndSum(
                 curColEnd = inputJaggedMle.startIndices[curCol + 1u];
                 curEqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, curCol);
                 curEqZColScaled = curEqZCol * scale1234;
+                curHi = ~0ull;
             }
             warpFast = (pairLast < curColEnd);
         }
@@ -1018,8 +1021,12 @@ __global__ __launch_bounds__(256, 3) void jaggedFourRoundFixAndSum(
             ext_t q_val = ext_t::zero();
             if (warpFast && eqMid64 != nullptr && ((curStartIdx & 7u) == 0u)) {
                 const size_t r16 = outIdx - (curStartIdx >> 3);
-                q_val =
-                    curEqZColScaled * (load_eq_hi_factored(eqHi, r16 >> 6) * s_eq_mid[r16 & 63u]);
+                const size_t hi = r16 >> 6;
+                if (hi != curHi) {
+                    curHi = hi;
+                    curColHi = curEqZColScaled * load_eq_hi_factored(eqHi, hi);
+                }
+                q_val = curColHi * s_eq_mid[r16 & 63u];
             } else if (warpFast && eqZRow4 != nullptr && ((curStartIdx & 7u) == 0u)) {
                 const size_t r16 = outIdx - (curStartIdx >> 3);
                 q_val = curEqZCol * ext_t::load(eqZRow4, r16);
