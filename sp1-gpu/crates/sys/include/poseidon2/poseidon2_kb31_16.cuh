@@ -218,6 +218,14 @@ class KoalaBear {
         return min(r, r - kb31_t::MOD);
     }
 
+    // True-ALU left shift via shf.l.clamp so ptxas keeps shifts off the FMA-Heavy pipe.
+    template <int K>
+    __device__ __forceinline__ static uint32_t alu_shl(uint32_t x) {
+        uint32_t y;
+        asm("shf.l.clamp.b32 %0, 0, %1, %2;" : "=r"(y) : "r"(x), "n"(K));
+        return y;
+    }
+
     // 32-bit in-place 4x4 MDS block M4: zero 64-bit arithmetic, inputs & outputs < MOD.
     __device__ __forceinline__ static void
     m4_32(uint32_t& x0, uint32_t& x1, uint32_t& x2, uint32_t& x3) {
@@ -226,20 +234,14 @@ class KoalaBear {
         const uint32_t t0123 = kb_add32(t01, t23);
         const uint32_t t01123 = kb_add32(t0123, x1);
         const uint32_t t01233 = kb_add32(t0123, x3);
-        const uint32_t x0_2 = kb_add32(x0, x0);
-        const uint32_t x2_2 = kb_add32(x2, x2);
+        const uint32_t x0_s = alu_shl<1>(x0);
+        const uint32_t x2_s = alu_shl<1>(x2);
+        const uint32_t x0_2 = min(x0_s, x0_s - kb31_t::MOD);
+        const uint32_t x2_2 = min(x2_s, x2_s - kb31_t::MOD);
         x3 = kb_add32(t01233, x0_2);
         x1 = kb_add32(t01123, x2_2);
         x0 = kb_add32(t01123, t01);
         x2 = kb_add32(t01233, t23);
-    }
-
-    // True-ALU left shift via shf.l.clamp so ptxas keeps shifts off the FMA-Heavy pipe.
-    template <int K>
-    __device__ __forceinline__ static uint32_t alu_shl(uint32_t x) {
-        uint32_t y;
-        asm("shf.l.clamp.b32 %0, 0, %1, %2;" : "=r"(y) : "r"(x), "n"(K));
-        return y;
     }
 
     // Opaque shift-by-7 prevents ptxas folding b - (b << 7) into IMAD while preserving IADD3 fusion.
@@ -250,18 +252,23 @@ class KoalaBear {
     }
 
     // Compile-time immediate (v << K) + sum64 on the ALU pipe (shf + shr + add.cc/addc)
-    // so ptxas does not fold it into FMA-Heavy IMAD.WIDE.
+    // so ptxas does not fold it into FMA-Heavy IMAD.WIDE. Reuses rlo/rhi for the shift
+    // temporaries to keep peak register pressure minimal (zero spills at 40 regs/thread).
     template <int K>
     __device__ __forceinline__ static uint64_t
     shl_add64(uint32_t v, uint32_t sum_lo, uint32_t sum_hi) {
-        uint32_t vlo, vhi, rlo, rhi;
-        asm("shf.l.clamp.b32 %0, 0, %4, %6;\n\t"
-            "shr.u32 %1, %4, %7;\n\t"
-            "add.cc.u32 %2, %0, %5;\n\t"
-            "addc.u32   %3, %1, %8;\n\t"
-            : "=&r"(vlo), "=&r"(vhi), "=r"(rlo), "=r"(rhi)
+        uint32_t rlo, rhi;
+        asm("shf.l.clamp.b32 %0, 0, %2, %4;\n\t"
+            "shr.u32 %1, %2, %5;\n\t"
+            "add.cc.u32 %0, %0, %3;\n\t"
+            "addc.u32   %1, %1, %6;\n\t"
+            : "=&r"(rlo), "=&r"(rhi)
             : "r"(v), "r"(sum_lo), "n"(K), "n"(32 - K), "r"(sum_hi));
         return (static_cast<uint64_t>(rhi) << 32) | rlo;
+    }
+
+    __device__ __forceinline__ static uint64_t shl1_add64(uint64_t acc, uint32_t v) {
+        return shl_add64<1>(v, static_cast<uint32_t>(acc), static_cast<uint32_t>(acc >> 32));
     }
 
     // Exact ALU-only (sum_red + (v << K) * 2^-32) mod P for K in {8..15}:
@@ -445,12 +452,12 @@ class KoalaBear {
             {
                 const uint64_t t01123 = add_u32_to_64(t0123, x1);
                 state[i + 0].val = reduce_lt_36mod(t01123 + t01);
-                state[i + 1].val = reduce_lt_36mod(add_u32_to_64(add_u32_to_64(t01123, x2), x2));
+                state[i + 1].val = reduce_lt_36mod(shl1_add64(t01123, x2));
             }
             {
                 const uint64_t t01233 = add_u32_to_64(t0123, x3);
                 state[i + 2].val = reduce_lt_36mod(t01233 + t23);
-                state[i + 3].val = reduce_lt_36mod(add_u32_to_64(add_u32_to_64(t01233, x0), x0));
+                state[i + 3].val = reduce_lt_36mod(shl1_add64(t01233, x0));
             }
         }
     }
@@ -472,14 +479,14 @@ class KoalaBear {
             {
                 const uint64_t t01123 = add_u32_to_64(t0123, x1);
                 state[i + 0].val = reduce_lt_36mod(add_u32_to_64(t01123 + t01, rc[i + 0].val));
-                state[i + 1].val = reduce_lt_36mod(
-                    add_u32_to_64(add_u32_to_64(add_u32_to_64(t01123, x2), x2), rc[i + 1].val));
+                state[i + 1].val =
+                    reduce_lt_36mod(add_u32_to_64(shl1_add64(t01123, x2), rc[i + 1].val));
             }
             {
                 const uint64_t t01233 = add_u32_to_64(t0123, x3);
                 state[i + 2].val = reduce_lt_36mod(add_u32_to_64(t01233 + t23, rc[i + 2].val));
-                state[i + 3].val = reduce_lt_36mod(
-                    add_u32_to_64(add_u32_to_64(add_u32_to_64(t01233, x0), x0), rc[i + 3].val));
+                state[i + 3].val =
+                    reduce_lt_36mod(add_u32_to_64(shl1_add64(t01233, x0), rc[i + 3].val));
             }
         }
     }
@@ -507,15 +514,15 @@ class KoalaBear {
                 const uint64_t t01123 = add_u32_to_64(t0123, x1);
                 state[i + 0] =
                     sbox3_u32(reduce_lazy_lt_16mod(add_u32_to_64(t01123 + t01, rc[i + 0].val)));
-                state[i + 1] = sbox3_u32(reduce_lazy_lt_16mod(
-                    add_u32_to_64(add_u32_to_64(add_u32_to_64(t01123, x2), x2), rc[i + 1].val)));
+                state[i + 1] = sbox3_u32(
+                    reduce_lazy_lt_16mod(add_u32_to_64(shl1_add64(t01123, x2), rc[i + 1].val)));
             }
             {
                 const uint64_t t01233 = add_u32_to_64(t0123, x3);
                 state[i + 2] =
                     sbox3_u32(reduce_lazy_lt_16mod(add_u32_to_64(t01233 + t23, rc[i + 2].val)));
-                state[i + 3] = sbox3_u32(reduce_lazy_lt_16mod(
-                    add_u32_to_64(add_u32_to_64(add_u32_to_64(t01233, x0), x0), rc[i + 3].val)));
+                state[i + 3] = sbox3_u32(
+                    reduce_lazy_lt_16mod(add_u32_to_64(shl1_add64(t01233, x0), rc[i + 3].val)));
             }
         }
     }
