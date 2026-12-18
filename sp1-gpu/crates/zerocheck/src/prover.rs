@@ -2285,7 +2285,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
             continue;
         }
         if let Some(modules) = chip.jit.as_ref().and_then(|j| j.get_groups()) {
-            let n_tiles = quad_count.div_ceil(crate::jit::JIT_BLOCK_SIZE);
+            let n_tiles = quad_count.div_ceil(crate::jit::JIT_TILE_SIZE);
             for m in modules {
                 jit_launches.push((
                     chip_idx,
@@ -2384,7 +2384,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
             unsafe {
                 crate::jit::launch_jit_biv(
                     func,
-                    n_tiles * NUM_NODES as u32,
+                    n_tiles,
                     n_groups,
                     stream,
                     crate::jit::BivLaunchArgs {
