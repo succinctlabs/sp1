@@ -370,52 +370,67 @@ impl Elf {
     ) -> eyre::Result<Option<(u64, u64)>> {
         let note_segment_offset: usize = segment.p_offset.try_into()?;
         let note_segment_size: usize = segment.p_filesz.try_into()?;
-        let note_segment =
-            input[note_segment_offset..note_segment_offset + note_segment_size].to_vec();
+        let note_segment_end = note_segment_offset
+            .checked_add(note_segment_size)
+            .ok_or_eyre("PT_NOTE segment offset overflow")?;
+        let note_segment = input
+            .get(note_segment_offset..note_segment_end)
+            .ok_or_eyre("PT_NOTE segment out of bounds")?;
         let mut note_offset: usize = 0;
 
-        let padding = |size| (4 - size % 4) % 4;
+        let padding = |size: usize| (4 - size % 4) % 4;
+        let read_u32 = |offset: &mut usize, field: &str| -> eyre::Result<u32> {
+            let end = offset.checked_add(4).ok_or_eyre("PT_NOTE header offset overflow")?;
+            let bytes = note_segment
+                .get(*offset..end)
+                .ok_or_else(|| eyre::eyre!("truncated PT_NOTE {field}"))?;
+            *offset = end;
+            Ok(u32::from_le_bytes(bytes.try_into()?))
+        };
 
         while note_offset < note_segment_size {
-            let name_size: usize =
-                u32::from_le_bytes(note_segment[note_offset..note_offset + 4].try_into()?)
-                    .try_into()?;
-            note_offset += 4;
+            let name_size: usize = read_u32(&mut note_offset, "name_size")?.try_into()?;
+            let desc_size: usize = read_u32(&mut note_offset, "desc_size")?.try_into()?;
+            let note_type = read_u32(&mut note_offset, "note_type")?;
 
-            let desc_size: usize =
-                u32::from_le_bytes(note_segment[note_offset..note_offset + 4].try_into()?)
-                    .try_into()?;
-            note_offset += 4;
-
-            let note_type: u32 =
-                u32::from_le_bytes(note_segment[note_offset..note_offset + 4].try_into()?);
-            note_offset += 4;
-
+            let name_end =
+                note_offset.checked_add(name_size).ok_or_eyre("PT_NOTE name_size overflow")?;
+            let name_slice =
+                note_segment.get(note_offset..name_end).ok_or_eyre("PT_NOTE name out of bounds")?;
             let name = {
-                let name_slice = &note_segment[note_offset..note_offset + name_size];
                 // An older version of SP1 puts "SUCCINCT" directly as the name without null terminator.
                 // We are preserving this convention not to break older files.
                 if name_slice.contains(&0) {
-                    CStr::from_bytes_until_nul(&note_segment[note_offset..note_offset + name_size])?
-                        .to_str()?
+                    CStr::from_bytes_until_nul(name_slice)?.to_str()?
                 } else {
                     std::str::from_utf8(name_slice)?
                 }
             };
             // Need to increment offset by the padded size of the name.
-            note_offset += name_size + padding(name_size);
+            note_offset = name_end
+                .checked_add(padding(name_size))
+                .ok_or_eyre("PT_NOTE padded name offset overflow")?;
 
-            let desc_bytes = note_segment[note_offset..note_offset + desc_size].to_vec();
-            note_offset += desc_size + padding(desc_size);
+            let desc_end =
+                note_offset.checked_add(desc_size).ok_or_eyre("PT_NOTE desc_size overflow")?;
+            let desc_bytes = note_segment
+                .get(note_offset..desc_end)
+                .ok_or_eyre("PT_NOTE descriptor out of bounds")?;
+            note_offset = desc_end
+                .checked_add(padding(desc_size))
+                .ok_or_eyre("PT_NOTE padded descriptor offset overflow")?;
 
             if name == "SUCCINCT"
                 && note_type == NOTE_UNTRUSTED_PROGRAM_ENABLED
                 && desc_bytes.len() == NOTE_DESC_SIZE
                 && desc_bytes[0..4] == NOTE_DESC_HEADER
             {
-                let heap_start = u64::from_le_bytes(desc_bytes[4..12].try_into().unwrap());
-                let heap_end = u64::from_le_bytes(desc_bytes[12..20].try_into().unwrap());
-                assert!(heap_end > heap_start);
+                let heap_start = u64::from_le_bytes(desc_bytes[4..12].try_into()?);
+                let heap_end = u64::from_le_bytes(desc_bytes[12..20].try_into()?);
+                eyre::ensure!(
+                    heap_end > heap_start,
+                    "PT_NOTE heap_end ({heap_end:#x}) must be greater than heap_start ({heap_start:#x})"
+                );
                 return Ok(Some((heap_start, heap_end)));
             }
         }
@@ -458,5 +473,70 @@ mod tests {
         .unwrap();
 
         assert_eq!(image[&STACK_TOP], u64::from_le_bytes([1, 2, 3, 4, 0, 0, 0, 0]));
+    }
+
+    fn note_header(offset: u64, filesz: u64) -> ProgramHeader {
+        ProgramHeader {
+            p_type: PT_NOTE,
+            p_offset: offset,
+            p_vaddr: 0,
+            p_paddr: 0,
+            p_filesz: filesz,
+            p_memsz: filesz,
+            p_flags: PF_R,
+            p_align: 4,
+        }
+    }
+
+    fn succinct_note_bytes(heap_start: u64, heap_end: u64) -> Vec<u8> {
+        let name = b"SUCCINCT\0";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(NOTE_DESC_SIZE as u32).to_le_bytes());
+        bytes.extend_from_slice(&NOTE_UNTRUSTED_PROGRAM_ENABLED.to_le_bytes());
+        bytes.extend_from_slice(name);
+        bytes.resize(bytes.len() + (4 - name.len() % 4) % 4, 0);
+        bytes.extend_from_slice(&NOTE_DESC_HEADER);
+        bytes.extend_from_slice(&heap_start.to_le_bytes());
+        bytes.extend_from_slice(&heap_end.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn process_note_segment_parses_valid_note_and_rejects_malformed_inputs() {
+        let valid = succinct_note_bytes(0x1000, 0x2000);
+        let res = Elf::process_note_segment(&note_header(0, valid.len() as u64), &valid).unwrap();
+        assert_eq!(res, Some((0x1000, 0x2000)));
+
+        // Out-of-bounds segment and offset overflow.
+        assert!(Elf::process_note_segment(&note_header(4, valid.len() as u64), &valid).is_err());
+        assert!(Elf::process_note_segment(&note_header(u64::MAX - 2, 10), &valid).is_err());
+
+        // Truncated note header (< 12 bytes).
+        assert!(Elf::process_note_segment(&note_header(0, 8), &valid[..8]).is_err());
+
+        // Out-of-bounds name_size and desc_size.
+        let mut bad_name = Vec::new();
+        bad_name.extend_from_slice(&100_u32.to_le_bytes());
+        bad_name.extend_from_slice(&0_u32.to_le_bytes());
+        bad_name.extend_from_slice(&0_u32.to_le_bytes());
+        assert!(
+            Elf::process_note_segment(&note_header(0, bad_name.len() as u64), &bad_name).is_err()
+        );
+
+        let mut bad_desc = Vec::new();
+        bad_desc.extend_from_slice(&4_u32.to_le_bytes());
+        bad_desc.extend_from_slice(&100_u32.to_le_bytes());
+        bad_desc.extend_from_slice(&0_u32.to_le_bytes());
+        bad_desc.extend_from_slice(b"test");
+        assert!(
+            Elf::process_note_segment(&note_header(0, bad_desc.len() as u64), &bad_desc).is_err()
+        );
+
+        // Invalid heap bounds (heap_end <= heap_start) should return Err instead of panicking.
+        let bad_heap = succinct_note_bytes(0x2000, 0x1000);
+        assert!(
+            Elf::process_note_segment(&note_header(0, bad_heap.len() as u64), &bad_heap).is_err()
+        );
     }
 }
