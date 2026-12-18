@@ -433,7 +433,7 @@ where
 mod tests {
     use super::*;
     use rand::{thread_rng, Rng};
-    use slop_bn254::{Bn254Fr, BNGC};
+    use slop_bls12_381::{Bls12381Fr, Bls12381GC};
     use slop_challenger::IopCtx;
     use slop_koala_bear::KoalaBearDegree4Duplex;
     use sp1_gpu_challenger::{DuplexChallenger, MultiField32Challenger};
@@ -562,9 +562,9 @@ mod tests {
     fn test_fused_jagged_eval_matches_reference_multi_field32() {
         let heights: Vec<_> =
             (0..128).map(|i| if i % 3 == 0 { 0 } else { 32 * ((i % 5) + 1) }).collect();
-        compare_fused_vs_ref::<_, MultiField32Challenger<F, Bn254Fr, TaskScope>>(
-            BNGC::<F, EF>::default_challenger(),
-            BNGC::<F, EF>::default_challenger(),
+        compare_fused_vs_ref::<_, MultiField32Challenger<F, Bls12381Fr, TaskScope>>(
+            Bls12381GC::<F, EF>::default_challenger(),
+            Bls12381GC::<F, EF>::default_challenger(),
             heights,
             14,
             16,

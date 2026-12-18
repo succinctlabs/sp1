@@ -7,18 +7,18 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 // use crate::install::try_install_circuit_artifacts;
-// pub use sp1_prover::build::build_plonk_bn254_artifacts_with_dummy;
+// pub use sp1_prover::build::build_plonk_bls12_381_artifacts_with_dummy;
 
 /// Exports the solidity verifier for PLONK proofs to the specified output directory.
 ///
 /// WARNING: If you are on development mode, this function assumes that the PLONK artifacts have
 /// already been built.
 #[allow(clippy::needless_pass_by_value)]
-pub fn export_solidity_plonk_bn254_verifier(_output_dir: impl Into<PathBuf>) -> Result<()> {
+pub fn export_solidity_plonk_bls12_381_verifier(_output_dir: impl Into<PathBuf>) -> Result<()> {
     todo!()
     // let output_dir: PathBuf = output_dir.into();
     // let artifacts_dir = if sp1_prover::build::sp1_dev_mode() {
-    //     sp1_prover::build::plonk_bn254_artifacts_dev_dir()
+    //     sp1_prover::build::plonk_bls12_381_artifacts_dev_dir()
     // } else {
     //     try_install_circuit_artifacts("plonk")
     // };
@@ -45,11 +45,11 @@ pub fn export_solidity_plonk_bn254_verifier(_output_dir: impl Into<PathBuf>) -> 
 /// WARNING: If you are on development mode, this function assumes that the Groth16 artifacts have
 /// already been built.
 #[allow(clippy::needless_pass_by_value)]
-pub fn export_solidity_groth16_bn254_verifier(_output_dir: impl Into<PathBuf>) -> Result<()> {
+pub fn export_solidity_groth16_bls12_381_verifier(_output_dir: impl Into<PathBuf>) -> Result<()> {
     todo!()
     // let output_dir: PathBuf = output_dir.into();
     // let artifacts_dir = if sp1_prover::build::sp1_dev_mode() {
-    //     sp1_prover::build::groth16_bn254_artifacts_dev_dir()
+    //     sp1_prover::build::groth16_bls12_381_artifacts_dev_dir()
     // } else {
     //     try_install_circuit_artifacts("groth16")
     // };

@@ -15,14 +15,14 @@ use crate::{
 use core::sync::atomic::AtomicBool;
 use slop_algebra::PrimeField32;
 use slop_algebra::{AbstractField, PrimeField};
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 use slop_challenger::IopCtx;
 use slop_futures::pipeline::{
     AsyncEngine, AsyncWorker, BlockingEngine, BlockingWorker, Chain, Pipeline, SubmitError,
     SubmitHandle,
 };
 use sp1_hypercube::{
-    inner_perm, koalabears_to_bn254,
+    inner_perm, koalabears_to_bls12_381,
     prover::{AirProver, ProverSemaphore, ProvingKey},
     HashableKey, MachineProof, MachineVerifier, MachineVerifyingKey, MerkleProof, SP1PcsProofInner,
     SP1PcsProofOuter, SP1RecursionProof, SP1WrapProof, ShardProof, DIGEST_SIZE,
@@ -34,7 +34,7 @@ use sp1_recursion_circuit::{
         SP1CompressWithVKeyWitnessValues, SP1MerkleProofWitnessValues, SP1NormalizeWitnessValues,
         SP1ShapedWitnessValues,
     },
-    utils::{koalabear_bytes_to_bn254, koalabears_proof_nonce_to_bn254, words_to_bytes},
+    utils::{koalabear_bytes_to_bls12_381, koalabears_proof_nonce_to_bls12_381, words_to_bytes},
     witness::{OuterWitness, Witnessable},
     WrapConfig,
 };
@@ -43,7 +43,7 @@ use sp1_recursion_executor::{
     shape::RecursionShape, Block, ExecutionRecord, Executor, RecursionProgram,
     RecursionPublicValues,
 };
-use sp1_recursion_gnark_ffi::{Groth16Bn254Prover, PlonkBn254Prover};
+use sp1_recursion_gnark_ffi::{Groth16Bls12381Prover, PlonkBls12381Prover};
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -756,17 +756,18 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 is_complete: true,
             };
             let pv: &RecursionPublicValues<SP1Field> = proof.public_values.as_slice().borrow();
-            let vkey_hash = koalabears_to_bn254(&pv.sp1_vk_digest);
+            let vkey_hash = koalabears_to_bls12_381(&pv.sp1_vk_digest);
             let committed_values_digest_bytes: [SP1Field; 32] =
                 words_to_bytes(&pv.committed_value_digest).try_into().map_err(|_| {
                     anyhow::anyhow!(
                         "committed_value_digest has invalid length, expected exactly 32 elements"
                     )
                 })?;
-            let committed_values_digest = koalabear_bytes_to_bn254(&committed_values_digest_bytes);
-            let exit_code = Bn254Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
-            let proof_nonce = koalabears_proof_nonce_to_bn254(&pv.proof_nonce);
-            let vk_root = koalabears_to_bn254(&pv.vk_root);
+            let committed_values_digest =
+                koalabear_bytes_to_bls12_381(&committed_values_digest_bytes);
+            let exit_code = Bls12381Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
+            let proof_nonce = koalabears_proof_nonce_to_bls12_381(&pv.proof_nonce);
+            let vk_root = koalabears_to_bls12_381(&pv.vk_root);
             let witness = {
                 let mut witness = OuterWitness::default();
                 input.write(&mut witness);
@@ -777,7 +778,7 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 witness.write_proof_nonce(proof_nonce);
                 witness
             };
-            let prover = Groth16Bn254Prover::new();
+            let prover = Groth16Bls12381Prover::new();
             let proof = prover.prove(witness, &build_dir);
             drop(permit);
             prover
@@ -825,17 +826,18 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 is_complete: true,
             };
             let pv: &RecursionPublicValues<SP1Field> = wrap_proof.public_values.as_slice().borrow();
-            let vkey_hash = koalabears_to_bn254(&pv.sp1_vk_digest);
+            let vkey_hash = koalabears_to_bls12_381(&pv.sp1_vk_digest);
             let committed_values_digest_bytes: [SP1Field; 32] =
                 words_to_bytes(&pv.committed_value_digest).try_into().map_err(|_| {
                     anyhow::anyhow!(
                         "committed_value_digest has invalid length, expected exactly 32 elements"
                     )
                 })?;
-            let committed_values_digest = koalabear_bytes_to_bn254(&committed_values_digest_bytes);
-            let exit_code = Bn254Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
-            let vk_root = koalabears_to_bn254(&pv.vk_root);
-            let proof_nonce = koalabears_proof_nonce_to_bn254(&pv.proof_nonce);
+            let committed_values_digest =
+                koalabear_bytes_to_bls12_381(&committed_values_digest_bytes);
+            let exit_code = Bls12381Fr::from_canonical_u32(pv.exit_code.as_canonical_u32());
+            let vk_root = koalabears_to_bls12_381(&pv.vk_root);
+            let proof_nonce = koalabears_proof_nonce_to_bls12_381(&pv.proof_nonce);
             let witness = {
                 let mut witness = OuterWitness::default();
                 input.write(&mut witness);
@@ -846,7 +848,7 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 witness.write_proof_nonce(proof_nonce);
                 witness
             };
-            let prover = PlonkBn254Prover::new();
+            let prover = PlonkBls12381Prover::new();
             let proof = prover.prove(witness, &build_dir);
             drop(permit);
             prover

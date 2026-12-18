@@ -44,6 +44,10 @@ jobs:
         run: |
           cd ./patch-testing
           git checkout origin/${{ github.event.pull_request.base.ref }} -- . ':(exclude)new_cycle_stats.json' ':(exclude)sp1-test/' ':(exclude)sp1-test-macro/'
+          # These crates build with --locked, and the old lockfiles name the dependencies of the old SP1 crates.
+          for manifest in secp256k1/native/*/Cargo.toml; do
+            cargo metadata --format-version 1 --manifest-path "$manifest" > /dev/null
+          done
 
       - name: "Run patch testing on old branch"
         run: |

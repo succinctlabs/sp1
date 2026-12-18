@@ -3,7 +3,7 @@ use std::borrow::Borrow;
 use serde::{Deserialize, Serialize};
 pub use slop_algebra::PrimeField32;
 use slop_algebra::{AbstractField, PrimeField};
-use slop_bn254::Bn254Fr;
+use slop_bls12_381::Bls12381Fr;
 use slop_challenger::IopCtx;
 use sp1_primitives::{poseidon2_hash, SP1Field, SP1GlobalContext};
 
@@ -17,16 +17,16 @@ pub struct SP1VerifyingKey {
     pub vk: MachineVerifyingKey<SP1GlobalContext>,
 }
 
-/// Convert 8 `SP1Field` words into a `Bn254Fr` field element by shifting by 31 bits each time. The last
+/// Convert 8 `SP1Field` words into a `Bls12381Fr` field element by shifting by 31 bits each time. The last
 /// word becomes the least significant bits.
 #[must_use]
-pub fn koalabears_to_bn254(digest: &[SP1Field; 8]) -> Bn254Fr {
-    let mut result = Bn254Fr::zero();
+pub fn koalabears_to_bls12_381(digest: &[SP1Field; 8]) -> Bls12381Fr {
+    let mut result = Bls12381Fr::zero();
     for word in digest.iter() {
         // Since SP1Field prime is less than 2^31, we can shift by 31 bits each time and still be
-        // within the Bn254Fr field, so we don't have to truncate the top 3 bits.
-        result *= Bn254Fr::from_canonical_u64(1 << 31);
-        result += Bn254Fr::from_canonical_u32(word.as_canonical_u32());
+        // within the Bls12381Fr field, so we don't have to truncate the top 3 bits.
+        result *= Bls12381Fr::from_canonical_u64(1 << 31);
+        result += Bls12381Fr::from_canonical_u32(word.as_canonical_u32());
     }
     result
 }
@@ -50,27 +50,27 @@ pub trait HashableKey {
     /// Hash the key into a digest of u32 elements.
     fn hash_u32(&self) -> [u32; DIGEST_SIZE];
 
-    /// Hash the key into a `Bn254Fr` element.
-    fn hash_bn254(&self) -> Bn254Fr {
-        koalabears_to_bn254(&self.hash_koalabear())
+    /// Hash the key into a `Bls12381Fr` element.
+    fn hash_bls12_381(&self) -> Bls12381Fr {
+        koalabears_to_bls12_381(&self.hash_koalabear())
     }
 
     /// Hash the key into a 32 byte hex string, prefixed with "0x".
     ///
     /// This is ideal for generating a vkey hash for onchain verification.
     fn bytes32(&self) -> String {
-        let vkey_digest_bn254 = self.hash_bn254();
-        format!("0x{:0>64}", vkey_digest_bn254.as_canonical_biguint().to_str_radix(16))
+        let vkey_digest_bls12_381 = self.hash_bls12_381();
+        format!("0x{:0>64}", vkey_digest_bls12_381.as_canonical_biguint().to_str_radix(16))
     }
 
     /// Hash the key into a 32 byte array.
     ///
     /// This has the same value as `bytes32`, but as a raw byte array.
     fn bytes32_raw(&self) -> [u8; 32] {
-        let vkey_digest_bn254 = self.hash_bn254();
-        let vkey_bytes = vkey_digest_bn254.as_canonical_biguint().to_bytes_be();
+        let vkey_digest_bls12_381 = self.hash_bls12_381();
+        let vkey_bytes = vkey_digest_bls12_381.as_canonical_biguint().to_bytes_be();
         let mut result = [0u8; 32];
-        result[1..].copy_from_slice(&vkey_bytes);
+        result[32 - vkey_bytes.len()..].copy_from_slice(&vkey_bytes);
         result
     }
 
@@ -134,5 +134,34 @@ where
             .collect::<Vec<_>>()
             .try_into()
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Key([SP1Field; DIGEST_SIZE]);
+
+    impl HashableKey for Key {
+        fn hash_koalabear(&self) -> [SP1Field; DIGEST_SIZE] {
+            self.0
+        }
+
+        fn hash_u32(&self) -> [u32; DIGEST_SIZE] {
+            self.0.map(|n| n.as_canonical_u32())
+        }
+    }
+
+    #[test]
+    fn bytes32_raw_matches_bytes32_when_the_digest_starts_with_zeros() {
+        let mut digest = [SP1Field::one(); DIGEST_SIZE];
+        digest[0] = SP1Field::zero();
+        let key = Key(digest);
+
+        let hex = key.bytes32();
+        let expected: Vec<u8> =
+            (1..=32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        assert_eq!(key.bytes32_raw().as_slice(), expected);
     }
 }

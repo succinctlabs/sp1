@@ -1,5 +1,8 @@
 use alloc::vec::Vec;
-use bn::{pairing_batch, AffineG1, AffineG2, Fr, Gt, G1, G2};
+use bls12_381::{
+    multi_miller_loop, G1Affine as AffineG1, G1Projective as G1, G2Affine as AffineG2, G2Prepared,
+    Gt, Scalar as Fr,
+};
 
 use super::error::Groth16Error;
 
@@ -42,8 +45,8 @@ fn prepare_inputs(vk: Groth16VerifyingKey, public_inputs: &[Fr]) -> Result<G1, G
     Ok(public_inputs
         .iter()
         .zip(vk.g1.k.iter().skip(1))
-        .fold(vk.g1.k[0], |acc, (i, b)| if *i != Fr::zero() { acc + (*b * *i) } else { acc })
-        .into())
+        .filter(|(i, _)| **i != Fr::zero())
+        .fold(vk.g1.k[0].into(), |acc, (i, b)| acc + b * i))
 }
 
 /// Verify the Groth16 proof using algebraic inputs.
@@ -55,14 +58,16 @@ pub(crate) fn verify_groth16_algebraic(
     proof: &Groth16Proof,
     public_inputs: &[Fr],
 ) -> Result<(), Groth16Error> {
-    let prepared_inputs = prepare_inputs(vk.clone(), public_inputs)?;
+    let prepared_inputs = AffineG1::from(prepare_inputs(vk.clone(), public_inputs)?);
 
-    if pairing_batch(&[
-        (-Into::<G1>::into(proof.ar), proof.bs.into()),
-        (prepared_inputs, vk.g2.gamma.into()),
-        (proof.krs.into(), vk.g2.delta.into()),
-        (vk.g1.alpha.into(), -Into::<G2>::into(vk.g2.beta)),
-    ]) == Gt::one()
+    if multi_miller_loop(&[
+        (&-proof.ar, &G2Prepared::from(proof.bs)),
+        (&prepared_inputs, &G2Prepared::from(vk.g2.gamma)),
+        (&proof.krs, &G2Prepared::from(vk.g2.delta)),
+        (&vk.g1.alpha, &G2Prepared::from(-vk.g2.beta)),
+    ])
+    .final_exponentiation()
+        == Gt::identity()
     {
         Ok(())
     } else {

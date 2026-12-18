@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/consensys/gnark-crypto/ecc"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark/frontend"
 )
 
@@ -18,7 +18,7 @@ func TestWitnessVectorMatchesGnark(t *testing.T) {
 		Exts: [][]string{{"1", "2", "3", "4"}, {"5", "6", "7", "8"}},
 	}
 	assignment := NewCircuit(in)
-	reference, err := frontend.NewWitness(&assignment, ecc.BN254.ScalarField())
+	reference, err := frontend.NewWitness(&assignment, ecc.BLS12_381.ScalarField())
 	if err != nil {
 		t.Fatal(err)
 	}
