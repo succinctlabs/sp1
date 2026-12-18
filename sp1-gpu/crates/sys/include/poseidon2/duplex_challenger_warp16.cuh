@@ -188,19 +188,10 @@ __device__ __noinline__ inline void poseidon2_permute_kb31_16_const(kb31_t state
         st[k] = state[k];
     }
 
-    auto sbox_fast = [](kb31_t s[16]) {
-#pragma unroll
-        for (int k = 0; k < 16; k++) {
-            s[k] = KB::sbox3(s[k]);
-        }
-    };
-
-    KB::externalLinearLayerAddRc(st, EXTERNAL_ROUND_CONSTANTS);
-    sbox_fast(st);
+    KB::externalLinearLayerAddRcSbox(st, EXTERNAL_ROUND_CONSTANTS);
 #pragma unroll 1
     for (int i = 1; i < 4; i++) {
-        KB::externalLinearLayerAddRc(st, EXTERNAL_ROUND_CONSTANTS + i * 16);
-        sbox_fast(st);
+        KB::externalLinearLayerAddRcSbox(st, EXTERNAL_ROUND_CONSTANTS + i * 16);
     }
     KB::externalLinearLayer(st);
 
@@ -213,12 +204,11 @@ __device__ __noinline__ inline void poseidon2_permute_kb31_16_const(kb31_t state
 #pragma unroll
     for (int k = 0; k < 16; k++) {
         st[k].val = KB::kb_add32(st[k].val, EXTERNAL_ROUND_CONSTANTS[4 * 16 + k].val);
+        st[k] = KB::sbox3(st[k]);
     }
-    sbox_fast(st);
 #pragma unroll 1
     for (int i = 5; i < 8; i++) {
-        KB::externalLinearLayerAddRc(st, EXTERNAL_ROUND_CONSTANTS + i * 16);
-        sbox_fast(st);
+        KB::externalLinearLayerAddRcSbox(st, EXTERNAL_ROUND_CONSTANTS + i * 16);
     }
     KB::externalLinearLayer(st);
 

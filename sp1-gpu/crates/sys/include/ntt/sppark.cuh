@@ -909,13 +909,13 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
     uint32_t chunk_polys,
     uint32_t tree_height,
     bool is_first_chunk,
-    bool is_last_chunk) {
+    bool is_last_chunk,
+    uint32_t mid_stride_u4) {
     static_assert(R2_VAL == 10u || R2_VAL == 11u, "R2_VAL must be 10 or 11");
     static_assert(sizeof(fr_t) == sizeof(kb31_t) && sizeof(fr_t) == 4, "32-bit KoalaBear");
 
     using HashParams = poseidon2_kb31_16::KoalaBear;
     using Hasher_t = poseidon2::StaticHasher<HashParams>;
-    using FDW_t = poseidon2::FDW_t<HashParams>;
 
     // 16 KiB 16-byte-aligned shared memory, aliased as fr_t[8][512] during NTT and FDW_t[512]
     // during bottom-5 Merkle compression.
@@ -1107,8 +1107,52 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
         sp_out[1u * 512u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
         sp_out[2u * 512u] = make_uint4(state[8].val, state[9].val, state[10].val, state[11].val);
         sp_out[3u * 512u] = make_uint4(state[12].val, state[13].val, state[14].val, state[15].val);
+    } else if (mid_stride_u4 != 0u) {
+        // Split bottom-5 Merkle: run only levels 0..1 in-block (512 -> 256 -> 128 digests),
+        // then write 128 lvl-2 digests to d_sponge4 so compress3LvlBottom5Kernel finishes
+        // levels 2..4 at 100% warp utilization (0 idle warps, 0 __syncthreads()).
+        __syncthreads();
+        uint4* s_dig4 = s_raw;
+        s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+        __syncthreads();
+
+        // Level 0: 512 -> 256
+        if (tid < 256u) {
+            const uint4 a0 = s_dig4[4u * tid + 0u];
+            const uint4 a1 = s_dig4[4u * tid + 1u];
+            const uint4 b0 = s_dig4[4u * tid + 2u];
+            const uint4 b1 = s_dig4[4u * tid + 3u];
+            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+            Hasher_t::permute_inline(state);
+        }
+        __syncthreads();
+        if (tid < 256u) {
+            s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+            s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+        }
+        __syncthreads();
+
+        // Level 1: 256 -> 128, written directly to d_sponge4 (zero trailing __syncthreads()).
+        if (tid < 128u) {
+            const uint4 a0 = s_dig4[4u * tid + 0u];
+            const uint4 a1 = s_dig4[4u * tid + 1u];
+            const uint4 b0 = s_dig4[4u * tid + 2u];
+            const uint4 b1 = s_dig4[4u * tid + 3u];
+            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+            Hasher_t::permute_inline(state);
+            uint4* mid_out4 = d_sponge4 + static_cast<size_t>(blockIdx.x) * mid_stride_u4;
+            mid_out4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+            mid_out4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+        }
     } else {
-        // Reuse 16 KiB SMEM for bottom-5 Merkle compression: 512 leaves -> 16 stored digests.
+        // Fallback: in-block 5-level Merkle compression when no scratch buffer is provided.
         __syncthreads();
         uint4* s_dig4 = s_raw;
         s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
@@ -1145,6 +1189,87 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
             out_dst4[tid] = s_dig4[tid];
         }
     }
+}
+
+// Full-occupancy 3-level Merkle compression (levels 2..4 of bottom-5):
+// Each thread independently compresses 8 consecutive lvl-2 digests into 1 stored digest
+// (7 permutations/thread, 100% lane utilization, zero __syncthreads(), zero spills).
+__global__ __launch_bounds__(256, 6) void compress3LvlBottom5Kernel(
+    const uint4* __restrict__ d_mid4,
+    kb31_t (*digests)[poseidon2_kb31_16::constants::DIGEST_WIDTH],
+    uint32_t tree_height,
+    uint32_t mid_stride_u4) {
+    using HashParams = poseidon2_kb31_16::KoalaBear;
+    using Hasher_t = poseidon2::StaticHasher<HashParams>;
+
+    // 4 uint4s (2 digests) per thread = 16 KiB/block -> 6 blocks/SM = 96 KiB (100% occ).
+    __shared__ uint4 s_tmp[1024];
+
+    const uint32_t storedHeight = tree_height - 5u;
+    const uint32_t num_stored = 1u << storedHeight;
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= num_stored) {
+        return;
+    }
+
+    const uint32_t tid = threadIdx.x;
+    const size_t src_blk = static_cast<size_t>(idx >> 4);
+    const uint32_t loc = idx & 15u;
+    const uint4* base = d_mid4 + src_blk * mid_stride_u4 + loc * 16u;
+
+    kb31_t st[16];
+#pragma unroll 1
+    for (uint32_t half = 0u; half < 2u; ++half) {
+        const uint4* p = base + half * 8u;
+        const uint4 a0 = __ldg(p + 0);
+        const uint4 a1 = __ldg(p + 1);
+        const uint4 b0 = __ldg(p + 2);
+        const uint4 b1 = __ldg(p + 3);
+        st[0].val = a0.x;  st[1].val = a0.y;  st[2].val = a0.z;  st[3].val = a0.w;
+        st[4].val = a1.x;  st[5].val = a1.y;  st[6].val = a1.z;  st[7].val = a1.w;
+        st[8].val = b0.x;  st[9].val = b0.y;  st[10].val = b0.z; st[11].val = b0.w;
+        st[12].val = b1.x; st[13].val = b1.y; st[14].val = b1.z; st[15].val = b1.w;
+        Hasher_t::permute_inline(st);
+        s_tmp[4u * tid + 0u] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
+        s_tmp[4u * tid + 1u] = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
+
+        const uint4 c0 = __ldg(p + 4);
+        const uint4 c1 = __ldg(p + 5);
+        const uint4 d0 = __ldg(p + 6);
+        const uint4 d1 = __ldg(p + 7);
+        st[0].val = c0.x;  st[1].val = c0.y;  st[2].val = c0.z;  st[3].val = c0.w;
+        st[4].val = c1.x;  st[5].val = c1.y;  st[6].val = c1.z;  st[7].val = c1.w;
+        st[8].val = d0.x;  st[9].val = d0.y;  st[10].val = d0.z; st[11].val = d0.w;
+        st[12].val = d1.x; st[13].val = d1.y; st[14].val = d1.z; st[15].val = d1.w;
+        Hasher_t::permute_inline(st);
+
+        const uint4 l0 = s_tmp[4u * tid + 0u];
+        const uint4 l1 = s_tmp[4u * tid + 1u];
+        st[8] = st[0];  st[9] = st[1];  st[10] = st[2]; st[11] = st[3];
+        st[12] = st[4]; st[13] = st[5]; st[14] = st[6]; st[15] = st[7];
+        st[0].val = l0.x; st[1].val = l0.y; st[2].val = l0.z; st[3].val = l0.w;
+        st[4].val = l1.x; st[5].val = l1.y; st[6].val = l1.z; st[7].val = l1.w;
+        Hasher_t::permute_inline(st);
+
+        if (half == 0u) {
+            s_tmp[4u * tid + 2u] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
+            s_tmp[4u * tid + 3u] = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
+        }
+    }
+
+    // (L, R) -> final stored digest
+    const uint4 l0 = s_tmp[4u * tid + 2u];
+    const uint4 l1 = s_tmp[4u * tid + 3u];
+    st[8] = st[0];  st[9] = st[1];  st[10] = st[2]; st[11] = st[3];
+    st[12] = st[4]; st[13] = st[5]; st[14] = st[6]; st[15] = st[7];
+    st[0].val = l0.x; st[1].val = l0.y; st[2].val = l0.z; st[3].val = l0.w;
+    st[4].val = l1.x; st[5].val = l1.y; st[6].val = l1.z; st[7].val = l1.w;
+    Hasher_t::permute_inline(st);
+
+    const size_t storedLeafBase = static_cast<size_t>(num_stored) - 1u;
+    uint4* out4 = reinterpret_cast<uint4*>(digests[storedLeafBase + idx]);
+    out4[0] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
+    out4[1] = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
 }
 
 template __global__ void zeroPaddedCosetNttPass1<1u, 0>(
@@ -1200,9 +1325,9 @@ template __global__ void zeroPaddedCosetNttPass1_512<1024u, 2>(
     fr_t* __restrict__, const fr_t* __restrict__, uint32_t, uint32_t, uint32_t, uint32_t, bool, fr_t, const int32_t* __restrict__, uint32_t, uint32_t);
 
 template __global__ void fusedNttPass2LeafHashBottom5<10u>(
-    const fr_t* __restrict__, uint4* __restrict__, kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH], uint32_t, uint32_t, bool, bool);
+    const fr_t* __restrict__, uint4* __restrict__, kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH], uint32_t, uint32_t, bool, bool, uint32_t);
 template __global__ void fusedNttPass2LeafHashBottom5<11u>(
-    const fr_t* __restrict__, uint4* __restrict__, kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH], uint32_t, uint32_t, bool, bool);
+    const fr_t* __restrict__, uint4* __restrict__, kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH], uint32_t, uint32_t, bool, bool, uint32_t);
 
 // Factorized 64x16 pruned query Re-DFT kernel for MODE=1 (lg_blowup == 2, P_NZ in {512, 1024},
 // num_slots <= 128, Q % 32 == 0).
@@ -2025,6 +2150,9 @@ extern "C" rustCudaError_t batch_dft_and_merkle_bottom5(
 
     auto* digests = reinterpret_cast<kb31_t (*)[poseidon2_kb31_16::constants::DIGEST_WIDTH]>(d_digests);
     uint4* d_sponge4 = reinterpret_cast<uint4*>(d_sponge);
+    const bool multi_chunk = (poly_count > chunk_cap);
+    const uint32_t mid_stride_u4 =
+        (d_sponge4 != nullptr) ? (multi_chunk ? 2048u : 256u) : 0u;
 
     for (uint32_t poly_start = 0u; poly_start < poly_count; poly_start += chunk_cap) {
         const uint32_t rem = poly_count - poly_start;
@@ -2066,11 +2194,19 @@ extern "C" rustCudaError_t batch_dft_and_merkle_bottom5(
         dim3 block2(512u, 1u, 1u);
         if (R2 == 10u) {
             kb31_fast_ntt::fusedNttPass2LeafHashBottom5<10u><<<grid2, block2, 0, stream>>>(
-                d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last);
+                d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last, mid_stride_u4);
         } else {
             kb31_fast_ntt::fusedNttPass2LeafHashBottom5<11u><<<grid2, block2, 0, stream>>>(
-                d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last);
+                d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last, mid_stride_u4);
         }
+        CUDA_OK(cudaGetLastError());
+    }
+    if (mid_stride_u4 != 0u) {
+        const uint32_t num_stored = 1u << (lg_ext - 5u);
+        dim3 grid3((num_stored + 255u) / 256u, 1u, 1u);
+        dim3 block3(256u, 1u, 1u);
+        kb31_fast_ntt::compress3LvlBottom5Kernel<<<grid3, block3, 0, stream>>>(
+            d_sponge4, digests, lg_ext, mid_stride_u4);
         CUDA_OK(cudaGetLastError());
     }
     return CUDA_SUCCESS_CSL;

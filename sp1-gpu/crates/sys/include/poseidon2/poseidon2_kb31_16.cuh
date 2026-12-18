@@ -138,6 +138,16 @@ class KoalaBear {
         return (static_cast<uint64_t>(hi) << 32) | lo;
     }
 
+    __device__ __forceinline__ static uint64_t add_u32_to_64(uint64_t acc, uint32_t v) {
+        uint32_t lo = static_cast<uint32_t>(acc);
+        uint32_t hi = static_cast<uint32_t>(acc >> 32);
+        asm("add.cc.u32 %0, %0, %2;\n\t"
+            "addc.u32   %1, %1, 0;\n\t"
+            : "+r"(lo), "+r"(hi)
+            : "r"(v));
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    }
+
     template <uint32_t K>
     __device__ __forceinline__ static uint64_t mad_wide_imm(uint32_t a, uint64_t c) {
         uint64_t d;
@@ -191,9 +201,19 @@ class KoalaBear {
         return sbox3_u32(x.val);
     }
 
-    // Sum 4 canonical elements (< MOD) and reduce to [0, MOD) using pure 32-bit arithmetic.
+    // Sum 4 canonical elements (< MOD) and reduce to [0, MOD) in 1 VIMNMX instead of 3:
+    // p0, p1 <= 2*MOD - 2 < 2^32; (hi:lo) <= 4*MOD - 4 => q <= 3 => r < 2*MOD.
     __device__ __forceinline__ static uint32_t sum4_mod(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-        return kb_add32(kb_add32(a, b), kb_add32(c, d));
+        const uint32_t p0 = a + b;
+        const uint32_t p1 = c + d;
+        uint32_t lo, hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, 0, 0;\n\t"
+            : "=r"(lo), "=r"(hi)
+            : "r"(p0), "r"(p1));
+        const uint32_t q = __funnelshift_r(lo, hi, 31);
+        const uint32_t r = (lo & 0x7fffffffu) + q * 0x00ffffffu;
+        return min(r, r - kb31_t::MOD);
     }
 
     // 32-bit in-place 4x4 MDS block M4: zero 64-bit arithmetic, inputs & outputs < MOD.
@@ -368,7 +388,7 @@ class KoalaBear {
 
     // Exploits linearity of the 4x4 MDS block M4:
     //   M4(x_c) + sum_j M4(x_j) == M4(x_c + sum_j x_j)
-    // Uses 64-bit M4 accumulation with single final reductions (20 total reductions vs 72).
+    // Staged 64-bit accumulation avoids IMAD.WIDE and keeps register pressure at ~40 regs/thread.
     __device__ __forceinline__ static void externalLinearLayer(F_t state[WIDTH]) {
         const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
         const uint32_t s1 = sum4_mod(state[1].val, state[5].val, state[9].val, state[13].val);
@@ -383,12 +403,16 @@ class KoalaBear {
             const uint64_t t01 = add_u32_to_u64(x0, x1);
             const uint64_t t23 = add_u32_to_u64(x2, x3);
             const uint64_t t0123 = t01 + t23;
-            const uint64_t t01123 = mad_wide_imm<1>(x1, t0123);
-            const uint64_t t01233 = mad_wide_imm<1>(x3, t0123);
-            state[i + 0].val = reduce_lt_36mod(t01123 + t01);
-            state[i + 1].val = reduce_lt_36mod(mad_wide_imm<2>(x2, t01123));
-            state[i + 2].val = reduce_lt_36mod(t01233 + t23);
-            state[i + 3].val = reduce_lt_36mod(mad_wide_imm<2>(x0, t01233));
+            {
+                const uint64_t t01123 = add_u32_to_64(t0123, x1);
+                state[i + 0].val = reduce_lt_36mod(t01123 + t01);
+                state[i + 1].val = reduce_lt_36mod(add_u32_to_64(add_u32_to_64(t01123, x2), x2));
+            }
+            {
+                const uint64_t t01233 = add_u32_to_64(t0123, x3);
+                state[i + 2].val = reduce_lt_36mod(t01233 + t23);
+                state[i + 3].val = reduce_lt_36mod(add_u32_to_64(add_u32_to_64(t01233, x0), x0));
+            }
         }
     }
 
@@ -406,14 +430,54 @@ class KoalaBear {
             const uint64_t t01 = add_u32_to_u64(x0, x1);
             const uint64_t t23 = add_u32_to_u64(x2, x3);
             const uint64_t t0123 = t01 + t23;
-            const uint64_t t01123 = mad_wide_imm<1>(x1, t0123);
-            const uint64_t t01233 = mad_wide_imm<1>(x3, t0123);
-            state[i + 0].val = reduce_lt_36mod(mad_wide_imm<1>(rc[i + 0].val, t01123 + t01));
-            state[i + 1].val =
-                reduce_lt_36mod(mad_wide_imm<1>(rc[i + 1].val, mad_wide_imm<2>(x2, t01123)));
-            state[i + 2].val = reduce_lt_36mod(mad_wide_imm<1>(rc[i + 2].val, t01233 + t23));
-            state[i + 3].val =
-                reduce_lt_36mod(mad_wide_imm<1>(rc[i + 3].val, mad_wide_imm<2>(x0, t01233)));
+            {
+                const uint64_t t01123 = add_u32_to_64(t0123, x1);
+                state[i + 0].val = reduce_lt_36mod(add_u32_to_64(t01123 + t01, rc[i + 0].val));
+                state[i + 1].val = reduce_lt_36mod(
+                    add_u32_to_64(add_u32_to_64(add_u32_to_64(t01123, x2), x2), rc[i + 1].val));
+            }
+            {
+                const uint64_t t01233 = add_u32_to_64(t0123, x3);
+                state[i + 2].val = reduce_lt_36mod(add_u32_to_64(t01233 + t23, rc[i + 2].val));
+                state[i + 3].val = reduce_lt_36mod(
+                    add_u32_to_64(add_u32_to_64(add_u32_to_64(t01233, x0), x0), rc[i + 3].val));
+            }
+        }
+    }
+
+    // Fused externalLinearLayer + addRc + sbox3 using staged 64-bit lazy reduction:
+    // Each M4 output + rc < 15*MOD => reduce_lazy_lt_16mod <= 2,382,364,657 (< 1.12*MOD),
+    // which feeds directly into sbox3_u32 for an exact canonical [0, MOD) output with zero
+    // intermediate VIMNMX instructions.
+    __device__ __forceinline__ static void
+    externalLinearLayerAddRcSbox(F_t state[WIDTH], pF_t rc[WIDTH]) {
+        const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
+        const uint32_t s1 = sum4_mod(state[1].val, state[5].val, state[9].val, state[13].val);
+        const uint32_t s2 = sum4_mod(state[2].val, state[6].val, state[10].val, state[14].val);
+        const uint32_t s3 = sum4_mod(state[3].val, state[7].val, state[11].val, state[15].val);
+#pragma unroll
+        for (int i = 0; i < WIDTH; i += 4) {
+            const uint32_t x0 = state[i + 0].val + s0;
+            const uint32_t x1 = state[i + 1].val + s1;
+            const uint32_t x2 = state[i + 2].val + s2;
+            const uint32_t x3 = state[i + 3].val + s3;
+            const uint64_t t01 = add_u32_to_u64(x0, x1);
+            const uint64_t t23 = add_u32_to_u64(x2, x3);
+            const uint64_t t0123 = t01 + t23;
+            {
+                const uint64_t t01123 = add_u32_to_64(t0123, x1);
+                state[i + 0] =
+                    sbox3_u32(reduce_lazy_lt_16mod(add_u32_to_64(t01123 + t01, rc[i + 0].val)));
+                state[i + 1] = sbox3_u32(reduce_lazy_lt_16mod(
+                    add_u32_to_64(add_u32_to_64(add_u32_to_64(t01123, x2), x2), rc[i + 1].val)));
+            }
+            {
+                const uint64_t t01233 = add_u32_to_64(t0123, x3);
+                state[i + 2] =
+                    sbox3_u32(reduce_lazy_lt_16mod(add_u32_to_64(t01233 + t23, rc[i + 2].val)));
+                state[i + 3] = sbox3_u32(reduce_lazy_lt_16mod(
+                    add_u32_to_64(add_u32_to_64(add_u32_to_64(t01233, x0), x0), rc[i + 3].val)));
+            }
         }
     }
 

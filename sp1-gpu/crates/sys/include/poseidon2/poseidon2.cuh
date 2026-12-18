@@ -218,27 +218,9 @@ class StaticHasher : public Hasher<Params> {
         if constexpr (Params::WIDTH == 16 && Params::ROUNDS_F == 8 && Params::D == 3) {
             using KB = poseidon2_kb31_16::KoalaBear;
             using namespace poseidon2_kb31_16::constants;
-            auto ext_round = [](F_t s[16], const F_t* rc) {
-                const uint32_t c0 = KB::sum4_mod(s[0].val, s[4].val, s[8].val, s[12].val);
-                const uint32_t c1 = KB::sum4_mod(s[1].val, s[5].val, s[9].val, s[13].val);
-                const uint32_t c2 = KB::sum4_mod(s[2].val, s[6].val, s[10].val, s[14].val);
-                const uint32_t c3 = KB::sum4_mod(s[3].val, s[7].val, s[11].val, s[15].val);
-#pragma unroll
-                for (int i = 0; i < 16; i += 4) {
-                    uint32_t x0 = KB::kb_add32(s[i + 0].val, c0);
-                    uint32_t x1 = KB::kb_add32(s[i + 1].val, c1);
-                    uint32_t x2 = KB::kb_add32(s[i + 2].val, c2);
-                    uint32_t x3 = KB::kb_add32(s[i + 3].val, c3);
-                    KB::m4_32(x0, x1, x2, x3);
-                    s[i + 0] = KB::sbox3_u32(KB::kb_add32(x0, rc[i + 0].val));
-                    s[i + 1] = KB::sbox3_u32(KB::kb_add32(x1, rc[i + 1].val));
-                    s[i + 2] = KB::sbox3_u32(KB::kb_add32(x2, rc[i + 2].val));
-                    s[i + 3] = KB::sbox3_u32(KB::kb_add32(x3, rc[i + 3].val));
-                }
-            };
 #pragma unroll 1
             for (int i = 0; i < 4; i++) {
-                ext_round(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
+                KB::externalLinearLayerAddRcSbox(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
             }
             KB::externalLinearLayer(state);
 
@@ -257,7 +239,7 @@ class StaticHasher : public Hasher<Params> {
             }
 #pragma unroll 1
             for (int i = 5; i < 8; i++) {
-                ext_round(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
+                KB::externalLinearLayerAddRcSbox(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
             }
             KB::externalLinearLayer(state);
         } else {

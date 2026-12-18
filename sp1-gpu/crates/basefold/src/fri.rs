@@ -537,7 +537,8 @@ pub fn fused_commit_scratch_bytes(num_polys: usize, log_height: u32, log_blowup:
             let max_chunk_polys =
                 ((fused_commit_chunk_budget_bytes() / poly_bytes) & !7usize).max(8);
             if num_polys <= max_chunk_polys {
-                return num_polys * poly_bytes;
+                let mid_bytes = m * 2 * std::mem::size_of::<Felt>();
+                return num_polys * poly_bytes + mid_bytes;
             }
             let sponge_bytes = m * 16 * std::mem::size_of::<Felt>();
             return max_chunk_polys * poly_bytes + sponge_bytes;
@@ -620,25 +621,21 @@ where
                 );
                 let mut d_chunk =
                     Buffer::<Felt, TaskScope>::with_capacity_in(chunk_cap * m, scope.clone());
-                let mut d_sponge = if needs_sponge {
-                    Some(Buffer::<Felt, TaskScope>::with_capacity_in(m * 16, scope.clone()))
-                } else {
-                    None
-                };
+                // Multi-chunk allocates m*16 felts for sponge state (also reused for lvl-2 Merkle
+                // digests); single-chunk allocates m*2 felts for the split lvl-2 Merkle scratch.
+                let scratch_elems = if needs_sponge { m * 16 } else { m * 2 };
+                let mut d_sponge =
+                    Buffer::<Felt, TaskScope>::with_capacity_in(scratch_elems, scope.clone());
 
                 unsafe {
                     tree.assume_init();
                     d_chunk.assume_init();
-                    if let Some(sp) = d_sponge.as_mut() {
-                        sp.assume_init();
-                    }
-                    let d_sponge_ptr =
-                        d_sponge.as_mut().map_or(std::ptr::null_mut(), |sp| sp.as_mut_ptr());
+                    d_sponge.assume_init();
                     sp1_gpu_cudart::CudaError::result_from_ffi(
                         sp1_gpu_cudart::sys::dft::batch_dft_and_merkle_bottom5(
                             tree.digests.as_mut_ptr() as *mut Felt,
                             d_chunk.as_mut_ptr(),
-                            d_sponge_ptr,
+                            d_sponge.as_mut_ptr(),
                             virtual_tensor.as_ptr(),
                             self.log_height,
                             log_blowup,
@@ -1600,7 +1597,7 @@ mod tests {
         run_sync_in_place(|scope| {
             let tcs_prover = Poseidon2SP1Field16CudaProver::new(&scope);
             let encoder = CudaDftKoalaBear::default();
-            let mut rng = StdRng::seed_from_u64(0x501f_u5ed);
+            let mut rng = StdRng::seed_from_u64(0x501f_05ed);
 
             // (lg_domain, lg_blowup, poly_count, chunk_cap)
             let cases = [
@@ -1640,24 +1637,18 @@ mod tests {
                 );
                 let mut d_chunk =
                     Buffer::<Felt, TaskScope>::with_capacity_in(chunk_cap * m, scope.clone());
-                let mut d_sponge = if poly_count > chunk_cap {
-                    Some(Buffer::<Felt, TaskScope>::with_capacity_in(m * 16, scope.clone()))
-                } else {
-                    None
-                };
+                let scratch_elems = if poly_count > chunk_cap { m * 16 } else { m * 2 };
+                let mut d_sponge =
+                    Buffer::<Felt, TaskScope>::with_capacity_in(scratch_elems, scope.clone());
                 unsafe {
                     tree.assume_init();
                     d_chunk.assume_init();
-                    if let Some(sp) = d_sponge.as_mut() {
-                        sp.assume_init();
-                    }
-                    let d_sponge_ptr =
-                        d_sponge.as_mut().map_or(std::ptr::null_mut(), |sp| sp.as_mut_ptr());
+                    d_sponge.assume_init();
                     sp1_gpu_cudart::CudaError::result_from_ffi(
                         sp1_gpu_cudart::sys::dft::batch_dft_and_merkle_bottom5(
                             tree.digests.as_mut_ptr() as *mut Felt,
                             d_chunk.as_mut_ptr(),
-                            d_sponge_ptr,
+                            d_sponge.as_mut_ptr(),
                             d_in.as_ptr(),
                             lg_domain,
                             lg_blowup,
