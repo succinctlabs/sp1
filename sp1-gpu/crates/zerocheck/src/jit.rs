@@ -42,21 +42,22 @@ pub(crate) const JIT_TILE_SIZE: u32 = 32;
 const JIT_UNI_BLOCK_SIZE: u32 = JIT_TILE_SIZE * 3;
 const JIT_BIV_BLOCK_SIZE: u32 = JIT_TILE_SIZE * 6;
 /// Maximum number of Sequential chunks fused into one kernel group.
+/// Keeping each group <= ~250 live SSA nodes amortizes tile overhead, warp reductions, and
+/// cross-chunk leaf loads while keeping compile time and register pressure bounded.
 const MAX_CHUNKS_PER_GROUP: usize = 4;
-/// Maximum live SSA nodes fused into a single kernel group (keeps register usage bounded and
-/// prevents `ptxas` stack spills and quadratic compile times on wide chips like KeccakPermute).
+/// Maximum live SSA nodes fused into a single kernel group.
 const MAX_GROUP_LIVE_NODES: usize = 250;
 /// Maximum number of fused kernel groups (across multiple chips in the same register tier)
 /// packed into a single shared NVRTC batch module. Each multi-group callee is marked `__noinline__`,
-/// so `ptxas` compiles every group independently with linear compile time and zero cross-group
-/// register inflation while collapsing ~25-40 per-chip launches down to ~2-4 batch launches/round.
+/// so `ptxas` compiles every group independently with fast compile time and zero cross-group
+/// register inflation.
 const MAX_GROUPS_PER_BATCH_MODULE: usize = 24;
 /// Maximum live SSA nodes compiled in one NVRTC batch translation unit.
 const MAX_BATCH_MODULE_LIVE_NODES: usize = 3000;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v26";
+const CACHE_VERSION: &str = "zc_jit_v29";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -392,7 +393,7 @@ pub(crate) struct UniBatchItem {
     pub chip_alpha_offset: u32,
     pub row_count: u32,
     pub group_id: u32,
-    pub _pad0: u32,
+    pub rows_per_tile: u32,
     pub _pad1: u32,
 }
 
@@ -421,7 +422,7 @@ pub(crate) struct UniBatchLaunchArgs {
     pub items: *const UniBatchItem,
     pub n_items: u32,
     pub rest_point_dim: u32,
-    pub partials: *mut Ext,
+    pub accum_u64: *mut u64,
 }
 
 /// Kernel arguments for launching a batched JIT bivariate kernel (`zc_biv_kb_batch`).
@@ -435,19 +436,27 @@ pub(crate) struct BivBatchLaunchArgs {
     pub items: *const BivBatchItem,
     pub n_items: u32,
     pub rest_point_dim: u32,
-    pub partials: *mut Ext,
+    pub accum_u64: *mut u64,
 }
 
-/// Rows per block (`tile_rows`) for `zc_uni_ext_batch`: 1 warp (32 rows) shared across 3 warps
-/// (`e_idx = 0, 1, 2`) in lockstep so all 3 evaluations hit the exact same 32-row L1 lines.
+/// Rows per block (`tile_rows`) for `zc_uni_ext_batch`: multiples of 32 rows shared across
+/// 3 warps (`e_idx = 0, 1, 2`) so each warp reuses the hot L1 I-cache across multiple rows
+/// while keeping enough blocks to saturate all SMs on smaller rounds.
 #[inline]
-pub(crate) fn adaptive_uni_tile_rows(_row_count: u32) -> u32 {
-    JIT_TILE_SIZE
+pub(crate) fn adaptive_uni_tile_rows(row_count: u32) -> u32 {
+    if row_count >= 4096 {
+        JIT_TILE_SIZE * 4
+    } else if row_count >= 1024 {
+        JIT_TILE_SIZE * 2
+    } else {
+        JIT_TILE_SIZE
+    }
 }
 
 /// Launch a batched JIT univariate kernel (`grid = (total_tiles, 1, 1)`, `block = 96`) on `stream`.
 /// Each 96-thread block runs all 3 evaluation points (`e_idx = threadIdx.x >> 5`) in lockstep
-/// over the same 32 rows, cutting DRAM/L2 traffic 3x with pure warp-shuffle reduction (0 SMEM).
+/// over the same tile, reducing per-tile sums via warp shuffle and accumulating directly into
+/// 32-bucket L2 `uint64_t` accumulators.
 pub(crate) unsafe fn launch_jit_uni_batch(
     func: CuFunction,
     total_tiles: u32,
@@ -465,7 +474,7 @@ pub(crate) unsafe fn launch_jit_uni_batch(
         (&mut a.items as *mut *const UniBatchItem).cast(),
         (&mut a.n_items as *mut u32).cast(),
         (&mut a.rest_point_dim as *mut u32).cast(),
-        (&mut a.partials as *mut *mut Ext).cast(),
+        (&mut a.accum_u64 as *mut *mut u64).cast(),
     ];
     let rc = (api.cu_launch_kernel)(
         func,
@@ -483,9 +492,9 @@ pub(crate) unsafe fn launch_jit_uni_batch(
     assert_eq!(rc, 0, "cuLaunchKernel failed for zerocheck JIT uni batch kernel: err={rc}");
 }
 
-/// Launch a batched JIT bivariate kernel (`grid = (total_tiles, 1, 1)`, `block = 384`) on `stream`.
-/// Each 384-thread block runs all 12 evaluation nodes (`e = threadIdx.x >> 5`) in lockstep over
-/// the same 32 quads, cutting L2 cache traffic ~10-12x with pure warp-shuffle reduction (0 SMEM).
+/// Launch a batched JIT bivariate kernel (`grid = (total_tiles, 1, 1)`, `block = 192`) on `stream`.
+/// Each 192-thread block runs all 12 evaluation nodes (6 warps × 2 reps) over the same 32 quads
+/// and accumulates directly into 32-bucket L2 `uint64_t` accumulators.
 pub(crate) unsafe fn launch_jit_biv_batch(
     func: CuFunction,
     total_tiles: u32,
@@ -503,7 +512,7 @@ pub(crate) unsafe fn launch_jit_biv_batch(
         (&mut a.items as *mut *const BivBatchItem).cast(),
         (&mut a.n_items as *mut u32).cast(),
         (&mut a.rest_point_dim as *mut u32).cast(),
-        (&mut a.partials as *mut *mut Ext).cast(),
+        (&mut a.accum_u64 as *mut *mut u64).cast(),
     ];
     let rc = (api.cu_launch_kernel)(
         func,
@@ -832,10 +841,13 @@ impl MachineJit {
                     biv_min_blocks: u32,
                 }
 
-                // 4 buckets keyed by `(uni_min_blocks, biv_min_blocks)` — fewer buckets
-                // halve per-round `zc_uni_ext_batch` kernel launches while preventing
-                // local-memory stack spills at tight register caps (128 regs uni, 80 regs biv).
-                const TIER_KEYS: [(u32, u32); 4] = [(4, 4), (4, 3), (3, 4), (3, 3)];
+                // 4 buckets keyed by `(uni_min_blocks, biv_min_blocks)`:
+                // - uni (96 threads = 3 warps): min_blocks=4 -> 168 regs, min_blocks=3 -> 216 regs
+                //   for wide chips (> 76 SSA regs) to avoid local-memory stack spills.
+                // - biv (192 threads = 6 warps): min_blocks=4 -> 80 regs (50% occ),
+                //   min_blocks=2 -> 168 regs (25% occ, 0 spills; min_blocks=3 capped at 96 regs
+                //   and spilled on wide chips).
+                const TIER_KEYS: [(u32, u32); 4] = [(4, 4), (4, 2), (3, 4), (3, 2)];
                 let mut buckets: [Vec<PendingGroupSpec>; 4] = std::array::from_fn(|_| Vec::new());
 
                 for &m_idx in &pending_m_indices {
@@ -888,14 +900,8 @@ impl MachineJit {
                             max_uni_regs = max_uni_regs.max(pu);
                             max_biv_regs = max_biv_regs.max(pb);
                         }
-                        // At 96 threads/block, min_blocks=4 caps registers at 168/thread while
-                        // fixed kernel state + inlined ext_mul scratch uses ~55-75 regs; route
-                        // wide chips (> 76 SSA regs) to min_blocks=3 (216-reg cap) to eliminate
-                        // L1-thrashing 300-984B local-memory stack spills.
                         let uni_min_blocks = if max_uni_regs <= 76 { 4 } else { 3 };
-                        // At 192 threads/block (6 warps), min_blocks=4 caps at 80 regs (50% occ)
-                        // and min_blocks=3 caps at 96/112 regs (37.5% occ).
-                        let biv_min_blocks = if max_biv_regs <= 18 { 4 } else { 3 };
+                        let biv_min_blocks = if max_biv_regs <= 18 { 4 } else { 2 };
                         let b_idx = TIER_KEYS
                             .iter()
                             .position(|&k| k == (uni_min_blocks, biv_min_blocks))
@@ -1533,7 +1539,7 @@ struct __align__(16) UniBatchItem {
     uint32_t chip_alpha_offset;
     uint32_t row_count;
     uint32_t group_id;
-    uint32_t _pad0;
+    uint32_t rows_per_tile;
     uint32_t _pad1;
 };
 
@@ -1617,17 +1623,6 @@ __device__ __forceinline__ uint32_t load_u32_nc(const uint32_t* __restrict__ ptr
     return x;
 }
 
-struct __align__(8) U32x2 {
-    uint32_t x;
-    uint32_t y;
-};
-
-__device__ __forceinline__ U32x2 load_u32x2_nc(const uint32_t* __restrict__ ptr) {
-    U32x2 r;
-    asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(ptr));
-    return r;
-}
-
 struct Acc64 {
     uint64_t s[4];
 };
@@ -1653,12 +1648,6 @@ __device__ __forceinline__ Ext4 acc64_finalize(Acc64 a) {
     r.v[2] = kb_monty_reduce_small(a.s[2]);
     r.v[3] = kb_monty_reduce_small(a.s[3]);
     return r;
-}
-
-__device__ __forceinline__ void store_ext(Ext4* __restrict__ ptr, uint64_t idx, Ext4 val) {
-    uint4 u;
-    u.x = val.v[0]; u.y = val.v[1]; u.z = val.v[2]; u.w = val.v[3];
-    *reinterpret_cast<uint4*>(ptr + idx) = u;
 }
 
 __device__ __forceinline__ Ext4 ext_add(Ext4 a, Ext4 b) {
@@ -1803,8 +1792,6 @@ __device__ __forceinline__ Acc64 ext_mul_add64_ptr(
 //   e_idx=0 (e= 0): off_a=0, off_b=0 -> 2*z - z = z (never loads p[1])
 //   e_idx=1 (e= 2): off_a=1, off_b=0 -> 2*o - z
 //   e_idx=2 (e=-1): off_a=0, off_b=1 -> 2*z - o
-// Cuts leaf interpolation from 56 ALU ops (8 IADD + 4 VIMNMX + 2 LOP3 per limb) to 24 ALU ops
-// (4 IADD + 2 VIMNMX, 0 LOP3) while keeping 0 CFG branches for full LDG.128 MLP and fast NVRTC.
 __device__ __forceinline__ Ext4 interp_pair_ext_fast(
     const Ext4* __restrict__ p,
     uint32_t off_a,
@@ -1820,10 +1807,22 @@ __device__ __forceinline__ Ext4 interp_pair_ext_fast(
     return r;
 }
 
+struct U32x2 {
+    uint32_t x, y;
+};
+
+__device__ __forceinline__ U32x2 load_u32x2_nc(const uint32_t* __restrict__ ptr) {
+    U32x2 r;
+    asm volatile(
+        "ld.global.nc.v2.u32 {%0, %1}, [%2];"
+        : "=r"(r.x), "=r"(r.y)
+        : "l"(ptr));
+    return r;
+}
+
 // Branchless bilinear interpolation of a KoalaBear quadruple on the 12 non-boolean nodes of
-// {0, 1, 2, 4}^2 using two 64-bit loads (every column start and height is even) and the
-// LOP3-free `lo + q * (0u - KB_MOD)` reduction identity. Straight-line (0 CFG branches) for
-// fast NVRTC compilation and optimal PTXAS scheduling.
+// {0, 1, 2, -1}^2 using two 64-bit loads (every column start and height is even). Straight-line
+// (0 CFG branches) for fast NVRTC compilation and optimal PTXAS scheduling.
 __device__ __forceinline__ uint32_t interp_quad_kb_fast(
     const uint32_t* __restrict__ p,
     uint32_t biv_mode
@@ -2507,8 +2506,10 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                                     let _ = writeln!(out, "{inner}Ext4 v{id} = {expr};");
                                 }
                                 (false, false) => {
-                                    let _ =
-                                        writeln!(out, "{inner}Ext4 v{id} = ext_mul({ea}, {eb});");
+                                    let _ = writeln!(
+                                        out,
+                                        "{inner}Ext4 v{id} = ext_mul({ea}, {eb});"
+                                    );
                                 }
                             }
                         }
@@ -2569,7 +2570,7 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
     const UniBatchItem* __restrict__ items,
     uint32_t n_items,
     uint32_t rest_point_dim,
-    Ext4* __restrict__ partials
+    unsigned long long* __restrict__ accum_u64
 ) {{
     const uint32_t bid = blockIdx.x;
     uint32_t lo = 0u, hi = n_items - 1u;
@@ -2585,15 +2586,20 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
     const uint32_t local_tile = bid - it.tile_start;
     const uint32_t e_idx = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t row_idx = local_tile * 32u + lane;
     const uint32_t row_limit = 1u << rest_point_dim;
-    const bool active = (row_idx < it.row_count) && (row_idx < row_limit);
+    const uint32_t eff_rows = (it.row_count < row_limit) ? it.row_count : row_limit;
+    const uint32_t row_base = local_tile * (it.rows_per_tile << 5) + lane;
+    const ChipLayout lay = chip_layouts[it.chip_idx];
+    const uint64_t h64 = (uint64_t)it.row_count << 1;
+    const uint32_t off_a = (e_idx == 1u) ? 1u : 0u;
+    const uint32_t off_b = (e_idx == 2u) ? 1u : 0u;
     Ext4 thread_acc = ext_zero();
-    if (active) {{
-        const ChipLayout lay = chip_layouts[it.chip_idx];
-        const uint64_t h64 = (uint64_t)it.row_count << 1;
-        const uint32_t off_a = (e_idx == 1u) ? 1u : 0u;
-        const uint32_t off_b = (e_idx == 2u) ? 1u : 0u;
+    #pragma unroll 1
+    for (uint32_t step = 0u; step < it.rows_per_tile; ++step) {{
+        const uint32_t row_idx = row_base + (step << 5);
+        if (row_idx >= eff_rows) {{
+            break;
+        }}
         const Ext4* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1);
         const Ext4* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1);
         Ext4 acc = ext_zero();"#
@@ -2618,12 +2624,18 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
     let _ = writeln!(
         out,
         r#"        Ext4 eq = load_ext(partial_lagrange, row_idx);
-        thread_acc = ext_mul(acc, eq);
+        thread_acc = ext_add(thread_acc, ext_mul(acc, eq));
     }}
     Ext4 warp_sum = warp_reduce_ext(thread_acc);
     if (lane == 0u) {{
         Ext4 lambda = load_ext(powers_of_lambda, it.chip_idx);
-        store_ext(partials, (uint64_t)bid * 3ULL + (uint64_t)e_idx, ext_mul(warp_sum, lambda));
+        Ext4 v = ext_mul(warp_sum, lambda);
+        const uint32_t bucket = (bid ^ it.chip_idx) & 31u;
+        unsigned long long* dst = accum_u64 + ((size_t)bucket * 12u + (size_t)e_idx * 4u);
+        atomicAdd(dst + 0u, (unsigned long long)v.v[0]);
+        atomicAdd(dst + 1u, (unsigned long long)v.v[1]);
+        atomicAdd(dst + 2u, (unsigned long long)v.v[2]);
+        atomicAdd(dst + 3u, (unsigned long long)v.v[3]);
     }}
 }}"#
     );
@@ -2767,9 +2779,8 @@ fn emit_biv_kb_module_kernel(
     }
 
     // 192 threads = 6 warps per block: each warp evaluates 2 of the 12 bivariate nodes
-    // (`e = warp_id` and `e = warp_id + 6`) on the EXACT same 32-quad tile (`512 B/col`),
-    // keeping the entire tile hot in per-SM L1 cache while enabling 3-4 blocks/SM
-    // (37.5%-50% occupancy at 112/80 regs) with zero SMEM and zero barriers.
+    // (`e = warp_id` and `e = warp_id + 6`) on the exact same 32-quad tile hot in L1,
+    // accumulating directly into 32-bucket L2 `uint64_t` accumulators.
     let _ = writeln!(
         out,
         r#"
@@ -2783,7 +2794,7 @@ extern "C" __global__ __launch_bounds__(192, {min_blocks_per_sm}) void zc_biv_kb
     const BivBatchItem* __restrict__ items,
     uint32_t n_items,
     uint32_t rest_point_dim,
-    Ext4* __restrict__ partials
+    unsigned long long* __restrict__ accum_u64
 ) {{
     const uint32_t bid = blockIdx.x;
     uint32_t lo = 0u, hi = n_items - 1u;
@@ -2807,6 +2818,7 @@ extern "C" __global__ __launch_bounds__(192, {min_blocks_per_sm}) void zc_biv_kb
     const uint32_t fq_bit = (((quad_idx << 2) | 3u) < it.chip_height) ? 16u : 0u;
     const uint32_t* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)quad_idx << 2);
     const uint32_t* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)quad_idx << 2);
+    const Ext4 eq = active ? load_ext(partial_lagrange, quad_idx) : ext_zero();
 
     #pragma unroll 1
     for (uint32_t rep = 0u; rep < 2u; ++rep) {{
@@ -2837,13 +2849,18 @@ extern "C" __global__ __launch_bounds__(192, {min_blocks_per_sm}) void zc_biv_kb
 
     let _ = writeln!(
         out,
-        r#"            Ext4 eq = load_ext(partial_lagrange, quad_idx);
-            thread_acc = ext_mul(acc, eq);
+        r#"            thread_acc = ext_mul(acc, eq);
         }}
         Ext4 warp_sum = warp_reduce_ext(thread_acc);
         if (lane == 0u) {{
             Ext4 lambda = load_ext(powers_of_lambda, it.chip_idx);
-            store_ext(partials, (uint64_t)bid * 12ULL + (uint64_t)e, ext_mul(warp_sum, lambda));
+            Ext4 v = ext_mul(warp_sum, lambda);
+            const uint32_t bucket = (bid ^ it.chip_idx) & 31u;
+            unsigned long long* dst = accum_u64 + ((size_t)bucket * 48u + (size_t)e * 4u);
+            atomicAdd(dst + 0u, (unsigned long long)v.v[0]);
+            atomicAdd(dst + 1u, (unsigned long long)v.v[1]);
+            atomicAdd(dst + 2u, (unsigned long long)v.v[2]);
+            atomicAdd(dst + 3u, (unsigned long long)v.v[3]);
         }}
     }}
 }}"#

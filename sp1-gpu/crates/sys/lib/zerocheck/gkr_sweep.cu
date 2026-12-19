@@ -279,110 +279,63 @@ __device__ __forceinline__ uint64_t gkr_kb_fold64(uint64_t x) {
     return (uint64_t)(uint32_t)x + (uint64_t)(uint32_t)(x >> 32) * (uint64_t)ext_t::MUL2_32;
 }
 
-__device__ __forceinline__ void gkr_fold16(
-    uint64_t a0[4], uint64_t a1[4], uint64_t a2[4], uint64_t a3[4]
-) {
-#pragma unroll
-    for (int k = 0; k < 4; k++) {
-        a0[k] = gkr_kb_fold64(a0[k]);
-        a1[k] = gkr_kb_fold64(a1[k]);
-        a2[k] = gkr_kb_fold64(a2[k]);
-        a3[k] = gkr_kb_fold64(a3[k]);
-    }
-}
-
-__device__ __forceinline__ void gkr_accum_quad_cols_kb(
+__device__ __forceinline__ void gkr_accum_row_cols_kb(
     const felt_t* __restrict__ trace_data,
     size_t base_ptr,
     uint32_t width,
-    uint32_t height,
-    uint32_t eff_h,
-    uint32_t elem0,
-    bool full_quad,
+    size_t h64,
+    uint32_t row,
     const ext_t* __restrict__ gkr_powers,
     uint32_t power_offset,
-    uint64_t a0[4],
-    uint64_t a1[4],
-    uint64_t a2[4],
-    uint64_t a3[4],
-    uint32_t& batched
+    uint64_t& a0,
+    uint64_t& a1,
+    uint64_t& a2,
+    uint64_t& a3
 ) {
-    const size_t h64 = (size_t)height;
-    size_t off = base_ptr + (size_t)elem0;
-    const bool aligned16 =
-        ((((uintptr_t)(trace_data + base_ptr)) & 15u) == 0u) && ((height & 3u) == 0u);
-    if (full_quad) {
-        for (uint32_t col = 0; col < width; col++, off += h64) {
-            uint4 q;
-            if (aligned16) {
-                q = __ldg(reinterpret_cast<const uint4*>(trace_data + off));
-            } else {
-                q.x = __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 0));
-                q.y = __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 1));
-                q.z = __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 2));
-                q.w = __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 3));
-            }
-            uint4 p = __ldg(reinterpret_cast<const uint4*>(gkr_powers + power_offset + col));
-            a0[0] += (uint64_t)p.x * q.x;
-            a0[1] += (uint64_t)p.y * q.x;
-            a0[2] += (uint64_t)p.z * q.x;
-            a0[3] += (uint64_t)p.w * q.x;
-            a1[0] += (uint64_t)p.x * q.y;
-            a1[1] += (uint64_t)p.y * q.y;
-            a1[2] += (uint64_t)p.z * q.y;
-            a1[3] += (uint64_t)p.w * q.y;
-            a2[0] += (uint64_t)p.x * q.z;
-            a2[1] += (uint64_t)p.y * q.z;
-            a2[2] += (uint64_t)p.z * q.z;
-            a2[3] += (uint64_t)p.w * q.z;
-            a3[0] += (uint64_t)p.x * q.w;
-            a3[1] += (uint64_t)p.y * q.w;
-            a3[2] += (uint64_t)p.z * q.w;
-            a3[3] += (uint64_t)p.w * q.w;
-            batched++;
-            if (batched == 4u) {
-                gkr_fold16(a0, a1, a2, a3);
-                batched = 0u;
-            }
+    const uint32_t* col_ptr =
+        reinterpret_cast<const uint32_t*>(trace_data + base_ptr + (size_t)row);
+    const uint4* p_ptr = reinterpret_cast<const uint4*>(gkr_powers + power_offset);
+    uint32_t col = 0u;
+    for (; col + 4u <= width; col += 4u) {
+        const uint32_t q0 = __ldg(col_ptr);
+        const uint32_t q1 = __ldg(col_ptr + h64);
+        const uint32_t q2 = __ldg(col_ptr + 2ULL * h64);
+        const uint32_t q3 = __ldg(col_ptr + 3ULL * h64);
+        col_ptr += 4ULL * h64;
+        const uint4 p0 = __ldg(p_ptr + col + 0u);
+        const uint4 p1 = __ldg(p_ptr + col + 1u);
+        const uint4 p2 = __ldg(p_ptr + col + 2u);
+        const uint4 p3 = __ldg(p_ptr + col + 3u);
+        a0 += (uint64_t)p0.x * q0 + (uint64_t)p1.x * q1 + (uint64_t)p2.x * q2 + (uint64_t)p3.x * q3;
+        a1 += (uint64_t)p0.y * q0 + (uint64_t)p1.y * q1 + (uint64_t)p2.y * q2 + (uint64_t)p3.y * q3;
+        a2 += (uint64_t)p0.z * q0 + (uint64_t)p1.z * q1 + (uint64_t)p2.z * q2 + (uint64_t)p3.z * q3;
+        a3 += (uint64_t)p0.w * q0 + (uint64_t)p1.w * q1 + (uint64_t)p2.w * q2 + (uint64_t)p3.w * q3;
+        a0 = gkr_kb_fold64(a0);
+        a1 = gkr_kb_fold64(a1);
+        a2 = gkr_kb_fold64(a2);
+        a3 = gkr_kb_fold64(a3);
+    }
+    if (col < width) {
+        for (; col < width; col++, col_ptr += h64) {
+            const uint32_t q = __ldg(col_ptr);
+            const uint4 p = __ldg(p_ptr + col);
+            a0 += (uint64_t)p.x * q;
+            a1 += (uint64_t)p.y * q;
+            a2 += (uint64_t)p.z * q;
+            a3 += (uint64_t)p.w * q;
         }
-    } else {
-        for (uint32_t col = 0; col < width; col++, off += h64) {
-            uint32_t qx = (elem0 + 0u < eff_h) ? __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 0)) : 0u;
-            uint32_t qy = (elem0 + 1u < eff_h) ? __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 1)) : 0u;
-            uint32_t qz = (elem0 + 2u < eff_h) ? __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 2)) : 0u;
-            uint32_t qw = (elem0 + 3u < eff_h) ? __ldg(reinterpret_cast<const uint32_t*>(trace_data + off + 3)) : 0u;
-            uint4 p = __ldg(reinterpret_cast<const uint4*>(gkr_powers + power_offset + col));
-            a0[0] += (uint64_t)p.x * qx;
-            a0[1] += (uint64_t)p.y * qx;
-            a0[2] += (uint64_t)p.z * qx;
-            a0[3] += (uint64_t)p.w * qx;
-            a1[0] += (uint64_t)p.x * qy;
-            a1[1] += (uint64_t)p.y * qy;
-            a1[2] += (uint64_t)p.z * qy;
-            a1[3] += (uint64_t)p.w * qy;
-            a2[0] += (uint64_t)p.x * qz;
-            a2[1] += (uint64_t)p.y * qz;
-            a2[2] += (uint64_t)p.z * qz;
-            a2[3] += (uint64_t)p.w * qz;
-            a3[0] += (uint64_t)p.x * qw;
-            a3[1] += (uint64_t)p.y * qw;
-            a3[2] += (uint64_t)p.z * qw;
-            a3[3] += (uint64_t)p.w * qw;
-            batched++;
-            if (batched == 4u) {
-                gkr_fold16(a0, a1, a2, a3);
-                batched = 0u;
-            }
-        }
+        a0 = gkr_kb_fold64(a0);
+        a1 = gkr_kb_fold64(a1);
+        a2 = gkr_kb_fold64(a2);
+        a3 = gkr_kb_fold64(a3);
     }
 }
 
-__global__ __launch_bounds__(128, 4) void zerocheck_gkr_build_and_corners_kb(
+__global__ __launch_bounds__(256, 4) void zerocheck_gkr_build_and_corners_kb(
     const uint32_t* __restrict__ chip_ids_sorted,
-    const uint32_t* __restrict__ chip_quad_counts,
+    const uint32_t* __restrict__ chip_eff_h,
     uint32_t n_active_chips,
-    uint32_t n_quads_total,
-    uint32_t row_limit,
+    uint32_t n_elems,
     const ChipLayout* __restrict__ chip_layouts,
     const ChipGkrInfo* __restrict__ chip_gkr,
     const felt_t* __restrict__ trace_data,
@@ -390,98 +343,79 @@ __global__ __launch_bounds__(128, 4) void zerocheck_gkr_build_and_corners_kb(
     const ext_t* __restrict__ partial_lagrange,
     const ext_t* __restrict__ powers_of_lambda,
     ext_t* __restrict__ gkr_out,
-    ext_t* __restrict__ corner_partials
+    unsigned long long* __restrict__ corner_accum_u64
 ) {
-    const uint32_t quad_idx = blockIdx.x * blockDim.x + threadIdx.x;
-    ext_t g0 = ext_t::zero();
-    ext_t g1 = ext_t::zero();
-    ext_t g2 = ext_t::zero();
-    ext_t g3 = ext_t::zero();
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    ext_t g = ext_t::zero();
 
-    if (quad_idx < n_quads_total) {
-        const uint32_t elem0 = quad_idx << 2;
+    if (row < n_elems) {
         for (uint32_t ci = 0; ci < n_active_chips; ci++) {
-            if (quad_idx >= __ldg(chip_quad_counts + ci)) {
+            if (row >= __ldg(chip_eff_h + ci)) {
                 break;
             }
             const uint32_t chip_idx = __ldg(chip_ids_sorted + ci);
             const ChipLayout lay = chip_layouts[chip_idx];
             const ChipGkrInfo gkr = chip_gkr[chip_idx];
-            const uint32_t eff_h = lay.height < row_limit ? lay.height : row_limit;
-            if (elem0 >= eff_h) {
-                continue;
-            }
-            const bool full_quad = (elem0 | 3u) < eff_h;
+            const size_t h64 = (size_t)lay.height;
 
-            uint64_t a0[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-            uint64_t a1[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-            uint64_t a2[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-            uint64_t a3[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-            uint32_t batched = 0u;
-
+            uint64_t a0 = 0ULL, a1 = 0ULL, a2 = 0ULL, a3 = 0ULL;
             if (gkr.main_width > 0u) {
-                gkr_accum_quad_cols_kb(
-                    trace_data, lay.main_ptr, gkr.main_width, lay.height, eff_h, elem0, full_quad,
-                    gkr_powers, 0u, a0, a1, a2, a3, batched);
+                gkr_accum_row_cols_kb(
+                    trace_data, lay.main_ptr, gkr.main_width, h64, row, gkr_powers, 0u, a0, a1, a2,
+                    a3);
             }
             if (gkr.prep_width > 0u) {
-                gkr_accum_quad_cols_kb(
-                    trace_data, lay.preprocessed_ptr, gkr.prep_width, lay.height, eff_h, elem0,
-                    full_quad, gkr_powers, gkr.main_width, a0, a1, a2, a3, batched);
-            }
-            if (batched > 0u) {
-                gkr_fold16(a0, a1, a2, a3);
+                gkr_accum_row_cols_kb(
+                    trace_data, lay.preprocessed_ptr, gkr.prep_width, h64, row, gkr_powers,
+                    gkr.main_width, a0, a1, a2, a3);
             }
 
-            ext_t c0, c1, c2, c3;
-#pragma unroll
-            for (int k = 0; k < 4; k++) {
-                c0.value[k] = felt_t(felt_t::monty_reduce(a0[k]));
-                c1.value[k] = felt_t(felt_t::monty_reduce(a1[k]));
-                c2.value[k] = felt_t(felt_t::monty_reduce(a2[k]));
-                c3.value[k] = felt_t(felt_t::monty_reduce(a3[k]));
-            }
+            ext_t c;
+            c.value[0] = felt_t(felt_t::monty_reduce(a0));
+            c.value[1] = felt_t(felt_t::monty_reduce(a1));
+            c.value[2] = felt_t(felt_t::monty_reduce(a2));
+            c.value[3] = felt_t(felt_t::monty_reduce(a3));
             const ext_t lambda = ext_t::load(powers_of_lambda, chip_idx);
-            g0 += c0 * lambda;
-            g1 += c1 * lambda;
-            g2 += c2 * lambda;
-            g3 += c3 * lambda;
+            g += c * lambda;
         }
-        const size_t out_base = (size_t)quad_idx << 2;
-        ext_t::store(gkr_out, out_base + 0, g0);
-        ext_t::store(gkr_out, out_base + 1, g1);
-        ext_t::store(gkr_out, out_base + 2, g2);
-        ext_t::store(gkr_out, out_base + 3, g3);
+        ext_t::store(gkr_out, row, g);
     }
 
-    if (partial_lagrange != nullptr && corner_partials != nullptr) {
-        ext_t t0 = ext_t::zero();
-        ext_t t1 = ext_t::zero();
-        ext_t t2 = ext_t::zero();
-        ext_t t3 = ext_t::zero();
-        if (quad_idx < n_quads_total) {
-            const ext_t eq = ext_t::load(partial_lagrange, quad_idx);
-            t0 = g0 * eq;
-            t1 = g1 * eq;
-            t2 = g2 * eq;
-            t3 = g3 * eq;
+    if (partial_lagrange != nullptr && corner_accum_u64 != nullptr) {
+        ext_t t = ext_t::zero();
+        if (row < n_elems) {
+            const ext_t eq = ext_t::load(partial_lagrange, row >> 2);
+            t = g * eq;
         }
-        __shared__ ext_t sh_red[4];
-        auto block = cg::this_thread_block();
-        auto tile_warp = cg::tiled_partition<32>(block);
-        ext_t s0 = partialBlockReduce(block, tile_warp, t0, sh_red);
-        block.sync();
-        ext_t s1 = partialBlockReduce(block, tile_warp, t1, sh_red);
-        block.sync();
-        ext_t s2 = partialBlockReduce(block, tile_warp, t2, sh_red);
-        block.sync();
-        ext_t s3 = partialBlockReduce(block, tile_warp, t3, sh_red);
-        if (threadIdx.x == 0) {
-            const size_t pbase = (size_t)blockIdx.x * 4u;
-            ext_t::store(corner_partials, pbase + 0, s0);
-            ext_t::store(corner_partials, pbase + 1, s1);
-            ext_t::store(corner_partials, pbase + 2, s2);
-            ext_t::store(corner_partials, pbase + 3, s3);
+        // Warp-parallel 4-corner reduction: lanes `c, c+4, ..., c+28` all belong to corner `c`.
+#pragma unroll
+        for (int offset = 16; offset >= 4; offset >>= 1) {
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                uint32_t other = __shfl_down_sync(0xffffffffu, t.value[k].val, offset);
+                t.value[k] = t.value[k] + felt_t(other);
+            }
+        }
+        __shared__ ext_t sh_corners[8][4];
+        const uint32_t warp_id = threadIdx.x >> 5;
+        const uint32_t lane = threadIdx.x & 31u;
+        if (lane < 4u) {
+            sh_corners[warp_id][lane] = t;
+        }
+        __syncthreads();
+        if (threadIdx.x < 4u) {
+            const uint32_t c = threadIdx.x;
+            ext_t sum = sh_corners[0][c];
+#pragma unroll
+            for (uint32_t w = 1u; w < 8u; w++) {
+                sum += sh_corners[w][c];
+            }
+            unsigned long long* dst =
+                corner_accum_u64 + ((size_t)(blockIdx.x & 31u) * 16u + (size_t)c * 4u);
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                atomicAdd(dst + k, (unsigned long long)sum.value[k].val);
+            }
         }
     }
 }
@@ -516,7 +450,7 @@ __global__ void zerocheck_gkr_1d_eval(
     uint32_t n_elems,
     const ext_t* __restrict__ partial_lagrange,
     uint32_t rest_point_dim,
-    ext_t* __restrict__ partials
+    unsigned long long* __restrict__ accum_u64
 ) {
     const uint32_t row_limit = 1u << rest_point_dim;
     uint32_t n_pairs = (n_elems + 1u) >> 1;
@@ -543,10 +477,16 @@ __global__ void zerocheck_gkr_1d_eval(
     block.sync();
     ext_t sum1 = partialBlockReduce(block, tile_warp, acc1, sh_red);
     if (threadIdx.x == 0) {
-        const size_t pbase = (size_t)blockIdx.x * 3u;
-        ext_t::store(partials, pbase + 0, sum0);
-        ext_t::store(partials, pbase + 1, (sum1 + sum1) - sum0);
-        ext_t::store(partials, pbase + 2, (sum0 + sum0) - sum1);
+        const ext_t e0 = sum0;
+        const ext_t e1 = (sum1 + sum1) - sum0;
+        const ext_t e2 = (sum0 + sum0) - sum1;
+        unsigned long long* base = accum_u64 + ((size_t)(blockIdx.x & 31u) * 12u);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            atomicAdd(base + 0u + k, (unsigned long long)e0.value[k].val);
+            atomicAdd(base + 4u + k, (unsigned long long)e1.value[k].val);
+            atomicAdd(base + 8u + k, (unsigned long long)e2.value[k].val);
+        }
     }
 }
 

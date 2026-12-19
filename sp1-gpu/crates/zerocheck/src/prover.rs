@@ -29,7 +29,7 @@ use sp1_gpu_air::ir::{
 use sp1_gpu_cudart::sys::kernels::{
     zerocheck_aggregate_partials_kernel, zerocheck_aggregate_partials_strided_kernel,
     zerocheck_column_tile_ext_kernel, zerocheck_column_tile_kb_kernel,
-    zerocheck_fix_geq_state_kernel, zerocheck_fused_sequential_bivariate_kb_1024_kernel,
+    zerocheck_fused_sequential_bivariate_kb_1024_kernel,
     zerocheck_fused_sequential_bivariate_kb_128_kernel,
     zerocheck_fused_sequential_bivariate_kb_256_kernel,
     zerocheck_fused_sequential_bivariate_kb_32_kernel,
@@ -40,8 +40,7 @@ use sp1_gpu_cudart::sys::kernels::{
     zerocheck_fused_sequential_ext_64_kernel, zerocheck_fused_sequential_kb_1024_kernel,
     zerocheck_fused_sequential_kb_128_kernel, zerocheck_fused_sequential_kb_256_kernel,
     zerocheck_fused_sequential_kb_32_kernel, zerocheck_fused_sequential_kb_512_kernel,
-    zerocheck_fused_sequential_kb_64_kernel, zerocheck_geq_corrections_bivariate_kernel,
-    zerocheck_geq_corrections_kernel, zerocheck_gkr_1d_eval_kernel,
+    zerocheck_fused_sequential_kb_64_kernel, zerocheck_gkr_1d_eval_kernel,
     zerocheck_gkr_1d_fold_one_kernel, zerocheck_gkr_1d_fold_two_kernel,
     zerocheck_gkr_build_and_corners_kb_kernel,
 };
@@ -1007,22 +1006,15 @@ pub(crate) struct ZeroCheckJaggedPoly<'b, K: Field> {
     pub chip_alpha_offset: Vec<u32>,
     /// Per-shard, per-tier precomputed kernel-launch state.
     pub seq_tiers: [SeqTierStatic; 2],
-    /// Per-chip geq state on device. One entry per active chip, indexed by
-    /// `chip_idx`. Uploaded at shard init then mutated in place by the
-    /// `zerocheck_fix_geq_state` kernel after each fold — no host iteration
-    /// per round.
-    pub chip_geq_state_dev: Buffer<VirtualGeqStateC, TaskScope>,
-    /// Per-chip padded-row adjustment on device, indexed by `chip_idx`.
-    /// Shard-static (computed once via the CPU folder against a zero trace).
-    pub chip_pad_adj_dev: Buffer<Ext, TaskScope>,
+    /// Per-chip geq state on host. One entry per active chip, indexed by
+    /// `chip_idx`. Updated in place on host after each fold in O(n_chips) (~100 ns)
+    /// and evaluated in O(log N) closed form on CPU while GPU kernels execute.
+    pub chip_geq_state_host: Vec<VirtualGeqStateC>,
+    /// Per-chip `powers_of_lambda` on host for closed-form CPU GEQ evaluation.
+    pub powers_of_lambda_host: Vec<Ext>,
     /// Chip indices that should receive a geq correction this shard —
     /// chips with at least one Sequential carrier and a non-zero `pad_adj`.
-    /// Shard-static; `None` iff `n_geq_chips == 0`.
-    pub geq_chip_indices_dev: Option<Buffer<u32, TaskScope>>,
     pub geq_chip_indices_host: Vec<u32>,
-    /// Number of chips in `geq_chip_indices_dev`. Drives the grid size of
-    /// `zerocheck_geq_corrections`.
-    pub n_geq_chips: usize,
     /// Per-chip GKR widths on device, indexed by `chip_idx`. Shard-static.
     pub chip_gkr_info_dev: Buffer<ChipGkrInfoC, TaskScope>,
     /// Pre-collapsed 1D GKR vector `G_r` (all chips combined with `powers_of_lambda` and
@@ -1044,6 +1036,7 @@ pub(crate) struct ZeroCheckJaggedPoly<'b, K: Field> {
     pub cached_seq_dispatch: [Option<Buffer<BlockDispatchC, TaskScope>>; 2],
     pub cached_jit_uni_items: Option<Buffer<crate::jit::UniBatchItem, TaskScope>>,
     pub cached_jit_biv_items: Option<Buffer<crate::jit::BivBatchItem, TaskScope>>,
+    pub cached_accum_u64: Option<Buffer<u64, TaskScope>>,
     pub cached_shared_output: Option<Buffer<Ext, TaskScope>>,
     pub cached_totals_buf: Option<Buffer<Ext, TaskScope>>,
 
@@ -1249,13 +1242,12 @@ where
     let chip_gkr_info_dev =
         DeviceBuffer::from_host_slice(&chip_gkr_info_host, scope).unwrap().into_inner();
 
-    // ---- Per-chip geq state on device ----
+    // ---- Per-chip geq state on host ----
     //
     // Initial state matches `VirtualGeq::new(initial_height, 1, 0, num_vars)`
-    // per chip. The state is mutated in place by `zerocheck_fix_geq_state`
-    // each round, never touched by the host again.
+    // per chip. Updated on host each fold and evaluated in O(log N) closed form.
     let num_vars = zeta.dimension() as u32;
-    let geq_state_host: Vec<VirtualGeqStateC> = initial_heights
+    let chip_geq_state_host: Vec<VirtualGeqStateC> = initial_heights
         .iter()
         .map(|&h| VirtualGeqStateC {
             threshold: h,
@@ -1264,11 +1256,6 @@ where
             eq_coefficient: Ext::zero(),
         })
         .collect();
-    let chip_geq_state_dev =
-        DeviceBuffer::from_host_slice(&geq_state_host, scope).unwrap().into_inner();
-
-    let chip_pad_adj_dev =
-        DeviceBuffer::from_host_slice(&padded_row_adjustment, scope).unwrap().into_inner();
 
     // Filter chips that should get a geq correction: must have a Sequential
     // carrier (matches the predicate the old in-kernel geq gated on) and a
@@ -1281,12 +1268,6 @@ where
         })
         .map(|chip| chip.chip_idx)
         .collect();
-    let n_geq_chips = geq_chip_indices_host.len();
-    let geq_chip_indices_dev = if n_geq_chips > 0 {
-        Some(DeviceBuffer::from_host_slice(&geq_chip_indices_host, scope).unwrap().into_inner())
-    } else {
-        None
-    };
 
     // Fold-metadata scan bookkeeping. `n_columns` is invariant across
     // folds (the fold transforms column heights but leaves the column
@@ -1321,17 +1302,16 @@ where
         chip_layouts_dev,
         chip_alpha_offset,
         seq_tiers,
-        chip_geq_state_dev,
-        chip_pad_adj_dev,
-        geq_chip_indices_dev,
+        chip_geq_state_host,
+        powers_of_lambda_host: powers_of_lambda.to_vec(),
         geq_chip_indices_host,
-        n_geq_chips,
         chip_gkr_info_dev,
         gkr_vec: None,
         gkr_scratch: None,
         cached_seq_dispatch: [None, None],
         cached_jit_uni_items: None,
         cached_jit_biv_items: None,
+        cached_accum_u64: None,
         cached_shared_output: None,
         cached_totals_buf: None,
         scan_block_counter,
@@ -1625,6 +1605,198 @@ where
 }
 
 // ============================================================================
+// 32-bucket L2 `uint64_t` atomicAdd host reduction + O(log N) closed-form GEQ.
+// ============================================================================
+
+const ACCUM_BUCKETS: usize = 32;
+const KB_MOD_U128: u128 = 0x7f00_0001;
+
+/// Reduce `32 * N * 4` raw-Montgomery `u64` limb sums accumulated via GPU `atomicAdd`
+/// into `N` canonical `Ext` values. Since `val_mont = (x * 2^32) mod P`, summing raw
+/// `u32` Montgomery residues in `u128`, taking `% P`, and multiplying by `(2^32 mod P)^{-1}`
+/// recovers the exact field sum with zero `unsafe` transmutation.
+fn reduce_accum_u64_to_ext<const N: usize>(accum: &[u64]) -> [Ext; N] {
+    debug_assert_eq!(accum.len(), ACCUM_BUCKETS * N * 4);
+    let inv_r = Felt::from_canonical_u32(0x01ff_fffe).inverse();
+    let mut out = [Ext::zero(); N];
+    for e in 0..N {
+        let mut limbs = [Felt::zero(); 4];
+        for k in 0..4 {
+            let mut sum: u128 = 0;
+            for b in 0..ACCUM_BUCKETS {
+                sum += accum[b * (N * 4) + e * 4 + k] as u128;
+            }
+            let raw_mont = (sum % KB_MOD_U128) as u32;
+            limbs[k] = Felt::from_canonical_u32(raw_mont) * inv_r;
+        }
+        out[e] = Ext::from_base_slice(&limbs);
+    }
+    out
+}
+
+/// Exact `O(n)` closed-form evaluation of `(sum_{i=0}^{k-1} eq(point, i), eq(point, k))`,
+/// matching `host_partial_lagrange` bit ordering (`point[0]` = MSB, `point[n - 1]` = LSB).
+/// When `k >= (1 << n)`, returns `(Ext::one(), Ext::zero())`.
+#[inline]
+fn prefix_and_eq(point: &Point<Ext>, k: u32) -> (Ext, Ext) {
+    let n = point.dimension();
+    if k >= (1u32 << n) {
+        return (Ext::one(), Ext::zero());
+    }
+    let one = Ext::one();
+    let mut prefix_sum = Ext::zero();
+    let mut prefix_prod = one;
+    for j in 0..n {
+        let z = *point[j];
+        let one_m_z = one - z;
+        if ((k >> (n - 1 - j)) & 1) != 0 {
+            prefix_sum += prefix_prod * one_m_z;
+            prefix_prod *= z;
+        } else {
+            prefix_prod *= one_m_z;
+        }
+    }
+    (prefix_sum, prefix_prod)
+}
+
+/// Advance per-chip `VirtualGeqStateC` on host (`VirtualGeq::fix_last_variable`),
+/// bit-for-bit identical to the former GPU `zerocheck_fix_geq_state` kernel.
+fn fix_geq_state_host(states: &mut [VirtualGeqStateC], alpha: Ext) {
+    let one_m_alpha = Ext::one() - alpha;
+    for s in states.iter_mut() {
+        assert!(s.num_vars > 0, "VirtualGeqState::fix_last_variable called with num_vars == 0");
+        let new_eq = if (s.threshold & 1) == 0 {
+            one_m_alpha * s.eq_coefficient
+        } else {
+            alpha * (s.eq_coefficient + s.geq_coefficient) - s.geq_coefficient
+        };
+        s.threshold >>= 1;
+        s.eq_coefficient = new_eq;
+        s.num_vars -= 1;
+    }
+}
+
+/// Closed-form `O(n_geq_chips * log N)` univariate GEQ corrections (`-λ · pad_adj · S(e)`
+/// for `e ∈ {0, 2, -1}`), replacing GPU `zerocheck_geq_corrections`.
+fn compute_geq_corrections_uni(
+    geq_chip_indices: &[u32],
+    geq_states: &[VirtualGeqStateC],
+    padded_row_adjustment: &[Ext],
+    powers_of_lambda: &[Ext],
+    chip_heights_fn: impl Fn(usize) -> u32,
+    rest: &Point<Ext>,
+) -> [Ext; 3] {
+    let mut totals = [Ext::zero(); 3];
+    if geq_chip_indices.is_empty() {
+        return totals;
+    }
+    let row_limit = 1u32 << rest.dimension();
+    for &chip_idx_u32 in geq_chip_indices {
+        let chip_idx = chip_idx_u32 as usize;
+        let s = geq_states[chip_idx];
+        let in_limit = (chip_heights_fn(chip_idx) / 2).min(row_limit);
+        let t = s.threshold >> 1;
+        if in_limit == 0 || t >= in_limit {
+            continue;
+        }
+        let (p_lim, _) = prefix_and_eq(rest, in_limit);
+        let (p_t, eq_t) = prefix_and_eq(rest, t);
+        let sum_from_t = p_lim - p_t;
+        let sum_after_t = sum_from_t - eq_t;
+        let (az, ao) = if (s.threshold & 1) == 0 {
+            (sum_from_t * s.geq_coefficient + eq_t * s.eq_coefficient, sum_from_t * s.geq_coefficient)
+        } else {
+            (sum_after_t * s.geq_coefficient, sum_from_t * s.geq_coefficient + eq_t * s.eq_coefficient)
+        };
+        let s0 = az;
+        let s1 = (ao + ao) - az;
+        let s2 = (az + az) - ao;
+        let coeff = powers_of_lambda[chip_idx] * padded_row_adjustment[chip_idx];
+        totals[0] -= coeff * s0;
+        totals[1] -= coeff * s1;
+        totals[2] -= coeff * s2;
+    }
+    totals
+}
+
+#[inline]
+fn biv_lin_interp(v0: Ext, v1: Ext, code: u8) -> Ext {
+    match code {
+        0 => v0,
+        1 => v1,
+        2 => (v1 + v1) - v0,
+        _ => (v0 + v0) - v1,
+    }
+}
+
+/// Closed-form `O(n_geq_chips * log N)` bivariate GEQ corrections (`-λ · pad_adj · S(node)`
+/// for all 12 non-boolean nodes of `{0, 1, 2, -1}^2`), replacing GPU
+/// `zerocheck_geq_corrections_bivariate`.
+fn compute_geq_corrections_biv(
+    geq_chip_indices: &[u32],
+    geq_states: &[VirtualGeqStateC],
+    padded_row_adjustment: &[Ext],
+    powers_of_lambda: &[Ext],
+    chip_heights_fn: impl Fn(usize) -> u32,
+    rest: &Point<Ext>,
+) -> [Ext; 12] {
+    const NODES: [(u8, u8); 12] = [
+        (0, 2),
+        (0, 3),
+        (1, 2),
+        (1, 3),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (3, 0),
+        (3, 1),
+        (3, 2),
+        (3, 3),
+    ];
+    let mut totals = [Ext::zero(); 12];
+    if geq_chip_indices.is_empty() {
+        return totals;
+    }
+    let quad_limit = 1u32 << rest.dimension();
+    for &chip_idx_u32 in geq_chip_indices {
+        let chip_idx = chip_idx_u32 as usize;
+        let s = geq_states[chip_idx];
+        let in_limit = chip_heights_fn(chip_idx).div_ceil(4).min(quad_limit);
+        let t = s.threshold >> 2;
+        if in_limit == 0 || t >= in_limit {
+            continue;
+        }
+        let r_mod = s.threshold & 3;
+        let (p_lim, _) = prefix_and_eq(rest, in_limit);
+        let (p_t, eq_t) = prefix_and_eq(rest, t);
+        let sum_from_t = p_lim - p_t;
+        let sum_after_t = sum_from_t - eq_t;
+        let geq_from_t = sum_from_t * s.geq_coefficient;
+        let geq_after_t = sum_after_t * s.geq_coefficient;
+        let eq_boost = eq_t * s.eq_coefficient;
+        let mut a = [Ext::zero(); 4];
+        for c in 0..4u32 {
+            a[c as usize] = if c < r_mod {
+                geq_after_t
+            } else if c == r_mod {
+                geq_from_t + eq_boost
+            } else {
+                geq_from_t
+            };
+        }
+        let coeff = powers_of_lambda[chip_idx] * padded_row_adjustment[chip_idx];
+        for (e, &(ix, iy)) in NODES.iter().enumerate() {
+            let t0 = biv_lin_interp(a[0], a[1], iy);
+            let t1 = biv_lin_interp(a[2], a[3], iy);
+            let sv = biv_lin_interp(t0, t1, ix);
+            totals[e] -= coeff * sv;
+        }
+    }
+    totals
+}
+
+// ============================================================================
 // Linear 1D GKR pre-collapse builder (round 0).
 // ============================================================================
 
@@ -1636,60 +1808,57 @@ struct GkrRound0Inputs {
     gkr_powers_ptr: *const Ext,
     partial_lagrange_ptr: *const Ext,
     powers_of_lambda_ptr: *const Ext,
-    corner_partials_ptr: *mut Ext,
+    corner_accum_u64_ptr: *mut u64,
 }
 
 /// Build the round-0 1D pre-collapsed GKR vector `G_0` across all active chips in a single
-/// pass over the base-field trace. When `partial_lagrange_ptr` and `corner_partials_ptr` are
-/// non-null, also fuses the 4-corner bivariate GKR reduction into `corner_partials_ptr`.
-///
-/// Returns `(gkr_vec_opt, n_blocks)` where `gkr_vec_opt` holds `(gkr_buf, 4 * n_quads_total)`
-/// and `n_blocks` is the number of 4-corner partial blocks written (0 if no active rows).
+/// 1-thread-per-row coalesced pass over the base-field trace. When `partial_lagrange_ptr` and
+/// `corner_accum_u64_ptr` are non-null, fuses the 4-corner bivariate GKR reduction directly into
+/// the 32-bucket `uint64_t` accumulators at `corner_accum_u64_ptr`.
 fn build_gkr_vec_round0(
     compiled: &[CompiledChipDevice],
     layout_tracker: &ShardLayoutTracker,
     inputs: GkrRound0Inputs,
     backend: &TaskScope,
-) -> (Option<(Buffer<Ext, TaskScope>, u32)>, u32) {
-    const BLOCK: u32 = 128;
+) -> Option<(Buffer<Ext, TaskScope>, u32)> {
+    const BLOCK: u32 = 256;
     let mut active: Vec<(u32, u32)> = compiled
         .iter()
         .filter(|c| c.main_width + c.prep_width > 0)
         .filter_map(|c| {
             let eff_h =
                 layout_tracker.chip_height_elements(c.chip_idx as usize).min(inputs.row_limit);
-            let qc = eff_h.div_ceil(4);
-            if qc > 0 {
-                Some((c.chip_idx, qc))
+            if eff_h > 0 {
+                Some((c.chip_idx, eff_h))
             } else {
                 None
             }
         })
         .collect();
     if active.is_empty() {
-        return (None, 0);
+        return None;
     }
-    // Sort descending by `quad_count` so threads break immediately once `quad_idx >= chip_quad_counts[ci]`.
+    // Sort descending by `eff_h` so threads break immediately once `row >= chip_eff_h[ci]`.
     active.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-    let n_quads_total = active[0].1;
+    let n_quads_total = active[0].1.div_ceil(4);
+    let n_elems = n_quads_total * 4;
     let n_active_chips = active.len() as u32;
     let chip_ids_host: Vec<u32> = active.iter().map(|&(id, _)| id).collect();
-    let chip_qc_host: Vec<u32> = active.iter().map(|&(_, qc)| qc).collect();
+    let chip_eff_h_host: Vec<u32> = active.iter().map(|&(_, h)| h).collect();
     let chip_ids_dev = DeviceBuffer::from_host_slice(&chip_ids_host, backend).unwrap().into_inner();
-    let chip_qc_dev = DeviceBuffer::from_host_slice(&chip_qc_host, backend).unwrap().into_inner();
+    let chip_eff_h_dev =
+        DeviceBuffer::from_host_slice(&chip_eff_h_host, backend).unwrap().into_inner();
 
-    let n_elems = n_quads_total * 4;
     let mut gkr_out = Buffer::<Ext, _>::with_capacity_in(n_elems as usize, backend.clone());
-    // SAFETY: `zerocheck_gkr_build_and_corners_kb` writes all `4 * n_quads_total` entries.
+    // SAFETY: `zerocheck_gkr_build_and_corners_kb` writes all `n_elems` entries.
     unsafe { gkr_out.assume_init() };
-    let n_blocks = n_quads_total.div_ceil(BLOCK);
+    let n_blocks = n_elems.div_ceil(BLOCK);
     unsafe {
         let args = args!(
             chip_ids_dev.as_ptr(),
-            chip_qc_dev.as_ptr(),
+            chip_eff_h_dev.as_ptr(),
             n_active_chips,
-            n_quads_total,
-            inputs.row_limit,
+            n_elems,
             inputs.chip_layouts_ptr,
             inputs.chip_gkr_info_ptr,
             inputs.trace_ptr,
@@ -1697,7 +1866,7 @@ fn build_gkr_vec_round0(
             inputs.partial_lagrange_ptr,
             inputs.powers_of_lambda_ptr,
             gkr_out.as_mut_ptr(),
-            inputs.corner_partials_ptr
+            inputs.corner_accum_u64_ptr
         );
         backend
             .launch_kernel(
@@ -1709,7 +1878,7 @@ fn build_gkr_vec_round0(
             )
             .unwrap();
     }
-    (Some((gkr_out, n_elems)), n_blocks)
+    Some((gkr_out, n_elems))
 }
 
 // ============================================================================
@@ -1772,7 +1941,7 @@ where
     // lazily build the 1D GKR pre-collapse vector `G_0` once from the base-field trace.
     if poly.gkr_vec.is_none() && <TaskScope as EvalKernels<K>>::is_base_field() {
         let row_limit = 1u32 << poly.zeta.dimension();
-        let (gkr_vec, _) = build_gkr_vec_round0(
+        poly.gkr_vec = build_gkr_vec_round0(
             &poly.compiled,
             &poly.layout_tracker,
             GkrRound0Inputs {
@@ -1783,11 +1952,10 @@ where
                 gkr_powers_ptr: poly.gkr_powers.as_ptr(),
                 partial_lagrange_ptr: std::ptr::null(),
                 powers_of_lambda_ptr: poly.powers_of_lambda.as_ptr(),
-                corner_partials_ptr: std::ptr::null_mut(),
+                corner_accum_u64_ptr: std::ptr::null_mut(),
             },
             backend,
         );
-        poly.gkr_vec = gkr_vec;
     }
 
     let block_size_for = |tier: usize| -> u32 {
@@ -1847,11 +2015,12 @@ where
             }
             if let Some(res) = machine_jit.resolve_shard_batches(&chip_reqs) {
                 let n_batches = res.batch_kernels.len();
-                let mut per_batch: Vec<Vec<(u32, u32, u32, u32)>> =
+                let mut per_batch: Vec<Vec<(u32, u32, u32, u32, u32)>> =
                     (0..n_batches).map(|_| Vec::new()).collect();
                 for (chip_idx, locs) in res.handled_chips {
                     let row_count = chip_row_counts[chip_idx as usize];
                     let tile_rows = crate::jit::adaptive_uni_tile_rows(row_count);
+                    let rows_per_tile = tile_rows / crate::jit::JIT_TILE_SIZE;
                     let n_tiles = row_count.div_ceil(tile_rows);
                     for loc in locs.iter() {
                         per_batch[loc.batch_id].push((
@@ -1859,6 +2028,7 @@ where
                             row_count,
                             n_tiles,
                             loc.local_group_id,
+                            rows_per_tile,
                         ));
                     }
                     chip_jit_handled[chip_idx as usize] = true;
@@ -1873,7 +2043,7 @@ where
                     let items_offset = all_uni_items.len();
                     let n_items = entries.len() as u32;
                     let mut tile_cursor = 0u32;
-                    for (chip_idx, row_count, n_tiles, group_id) in entries {
+                    for (chip_idx, row_count, n_tiles, group_id, rows_per_tile) in entries {
                         let tile_start = tile_cursor;
                         tile_cursor += n_tiles;
                         all_uni_items.push(crate::jit::UniBatchItem {
@@ -1883,7 +2053,7 @@ where
                             chip_alpha_offset: poly.chip_alpha_offset[chip_idx as usize],
                             row_count,
                             group_id,
-                            _pad0: 0,
+                            rows_per_tile,
                             _pad1: 0,
                         });
                     }
@@ -1935,17 +2105,25 @@ where
         }
     });
 
-    // ---- Slot allocation in the shared output ----
+    // ---- 32-bucket L2 `uint64_t` atomicAdd accumulators (3 KiB) + optional fallback slots ----
+    const UNI_ACCUM_U64_LEN: usize = ACCUM_BUCKETS * NUM_EVAL_POINT * 4;
+    let need_accum_u64 = !jit_launches.is_empty() || gkr_eval_params.is_some();
+    let accum_u64_ptr = if need_accum_u64 {
+        let buf = ensure_uninit_buffer(&mut poly.cached_accum_u64, UNI_ACCUM_U64_LEN, backend);
+        unsafe {
+            buf.set_len(0);
+        }
+        buf.write_bytes(0, UNI_ACCUM_U64_LEN * std::mem::size_of::<u64>()).unwrap();
+        buf.as_mut_ptr()
+    } else {
+        std::ptr::null_mut()
+    };
+
     let mut tier_slot: [usize; 2] = [0, 0];
-    let mut jit_slots: Vec<usize> = Vec::with_capacity(jit_launches.len());
-    let mut total_slots: usize = 0;
-    for launch in &jit_launches {
-        jit_slots.push(total_slots);
-        total_slots += (launch.total_tiles as usize) * NUM_EVAL_POINT;
-    }
+    let mut fallback_slots: usize = 0;
     for t in 0..2 {
-        tier_slot[t] = total_slots;
-        total_slots += dispatch_tiers[t].len() * NUM_EVAL_POINT;
+        tier_slot[t] = fallback_slots;
+        fallback_slots += dispatch_tiers[t].len() * NUM_EVAL_POINT;
     }
     let mut ct_slots: Vec<(usize, u32)> = Vec::with_capacity(ct_launches.len());
     let ct_block_size: u32 = 128; // unchanged for ColumnTile fallback
@@ -1956,20 +2134,14 @@ where
         } else {
             total.div_ceil(ct_block_size as u64).min(MAX_GRID as u64).max(1) as u32
         };
-        ct_slots.push((total_slots, n_blocks));
-        total_slots += (n_blocks as usize) * NUM_EVAL_POINT;
+        ct_slots.push((fallback_slots, n_blocks));
+        fallback_slots += (n_blocks as usize) * NUM_EVAL_POINT;
     }
-    // Per-chip geq correction slots: one (chip, eval_point) per active geq
-    // chip, each holding the already-negated `λ · pad_adj · S(e)` so the
-    // host aggregation pass below adds them straight into totals.
-    let geq_slot = total_slots;
-    total_slots += poly.n_geq_chips * NUM_EVAL_POINT;
-    // 1D GKR evaluation slots: one (block, eval_point) per 1D GKR reduction block.
-    let gkr_slot = total_slots;
-    total_slots += gkr_eval_params.map_or(0, |(_, b)| b as usize) * NUM_EVAL_POINT;
-
-    let shared_output_ptr =
-        ensure_uninit_buffer(&mut poly.cached_shared_output, total_slots, backend).as_mut_ptr();
+    let shared_output_ptr = if fallback_slots > 0 {
+        ensure_uninit_buffer(&mut poly.cached_shared_output, fallback_slots, backend).as_mut_ptr()
+    } else {
+        std::ptr::null_mut()
+    };
 
     // ---- Launch Sequential chunks (batched JIT native SSA kernels + any interpreter tiers) ----
     let jit_pool_guard = if jit_launches.len() > 1 {
@@ -1984,7 +2156,6 @@ where
             refill_buffer(&mut poly.cached_jit_uni_items, &all_uni_items, backend).as_ptr();
         let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
             let launch = &jit_launches[i];
-            let out_ptr = unsafe { shared_output_ptr.add(jit_slots[i]) };
             unsafe {
                 crate::jit::launch_jit_uni_batch(
                     launch.func,
@@ -2000,7 +2171,7 @@ where
                         items: items_dev_ptr.add(launch.items_offset),
                         n_items: launch.n_items,
                         rest_point_dim,
-                        partials: out_ptr,
+                        accum_u64: accum_u64_ptr,
                     },
                 );
             }
@@ -2013,8 +2184,6 @@ where
             launch_one(0, raw_stream);
         }
     }
-    // Per-tier dispatch buffers are pooled in `poly.cached_seq_dispatch`
-    // (grow-only) so we don't pay a CUDA malloc per round per tier.
     for t in 0..2 {
         if dispatch_tiers[t].is_empty() {
             continue;
@@ -2080,51 +2249,18 @@ where
         );
     }
 
-    // Launch the per-chip geq corrections kernel — one block per active geq
-    // chip, all inputs already on device (see `chip_geq_state_dev`,
-    // `chip_pad_adj_dev`, `geq_chip_indices_dev`, `chip_layouts_buf`).
-    if poly.n_geq_chips > 0 {
-        const GEQ_BLOCK_SIZE: u32 = 256;
-        let geq_indices = poly.geq_chip_indices_dev.as_ref().unwrap();
-        let out_ptr = unsafe { shared_output_ptr.add(geq_slot) };
-        let shmem_bytes = (GEQ_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
-        unsafe {
-            let args = args!(
-                geq_indices.as_ptr(),
-                (poly.n_geq_chips as u32),
-                poly.chip_geq_state_dev.as_ptr(),
-                poly.chip_pad_adj_dev.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
-                chip_layouts_ptr,
-                partial_lagrange.as_ptr(),
-                rest_point_dim,
-                out_ptr
-            );
-            backend
-                .launch_kernel(
-                    zerocheck_geq_corrections_kernel(),
-                    (poly.n_geq_chips as u32, 1, 1),
-                    (GEQ_BLOCK_SIZE, 1, 1),
-                    &args,
-                    shmem_bytes,
-                )
-                .unwrap();
-        }
-    }
-
-    // ---- 1D pre-collapsed GKR evaluation ----
+    // ---- 1D pre-collapsed GKR evaluation (direct atomicAdd into `accum_u64`) ----
     if let (Some((gkr_buf, _)), Some((n_elems, gkr_blocks))) =
         (poly.gkr_vec.as_ref(), gkr_eval_params)
     {
         const GKR_1D_BLOCK: u32 = 256;
-        let out_ptr = unsafe { shared_output_ptr.add(gkr_slot) };
         unsafe {
             let args = args!(
                 gkr_buf.as_ptr(),
                 n_elems,
                 partial_lagrange.as_ptr(),
                 rest_point_dim,
-                out_ptr
+                accum_u64_ptr
             );
             backend
                 .launch_kernel(
@@ -2138,32 +2274,32 @@ where
         }
     }
 
-    // Join JIT worker streams before aggregating all partial sums in `shared_output`.
+    // Compute exact O(log N) closed-form per-chip GEQ corrections on CPU while GPU runs.
+    let mut totals = compute_geq_corrections_uni(
+        &poly.geq_chip_indices_host,
+        &poly.chip_geq_state_host,
+        &poly.padded_row_adjustment_host,
+        &poly.powers_of_lambda_host,
+        |idx| poly.layout_tracker.chip_height_elements(idx),
+        &rest,
+    );
+
+    // Join JIT worker streams before downloading the 3 KiB 32-bucket accumulators.
     if let Some(pool) = jit_pool_guard.as_ref() {
         unsafe {
             pool.fan_out_join(raw_stream, jit_n_aux);
         }
     }
 
-    // ---- Device-side aggregation ----
-    //
-    // Every producer wrote `[block][e]` triples into `shared_output`. The
-    // host used to download the whole buffer and sum it per eval point;
-    // instead we launch a single-block reduction kernel that emits the 3
-    // totals directly and download only those. Saves O(total_slots) host
-    // work + O(total_slots) PCIe per round (at scale that's MBs per round
-    // → KBs).
-    //
-    // `total_slots` is guaranteed a multiple of 3 (every slot range above
-    // is `n * NUM_EVAL_POINT`).
-    let totals_buf = ensure_uninit_buffer(&mut poly.cached_totals_buf, NUM_EVAL_POINT, backend);
-    {
+    // Fallback interpreter/ColumnTile aggregation (only when non-JIT chunks ran).
+    if fallback_slots > 0 {
+        let totals_buf = ensure_uninit_buffer(&mut poly.cached_totals_buf, NUM_EVAL_POINT, backend);
         const AGG_BLOCK_SIZE: u32 = 256;
         let shmem_bytes = (AGG_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
         unsafe {
             let args = args!(
                 shared_output_ptr as *const Ext,
-                (total_slots as u32),
+                (fallback_slots as u32),
                 totals_buf.as_mut_ptr()
             );
             backend
@@ -2176,11 +2312,20 @@ where
                 )
                 .unwrap();
         }
+        let fb_vec: Vec<Ext> = unsafe { totals_buf.copy_into_host_vec() };
+        for e in 0..NUM_EVAL_POINT {
+            totals[e] += fb_vec[e];
+        }
     }
 
-    // ---- Single host sync + copy of 3 totals ----
-    let totals_vec: Vec<Ext> = unsafe { totals_buf.copy_into_host_vec() };
-    let totals: [Ext; NUM_EVAL_POINT] = [totals_vec[0], totals_vec[1], totals_vec[2]];
+    if need_accum_u64 {
+        let accum_host: Vec<u64> =
+            unsafe { poly.cached_accum_u64.as_ref().unwrap().copy_into_host_vec() };
+        let gpu_totals = reduce_accum_u64_to_ext::<NUM_EVAL_POINT>(&accum_host[..UNI_ACCUM_U64_LEN]);
+        for e in 0..NUM_EVAL_POINT {
+            totals[e] += gpu_totals[e];
+        }
+    }
     // `jit_pool_guard` is no longer needed once the stream sync above has completed all
     // worker-stream kernels.
     drop(jit_pool_guard);
@@ -2362,7 +2507,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
             let chip_idx = chip.chip_idx;
             let chip_height = poly.layout_tracker.chip_height_elements(chip_idx as usize);
             let quad_count = chip_height.div_ceil(4);
-            if quad_count == 0 {
+            if quad_count == 0 || (chip_height & 3) != 0 {
                 continue;
             }
             chip_heights[chip_idx as usize] = (chip_height, quad_count);
@@ -2444,50 +2589,39 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     }
     jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.total_tiles));
 
-    // ---- 1D GKR pre-collapse + corner-reduction sizing ----
-    const GKR_BUILD_BLOCK: u32 = 128;
-    let row_limit = 1u32 << poly.zeta.dimension();
-    let n_quads_total: u32 = poly
-        .compiled
-        .iter()
-        .filter(|c| c.main_width + c.prep_width > 0)
-        .map(|c| {
-            poly.layout_tracker.chip_height_elements(c.chip_idx as usize).min(row_limit).div_ceil(4)
-        })
-        .max()
-        .unwrap_or(0);
-    let corner_blocks = n_quads_total.div_ceil(GKR_BUILD_BLOCK);
+    // ---- 32-bucket L2 `uint64_t` atomicAdd accumulators (16 KiB: 12 nodes + 4 corners) ----
+    const BIV_NODE_U64_LEN: usize = ACCUM_BUCKETS * NUM_NODES * 4;
+    const BIV_CORNER_U64_LEN: usize = ACCUM_BUCKETS * NUM_CORNERS * 4;
+    const BIV_TOTAL_U64_LEN: usize = BIV_NODE_U64_LEN + BIV_CORNER_U64_LEN;
+    let accum_u64_ptr = {
+        let buf = ensure_uninit_buffer(&mut poly.cached_accum_u64, BIV_TOTAL_U64_LEN, backend);
+        unsafe {
+            buf.set_len(0);
+        }
+        buf.write_bytes(0, BIV_TOTAL_U64_LEN * std::mem::size_of::<u64>()).unwrap();
+        buf.as_mut_ptr()
+    };
+    let corner_accum_u64_ptr = unsafe { accum_u64_ptr.add(BIV_NODE_U64_LEN) };
 
-    // ---- Slot allocation ----
-    //
-    // Two shared buffers by output stride: the node buffer ([group][e] with
-    // 12 slots per group — sequential tiers + geq chips) and the corner
-    // buffer (4 slots per 1D GKR build block).
+    // Optional fallback buffer only when interpreter tiers are non-empty.
     let mut tier_slot: [usize; 2] = [0, 0];
-    let mut jit_slots: Vec<usize> = Vec::with_capacity(jit_launches.len());
-    let mut node_slots: usize = 0;
-    for launch in &jit_launches {
-        jit_slots.push(node_slots);
-        node_slots += (launch.total_tiles as usize) * NUM_NODES;
-    }
+    let mut fallback_node_slots: usize = 0;
     for t in 0..2 {
-        tier_slot[t] = node_slots;
-        node_slots += dispatch_tiers[t].len() * NUM_NODES;
+        tier_slot[t] = fallback_node_slots;
+        fallback_node_slots += dispatch_tiers[t].len() * NUM_NODES;
     }
-    let geq_slot = node_slots;
-    node_slots += poly.n_geq_chips * NUM_NODES;
-    let corner_slots = (corner_blocks as usize) * NUM_CORNERS;
-
-    let mut node_partials: Tensor<Ext, TaskScope> =
-        Tensor::with_sizes_in([node_slots.max(1)], backend.clone());
-    let mut corner_partials: Tensor<Ext, TaskScope> =
-        Tensor::with_sizes_in([corner_slots.max(1)], backend.clone());
-    unsafe {
-        node_partials.assume_init();
-        corner_partials.assume_init();
-    }
-    let node_partials_ptr = node_partials.as_mut_ptr();
-    let corner_partials_ptr = corner_partials.as_mut_ptr();
+    let mut node_partials: Option<Tensor<Ext, TaskScope>> = if fallback_node_slots > 0 {
+        let mut t = Tensor::with_sizes_in([fallback_node_slots], backend.clone());
+        unsafe {
+            t.assume_init();
+        }
+        Some(t)
+    } else {
+        None
+    };
+    let node_partials_ptr = node_partials
+        .as_mut()
+        .map_or(std::ptr::null_mut(), |t| t.as_mut_ptr());
 
     // ---- Launch bivariate Sequential chunks (batched JIT + any interpreter tiers) ----
     let jit_pool_guard = if jit_launches.len() > 1 {
@@ -2502,7 +2636,6 @@ pub(crate) fn evaluate_zerocheck_bivariate(
             refill_buffer(&mut poly.cached_jit_biv_items, &all_biv_items, backend).as_ptr();
         let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
             let launch = &jit_launches[i];
-            let out_ptr = unsafe { node_partials_ptr.add(jit_slots[i]) };
             unsafe {
                 crate::jit::launch_jit_biv_batch(
                     launch.func,
@@ -2518,7 +2651,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
                         items: items_dev_ptr.add(launch.items_offset),
                         n_items: launch.n_items,
                         rest_point_dim,
-                        partials: out_ptr,
+                        accum_u64: accum_u64_ptr,
                     },
                 );
             }
@@ -2567,38 +2700,9 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         }
     }
 
-    // ---- Per-chip bivariate geq corrections ----
-    if poly.n_geq_chips > 0 {
-        const GEQ_BLOCK_SIZE: u32 = 256;
-        let geq_indices = poly.geq_chip_indices_dev.as_ref().unwrap();
-        let out_ptr = unsafe { node_partials_ptr.add(geq_slot) };
-        let shmem_bytes = (GEQ_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
-        unsafe {
-            let args = args!(
-                geq_indices.as_ptr(),
-                (poly.n_geq_chips as u32),
-                poly.chip_geq_state_dev.as_ptr(),
-                poly.chip_pad_adj_dev.as_ptr(),
-                poly.powers_of_lambda.as_ptr(),
-                chip_layouts_ptr,
-                partial_lagrange.as_ptr(),
-                rest_point_dim,
-                out_ptr
-            );
-            backend
-                .launch_kernel(
-                    zerocheck_geq_corrections_bivariate_kernel(),
-                    (poly.n_geq_chips as u32, 1, 1),
-                    (GEQ_BLOCK_SIZE, 1, 1),
-                    &args,
-                    shmem_bytes,
-                )
-                .unwrap();
-        }
-    }
-
-    // ---- Build 1D pre-collapsed GKR vector G_0 + fused 4-corner reduction ----
-    let (gkr_vec, built_blocks) = build_gkr_vec_round0(
+    // ---- Build 1D pre-collapsed GKR vector G_0 + fused 4-corner atomicAdd reduction ----
+    let row_limit = 1u32 << poly.zeta.dimension();
+    poly.gkr_vec = build_gkr_vec_round0(
         &poly.compiled,
         &poly.layout_tracker,
         GkrRound0Inputs {
@@ -2609,38 +2713,42 @@ pub(crate) fn evaluate_zerocheck_bivariate(
             gkr_powers_ptr: poly.gkr_powers.as_ptr(),
             partial_lagrange_ptr: partial_lagrange.as_ptr(),
             powers_of_lambda_ptr: poly.powers_of_lambda.as_ptr(),
-            corner_partials_ptr,
+            corner_accum_u64_ptr,
         },
         backend,
     );
-    debug_assert_eq!(built_blocks, corner_blocks);
-    poly.gkr_vec = gkr_vec;
 
-    // Join JIT worker streams before aggregating all node partial sums.
+    // Compute exact O(log N) closed-form per-chip bivariate GEQ corrections on CPU while GPU runs.
+    let mut node_totals = compute_geq_corrections_biv(
+        &poly.geq_chip_indices_host,
+        &poly.chip_geq_state_host,
+        &poly.padded_row_adjustment_host,
+        &poly.powers_of_lambda_host,
+        |idx| poly.layout_tracker.chip_height_elements(idx),
+        &rest,
+    );
+
+    // Join JIT worker streams before downloading the 16 KiB 32-bucket accumulators.
     if let Some(pool) = jit_pool_guard.as_ref() {
         unsafe {
             pool.fan_out_join(raw_stream, jit_n_aux);
         }
     }
 
-    // ---- Device-side aggregation into 16 totals ----
-    //
-    // `totals[0..12]` are the node totals (constraint + geq), `totals[12..16]`
-    // the corner GKR totals.
-    let mut totals_buf: Tensor<Ext, TaskScope> =
-        Tensor::with_sizes_in([NUM_NODES + NUM_CORNERS], backend.clone());
-    unsafe {
-        totals_buf.assume_init();
-    }
-    {
+    if fallback_node_slots > 0 {
+        let mut fb_totals_buf: Tensor<Ext, TaskScope> =
+            Tensor::with_sizes_in([NUM_NODES], backend.clone());
+        unsafe {
+            fb_totals_buf.assume_init();
+        }
         const AGG_BLOCK_SIZE: u32 = 256;
         let shmem_bytes = (AGG_BLOCK_SIZE as usize / 32) * std::mem::size_of::<Ext>();
         unsafe {
             let args = args!(
                 node_partials_ptr as *const Ext,
-                (node_slots as u32),
+                (fallback_node_slots as u32),
                 (NUM_NODES as u32),
-                totals_buf.as_mut_ptr()
+                fb_totals_buf.as_mut_ptr()
             );
             backend
                 .launch_kernel(
@@ -2651,35 +2759,31 @@ pub(crate) fn evaluate_zerocheck_bivariate(
                     shmem_bytes,
                 )
                 .unwrap();
-            let args = args!(
-                corner_partials_ptr as *const Ext,
-                (corner_slots as u32),
-                (NUM_CORNERS as u32),
-                totals_buf.as_mut_ptr().add(NUM_NODES)
-            );
-            backend
-                .launch_kernel(
-                    zerocheck_aggregate_partials_strided_kernel(),
-                    (NUM_CORNERS as u32, 1, 1),
-                    (AGG_BLOCK_SIZE, 1, 1),
-                    &args,
-                    shmem_bytes,
-                )
-                .unwrap();
+        }
+        let fb_totals: Vec<Ext> = unsafe { fb_totals_buf.into_buffer().copy_into_host_vec() };
+        for e in 0..NUM_NODES {
+            node_totals[e] += fb_totals[e];
         }
     }
 
-    // ---- Single host sync + copy of the 16 totals ----
-    let totals: Vec<Ext> = unsafe { totals_buf.into_buffer().copy_into_host_vec() };
+    // ---- Single host sync + copy of 16 KiB 32-bucket accumulators ----
+    let accum_host: Vec<u64> =
+        unsafe { poly.cached_accum_u64.as_ref().unwrap().copy_into_host_vec() };
     drop(jit_pool_guard);
     drop(node_partials);
-    drop(corner_partials);
+
+    let gpu_node_totals = reduce_accum_u64_to_ext::<NUM_NODES>(&accum_host[..BIV_NODE_U64_LEN]);
+    for e in 0..NUM_NODES {
+        node_totals[e] += gpu_node_totals[e];
+    }
+    let corner = reduce_accum_u64_to_ext::<NUM_CORNERS>(
+        &accum_host[BIV_NODE_U64_LEN..BIV_TOTAL_U64_LEN],
+    );
 
     // ---- Assemble the grid ----
     //
     // Corner order: `c = 2x + y`, matching both the corner-sweep kernel's
     // row offset within the quadruple and the CPU prover's corner sums.
-    let corner = &totals[NUM_NODES..];
     let (gkr_00, gkr_01, gkr_10, gkr_11) = (corner[0], corner[1], corner[2], corner[3]);
     let gkr_x = gkr_10 - gkr_00;
     let gkr_y = gkr_01 - gkr_00;
@@ -2694,7 +2798,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         let x = zerocheck_node_field::<Ext>(ix);
         let y = zerocheck_node_field::<Ext>(iy);
         let gkr_eval = gkr_00 + gkr_x * x + gkr_y * y + gkr_xy * (x * y);
-        grid[ix][iy] = totals[e] + gkr_eval;
+        grid[ix][iy] = node_totals[e] + gkr_eval;
     }
     grid
 }
@@ -2775,25 +2879,9 @@ where
         None => (None, input.gkr_scratch),
     };
 
-    // Mutate the device-resident per-chip geq state in place. One thread per
-    // chip; pure ext arithmetic so we just hand it `point` as a kernel arg.
-    let n_chips = input.compiled.len() as u32;
-    if n_chips > 0 {
-        const BS: u32 = 128;
-        let n_blocks = n_chips.div_ceil(BS);
-        unsafe {
-            let args = args!(input.chip_geq_state_dev.as_ptr(), n_chips, point);
-            scope
-                .launch_kernel(
-                    zerocheck_fix_geq_state_kernel(),
-                    (n_blocks, 1, 1),
-                    (BS, 1, 1),
-                    &args,
-                    0,
-                )
-                .unwrap();
-        }
-    }
+    // Mutate per-chip geq state in place on host (~100 ns, zero GPU launch).
+    let mut chip_geq_state_host = input.chip_geq_state_host;
+    fix_geq_state_host(&mut chip_geq_state_host, point);
 
     // Re-derive `chip_layouts_dev` on the device from the post-fold
     // `start_indices` + `column_heights`. The fold-metadata kernel above
@@ -2821,17 +2909,16 @@ where
         chip_layouts_dev,
         chip_alpha_offset: input.chip_alpha_offset,
         seq_tiers: input.seq_tiers,
-        chip_geq_state_dev: input.chip_geq_state_dev,
-        chip_pad_adj_dev: input.chip_pad_adj_dev,
-        geq_chip_indices_dev: input.geq_chip_indices_dev,
+        chip_geq_state_host,
+        powers_of_lambda_host: input.powers_of_lambda_host,
         geq_chip_indices_host: input.geq_chip_indices_host,
-        n_geq_chips: input.n_geq_chips,
         chip_gkr_info_dev: input.chip_gkr_info_dev,
         gkr_vec: new_gkr_vec,
         gkr_scratch: new_gkr_scratch,
         cached_seq_dispatch: input.cached_seq_dispatch,
         cached_jit_uni_items: input.cached_jit_uni_items,
         cached_jit_biv_items: input.cached_jit_biv_items,
+        cached_accum_u64: input.cached_accum_u64,
         cached_shared_output: input.cached_shared_output,
         cached_totals_buf: input.cached_totals_buf,
         scan_block_counter,
@@ -2921,28 +3008,10 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
     let eq_2 = (Ext::one() - z_a) * (Ext::one() - alpha_2) + z_a * alpha_2;
     let eq_adjustment = input.eq_adjustment * eq_1 * eq_2;
 
-    // Mutate the device-resident per-chip geq state in place, once per
-    // fixed variable (the recurrence is sequential in the challenges).
-    let n_chips = input.compiled.len() as u32;
-    if n_chips > 0 {
-        const BS: u32 = 128;
-        let n_blocks = n_chips.div_ceil(BS);
-        let scope = new_data.dense().backend();
-        for alpha in [alpha_1, alpha_2] {
-            unsafe {
-                let args = args!(input.chip_geq_state_dev.as_ptr(), n_chips, alpha);
-                scope
-                    .launch_kernel(
-                        zerocheck_fix_geq_state_kernel(),
-                        (n_blocks, 1, 1),
-                        (BS, 1, 1),
-                        &args,
-                        0,
-                    )
-                    .unwrap();
-            }
-        }
-    }
+    // Mutate per-chip geq state in place on host, once per fixed variable.
+    let mut chip_geq_state_host = input.chip_geq_state_host;
+    fix_geq_state_host(&mut chip_geq_state_host, alpha_1);
+    fix_geq_state_host(&mut chip_geq_state_host, alpha_2);
 
     let mut chip_layouts_dev = input.chip_layouts_dev;
     launch_chip_layouts_kernel(&new_data, &input.chip_column_layouts_dev, &mut chip_layouts_dev);
@@ -2965,17 +3034,16 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
         chip_layouts_dev,
         chip_alpha_offset: input.chip_alpha_offset,
         seq_tiers: input.seq_tiers,
-        chip_geq_state_dev: input.chip_geq_state_dev,
-        chip_pad_adj_dev: input.chip_pad_adj_dev,
-        geq_chip_indices_dev: input.geq_chip_indices_dev,
+        chip_geq_state_host,
+        powers_of_lambda_host: input.powers_of_lambda_host,
         geq_chip_indices_host: input.geq_chip_indices_host,
-        n_geq_chips: input.n_geq_chips,
         chip_gkr_info_dev: input.chip_gkr_info_dev,
         gkr_vec: new_gkr_vec,
         gkr_scratch: None,
         cached_seq_dispatch: input.cached_seq_dispatch,
         cached_jit_uni_items: input.cached_jit_uni_items,
         cached_jit_biv_items: input.cached_jit_biv_items,
+        cached_accum_u64: input.cached_accum_u64,
         cached_shared_output: input.cached_shared_output,
         cached_totals_buf: input.cached_totals_buf,
         scan_block_counter,
@@ -3030,11 +3098,7 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
     let mut col_heights: Vec<u32> =
         unsafe { poly.data.as_ref().column_heights.copy_into_host_vec() };
     let mut chip_layouts: Vec<ChipLayoutC> = unsafe { poly.chip_layouts_dev.copy_into_host_vec() };
-    let mut geq_states: Vec<VirtualGeqStateC> = if poly.geq_chip_indices_host.is_empty() {
-        Vec::new()
-    } else {
-        unsafe { poly.chip_geq_state_dev.copy_into_host_vec() }
-    };
+    let mut geq_states: Vec<VirtualGeqStateC> = poly.chip_geq_state_host;
     let mut gkr_vec: Option<Vec<Ext>> = poly.gkr_vec.as_ref().map(|(buf, n_elems)| {
         let mut v = unsafe { buf.copy_into_host_vec() };
         v.truncate(*n_elems as usize);
@@ -3060,15 +3124,13 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
     drop(poly.chip_column_layouts_dev);
     drop(poly.chip_layouts_dev);
     drop(poly.seq_tiers);
-    drop(poly.chip_geq_state_dev);
-    drop(poly.chip_pad_adj_dev);
-    drop(poly.geq_chip_indices_dev);
     drop(poly.chip_gkr_info_dev);
     drop(poly.gkr_vec);
     drop(poly.gkr_scratch);
     drop(poly.cached_seq_dispatch);
     drop(poly.cached_jit_uni_items);
     drop(poly.cached_jit_biv_items);
+    drop(poly.cached_accum_u64);
     drop(poly.cached_shared_output);
     drop(poly.cached_totals_buf);
     drop(poly.scan_block_counter);
@@ -3319,37 +3381,18 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
             }
         }
 
-        // 2. Per-chip geq corrections (mirrors `zerocheck_geq_corrections`).
-        for &chip_idx_u32 in &geq_chip_indices {
-            let chip_idx = chip_idx_u32 as usize;
-            let s = geq_states[chip_idx];
-            let in_limit = (chip_layouts[chip_idx].height / 2).min(row_limit);
-            let mut az = Ext::zero();
-            let mut ao = Ext::zero();
-            let geq_plus_eq = s.geq_coefficient + s.eq_coefficient;
-            for row_idx in 0..in_limit {
-                let lagr = pl[row_idx as usize];
-                let z_idx = row_idx << 1;
-                let o_idx = z_idx | 1;
-                if z_idx > s.threshold {
-                    az += lagr * s.geq_coefficient;
-                } else if z_idx == s.threshold {
-                    az += lagr * geq_plus_eq;
-                }
-                if o_idx > s.threshold {
-                    ao += lagr * s.geq_coefficient;
-                } else if o_idx == s.threshold {
-                    ao += lagr * geq_plus_eq;
-                }
-            }
-            let s0 = az;
-            let s1 = (ao + ao) - az;
-            let s2 = (az + az) - ao;
-            let coeff = powers_of_lambda[chip_idx] * padded_row_adjustment[chip_idx];
-            totals[0] -= coeff * s0;
-            totals[1] -= coeff * s1;
-            totals[2] -= coeff * s2;
-        }
+        // 2. Per-chip geq corrections in O(n_geq_chips * log N).
+        let geq_totals = compute_geq_corrections_uni(
+            &geq_chip_indices,
+            &geq_states,
+            &padded_row_adjustment,
+            powers_of_lambda,
+            |ci| chip_layouts[ci].height,
+            &rest,
+        );
+        totals[0] += geq_totals[0];
+        totals[1] += geq_totals[1];
+        totals[2] += geq_totals[2];
 
         // 3. 1D GKR evaluation (mirrors `zerocheck_gkr_1d_eval`).
         if let Some(ref gkr) = gkr_vec {
@@ -3453,16 +3496,7 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
             }
         }
 
-        for s in geq_states.iter_mut() {
-            let new_eq = if (s.threshold & 1) == 0 {
-                (Ext::one() - point) * s.eq_coefficient
-            } else {
-                point * (s.eq_coefficient + s.geq_coefficient) - s.geq_coefficient
-            };
-            s.threshold >>= 1;
-            s.eq_coefficient = new_eq;
-            s.num_vars -= 1;
-        }
+        fix_geq_state_host(&mut geq_states, point);
 
         let eq = (Ext::one() - last) * (Ext::one() - point) + last * point;
         eq_adjustment *= eq;
@@ -4037,3 +4071,187 @@ mod layout_tracker_tests {
         assert_eq!(tracker.total_length_pair(), 2 * 10 + 3 * 10);
     }
 }
+
+#[cfg(test)]
+mod host_geq_and_accum_tests {
+    use super::{
+        biv_lin_interp, compute_geq_corrections_biv, compute_geq_corrections_uni,
+        fix_geq_state_host, host_partial_lagrange, prefix_and_eq, reduce_accum_u64_to_ext,
+        VirtualGeqStateC, ACCUM_BUCKETS, KB_MOD_U128,
+    };
+    use slop_algebra::{AbstractExtensionField, AbstractField, Field, PrimeField32};
+    use slop_multilinear::Point;
+    use sp1_gpu_cudart::sys::runtime::{Ext, Felt};
+
+    fn make_ext(a: u32, b: u32, c: u32, d: u32) -> Ext {
+        Ext::from_base_slice(&[
+            Felt::from_canonical_u32(a),
+            Felt::from_canonical_u32(b),
+            Felt::from_canonical_u32(c),
+            Felt::from_canonical_u32(d),
+        ])
+    }
+
+    #[test]
+    fn reduce_accum_u64_recovers_montgomery_sums() {
+        const N: usize = 3;
+        const R_MOD_P: u128 = 0x01ff_fffe;
+        let mut accum = vec![0u64; ACCUM_BUCKETS * N * 4];
+        let mut expected = [Ext::zero(); N];
+        for b in 0..ACCUM_BUCKETS {
+            for e in 0..N {
+                let mut limbs = [Felt::zero(); 4];
+                for k in 0..4 {
+                    // Exercise multiple additions per bucket with values near P-1.
+                    let mut bucket_sum: u64 = 0;
+                    for rep in 0..5u64 {
+                        let x = (((b as u64) * 1_000_003
+                            + (e as u64) * 97_003
+                            + (k as u64) * 31_337
+                            + rep * 400_000_007)
+                            % (KB_MOD_U128 as u64)) as u32;
+                        let f = Felt::from_canonical_u32(x);
+                        limbs[k] += f;
+                        let raw_mont = ((f.as_canonical_u32() as u128 * R_MOD_P) % KB_MOD_U128) as u64;
+                        bucket_sum += raw_mont;
+                    }
+                    accum[b * (N * 4) + e * 4 + k] = bucket_sum;
+                }
+                expected[e] += Ext::from_base_slice(&limbs);
+            }
+        }
+        assert_eq!(reduce_accum_u64_to_ext::<N>(&accum), expected);
+    }
+
+    #[test]
+    fn prefix_and_eq_matches_host_partial_lagrange() {
+        let rest = Point::from(vec![
+            make_ext(11, 22, 33, 44),
+            make_ext(55, 66, 77, 88),
+            make_ext(99, 101, 102, 103),
+            make_ext(7, 13, 19, 23),
+            make_ext(501, 602, 703, 804),
+        ]);
+        let pl = host_partial_lagrange(&rest);
+        let mut running = Ext::zero();
+        for k in 0..=pl.len() {
+            let (pref, eq) = prefix_and_eq(&rest, k as u32);
+            assert_eq!(pref, running, "prefix mismatch at k={k}");
+            let expected_eq = if k < pl.len() { pl[k] } else { Ext::zero() };
+            assert_eq!(eq, expected_eq, "eq mismatch at k={k}");
+            if k < pl.len() {
+                running += pl[k];
+            }
+        }
+        // Also test k > 2^n.
+        assert_eq!(prefix_and_eq(&rest, (pl.len() + 7) as u32), (Ext::one(), Ext::zero()));
+    }
+
+    #[test]
+    fn compute_geq_uni_and_biv_match_bruteforce() {
+        let rest = Point::from(vec![
+            make_ext(3, 5, 7, 11),
+            make_ext(13, 17, 19, 23),
+            make_ext(29, 31, 37, 41),
+            make_ext(43, 47, 53, 59),
+        ]);
+        let pl = host_partial_lagrange(&rest);
+        let row_limit = 1u32 << rest.dimension();
+
+        // Cover even/odd thresholds, t == 0, t >= in_limit, height < 2*row_limit, non-multiple-of-4 height.
+        let mut states = vec![
+            VirtualGeqStateC { threshold: 0, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: make_ext(2, 3, 4, 5) },
+            VirtualGeqStateC { threshold: 1, num_vars: 6, geq_coefficient: make_ext(7, 0, 1, 2), eq_coefficient: make_ext(5, 6, 7, 8) },
+            VirtualGeqStateC { threshold: 9, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: make_ext(9, 1, 2, 3) },
+            VirtualGeqStateC { threshold: 10, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: make_ext(4, 5, 6, 7) },
+            VirtualGeqStateC { threshold: 11, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: make_ext(8, 9, 10, 11) },
+            VirtualGeqStateC { threshold: 40, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: Ext::zero() },
+        ];
+        let heights = [20u32, 18, 22, 32, 14, 16];
+        let pad_adj: Vec<Ext> = (0..states.len()).map(|i| make_ext(10 + i as u32, 20, 30, 40)).collect();
+        let lambdas: Vec<Ext> = (0..states.len()).map(|i| make_ext(100 + i as u32, 200, 300, 400)).collect();
+        let indices: Vec<u32> = (0..states.len() as u32).collect();
+
+        // Check bivariate before any fold.
+        let fast_biv = compute_geq_corrections_biv(
+            &indices,
+            &states,
+            &pad_adj,
+            &lambdas,
+            |ci| heights[ci],
+            &rest,
+        );
+        const NODES: [(u8, u8); 12] = [
+            (0, 2), (0, 3), (1, 2), (1, 3),
+            (2, 0), (2, 1), (2, 2), (2, 3),
+            (3, 0), (3, 1), (3, 2), (3, 3),
+        ];
+        let mut ref_biv = [Ext::zero(); 12];
+        for &ci_u32 in &indices {
+            let ci = ci_u32 as usize;
+            let s = states[ci];
+            let in_limit = heights[ci].div_ceil(4).min(row_limit);
+            let mut a = [Ext::zero(); 4];
+            for q in 0..in_limit {
+                let lagr = pl[q as usize];
+                for c in 0..4u32 {
+                    let idx = (q << 2) | c;
+                    if idx > s.threshold {
+                        a[c as usize] += lagr * s.geq_coefficient;
+                    } else if idx == s.threshold {
+                        a[c as usize] += lagr * (s.geq_coefficient + s.eq_coefficient);
+                    }
+                }
+            }
+            let coeff = lambdas[ci] * pad_adj[ci];
+            for (e, &(ix, iy)) in NODES.iter().enumerate() {
+                let t0 = biv_lin_interp(a[0], a[1], iy);
+                let t1 = biv_lin_interp(a[2], a[3], iy);
+                ref_biv[e] -= coeff * biv_lin_interp(t0, t1, ix);
+            }
+        }
+        assert_eq!(fast_biv, ref_biv);
+
+        // Check univariate across two folds.
+        for round in 0..2u32 {
+            let fast_uni = compute_geq_corrections_uni(
+                &indices,
+                &states,
+                &pad_adj,
+                &lambdas,
+                |ci| heights[ci],
+                &rest,
+            );
+            let mut ref_uni = [Ext::zero(); 3];
+            for &ci_u32 in &indices {
+                let ci = ci_u32 as usize;
+                let s = states[ci];
+                let in_limit = (heights[ci] / 2).min(row_limit);
+                let mut az = Ext::zero();
+                let mut ao = Ext::zero();
+                for r in 0..in_limit {
+                    let lagr = pl[r as usize];
+                    let z = r << 1;
+                    let o = z | 1;
+                    if z > s.threshold {
+                        az += lagr * s.geq_coefficient;
+                    } else if z == s.threshold {
+                        az += lagr * (s.geq_coefficient + s.eq_coefficient);
+                    }
+                    if o > s.threshold {
+                        ao += lagr * s.geq_coefficient;
+                    } else if o == s.threshold {
+                        ao += lagr * (s.geq_coefficient + s.eq_coefficient);
+                    }
+                }
+                let coeff = lambdas[ci] * pad_adj[ci];
+                ref_uni[0] -= coeff * az;
+                ref_uni[1] -= coeff * ((ao + ao) - az);
+                ref_uni[2] -= coeff * ((az + az) - ao);
+            }
+            assert_eq!(fast_uni, ref_uni, "univariate mismatch at round {round}");
+            fix_geq_state_host(&mut states, make_ext(71 + round, 73, 79, 83));
+        }
+    }
+}
+
