@@ -2,6 +2,7 @@
 
 #include "fields/kb31_t.cuh"
 #include "fields/kb31_extension_t.cuh"
+#include "poseidon2/poseidon2.cuh"
 #include "poseidon2/duplex_challenger_warp16.cuh"
 
 namespace {
@@ -771,7 +772,7 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
 
         // 1. Leaf hashing: width == 8 == RATE => 1 permutation per leaf.
         for (uint32_t idx = tid; idx < h_r; idx += 512u) {
-            __align__(16) kb31_t state[16];
+            kb31_t state[16];
 #pragma unroll
             for (int k = 0; k < 8; k++) {
                 state[k] = leaves_r[static_cast<size_t>(k) * h_r + idx];
@@ -780,28 +781,60 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
             for (int k = 8; k < 16; k++) {
                 state[k].set_to_zero();
             }
-            sp1_duplex::poseidon2_permute_kb31_16_const(state);
+            poseidon2::KoalaBearHasher::permute_inline_digest(state);
             uint4* dst4 = reinterpret_cast<uint4*>(
                 digests_r + static_cast<size_t>(idx + (h_r - 1u)) * 8u);
-            const uint4* st4 = reinterpret_cast<const uint4*>(state);
-            dst4[0] = st4[0];
-            dst4[1] = st4[1];
+            dst4[0] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+            dst4[1] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
         }
         __syncthreads();
 
         // 2. Compress levels cur_log_h - 1 down to 1.
         for (int lvl = static_cast<int>(cur_log_h) - 1; lvl >= 1; --lvl) {
             const uint32_t layer_len = 1u << lvl;
-            for (uint32_t i = tid; i < layer_len; i += 512u) {
-                const uint32_t node_idx = i + (layer_len - 1u);
-                const uint32_t left_idx = (node_idx << 1) + 1u;
-                const uint32_t right_idx = left_idx + 1u;
-                sp1_duplex::poseidon2_compress_kb31_16_const(
-                    digests_r + static_cast<size_t>(left_idx) * 8u,
-                    digests_r + static_cast<size_t>(right_idx) * 8u,
-                    digests_r + static_cast<size_t>(node_idx) * 8u);
+            if (lvl >= 5) {
+                for (uint32_t i = tid; i < layer_len; i += 512u) {
+                    const uint32_t node_idx = i + (layer_len - 1u);
+                    const uint4* src = reinterpret_cast<const uint4*>(
+                        digests_r + static_cast<size_t>((node_idx << 1) + 1u) * 8u);
+                    const uint4 a0 = src[0];
+                    const uint4 a1 = src[1];
+                    const uint4 b0 = src[2];
+                    const uint4 b1 = src[3];
+                    kb31_t state_c[16];
+                    state_c[0].val = a0.x;  state_c[1].val = a0.y;  state_c[2].val = a0.z;  state_c[3].val = a0.w;
+                    state_c[4].val = a1.x;  state_c[5].val = a1.y;  state_c[6].val = a1.z;  state_c[7].val = a1.w;
+                    state_c[8].val = b0.x;  state_c[9].val = b0.y;  state_c[10].val = b0.z; state_c[11].val = b0.w;
+                    state_c[12].val = b1.x; state_c[13].val = b1.y; state_c[14].val = b1.z; state_c[15].val = b1.w;
+                    poseidon2::KoalaBearHasher::permute_inline_digest(state_c);
+                    uint4* dst = reinterpret_cast<uint4*>(
+                        digests_r + static_cast<size_t>(node_idx) * 8u);
+                    dst[0] = make_uint4(state_c[0].val, state_c[1].val, state_c[2].val, state_c[3].val);
+                    dst[1] = make_uint4(state_c[4].val, state_c[5].val, state_c[6].val, state_c[7].val);
+                }
+                __syncthreads();
+            } else if (tid < 32u) {
+                if (tid < layer_len) {
+                    const uint32_t node_idx = tid + (layer_len - 1u);
+                    const uint4* src = reinterpret_cast<const uint4*>(
+                        digests_r + static_cast<size_t>((node_idx << 1) + 1u) * 8u);
+                    const uint4 a0 = src[0];
+                    const uint4 a1 = src[1];
+                    const uint4 b0 = src[2];
+                    const uint4 b1 = src[3];
+                    kb31_t state_c[16];
+                    state_c[0].val = a0.x;  state_c[1].val = a0.y;  state_c[2].val = a0.z;  state_c[3].val = a0.w;
+                    state_c[4].val = a1.x;  state_c[5].val = a1.y;  state_c[6].val = a1.z;  state_c[7].val = a1.w;
+                    state_c[8].val = b0.x;  state_c[9].val = b0.y;  state_c[10].val = b0.z; state_c[11].val = b0.w;
+                    state_c[12].val = b1.x; state_c[13].val = b1.y; state_c[14].val = b1.z; state_c[15].val = b1.w;
+                    poseidon2::KoalaBearHasher::permute_inline_digest(state_c);
+                    uint4* dst = reinterpret_cast<uint4*>(
+                        digests_r + static_cast<size_t>(node_idx) * 8u);
+                    dst[0] = make_uint4(state_c[0].val, state_c[1].val, state_c[2].val, state_c[3].val);
+                    dst[1] = make_uint4(state_c[4].val, state_c[5].val, state_c[6].val, state_c[7].val);
+                }
+                __syncwarp();
             }
-            __syncthreads();
         }
 
         // 3. Level-0 root + meta-hash root compression + univariate msg + duplex observe & sample.
@@ -1035,7 +1068,7 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
         kb31_t* digests_r = bufs.digests_ptrs[r];
 
         for (uint32_t idx = tid; idx < h_r; idx += 512u) {
-            __align__(16) kb31_t state_p[16];
+            kb31_t state_p[16];
 #pragma unroll
             for (int k = 0; k < 8; k++) {
                 state_p[k] = leaves_r[static_cast<size_t>(k) * h_r + idx];
@@ -1044,27 +1077,59 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
             for (int k = 8; k < 16; k++) {
                 state_p[k].set_to_zero();
             }
-            sp1_duplex::poseidon2_permute_kb31_16_const(state_p);
+            poseidon2::KoalaBearHasher::permute_inline_digest(state_p);
             uint4* dst4 = reinterpret_cast<uint4*>(
                 digests_r + static_cast<size_t>(idx + (h_r - 1u)) * 8u);
-            const uint4* st4 = reinterpret_cast<const uint4*>(state_p);
-            dst4[0] = st4[0];
-            dst4[1] = st4[1];
+            dst4[0] = make_uint4(state_p[0].val, state_p[1].val, state_p[2].val, state_p[3].val);
+            dst4[1] = make_uint4(state_p[4].val, state_p[5].val, state_p[6].val, state_p[7].val);
         }
         __syncthreads();
 
         for (int lvl = static_cast<int>(cur_log_h) - 1; lvl >= 1; --lvl) {
             const uint32_t layer_len = 1u << lvl;
-            for (uint32_t i = tid; i < layer_len; i += 512u) {
-                const uint32_t node_idx = i + (layer_len - 1u);
-                const uint32_t left_idx = (node_idx << 1) + 1u;
-                const uint32_t right_idx = left_idx + 1u;
-                sp1_duplex::poseidon2_compress_kb31_16_const(
-                    digests_r + static_cast<size_t>(left_idx) * 8u,
-                    digests_r + static_cast<size_t>(right_idx) * 8u,
-                    digests_r + static_cast<size_t>(node_idx) * 8u);
+            if (lvl >= 5) {
+                for (uint32_t i = tid; i < layer_len; i += 512u) {
+                    const uint32_t node_idx = i + (layer_len - 1u);
+                    const uint4* src = reinterpret_cast<const uint4*>(
+                        digests_r + static_cast<size_t>((node_idx << 1) + 1u) * 8u);
+                    const uint4 a0 = src[0];
+                    const uint4 a1 = src[1];
+                    const uint4 b0 = src[2];
+                    const uint4 b1 = src[3];
+                    kb31_t state_c[16];
+                    state_c[0].val = a0.x;  state_c[1].val = a0.y;  state_c[2].val = a0.z;  state_c[3].val = a0.w;
+                    state_c[4].val = a1.x;  state_c[5].val = a1.y;  state_c[6].val = a1.z;  state_c[7].val = a1.w;
+                    state_c[8].val = b0.x;  state_c[9].val = b0.y;  state_c[10].val = b0.z; state_c[11].val = b0.w;
+                    state_c[12].val = b1.x; state_c[13].val = b1.y; state_c[14].val = b1.z; state_c[15].val = b1.w;
+                    poseidon2::KoalaBearHasher::permute_inline_digest(state_c);
+                    uint4* dst = reinterpret_cast<uint4*>(
+                        digests_r + static_cast<size_t>(node_idx) * 8u);
+                    dst[0] = make_uint4(state_c[0].val, state_c[1].val, state_c[2].val, state_c[3].val);
+                    dst[1] = make_uint4(state_c[4].val, state_c[5].val, state_c[6].val, state_c[7].val);
+                }
+                __syncthreads();
+            } else if (tid < 32u) {
+                if (tid < layer_len) {
+                    const uint32_t node_idx = tid + (layer_len - 1u);
+                    const uint4* src = reinterpret_cast<const uint4*>(
+                        digests_r + static_cast<size_t>((node_idx << 1) + 1u) * 8u);
+                    const uint4 a0 = src[0];
+                    const uint4 a1 = src[1];
+                    const uint4 b0 = src[2];
+                    const uint4 b1 = src[3];
+                    kb31_t state_c[16];
+                    state_c[0].val = a0.x;  state_c[1].val = a0.y;  state_c[2].val = a0.z;  state_c[3].val = a0.w;
+                    state_c[4].val = a1.x;  state_c[5].val = a1.y;  state_c[6].val = a1.z;  state_c[7].val = a1.w;
+                    state_c[8].val = b0.x;  state_c[9].val = b0.y;  state_c[10].val = b0.z; state_c[11].val = b0.w;
+                    state_c[12].val = b1.x; state_c[13].val = b1.y; state_c[14].val = b1.z; state_c[15].val = b1.w;
+                    poseidon2::KoalaBearHasher::permute_inline_digest(state_c);
+                    uint4* dst = reinterpret_cast<uint4*>(
+                        digests_r + static_cast<size_t>(node_idx) * 8u);
+                    dst[0] = make_uint4(state_c[0].val, state_c[1].val, state_c[2].val, state_c[3].val);
+                    dst[1] = make_uint4(state_c[4].val, state_c[5].val, state_c[6].val, state_c[7].val);
+                }
+                __syncwarp();
             }
-            __syncthreads();
         }
 
         if (tid < 32u) {
@@ -1207,6 +1272,691 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
 
 extern "C" void* basefold_fused_fri_tail_duplex_from_state_kernel() {
     return (void*)basefoldFusedFriTailDuplexFromState;
+}
+
+namespace {
+// Shared warp-independent bottom-5 Merkle reduction helper (CHUNKS in {2, 4}).
+// `produce_and_hash_leaf(leafIdx, state)` computes leaf `leafIdx`, stores it to leaves_out,
+// and hashes its 8 elements into `state[0..7]` in registers.
+template <uint32_t CHUNKS, typename ProduceLeafFn>
+__device__ __forceinline__ void friBottom5ReduceWarp(
+    ProduceLeafFn produce_and_hash_leaf,
+    kb31_t (*digests)[8],
+    size_t out_log_h,
+    uint4* s_mem) {
+    using Hasher_t = poseidon2::KoalaBearHasher;
+    constexpr uint32_t LEAVES_PER_WARP = CHUNKS * 64u;
+    constexpr uint32_t OUT_PER_WARP = CHUNKS * 2u;
+    constexpr uint32_t SLOTS = (CHUNKS == 2u) ? 2u : 3u;
+    constexpr uint32_t MAX_CARRY = (CHUNKS == 2u) ? 1u : 2u;
+    constexpr uint32_t REM_LEVELS = (CHUNKS == 2u) ? 3u : 2u;
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t warps_per_block = blockDim.x >> 5;
+    const size_t global_warp = static_cast<size_t>(blockIdx.x) * warps_per_block + warp_id;
+    const size_t warpLeafBase = global_warp * LEAVES_PER_WARP;
+
+    uint4* const s_warp = s_mem + static_cast<size_t>(warp_id) * (SLOTS * 64u);
+    uint4* const s_leaf = s_warp + (SLOTS - 1u) * 64u;
+
+    auto store_digest = [&](uint4* dst, const kb31_t state[16]) {
+        dst[2u * lane + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        dst[2u * lane + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+    };
+
+    auto compress_smem_and_reg = [&](const uint4* s_left, kb31_t state[16]) {
+        const uint32_t src_l = (lane & 15u) << 1;
+        const uint32_t src_r = src_l | 1u;
+        uint32_t tmp_l[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t v = state[k].val;
+            tmp_l[k] = __shfl_sync(0xffffffffu, v, src_l);
+            state[8 + k].val = __shfl_sync(0xffffffffu, v, src_r);
+        }
+        __syncwarp();
+        if (lane < 16u) {
+            const uint4 a0 = s_left[4u * lane + 0u];
+            const uint4 a1 = s_left[4u * lane + 1u];
+            const uint4 b0 = s_left[4u * lane + 2u];
+            const uint4 b1 = s_left[4u * lane + 3u];
+            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                state[k].val = tmp_l[k];
+            }
+        }
+        Hasher_t::permute_inline_digest(state);
+    };
+
+    kb31_t state[16];
+#pragma unroll 1
+    for (uint32_t c = 0u; c < CHUNKS; c++) {
+        const size_t eBase = warpLeafBase + static_cast<size_t>(c) * 64u;
+#pragma unroll 1
+        for (uint32_t sub = 0u; sub < 2u; sub++) {
+            produce_and_hash_leaf(eBase + static_cast<size_t>(sub) * 32u + lane, state);
+            if (sub == 0u) {
+                store_digest(s_leaf, state);
+            }
+        }
+        const uint32_t carries = static_cast<uint32_t>(__ffs(~c) - 1);
+#pragma unroll 1
+        for (uint32_t lvl = 0u; lvl <= carries; lvl++) {
+            const uint4* s_left = (lvl == 0u) ? s_leaf : (s_warp + (lvl - 1u) * 64u);
+            compress_smem_and_reg(s_left, state);
+        }
+        if (carries < MAX_CARRY) {
+            store_digest(s_warp + carries * 64u, state);
+        }
+    }
+
+#pragma unroll 1
+    for (uint32_t r = 0u; r < REM_LEVELS; r++) {
+        const uint32_t half_n = 16u >> r;
+        const uint32_t src_l = (lane & (half_n - 1u)) << 1;
+        const uint32_t src_r = src_l | 1u;
+        uint32_t tmp_l[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t v = state[k].val;
+            tmp_l[k] = __shfl_sync(0xffffffffu, v, src_l);
+            state[8 + k].val = __shfl_sync(0xffffffffu, v, src_r);
+        }
+        if (lane < half_n) {
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                state[k].val = tmp_l[k];
+            }
+            Hasher_t::permute_inline_digest(state);
+        }
+    }
+    if (lane < OUT_PER_WARP) {
+        s_warp[2u * lane + 0u] =
+            make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        s_warp[2u * lane + 1u] =
+            make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+    }
+    __syncwarp();
+    if (lane < OUT_PER_WARP * 2u) {
+        const size_t storedHeight = out_log_h - 5;
+        const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1;
+        uint4* out_dst4 = reinterpret_cast<uint4*>(
+            digests[storedLeafBase + global_warp * OUT_PER_WARP]);
+        out_dst4[lane] = s_warp[lane];
+    }
+}
+
+template <typename ProduceLeafFn>
+__device__ __forceinline__ void friBottom5Reduce64(
+    ProduceLeafFn produce_and_hash_leaf,
+    kb31_t (*digests)[8],
+    size_t out_log_h) {
+    using Hasher_t = poseidon2::KoalaBearHasher;
+    __shared__ uint4 s_dig4[128];
+
+    const size_t storedHeight = out_log_h - 5;
+    const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1;
+    const uint32_t tid = threadIdx.x;
+    const size_t leafIdx = static_cast<size_t>(blockIdx.x) * 64u + tid;
+
+    kb31_t state[16];
+    produce_and_hash_leaf(leafIdx, state);
+
+    s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+    s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+    __syncthreads();
+
+    if (tid < 32u) {
+#pragma unroll 1
+        for (int lvl = 0; lvl < 5; lvl++) {
+            const uint32_t half_n = 32u >> lvl;
+            if (tid < half_n) {
+                const uint4 a0 = s_dig4[4u * tid + 0u];
+                const uint4 a1 = s_dig4[4u * tid + 1u];
+                const uint4 b0 = s_dig4[4u * tid + 2u];
+                const uint4 b1 = s_dig4[4u * tid + 3u];
+                state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+                state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+                state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+                state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+                Hasher_t::permute_inline_digest(state);
+            }
+            __syncwarp();
+            if (tid < half_n) {
+                s_dig4[2u * tid + 0u] =
+                    make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                s_dig4[2u * tid + 1u] =
+                    make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+            }
+            __syncwarp();
+        }
+        if (tid < 4u) {
+            uint4* out_dst4 = reinterpret_cast<uint4*>(
+                digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 2u]);
+            out_dst4[tid] = s_dig4[tid];
+        }
+    }
+}
+
+struct FriBatchQueryBufs {
+    const kb31_t* leaves_ptrs[FRI_ASYNC_MAX_ROUNDS];
+    const kb31_t (*digests_ptrs[FRI_ASYNC_MAX_ROUNDS])[8];
+    uint32_t heights[FRI_ASYNC_MAX_ROUNDS];
+    uint32_t stored_heights[FRI_ASYNC_MAX_ROUNDS];
+    uint32_t openings_offsets[FRI_ASYNC_MAX_ROUNDS];
+    uint32_t paths_offsets[FRI_ASYNC_MAX_ROUNDS];
+};
+static_assert(sizeof(FriBatchQueryBufs) == 896, "FriBatchQueryBufs size mismatch");
+} // namespace
+
+// Fused FRI round-0 transposeEvenOdd + leafHashAndCompressBottom5: reads codeword_batch once,
+// writes current_leaves[8, out_half_h], and hashes + reduces bottom-5 levels in registers/SMEM.
+template <uint32_t CHUNKS, uint32_t MIN_BLOCKS>
+__global__ __launch_bounds__(64, MIN_BLOCKS) void friTransposeAndHashBottom5(
+    const kb31_t* __restrict__ codeword_in,
+    kb31_t* __restrict__ leaves_out,
+    kb31_t (*digests)[8],
+    size_t out_log_h) {
+    extern __shared__ uint4 s_mem[];
+    const size_t out_half_h = static_cast<size_t>(1) << out_log_h;
+    const size_t in_h = out_half_h << 1;
+
+    friBottom5ReduceWarp<CHUNKS>(
+        [&](size_t leafIdx, kb31_t state[16]) {
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const uint2 pair = __ldg(
+                    reinterpret_cast<const uint2*>(codeword_in + static_cast<size_t>(k) * in_h) +
+                    leafIdx);
+                leaves_out[static_cast<size_t>(k) * out_half_h + leafIdx].val = pair.x;
+                leaves_out[static_cast<size_t>(k + 4) * out_half_h + leafIdx].val = pair.y;
+                state[k].val = pair.x;
+                state[k + 4].val = pair.y;
+            }
+#pragma unroll
+            for (int k = 8; k < 16; k++) {
+                state[k].set_to_zero();
+            }
+            poseidon2::KoalaBearHasher::permute_inline_digest(state);
+        },
+        digests,
+        out_log_h,
+        s_mem);
+}
+
+__global__ __launch_bounds__(64, 16) void friTransposeAndHashBottom5_64(
+    const kb31_t* __restrict__ codeword_in,
+    kb31_t* __restrict__ leaves_out,
+    kb31_t (*digests)[8],
+    size_t out_log_h) {
+    const size_t out_half_h = static_cast<size_t>(1) << out_log_h;
+    const size_t in_h = out_half_h << 1;
+
+    friBottom5Reduce64(
+        [&](size_t leafIdx, kb31_t state[16]) {
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const uint2 pair = __ldg(
+                    reinterpret_cast<const uint2*>(codeword_in + static_cast<size_t>(k) * in_h) +
+                    leafIdx);
+                leaves_out[static_cast<size_t>(k) * out_half_h + leafIdx].val = pair.x;
+                leaves_out[static_cast<size_t>(k + 4) * out_half_h + leafIdx].val = pair.y;
+                state[k].val = pair.x;
+                state[k + 4].val = pair.y;
+            }
+#pragma unroll
+            for (int k = 8; k < 16; k++) {
+                state[k].set_to_zero();
+            }
+            poseidon2::KoalaBearHasher::permute_inline_digest(state);
+        },
+        digests,
+        out_log_h);
+}
+
+extern "C" void* fri_transpose_and_hash_bottom5_256_kernel() {
+    return (void*)friTransposeAndHashBottom5<4u, 16u>;
+}
+extern "C" void* fri_transpose_and_hash_bottom5_128_kernel() {
+    return (void*)friTransposeAndHashBottom5<2u, 20u>;
+}
+extern "C" void* fri_transpose_and_hash_bottom5_64_kernel() {
+    return (void*)friTransposeAndHashBottom5_64;
+}
+
+// Fused FRI foldLeavesToLeavesDevBeta + leafHashAndCompressBottom5: folds leaves_r[8, in_half_h]
+// -> leaves_{r+1}[8, out_half_h], stores leaves_{r+1}, and hashes + reduces bottom-5 levels in
+// registers/SMEM without reading leaves_{r+1} back from DRAM.
+template <uint32_t CHUNKS, uint32_t MIN_BLOCKS>
+__global__ __launch_bounds__(64, MIN_BLOCKS) void friFoldAndHashBottom5DevBeta(
+    const kb31_t* __restrict__ input,
+    kb31_t* __restrict__ output,
+    kb31_t (*digests)[8],
+    const kb31_extension_t* __restrict__ half_beta_ptr,
+    uint32_t log_in_half_height) {
+    extern __shared__ uint4 s_mem[];
+    const kb31_extension_t half_beta = kb31_extension_t::load(half_beta_ptr, 0);
+    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
+    const size_t in_half_h = static_cast<size_t>(1) << log_in_half_height;
+    const size_t out_log_h = static_cast<size_t>(log_in_half_height - 1u);
+    const size_t out_half_h = in_half_h >> 1;
+
+    friBottom5ReduceWarp<CHUNKS>(
+        [&](size_t leafIdx, kb31_t state[16]) {
+            const uint32_t j = static_cast<uint32_t>(leafIdx);
+            const uint32_t e24_even = __brev(j << 1) >> 9;
+            kb31_t t0, t1, t2_ev, t2_od;
+            t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
+            t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+            const uint32_t b2 = e24_even >> 16;
+            t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
+            t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+            const kb31_t p01 = t0 * t1;
+            const kb31_t inv_x0 = p01 * t2_ev;
+            const kb31_t inv_x1 = p01 * t2_od;
+
+            kb31_extension_t even0, odd0, even1, odd1;
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; ++k) {
+                const uint2 ev = __ldg(
+                    reinterpret_cast<const uint2*>(input + static_cast<size_t>(k) * in_half_h) + j);
+                const uint2 od = __ldg(
+                    reinterpret_cast<const uint2*>(
+                        input + static_cast<size_t>(k + 4u) * in_half_h) +
+                    j);
+                even0.value[k].val = ev.x;
+                even1.value[k].val = ev.y;
+                odd0.value[k].val = od.x;
+                odd1.value[k].val = od.y;
+            }
+            const kb31_extension_t folded0 =
+                (even0 + odd0) * half + ((even0 - odd0) * inv_x0) * half_beta;
+            const kb31_extension_t folded1 =
+                (even1 + odd1) * half + ((even1 - odd1) * inv_x1) * half_beta;
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; ++k) {
+                output[static_cast<size_t>(k) * out_half_h + j] = folded0.value[k];
+                output[static_cast<size_t>(k + 4u) * out_half_h + j] = folded1.value[k];
+                state[k] = folded0.value[k];
+                state[k + 4u] = folded1.value[k];
+            }
+#pragma unroll
+            for (int k = 8; k < 16; ++k) {
+                state[k].set_to_zero();
+            }
+            poseidon2::KoalaBearHasher::permute_inline_digest(state);
+        },
+        digests,
+        out_log_h,
+        s_mem);
+}
+
+__global__ __launch_bounds__(64, 16) void friFoldAndHashBottom5DevBeta_64(
+    const kb31_t* __restrict__ input,
+    kb31_t* __restrict__ output,
+    kb31_t (*digests)[8],
+    const kb31_extension_t* __restrict__ half_beta_ptr,
+    uint32_t log_in_half_height) {
+    const kb31_extension_t half_beta = kb31_extension_t::load(half_beta_ptr, 0);
+    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
+    const size_t in_half_h = static_cast<size_t>(1) << log_in_half_height;
+    const size_t out_log_h = static_cast<size_t>(log_in_half_height - 1u);
+    const size_t out_half_h = in_half_h >> 1;
+
+    friBottom5Reduce64(
+        [&](size_t leafIdx, kb31_t state[16]) {
+            const uint32_t j = static_cast<uint32_t>(leafIdx);
+            const uint32_t e24_even = __brev(j << 1) >> 9;
+            kb31_t t0, t1, t2_ev, t2_od;
+            t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
+            t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+            const uint32_t b2 = e24_even >> 16;
+            t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
+            t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+            const kb31_t p01 = t0 * t1;
+            const kb31_t inv_x0 = p01 * t2_ev;
+            const kb31_t inv_x1 = p01 * t2_od;
+
+            kb31_extension_t even0, odd0, even1, odd1;
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; ++k) {
+                const uint2 ev = __ldg(
+                    reinterpret_cast<const uint2*>(input + static_cast<size_t>(k) * in_half_h) + j);
+                const uint2 od = __ldg(
+                    reinterpret_cast<const uint2*>(
+                        input + static_cast<size_t>(k + 4u) * in_half_h) +
+                    j);
+                even0.value[k].val = ev.x;
+                even1.value[k].val = ev.y;
+                odd0.value[k].val = od.x;
+                odd1.value[k].val = od.y;
+            }
+            const kb31_extension_t folded0 =
+                (even0 + odd0) * half + ((even0 - odd0) * inv_x0) * half_beta;
+            const kb31_extension_t folded1 =
+                (even1 + odd1) * half + ((even1 - odd1) * inv_x1) * half_beta;
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; ++k) {
+                output[static_cast<size_t>(k) * out_half_h + j] = folded0.value[k];
+                output[static_cast<size_t>(k + 4u) * out_half_h + j] = folded1.value[k];
+                state[k] = folded0.value[k];
+                state[k + 4u] = folded1.value[k];
+            }
+#pragma unroll
+            for (int k = 8; k < 16; ++k) {
+                state[k].set_to_zero();
+            }
+            poseidon2::KoalaBearHasher::permute_inline_digest(state);
+        },
+        digests,
+        out_log_h);
+}
+
+extern "C" void* fri_fold_and_hash_bottom5_dev_beta_256_kernel() {
+    return (void*)friFoldAndHashBottom5DevBeta<4u, 16u>;
+}
+extern "C" void* fri_fold_and_hash_bottom5_dev_beta_128_kernel() {
+    return (void*)friFoldAndHashBottom5DevBeta<2u, 16u>;
+}
+extern "C" void* fri_fold_and_hash_bottom5_dev_beta_64_kernel() {
+    return (void*)friFoldAndHashBottom5DevBeta_64;
+}
+
+// Fused compressTopLevelsKb16 (start_layer <= 9 down to 0) + basefoldFriStepDuplex:
+// eliminates one grid=1 kernel launch boundary and raw_root DRAM round-trip per large FRI round,
+// and uses blockDim.x == min(1 << start_layer, 256) (<=16K regs, co-schedules with Pass2).
+// Must be launched with gridDim.x == 1, blockDim.x == max(min(1 << start_layer, 256), 32).
+__global__ __launch_bounds__(256, 2) void basefoldFriCompressTopAndStepDuplex(
+    kb31_t (*digests)[8],
+    uint32_t start_layer,
+    const kb31_extension_t* __restrict__ block_sums,
+    uint32_t num_blocks,
+    kb31_extension_t inv_last_coord,
+    FriMetaHash meta_hash,
+    uint32_t round_idx,
+    FriAsyncHeader init_header,
+    FriAsyncState* __restrict__ state) {
+    using EF = kb31_extension_t;
+    using Hasher_t = poseidon2::KoalaBearHasher;
+
+    __shared__ uint4 s_buf[1024]; // up to 512 digests (16 KiB)
+    __shared__ __align__(16) EF s_red[16];
+    __shared__ __align__(16) EF s_zero_val;
+    __shared__ sp1_duplex::PackedDuplexState s_ch;
+    __shared__ kb31_t s_obs[16];
+    __shared__ __align__(16) EF s_beta;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t bdim = blockDim.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t num_warps = bdim >> 5;
+
+    // 1. Reduce block_sums -> s_zero_val.
+    EF acc = EF::zero();
+    for (uint32_t i = tid; i < num_blocks; i += bdim) {
+        acc += EF::load(block_sums, static_cast<int>(i));
+    }
+    acc = warpReduceSumExtBf(acc);
+    if (lane == 0u) {
+        s_red[warp] = acc;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        EF v = (lane < num_warps) ? s_red[lane] : EF::zero();
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            EF other;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                other.value[k].val = __shfl_down_sync(0xffffffffu, v.value[k].val, offset);
+            }
+            v += other;
+        }
+        if (lane == 0u) {
+            s_zero_val = v;
+        }
+    }
+
+    // 2. Compress levels start_layer down to 0 (start_layer <= 9, layerLen <= bdim for all k).
+    const int k0 = static_cast<int>(start_layer);
+    {
+        const uint32_t layerLen = 1u << k0;
+        for (uint32_t i = tid; i < layerLen; i += bdim) {
+            const size_t nodeIdx = static_cast<size_t>(i) + (layerLen - 1u);
+            const uint4* src = reinterpret_cast<const uint4*>(digests[(nodeIdx << 1) + 1]);
+            const uint4 a0 = __ldg(src + 0);
+            const uint4 a1 = __ldg(src + 1);
+            const uint4 b0 = __ldg(src + 2);
+            const uint4 b1 = __ldg(src + 3);
+            kb31_t st[16];
+            st[0].val = a0.x;  st[1].val = a0.y;  st[2].val = a0.z;  st[3].val = a0.w;
+            st[4].val = a1.x;  st[5].val = a1.y;  st[6].val = a1.z;  st[7].val = a1.w;
+            st[8].val = b0.x;  st[9].val = b0.y;  st[10].val = b0.z; st[11].val = b0.w;
+            st[12].val = b1.x; st[13].val = b1.y; st[14].val = b1.z; st[15].val = b1.w;
+            Hasher_t::permute_inline_digest(st);
+            const uint4 o0 = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
+            const uint4 o1 = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
+            uint4* dst = reinterpret_cast<uint4*>(digests[nodeIdx]);
+            dst[0] = o0;
+            dst[1] = o1;
+            s_buf[2u * i + 0u] = o0;
+            s_buf[2u * i + 1u] = o1;
+        }
+        __syncthreads();
+    }
+
+    for (int k = k0 - 1; k >= 0; k--) {
+        const uint32_t layerLen = 1u << k;
+        if (k <= 4 && tid >= 32u) {
+            return;
+        }
+        uint4 o0, o1;
+        if (tid < layerLen) {
+            const uint4 a0 = s_buf[4u * tid + 0u];
+            const uint4 a1 = s_buf[4u * tid + 1u];
+            const uint4 b0 = s_buf[4u * tid + 2u];
+            const uint4 b1 = s_buf[4u * tid + 3u];
+            kb31_t st[16];
+            st[0].val = a0.x;  st[1].val = a0.y;  st[2].val = a0.z;  st[3].val = a0.w;
+            st[4].val = a1.x;  st[5].val = a1.y;  st[6].val = a1.z;  st[7].val = a1.w;
+            st[8].val = b0.x;  st[9].val = b0.y;  st[10].val = b0.z; st[11].val = b0.w;
+            st[12].val = b1.x; st[13].val = b1.y; st[14].val = b1.z; st[15].val = b1.w;
+            Hasher_t::permute_inline_digest(st);
+            o0 = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
+            o1 = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
+            uint4* dst = reinterpret_cast<uint4*>(digests[tid + (layerLen - 1u)]);
+            dst[0] = o0;
+            dst[1] = o1;
+        }
+        if (k >= 5) {
+            __syncthreads();
+        } else {
+            __syncwarp();
+        }
+        if (tid < layerLen) {
+            s_buf[2u * tid + 0u] = o0;
+            s_buf[2u * tid + 1u] = o1;
+        }
+        if (k >= 5) {
+            __syncthreads();
+        } else {
+            __syncwarp();
+        }
+    }
+
+    // 3. Only warp 0 reaches here (k == 0 wrote root into s_buf[0..1] and synced warp 0).
+    if (tid < 32u) {
+        const kb31_t raw_lane =
+            (tid < 8u) ? reinterpret_cast<const kb31_t*>(s_buf)[tid] : kb31_t::zero();
+        if (tid < 8u) {
+            state->raw_roots[round_idx][tid] = raw_lane;
+        }
+
+        kb31_t comp_lane =
+            (tid < 8u) ? raw_lane : ((tid < 16u) ? meta_hash.h[tid - 8u] : kb31_t::zero());
+        comp_lane = sp1_duplex::poseidon2_permute_fullwarp32(comp_lane, tid);
+        if (tid < 8u) {
+            s_obs[8u + tid] = comp_lane;
+            state->fri_commitments[round_idx][tid] = comp_lane;
+        }
+
+        const bool is_first = (round_idx == 0u);
+        kb31_t sponge_lane = kb31_t::zero();
+        if (tid < 16u) {
+            sponge_lane = is_first ? init_header.challenger.sponge_state[tid]
+                                   : state->challenger.sponge_state[tid];
+        }
+        if (tid < 8u) {
+            s_ch.input_buffer[tid] = is_first ? init_header.challenger.input_buffer[tid]
+                                              : state->challenger.input_buffer[tid];
+            s_ch.output_buffer[tid] = is_first ? init_header.challenger.output_buffer[tid]
+                                               : state->challenger.output_buffer[tid];
+        }
+
+        EF z_reg, o_reg;
+        if (tid == 0u) {
+            s_ch.in_len = is_first ? init_header.challenger.in_len : state->challenger.in_len;
+            s_ch.out_len = is_first ? init_header.challenger.out_len : state->challenger.out_len;
+            const EF cur_claim = is_first ? init_header.claim : state->claim;
+            z_reg = s_zero_val;
+            o_reg = (cur_claim - z_reg) * inv_last_coord + z_reg;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                s_obs[k] = z_reg.value[k];
+                s_obs[4 + k] = o_reg.value[k];
+            }
+            state->uni_zero[round_idx] = z_reg;
+            state->uni_one[round_idx] = o_reg;
+        }
+        __syncwarp();
+
+        sp1_duplex::duplex_observe_16_and_sample_ext_fullwarp32(
+            sponge_lane, s_ch, s_obs, s_beta, tid);
+
+        if (tid < 16u) {
+            state->challenger.sponge_state[tid] = sponge_lane;
+        }
+        if (tid < 8u) {
+            state->challenger.input_buffer[tid] = s_ch.input_buffer[tid];
+            state->challenger.output_buffer[tid] = s_ch.output_buffer[tid];
+        }
+        if (tid == 0u) {
+            const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
+            state->challenger.in_len = s_ch.in_len;
+            state->challenger.out_len = s_ch.out_len;
+            state->claim = z_reg + s_beta * o_reg;
+            state->cur_beta = s_beta;
+            state->cur_half_beta = s_beta * half;
+        }
+    }
+}
+
+extern "C" void* basefold_fri_compress_top_and_step_duplex_kernel() {
+    return (void*)basefoldFriCompressTopAndStepDuplex;
+}
+
+// Batched FRI query openings + bottom-5 recomputation + stored upper Merkle paths across all
+// FRI commit layers in ONE launch.
+// Grid: (ceil(num_queries / 4), num_layers), Block: 128 (4 warps/CTA, 1 warp per (query, layer)).
+__global__ __launch_bounds__(128, 8) void basefoldBatchFriQueryOpeningsAndPaths(
+    FriBatchQueryBufs bufs,
+    const size_t* __restrict__ indices,
+    uint32_t num_queries,
+    kb31_t* __restrict__ all_openings,
+    kb31_t (*all_paths)[8]) {
+    const uint32_t q = blockIdx.x * 4u + (threadIdx.x >> 5);
+    if (q >= num_queries) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t layer = blockIdx.y;
+    const uint32_t shift = layer + 1u;
+
+    const kb31_t* leaves = bufs.leaves_ptrs[layer];
+    const kb31_t (*digests)[8] = bufs.digests_ptrs[layer];
+    const uint32_t h = bufs.heights[layer];
+    const uint32_t stored_h = bufs.stored_heights[layer];
+    const uint32_t bottom = h - stored_h;
+    const size_t matrix_h = static_cast<size_t>(1) << h;
+    const size_t leaf_idx = indices[q] >> shift;
+
+    // 1. Gather 8 opening elements for (q, layer).
+    if (lane < 8u) {
+        all_openings[static_cast<size_t>(bufs.openings_offsets[layer]) + static_cast<size_t>(q) * 8u +
+                     lane] = leaves[static_cast<size_t>(lane) * matrix_h + leaf_idx];
+    }
+
+    const size_t path_base =
+        static_cast<size_t>(bufs.paths_offsets[layer]) + static_cast<size_t>(q) * h;
+
+    // 2. Recompute bottom-5 path siblings in warp registers if truncated.
+    if (bottom == 5u) {
+        const size_t base = leaf_idx & ~static_cast<size_t>(31u);
+        const uint32_t local = static_cast<uint32_t>(leaf_idx & 31u);
+        const kb31_t* col = leaves + base + lane;
+        kb31_t st[16];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            st[k].val = __ldg(reinterpret_cast<const uint32_t*>(col + static_cast<size_t>(k) * matrix_h));
+        }
+#pragma unroll
+        for (int k = 8; k < 16; k++) {
+            st[k].set_to_zero();
+        }
+        poseidon2::KoalaBearHasher::permute_inline_digest(st);
+
+#pragma unroll 1
+        for (uint32_t k = 0u; k < 5u; k++) {
+            const uint32_t sib = (local >> k) ^ 1u;
+            if (lane == sib) {
+                uint4* dst = reinterpret_cast<uint4*>(all_paths[path_base + k]);
+                dst[0] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
+                dst[1] = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
+            }
+            if (k == 4u) {
+                break;
+            }
+            const uint32_t half_n = 16u >> k;
+            const uint32_t src_l = (lane & (half_n - 1u)) << 1;
+            const uint32_t src_r = src_l | 1u;
+            uint32_t tmp_l[8];
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const uint32_t v = st[i].val;
+                tmp_l[i] = __shfl_sync(0xffffffffu, v, src_l);
+                st[8 + i].val = __shfl_sync(0xffffffffu, v, src_r);
+            }
+            if (lane < half_n) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    st[i].val = tmp_l[i];
+                }
+                poseidon2::KoalaBearHasher::permute_inline_digest(st);
+            }
+        }
+    }
+
+    // 3. Copy stored upper Merkle path siblings (coalesced 8 lanes per digest).
+    if (stored_h > 0u) {
+        size_t idx = (static_cast<size_t>(1) << stored_h) - 1u + (leaf_idx >> bottom);
+        for (uint32_t k = 0u; k < stored_h; k++) {
+            const size_t sibling_idx = ((idx - 1u) ^ 1u) + 1u;
+            const size_t parent_idx = (idx - 1u) >> 1;
+            if (lane < 8u) {
+                all_paths[path_base + bottom + k][lane] = digests[sibling_idx][lane];
+            }
+            idx = parent_idx;
+        }
+    }
+}
+
+extern "C" void* basefold_batch_fri_query_openings_and_paths_kernel() {
+    return (void*)basefoldBatchFriQueryOpeningsAndPaths;
 }
 
 // Directly evaluates the 256-leaf bit-reversed DFT subtrees for `num_queries` FRI queries from

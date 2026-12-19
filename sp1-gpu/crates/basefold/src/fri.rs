@@ -21,7 +21,9 @@ use sp1_gpu_cudart::{
     args,
     sys::{
         basefold::{
-            basefold_fri_step_duplex_kernel, basefold_fused_fri_tail_duplex_from_state_kernel,
+            basefold_batch_fri_query_openings_and_paths_kernel,
+            basefold_fri_compress_top_and_step_duplex_kernel, basefold_fri_step_duplex_kernel,
+            basefold_fused_fri_tail_duplex_from_state_kernel,
             basefold_fused_fri_tail_duplex_kernel, batch_and_flatten_koala_bear_base_ext_kernel,
             batch_koala_bear_base_ext_kernel, batch_koala_bear_base_ext_kernel_flattened,
             dot_even_ext_koala_bear_kernel, eval_dft_query_subtrees_256_koala_bear_kernel,
@@ -32,9 +34,14 @@ use sp1_gpu_cudart::{
             fold_leaves_to_leaves_koala_bear_kernel,
             fold_mle_eq_and_dot_even_dev_beta_koala_bear_kernel,
             fold_mle_eq_and_dot_even_koala_bear_kernel,
+            fri_fold_and_hash_bottom5_dev_beta_128_kernel,
+            fri_fold_and_hash_bottom5_dev_beta_256_kernel,
+            fri_fold_and_hash_bottom5_dev_beta_64_kernel,
+            fri_transpose_and_hash_bottom5_128_kernel, fri_transpose_and_hash_bottom5_256_kernel,
+            fri_transpose_and_hash_bottom5_64_kernel,
             transpose_even_odd_koala_bear_base_ext_kernel,
         },
-        runtime::KernelPtr,
+        runtime::{Dim3, KernelPtr},
     },
     DeviceBuffer, DevicePoint, DeviceTensor, TaskScope,
 };
@@ -311,6 +318,125 @@ const _: () = assert!(std::mem::size_of::<FriAsyncState>() == 2896);
 const _: () = assert!(std::mem::offset_of!(FriAsyncState, cur_beta) == 160);
 const _: () = assert!(std::mem::offset_of!(FriAsyncState, cur_half_beta) == 176);
 const _: () = assert!(std::mem::offset_of!(FriAsyncState, final_poly) == 192);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FriBatchQueryBufs {
+    leaves_ptrs: [*const Felt; FRI_ASYNC_MAX_ROUNDS],
+    digests_ptrs: [*const [Felt; 8]; FRI_ASYNC_MAX_ROUNDS],
+    heights: [u32; FRI_ASYNC_MAX_ROUNDS],
+    stored_heights: [u32; FRI_ASYNC_MAX_ROUNDS],
+    openings_offsets: [u32; FRI_ASYNC_MAX_ROUNDS],
+    paths_offsets: [u32; FRI_ASYNC_MAX_ROUNDS],
+}
+
+const _: () = assert!(std::mem::size_of::<FriBatchQueryBufs>() == 896);
+
+fn launch_fri_transpose_and_hash_bottom5<D: Copy + Send + Sync + 'static>(
+    codeword_batch: &Tensor<Felt, TaskScope>,
+    out_half_h: usize,
+) -> (Tensor<Felt, TaskScope>, MerkleTree<D, TaskScope>) {
+    let scope = codeword_batch.backend();
+    let out_log_h = out_half_h.ilog2() as usize;
+    let stored_height = out_log_h - MERKLE_TRUNCATED_LEVELS;
+    let mut leaves = Tensor::<Felt, TaskScope>::with_sizes_in([8, out_half_h], scope.clone());
+    let mut tree = MerkleTree::<D, TaskScope>::uninit_truncated(
+        out_log_h,
+        stored_height,
+        scope.clone(),
+    );
+    unsafe {
+        leaves.assume_init();
+        tree.assume_init();
+        let (kernel, block_dim, grid_dim, smem_bytes) = if out_log_h <= 15 {
+            (
+                fri_transpose_and_hash_bottom5_64_kernel(),
+                64usize,
+                (1usize << stored_height) / 2,
+                0usize,
+            )
+        } else if out_log_h <= 17 {
+            let warps_per_block = 2usize;
+            (
+                fri_transpose_and_hash_bottom5_128_kernel(),
+                32usize * warps_per_block,
+                (1usize << stored_height) / (4usize * warps_per_block),
+                2048usize * warps_per_block,
+            )
+        } else {
+            let warps_per_block = 2usize;
+            (
+                fri_transpose_and_hash_bottom5_256_kernel(),
+                32usize * warps_per_block,
+                (1usize << stored_height) / (8usize * warps_per_block),
+                3072usize * warps_per_block,
+            )
+        };
+        let args = args!(
+            codeword_batch.as_ptr(),
+            leaves.as_mut_ptr(),
+            tree.digests.as_mut_ptr(),
+            out_log_h
+        );
+        scope.launch_kernel(kernel, grid_dim, block_dim, &args, smem_bytes).unwrap();
+    }
+    (leaves, tree)
+}
+
+fn launch_fri_fold_and_hash_bottom5_dev_beta<D: Copy + Send + Sync + 'static>(
+    leaves_in: &Tensor<Felt, TaskScope>,
+    half_beta_ptr: *const Ext,
+) -> (Tensor<Felt, TaskScope>, MerkleTree<D, TaskScope>) {
+    let scope = leaves_in.backend();
+    let in_half_h = leaves_in.sizes()[1];
+    let log_in_half_h = in_half_h.ilog2();
+    let out_half_h = in_half_h / 2;
+    let out_log_h = (log_in_half_h - 1) as usize;
+    let stored_height = out_log_h - MERKLE_TRUNCATED_LEVELS;
+    let mut leaves_out = Tensor::<Felt, TaskScope>::with_sizes_in([8, out_half_h], scope.clone());
+    let mut tree = MerkleTree::<D, TaskScope>::uninit_truncated(
+        out_log_h,
+        stored_height,
+        scope.clone(),
+    );
+    unsafe {
+        leaves_out.assume_init();
+        tree.assume_init();
+        let (kernel, block_dim, grid_dim, smem_bytes) = if out_log_h <= 15 {
+            (
+                fri_fold_and_hash_bottom5_dev_beta_64_kernel(),
+                64usize,
+                (1usize << stored_height) / 2,
+                0usize,
+            )
+        } else if out_log_h <= 17 {
+            let warps_per_block = 2usize;
+            (
+                fri_fold_and_hash_bottom5_dev_beta_128_kernel(),
+                32usize * warps_per_block,
+                (1usize << stored_height) / (4usize * warps_per_block),
+                2048usize * warps_per_block,
+            )
+        } else {
+            let warps_per_block = 2usize;
+            (
+                fri_fold_and_hash_bottom5_dev_beta_256_kernel(),
+                32usize * warps_per_block,
+                (1usize << stored_height) / (8usize * warps_per_block),
+                3072usize * warps_per_block,
+            )
+        };
+        let args = args!(
+            leaves_in.as_ptr(),
+            leaves_out.as_mut_ptr(),
+            tree.digests.as_mut_ptr(),
+            half_beta_ptr,
+            log_in_half_h
+        );
+        scope.launch_kernel(kernel, grid_dim, block_dim, &args, smem_bytes).unwrap();
+    }
+    (leaves_out, tree)
+}
 
 fn enqueue_dot_even_ext_into(
     mle: &Tensor<Ext, TaskScope>,
@@ -932,34 +1058,15 @@ where
 
         challenger.observe(Felt::from_canonical_usize(num_rounds));
 
+        let can_fuse_tail_type = TypeId::of::<GC>() == TypeId::of::<SP1GlobalContext>()
+            && TypeId::of::<P>() == TypeId::of::<Poseidon2SP1Field16CudaProver>()
+            && TypeId::of::<GC::Digest>() == TypeId::of::<[Felt; 8]>();
+
         let final_poly = if num_rounds == 0 {
             self.final_poly(codeword_batch)
         } else {
-            // Prepare initial leaves_0 [8, codeword_size / 2] via a single transposeEvenOdd.
             let batch_size = codeword_batch.sizes()[0];
             let output_codeword_size = codeword_batch.sizes()[1] / 2;
-            let mut current_leaves =
-                Tensor::with_sizes_in([batch_size * 2, output_codeword_size], scope.clone());
-            unsafe {
-                let block_dim = 256usize;
-                let grid_dim = output_codeword_size.div_ceil(block_dim);
-                let args = args!(
-                    codeword_batch.as_ptr(),
-                    current_leaves.as_mut_ptr(),
-                    output_codeword_size
-                );
-                current_leaves.assume_init();
-                scope
-                    .launch_kernel(
-                        TaskScope::transpose_even_odd_kernel(),
-                        grid_dim,
-                        block_dim,
-                        &args,
-                        0,
-                    )
-                    .unwrap();
-            }
-            drop(codeword_batch);
 
             // Compute eq_0 once for eval_point[0 .. num_rounds - 1] and enqueue round 0's zero_val dot.
             let mut current_mle = mle_batch.into_guts();
@@ -967,15 +1074,12 @@ where
             let _ = prefix_point.remove_last_coordinate();
             let device_prefix_point = DevicePoint::from_host(&prefix_point, &scope).unwrap();
             let mut current_eq = device_prefix_point.partial_lagrange().into_guts().into_inner();
-            let can_fuse_tail_type = TypeId::of::<GC>() == TypeId::of::<SP1GlobalContext>()
-                && TypeId::of::<P>() == TypeId::of::<Poseidon2SP1Field16CudaProver>()
-                && TypeId::of::<GC::Digest>() == TypeId::of::<[Felt; 8]>();
             let starts_in_tail = can_fuse_tail_type
                 && num_rounds <= FRI_TAIL_MAX_ROUNDS
                 && output_codeword_size <= FRI_TAIL_MAX_LEAVES_H
                 && current_eq.total_len() <= FRI_TAIL_MAX_EQ_LEN
                 && (output_codeword_size.ilog2() as usize) < MIN_TRUNCATED_HEIGHT
-                && current_leaves.sizes()[0] == 8;
+                && batch_size * 2 == 8;
 
             // Zero-sync async BaseFold FRI path: chains all large rounds + Merkle commits +
             // warp-16 duplex steps + dev-beta folds directly into `basefoldFusedFriTailDuplexFromState`
@@ -984,7 +1088,7 @@ where
             let async_inv_coords = if can_fuse_tail_type
                 && !starts_in_tail
                 && num_rounds <= FRI_ASYNC_MAX_ROUNDS
-                && current_leaves.sizes()[0] == 8
+                && batch_size * 2 == 8
                 && final_log_h < MIN_TRUNCATED_HEIGHT
                 && (1usize << final_log_h) <= FRI_TAIL_MAX_LEAVES_H
                 && (challenger as &dyn Any)
@@ -998,6 +1102,43 @@ where
             } else {
                 None
             };
+
+            let (mut current_leaves, mut prehashed_tree) = if async_inv_coords.is_some()
+                && batch_size == 4
+                && MERKLE_TRUNCATED_LEVELS == 5
+                && (output_codeword_size.ilog2() as usize) >= MIN_TRUNCATED_HEIGHT
+            {
+                let (leaves, tree) = launch_fri_transpose_and_hash_bottom5::<GC::Digest>(
+                    &codeword_batch,
+                    output_codeword_size,
+                );
+                (leaves, Some(tree))
+            } else {
+                // Prepare initial leaves_0 [8, codeword_size / 2] via a single transposeEvenOdd.
+                let mut leaves =
+                    Tensor::with_sizes_in([batch_size * 2, output_codeword_size], scope.clone());
+                unsafe {
+                    let block_dim = 256usize;
+                    let grid_dim = output_codeword_size.div_ceil(block_dim);
+                    let args = args!(
+                        codeword_batch.as_ptr(),
+                        leaves.as_mut_ptr(),
+                        output_codeword_size
+                    );
+                    leaves.assume_init();
+                    scope
+                        .launch_kernel(
+                            TaskScope::transpose_even_odd_kernel(),
+                            grid_dim,
+                            block_dim,
+                            &args,
+                            0,
+                        )
+                        .unwrap();
+                }
+                (leaves, None)
+            };
+            drop(codeword_batch);
 
             if let Some(inv_coords_all) = async_inv_coords {
                 let duplex_ch = (challenger as &mut dyn Any)
@@ -1109,40 +1250,77 @@ where
                                 break;
                             }
 
-                            let tree = self
-                                .tcs_prover
-                                .enqueue_commit_tensors(&current_leaves)
-                                .map_err(BasefoldProverError::CommitPhaseError)?;
                             let meta_hash = FriMetaHash {
                                 h: hasher.hash_iter([
                                     Felt::from_canonical_usize(init_log_h),
                                     Felt::from_canonical_usize(8),
                                 ]),
                             };
-                            unsafe {
-                                let num_blocks_u32 = cur_grid_dim as u32;
-                                let round_idx_u32 = round_idx as u32;
-                                let raw_root_ptr = tree.digests.as_ptr() as *const Felt;
-                                let args = args!(
-                                    block_sums_buf.as_ptr(),
-                                    num_blocks_u32,
-                                    raw_root_ptr,
-                                    inv_coords_all[round_idx],
-                                    meta_hash,
-                                    round_idx_u32,
-                                    init_header,
-                                    state_ptr
-                                );
-                                scope
-                                    .launch_kernel(
-                                        basefold_fri_step_duplex_kernel(),
-                                        1usize,
-                                        128usize,
-                                        &args,
-                                        0,
-                                    )
-                                    .unwrap();
-                            }
+                            let tree = if let Some(mut tree) = prehashed_tree.take() {
+                                let fused_top = self
+                                    .tcs_prover
+                                    .enqueue_compress_multi_to_top(&mut tree)
+                                    .map_err(BasefoldProverError::CommitPhaseError)?;
+                                debug_assert!(fused_top >= 1 && fused_top <= 10);
+                                let start_layer = fused_top - 1;
+                                let block_dim = (1usize << start_layer).clamp(32, 256);
+                                unsafe {
+                                    let start_layer_u32 = start_layer as u32;
+                                    let num_blocks_u32 = cur_grid_dim as u32;
+                                    let round_idx_u32 = round_idx as u32;
+                                    let args = args!(
+                                        tree.digests.as_mut_ptr(),
+                                        start_layer_u32,
+                                        block_sums_buf.as_ptr(),
+                                        num_blocks_u32,
+                                        inv_coords_all[round_idx],
+                                        meta_hash,
+                                        round_idx_u32,
+                                        init_header,
+                                        state_ptr
+                                    );
+                                    scope
+                                        .launch_kernel(
+                                            basefold_fri_compress_top_and_step_duplex_kernel(),
+                                            1usize,
+                                            block_dim,
+                                            &args,
+                                            0,
+                                        )
+                                        .unwrap();
+                                }
+                                tree
+                            } else {
+                                let tree = self
+                                    .tcs_prover
+                                    .enqueue_commit_tensors(&current_leaves)
+                                    .map_err(BasefoldProverError::CommitPhaseError)?;
+                                unsafe {
+                                    let num_blocks_u32 = cur_grid_dim as u32;
+                                    let round_idx_u32 = round_idx as u32;
+                                    let raw_root_ptr = tree.digests.as_ptr() as *const Felt;
+                                    let args = args!(
+                                        block_sums_buf.as_ptr(),
+                                        num_blocks_u32,
+                                        raw_root_ptr,
+                                        inv_coords_all[round_idx],
+                                        meta_hash,
+                                        round_idx_u32,
+                                        init_header,
+                                        state_ptr
+                                    );
+                                    scope
+                                        .launch_kernel(
+                                            basefold_fri_step_duplex_kernel(),
+                                            1usize,
+                                            128usize,
+                                            &args,
+                                            0,
+                                        )
+                                        .unwrap();
+                                }
+                                tree
+                            };
                             large_trees.push((tree, init_log_h));
 
                             let (next_mle, next_eq, next_grid_dim) =
@@ -1152,8 +1330,20 @@ where
                                     cur_beta_ptr,
                                     &mut block_sums_buf,
                                 );
-                            let next_leaves =
-                                fold_leaves_to_leaves_dev_beta(&current_leaves, cur_half_beta_ptr);
+                            let next_leaves = if round_idx + 1 < num_rounds
+                                && MERKLE_TRUNCATED_LEVELS == 5
+                                && init_log_h > MIN_TRUNCATED_HEIGHT
+                            {
+                                let (leaves_out, next_tree) =
+                                    launch_fri_fold_and_hash_bottom5_dev_beta::<GC::Digest>(
+                                        &current_leaves,
+                                        cur_half_beta_ptr,
+                                    );
+                                prehashed_tree = Some(next_tree);
+                                leaves_out
+                            } else {
+                                fold_leaves_to_leaves_dev_beta(&current_leaves, cur_half_beta_ptr)
+                            };
                             commit_phase_values.push(current_leaves);
                             current_mle = next_mle;
                             current_eq = next_eq;
@@ -1456,30 +1646,87 @@ where
             paths_offset += num_queries * data.merkle_tree_tcs_data.0.height;
         }
 
-        for (layer_idx, (leaves, data)) in
-            commit_phase_values.iter().zip(commit_phase_data.iter()).enumerate()
-        {
-            let shift = layer_idx + 1;
-            self.tcs_prover.enqueue_openings_into(
-                leaves,
-                &indices_device,
-                shift,
-                &mut all_openings_dev,
-                openings_offset,
-            );
-            openings_offset += num_queries * leaves.sizes()[0];
+        let num_fri_layers = commit_phase_values.len();
+        let can_batch_fri_queries = can_fuse_tail_type
+            && num_queries > 0
+            && num_fri_layers > 0
+            && num_fri_layers <= FRI_ASYNC_MAX_ROUNDS
+            && commit_phase_values.iter().zip(commit_phase_data.iter()).all(|(l, d)| {
+                l.sizes()[0] == 8
+                    && (d.0.truncated_levels() == 0 || d.0.truncated_levels() == 5)
+            });
 
-            self.tcs_prover
-                .enqueue_paths_into(
-                    data,
+        if can_batch_fri_queries {
+            let mut qbufs = FriBatchQueryBufs {
+                leaves_ptrs: [std::ptr::null(); FRI_ASYNC_MAX_ROUNDS],
+                digests_ptrs: [std::ptr::null(); FRI_ASYNC_MAX_ROUNDS],
+                heights: [0; FRI_ASYNC_MAX_ROUNDS],
+                stored_heights: [0; FRI_ASYNC_MAX_ROUNDS],
+                openings_offsets: [0; FRI_ASYNC_MAX_ROUNDS],
+                paths_offsets: [0; FRI_ASYNC_MAX_ROUNDS],
+            };
+            for (layer_idx, (leaves, data)) in
+                commit_phase_values.iter().zip(commit_phase_data.iter()).enumerate()
+            {
+                qbufs.leaves_ptrs[layer_idx] = leaves.as_ptr();
+                qbufs.digests_ptrs[layer_idx] = data.0.digests.as_ptr() as *const [Felt; 8];
+                qbufs.heights[layer_idx] = data.0.height as u32;
+                qbufs.stored_heights[layer_idx] = data.0.stored_height as u32;
+                qbufs.openings_offsets[layer_idx] = openings_offset as u32;
+                qbufs.paths_offsets[layer_idx] = paths_offset as u32;
+                openings_offset += num_queries * 8;
+                paths_offset += num_queries * data.0.height;
+            }
+            unsafe {
+                let grid_dim: Dim3 =
+                    (num_queries.div_ceil(4) as u32, num_fri_layers as u32, 1u32).into();
+                let block_dim: Dim3 = (128u32, 1u32, 1u32).into();
+                let num_queries_u32 = num_queries as u32;
+                let openings_ptr = all_openings_dev.as_mut_ptr() as *mut Felt;
+                let paths_ptr = all_paths_dev.as_mut_ptr() as *mut [Felt; 8];
+                let args = args!(
+                    qbufs,
+                    indices_device.as_ptr(),
+                    num_queries_u32,
+                    openings_ptr,
+                    paths_ptr
+                );
+                scope
+                    .launch_kernel(
+                        basefold_batch_fri_query_openings_and_paths_kernel(),
+                        grid_dim,
+                        block_dim,
+                        &args,
+                        0,
+                    )
+                    .unwrap();
+            }
+        } else {
+            for (layer_idx, (leaves, data)) in
+                commit_phase_values.iter().zip(commit_phase_data.iter()).enumerate()
+            {
+                let shift = layer_idx + 1;
+                self.tcs_prover.enqueue_openings_into(
                     leaves,
                     &indices_device,
                     shift,
-                    &mut all_paths_dev,
-                    paths_offset,
-                )
-                .map_err(BasefoldProverError::TcsCommitError)?;
-            paths_offset += num_queries * data.0.height;
+                    &mut all_openings_dev,
+                    openings_offset,
+                );
+                openings_offset += num_queries * leaves.sizes()[0];
+
+                self.tcs_prover
+                    .enqueue_paths_into(
+                        data,
+                        leaves,
+                        &indices_device,
+                        shift,
+                        &mut all_paths_dev,
+                        paths_offset,
+                    )
+                    .map_err(BasefoldProverError::TcsCommitError)?;
+                paths_offset += num_queries * data.0.height;
+            }
         }
         debug_assert_eq!(openings_offset, total_openings_elems);
         debug_assert_eq!(paths_offset, total_paths_elems);

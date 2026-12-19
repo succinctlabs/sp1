@@ -146,6 +146,14 @@ pub trait CudaTcsProver<GC: IopCtx>: Send + Sync + 'static {
         total_width: usize,
     ) -> Result<(GC::Digest, MerkleTreeProverData<GC::Digest>), ProverError>;
 
+    /// Enqueue parallel multi-level compression from `stored_height` down to `fused_top =
+    /// stored_height.min(10)` without syncing, returning `fused_top` so a fused caller can
+    /// finish the top `0..fused_top` levels in its own kernel.
+    fn enqueue_compress_multi_to_top(
+        &self,
+        tree: &mut MerkleTree<GC::Digest, TaskScope>,
+    ) -> Result<usize, ProverError>;
+
     /// `leaf_tensor` must hold the values the tree was committed from. Truncated trees rehash
     /// the queried leaves' subtrees from it to reproduce the bottom path siblings.
     fn prove_openings_at_indices(
@@ -549,6 +557,53 @@ where
         Ok((compressed_root, (tree, root, height, total_width)))
     }
 
+    fn enqueue_compress_multi_to_top(
+        &self,
+        tree: &mut MerkleTree<GC::Digest, TaskScope>,
+    ) -> Result<usize, ProverError> {
+        let scope = tree.backend().clone();
+        let hasher_device = &self.hasher_device;
+        let stored_height = tree.stored_height;
+        let fused_top = stored_height.min(10);
+        if K::compress_multi_levels_kernel().is_some() {
+            let mut k = stored_height;
+            while k > fused_top {
+                let top_layer = k - 1;
+                let num_levels = (k - fused_top).min(4);
+                let grid_dim: Dim3 = ((1u32 << top_layer) / 256u32, 1, 1).into();
+                let block_dim: Dim3 = (256u32, 1, 1).into();
+                let args =
+                    args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), top_layer, num_levels);
+                unsafe {
+                    scope.launch_kernel(
+                        K::compress_multi_levels_kernel().unwrap(),
+                        grid_dim,
+                        block_dim,
+                        &args,
+                        0,
+                    )?;
+                }
+                k -= num_levels;
+            }
+        } else {
+            for k in (fused_top..stored_height).rev() {
+                let block_dim: Dim3 = (256u32, 1, 1).into();
+                let grid_dim: Dim3 = ((1u32 << k).div_ceil(block_dim.x), 1, 1).into();
+                let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), k);
+                unsafe {
+                    scope.launch_kernel(
+                        K::compress_layer_kernel(),
+                        grid_dim,
+                        block_dim,
+                        &args,
+                        0,
+                    )?;
+                }
+            }
+        }
+        Ok(fused_top)
+    }
+
     fn enqueue_paths_into(
         &self,
         data: &MerkleTreeProverData<GC::Digest>,
@@ -926,7 +981,7 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
 
     #[inline]
     fn compress_top_levels_block_dim(start_layer: usize) -> usize {
-        (1usize << start_layer).min(128)
+        (1usize << start_layer).min(256)
     }
 
     #[inline]

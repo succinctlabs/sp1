@@ -19,4 +19,12 @@ extern "C" {
     pub fn eval_dft_query_subtrees_32_koala_bear_kernel() -> KernelPtr;
     pub fn eval_dft_query_subtrees_256_koala_bear_kernel() -> KernelPtr;
     pub fn eval_dft_query_subtrees_generic_koala_bear_kernel() -> KernelPtr;
+    pub fn fri_transpose_and_hash_bottom5_256_kernel() -> KernelPtr;
+    pub fn fri_transpose_and_hash_bottom5_128_kernel() -> KernelPtr;
+    pub fn fri_transpose_and_hash_bottom5_64_kernel() -> KernelPtr;
+    pub fn fri_fold_and_hash_bottom5_dev_beta_256_kernel() -> KernelPtr;
+    pub fn fri_fold_and_hash_bottom5_dev_beta_128_kernel() -> KernelPtr;
+    pub fn fri_fold_and_hash_bottom5_dev_beta_64_kernel() -> KernelPtr;
+    pub fn basefold_fri_compress_top_and_step_duplex_kernel() -> KernelPtr;
+    pub fn basefold_batch_fri_query_openings_and_paths_kernel() -> KernelPtr;
 }

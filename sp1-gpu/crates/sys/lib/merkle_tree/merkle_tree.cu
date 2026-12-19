@@ -406,10 +406,10 @@ __global__ void compressTopLevels(
 }
 
 // SMEM-cached, uint4-vectorized top-levels compression for KoalaBear16 (start_layer <= 9).
-// Uses blockDim.x == min(1 << start_layer, 128) (max 4 warps, ~6K regs, 16 KiB single-buffer SMEM)
-// so this grid=1 kernel co-schedules immediately alongside full-SM NTT/Merkle kernels.
+// Uses blockDim.x == min(1 << start_layer, 256) (<=16K regs, 16 KiB SMEM) so it co-schedules
+// alongside Pass2 while completing layer k=8 in 1 pass and k=9 in 2 passes.
 template <typename Hasher_t, typename HashParams>
-__global__ __launch_bounds__(128, 4) void compressTopLevelsKb16(
+__global__ __launch_bounds__(256, 2) void compressTopLevelsKb16(
     Hasher_t /*hasher*/,
     typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
     size_t start_layer) {
