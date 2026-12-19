@@ -689,9 +689,9 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
                 s_coeffs[2] = quadratic;
             }
             if constexpr (std::is_same_v<Challenger, DuplexChallenger>) {
-                if (tid < 16) {
-                    __syncwarp(0xffffu);
-                    sp1_duplex::duplex_observe_12_and_sample_ext_warp16(
+                if (tid < 32) {
+                    __syncwarp();
+                    sp1_duplex::duplex_observe_12_and_sample_ext_fullwarp32(
                         sponge_lane,
                         s_ch,
                         reinterpret_cast<const kb31_t*>(s_coeffs),

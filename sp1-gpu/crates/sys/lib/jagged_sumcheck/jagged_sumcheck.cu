@@ -1834,8 +1834,8 @@ __global__ void jaggedSumcheckFusedTailDuplex(
         }
         __syncthreads();
 
-        if (tid < 16u) {
-            sp1_duplex::duplex_observe_12_and_sample_ext_warp16(
+        if (tid < 32u) {
+            sp1_duplex::duplex_observe_12_and_sample_ext_fullwarp32(
                 sponge_lane, s_ch, s_poly_felts, s_alpha, tid);
             if (tid == 0u) {
                 const ext_t a = s_alpha;

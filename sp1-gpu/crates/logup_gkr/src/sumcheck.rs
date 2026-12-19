@@ -228,6 +228,7 @@ struct AsyncGkrChainHeaderC {
     prev_alpha: Ext,
     lambda: Ext,
     eval_point: [Ext; LOGUP_ASYNC_MAX_TOTAL_VARS],
+    inv_za: [Ext; LOGUP_ASYNC_MAX_TOTAL_VARS],
 }
 
 #[repr(C, align(16))]
@@ -241,12 +242,13 @@ const _: () = assert!(std::mem::size_of::<PackedDuplexState>() == 136);
 const _: () = assert!(std::mem::size_of::<FusedDepthMetaC>() == 344);
 const _: () = assert!(std::mem::size_of::<AsyncGkrLayerOutputC>() == 2976);
 const _: () = assert!(std::mem::size_of::<AsyncGkrChainInitC>() == 784);
-const _: () = assert!(std::mem::size_of::<AsyncGkrChainHeaderC>() == 816);
-const _: () = assert!(std::mem::size_of::<AsyncGkrChainStateC>() == 66352);
+const _: () = assert!(std::mem::size_of::<AsyncGkrChainHeaderC>() == 1392);
+const _: () = assert!(std::mem::size_of::<AsyncGkrChainStateC>() == 66928);
 const _: () = assert!(std::mem::offset_of!(AsyncGkrChainHeaderC, cur_alpha) % 16 == 0);
 const _: () = assert!(std::mem::offset_of!(AsyncGkrChainHeaderC, prev_alpha) % 16 == 0);
 const _: () = assert!(std::mem::offset_of!(AsyncGkrChainHeaderC, lambda) % 16 == 0);
 const _: () = assert!(std::mem::offset_of!(AsyncGkrChainHeaderC, eval_point) % 16 == 0);
+const _: () = assert!(std::mem::offset_of!(AsyncGkrChainHeaderC, inv_za) % 16 == 0);
 const _: () = assert!(std::mem::offset_of!(AsyncGkrChainStateC, eq_int) % 16 == 0);
 
 pub(crate) struct CachedDepthMeta {

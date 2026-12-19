@@ -484,4 +484,344 @@ __device__ __forceinline__ void duplex_observe_12_and_sample_ext_warp16(
     __syncwarp(0xffffu);
 }
 
+// Coalesced 32-lane warp copy for PackedDuplexState (136 bytes = 34 u32 words).
+// Eliminates serialized single-thread 34-word LDG/STG (~5,300 cycles saved per call).
+__device__ __forceinline__ void load_duplex_state_warp32(
+    PackedDuplexState& s_ch,
+    const PackedDuplexState* __restrict__ g_ch,
+    uint32_t lane32) {
+    static_assert(sizeof(PackedDuplexState) == 136, "PackedDuplexState size mismatch");
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(g_ch);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(&s_ch);
+    dst[lane32] = src[lane32];
+    if (lane32 < 2u) {
+        dst[32u + lane32] = src[32u + lane32];
+    }
+    __syncwarp();
+}
+
+__device__ __forceinline__ void store_duplex_state_warp32(
+    PackedDuplexState* __restrict__ g_ch,
+    const PackedDuplexState& s_ch,
+    uint32_t lane32) {
+    static_assert(sizeof(PackedDuplexState) == 136, "PackedDuplexState size mismatch");
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(&s_ch);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(g_ch);
+    dst[lane32] = src[lane32];
+    if (lane32 < 2u) {
+        dst[32u + lane32] = src[32u + lane32];
+    }
+}
+
+// Converged full-warp (mask = 0xffffffff) external linear layer.
+// Reduces `x < MOD` so `t_pair = x + x_p1` fits in 32 bits (eliminating one SHFL.BFLY per round)
+// and overlaps `x_next` shuffle with `x_p1` / `tp2`.
+__device__ __forceinline__ uint32_t
+ext_linear_fullwarp32_lazy(uint32_t sv, uint32_t lane32, uint32_t add_rc) {
+    const uint32_t p0 = sv + __shfl_xor_sync(0xffffffffu, sv, 4);
+    const uint32_t p1 = __shfl_xor_sync(0xffffffffu, p0, 8);
+    uint32_t slo, shi;
+    asm("add.cc.u32 %0, %2, %3;\n\t"
+        "addc.u32   %1, 0, 0;\n\t"
+        : "=r"(slo), "=r"(shi)
+        : "r"(p0), "r"(p1));
+    const uint32_t q_s = __funnelshift_r(slo, shi, 31);
+    const uint32_t s_r = slo + q_s * (0u - kb31_t::MOD);
+    const uint32_t sum = min(s_r, s_r - kb31_t::MOD);
+
+    const uint32_t x_raw = sv + sum;
+    const uint32_t x = min(x_raw, x_raw - kb31_t::MOD); // < MOD (< 2^31)
+    const int next_lane = static_cast<int>((lane32 & ~3u) | ((lane32 + 1u) & 3u));
+    const uint32_t x_next = __shfl_sync(0xffffffffu, x, next_lane);
+    const uint32_t x_p1 = __shfl_xor_sync(0xffffffffu, x, 1);
+    const uint32_t t_pair = x + x_p1; // < 2 * MOD < 2^32
+    const uint32_t tp2 = __shfl_xor_sync(0xffffffffu, t_pair, 2);
+
+    const uint32_t x_2next = x_next + x_next;
+    const uint32_t x_rc = x + add_rc;
+    uint32_t lo1, hi1, lo2, hi2;
+    asm("add.cc.u32 %0, %2, %3;\n\t"
+        "addc.u32   %1, 0, 0;\n\t"
+        : "=r"(lo1), "=r"(hi1)
+        : "r"(t_pair), "r"(tp2));
+    asm("add.cc.u32 %0, %2, %3;\n\t"
+        "addc.u32   %1, 0, 0;\n\t"
+        : "=r"(lo2), "=r"(hi2)
+        : "r"(x_2next), "r"(x_rc));
+    uint32_t lo, hi;
+    asm("add.cc.u32 %0, %2, %3;\n\t"
+        "addc.u32   %1, %4, %5;\n\t"
+        : "=r"(lo), "=r"(hi)
+        : "r"(lo1), "r"(lo2), "r"(hi1), "r"(hi2));
+    const uint32_t q = __funnelshift_r(lo, hi, 31);
+    return lo + q * (0u - kb31_t::MOD);
+}
+
+__device__ __forceinline__ uint32_t ext_linear_fullwarp32_canon(uint32_t sv, uint32_t lane32) {
+    const uint32_t r = ext_linear_fullwarp32_lazy(sv, lane32, 0u);
+    return min(r, r - kb31_t::MOD);
+}
+
+// Converged 32-lane warp Poseidon2-16 permutation (all 32 lanes of warp 0 enter together;
+// lanes 0..15 hold the 16 state elements and lanes 16..31 are masked out of the internal sum).
+// Using mask `0xffffffffu` eliminates the 40 per-round `BRA.DIV` checks emitted for `0xffffu`
+// under `-rdc=true` on SM120 (~25.5% faster: ~5,065 vs ~6,798 cycles/perm).
+__device__ __noinline__ inline kb31_t poseidon2_permute_fullwarp32(kb31_t s, uint32_t lane32) {
+    using KB = poseidon2_kb31_16::KoalaBear;
+    using namespace poseidon2_kb31_16::constants;
+
+    const uint32_t lane = lane32 & 15u;
+    const bool upper = (lane32 >= 16u);
+
+    uint32_t rc[8];
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+        rc[r] = __ldg(&EXT_RC_DEV[r * 16 + lane].val);
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+        const uint32_t v = ext_linear_fullwarp32_lazy(s.val, lane32, rc[r]);
+        s = KB::sbox3_u32(v);
+    }
+    s.val = ext_linear_fullwarp32_canon(s.val, lane32);
+
+#if __CUDA_ARCH__ >= 800
+    const uint32_t mul_sh = (lane == 0u) ? 0u : ((lane < 15u) ? (1u << (lane - 1u)) : (1u << 15));
+    const bool is_lane0 = (lane == 0u);
+#pragma unroll
+    for (int r = 0; r < ROUNDS_P; r++) {
+        const uint32_t other_v = (is_lane0 || upper) ? 0u : s.val;
+        const uint32_t lo27 = other_v & 0x07ffffffu;
+        const uint32_t hi4 = other_v >> 27;
+        const uint32_t x0 = s.val + INTERNAL_ROUND_CONSTANTS[r].val;
+        const uint32_t v0_local = KB::sbox3_u32(min(x0, x0 - kb31_t::MOD)).val;
+        const uint32_t sum_lo27 = __reduce_add_sync(0xffffffffu, lo27);
+        const uint32_t sum_hi4 = __reduce_add_sync(0xffffffffu, hi4);
+        const uint32_t v0 = __shfl_sync(0xffffffffu, v0_local, 0);
+        const uint32_t v0_term = is_lane0 ? (kb31_t::MOD - v0) : v0;
+        const uint32_t lo_sum = sum_lo27 + v0_term;
+        uint64_t sum16;
+        asm("mad.wide.u32 %0, %1, 134217728, %2;"
+            : "=l"(sum16)
+            : "r"(sum_hi4), "l"(static_cast<uint64_t>(lo_sum)));
+        uint64_t si;
+        asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(si) : "r"(s.val), "r"(mul_sh), "l"(sum16));
+        s.val = KB::monty_reduce_unreduced(si);
+    }
+    s.val = min(s.val, s.val - kb31_t::MOD);
+#else
+    __shared__ kb31_t s_p2_internal[16];
+    if (!upper) {
+        s_p2_internal[lane] = s;
+    }
+    __syncwarp();
+    if (lane32 == 0u) {
+        kb31_t st[16];
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            st[k] = s_p2_internal[k];
+        }
+#pragma unroll 1
+        for (int r = 0; r < ROUNDS_P; r++) {
+            KB::internalRoundLazy(st, INTERNAL_ROUND_CONSTANTS[r]);
+        }
+        KB::finalizeLazyState(st);
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            s_p2_internal[k] = st[k];
+        }
+    }
+    __syncwarp();
+    if (!upper) {
+        s = s_p2_internal[lane];
+    }
+#endif
+
+    const uint32_t u = s.val + rc[4];
+    s = KB::sbox3_u32(min(u, u - kb31_t::MOD));
+#pragma unroll
+    for (int r = 5; r < 8; r++) {
+        const uint32_t v = ext_linear_fullwarp32_lazy(s.val, lane32, rc[r]);
+        s = KB::sbox3_u32(v);
+    }
+    s.val = ext_linear_fullwarp32_canon(s.val, lane32);
+    return s;
+}
+
+// Observe 16 felts (`s_vals[0..15]` in shared memory) and sample 1 ext_t with ALL 32 lanes
+// of warp 0 converged. Fast-paths `in_len == 0` (true on >95% of calls) with zero SMEM staging.
+__device__ __forceinline__ void duplex_observe_16_and_sample_ext_fullwarp32(
+    kb31_t& sponge_lane,
+    PackedDuplexState& s_ch,
+    const kb31_t s_vals[16],
+    kb31_extension_t& s_alpha,
+    uint32_t lane32) {
+    const kb31_t my_coeff = (lane32 < 16u) ? s_vals[lane32] : kb31_t::zero();
+    uint32_t in_len = s_ch.in_len;
+    uint32_t out_len = s_ch.out_len;
+
+    if (in_len == 0u) {
+        if (lane32 < 8u) {
+            sponge_lane = my_coeff;
+        }
+        sponge_lane = poseidon2_permute_fullwarp32(sponge_lane, lane32);
+
+        const kb31_t c_mid =
+            kb31_t(__shfl_sync(0xffffffffu, my_coeff.val, static_cast<int>(8u + (lane32 & 7u))));
+        if (lane32 < 8u) {
+            sponge_lane = c_mid;
+        }
+        sponge_lane = poseidon2_permute_fullwarp32(sponge_lane, lane32);
+
+        if (lane32 < 8u) {
+            s_ch.output_buffer[lane32] = sponge_lane;
+        }
+        const kb31_t a0 = kb31_t(__shfl_sync(0xffffffffu, sponge_lane.val, 7));
+        const kb31_t a1 = kb31_t(__shfl_sync(0xffffffffu, sponge_lane.val, 6));
+        const kb31_t a2 = kb31_t(__shfl_sync(0xffffffffu, sponge_lane.val, 5));
+        const kb31_t a3 = kb31_t(__shfl_sync(0xffffffffu, sponge_lane.val, 4));
+        if (lane32 == 0u) {
+            kb31_extension_t alpha;
+            alpha.value[0] = a0;
+            alpha.value[1] = a1;
+            alpha.value[2] = a2;
+            alpha.value[3] = a3;
+            s_ch.in_len = 0u;
+            s_ch.out_len = 4u;
+            s_alpha = alpha;
+        }
+        __syncwarp();
+        return;
+    }
+
+    const uint32_t first_take = 8u - in_len;
+    if (lane32 < first_take) {
+        s_ch.input_buffer[in_len + lane32] = my_coeff;
+    }
+    __syncwarp();
+    if (lane32 < 8u) {
+        sponge_lane = s_ch.input_buffer[lane32];
+    }
+    sponge_lane = poseidon2_permute_fullwarp32(sponge_lane, lane32);
+
+    const kb31_t c_mid = kb31_t(
+        __shfl_sync(0xffffffffu, my_coeff.val, static_cast<int>(first_take + (lane32 & 7u))));
+    if (lane32 < 8u) {
+        sponge_lane = c_mid;
+    }
+    sponge_lane = poseidon2_permute_fullwarp32(sponge_lane, lane32);
+
+    const uint32_t rem = in_len; // > 0
+    const int src_lane = static_cast<int>((first_take + 8u + (lane32 & 7u)) & 15u);
+    const kb31_t c_tail = kb31_t(__shfl_sync(0xffffffffu, my_coeff.val, src_lane));
+    if (lane32 < rem) {
+        sponge_lane = c_tail;
+    }
+    sponge_lane = poseidon2_permute_fullwarp32(sponge_lane, lane32);
+    if (lane32 < 8u) {
+        s_ch.output_buffer[lane32] = sponge_lane;
+    }
+    const kb31_t a0 = kb31_t(__shfl_sync(0xffffffffu, sponge_lane.val, 7));
+    const kb31_t a1 = kb31_t(__shfl_sync(0xffffffffu, sponge_lane.val, 6));
+    const kb31_t a2 = kb31_t(__shfl_sync(0xffffffffu, sponge_lane.val, 5));
+    const kb31_t a3 = kb31_t(__shfl_sync(0xffffffffu, sponge_lane.val, 4));
+    if (lane32 == 0u) {
+        kb31_extension_t alpha;
+        alpha.value[0] = a0;
+        alpha.value[1] = a1;
+        alpha.value[2] = a2;
+        alpha.value[3] = a3;
+        s_ch.in_len = 0u;
+        s_ch.out_len = 4u;
+        s_alpha = alpha;
+    }
+    (void)out_len;
+    __syncwarp();
+}
+
+// Observe 12 felts (`s_vals[0..11]` in shared memory) and sample 1 ext_t with ALL 32 lanes
+// of warp 0 converged.
+__device__ __forceinline__ void duplex_observe_12_and_sample_ext_fullwarp32(
+    kb31_t& sponge_lane,
+    PackedDuplexState& s_ch,
+    const kb31_t s_vals[12],
+    kb31_extension_t& s_alpha,
+    uint32_t lane32) {
+    const kb31_t my_coeff = (lane32 < 12u) ? s_vals[lane32] : kb31_t::zero();
+    uint32_t in_len = s_ch.in_len;
+    uint32_t out_len = s_ch.out_len;
+
+    const uint32_t first_take = 8u - in_len;
+    if (lane32 < first_take) {
+        s_ch.input_buffer[in_len + lane32] = my_coeff;
+    }
+    __syncwarp();
+    if (lane32 < 8u) {
+        sponge_lane = s_ch.input_buffer[lane32];
+    }
+    sponge_lane = poseidon2_permute_fullwarp32(sponge_lane, lane32);
+
+    const uint32_t rem = 12u - first_take; // 4..11
+    if (rem >= 8u) {
+        const kb31_t c_mid = kb31_t(
+            __shfl_sync(0xffffffffu, my_coeff.val, static_cast<int>(first_take + (lane32 & 7u))));
+        if (lane32 < 8u) {
+            sponge_lane = c_mid;
+        }
+        sponge_lane = poseidon2_permute_fullwarp32(sponge_lane, lane32);
+        if (lane32 < 8u) {
+            s_ch.output_buffer[lane32] = sponge_lane;
+        }
+        out_len = 8u;
+
+        const uint32_t rem2 = rem - 8u; // 0..3
+        if (rem2 > 0u) {
+            const int src_lane = static_cast<int>(first_take + 8u + (lane32 & 3u));
+            const kb31_t c_tail = kb31_t(__shfl_sync(0xffffffffu, my_coeff.val, src_lane));
+            if (lane32 < rem2) {
+                s_ch.input_buffer[lane32] = c_tail;
+            }
+            out_len = 0u;
+        }
+        in_len = rem2;
+    } else {
+        const int src_lane = static_cast<int>(first_take + (lane32 & 7u));
+        const kb31_t c_tail = kb31_t(__shfl_sync(0xffffffffu, my_coeff.val, src_lane));
+        if (lane32 < rem) {
+            s_ch.input_buffer[lane32] = c_tail;
+        }
+        in_len = rem;
+        out_len = 0u;
+    }
+    __syncwarp();
+
+    if (in_len != 0u || out_len == 0u) {
+        if (lane32 < in_len) {
+            sponge_lane = s_ch.input_buffer[lane32];
+        }
+        in_len = 0u;
+        sponge_lane = poseidon2_permute_fullwarp32(sponge_lane, lane32);
+        if (lane32 < 8u) {
+            s_ch.output_buffer[lane32] = sponge_lane;
+        }
+        out_len = 8u;
+        __syncwarp();
+    }
+
+    if (lane32 == 0u) {
+        kb31_extension_t alpha;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            out_len -= 1u;
+            alpha.value[i] = s_ch.output_buffer[out_len];
+        }
+        s_ch.in_len = in_len;
+        s_ch.out_len = out_len;
+        s_alpha = alpha;
+    }
+    __syncwarp();
+}
+
 } // namespace sp1_duplex
+

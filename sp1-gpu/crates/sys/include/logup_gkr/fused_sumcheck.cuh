@@ -100,6 +100,7 @@ struct alignas(16) AsyncGkrChainHeader {
     ext_t prev_alpha;
     ext_t lambda;
     ext_t eval_point[LOGUP_ASYNC_MAX_TOTAL_VARS];
+    ext_t inv_za[LOGUP_ASYNC_MAX_TOTAL_VARS];
 };
 
 struct alignas(16) AsyncGkrChainState {
@@ -112,8 +113,8 @@ static_assert(sizeof(AsyncGkrHeader) == 192, "AsyncGkrHeader layout mismatch");
 static_assert(sizeof(AsyncGkrState) == 3168, "AsyncGkrState layout mismatch");
 static_assert(sizeof(AsyncGkrLayerOutput) == 2976, "AsyncGkrLayerOutput layout mismatch");
 static_assert(sizeof(AsyncGkrChainInit) == 784, "AsyncGkrChainInit layout mismatch");
-static_assert(sizeof(AsyncGkrChainHeader) == 816, "AsyncGkrChainHeader layout mismatch");
-static_assert(sizeof(AsyncGkrChainState) == 66352, "AsyncGkrChainState layout mismatch");
+static_assert(sizeof(AsyncGkrChainHeader) == 1392, "AsyncGkrChainHeader layout mismatch");
+static_assert(sizeof(AsyncGkrChainState) == 66928, "AsyncGkrChainState layout mismatch");
 
 extern "C" void* logup_gkr_fused_tail_sumcheck_duplex();
 extern "C" void* logup_gkr_fused_tail_from_state();

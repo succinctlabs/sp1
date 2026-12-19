@@ -609,22 +609,26 @@ __global__ __launch_bounds__(128, 1) void basefoldFriStepDuplex(
     }
     __syncthreads();
 
-    if (tid < 16u) {
+    if (tid < 32u) {
         const kb31_t raw_lane = (tid < 8u) ? raw_root_dev[tid] : kb31_t::zero();
         if (tid < 8u) {
             state->raw_roots[round_idx][tid] = raw_lane;
         }
 
-        kb31_t comp_lane = (tid < 8u) ? raw_lane : meta_hash.h[tid - 8u];
-        comp_lane = sp1_duplex::poseidon2_permute_warp16(comp_lane, tid);
+        kb31_t comp_lane =
+            (tid < 8u) ? raw_lane : ((tid < 16u) ? meta_hash.h[tid - 8u] : kb31_t::zero());
+        comp_lane = sp1_duplex::poseidon2_permute_fullwarp32(comp_lane, tid);
         if (tid < 8u) {
             s_obs[8u + tid] = comp_lane;
             state->fri_commitments[round_idx][tid] = comp_lane;
         }
 
         const bool is_first = (round_idx == 0u);
-        kb31_t sponge_lane = is_first ? init_header.challenger.sponge_state[tid]
-                                      : state->challenger.sponge_state[tid];
+        kb31_t sponge_lane = kb31_t::zero();
+        if (tid < 16u) {
+            sponge_lane = is_first ? init_header.challenger.sponge_state[tid]
+                                   : state->challenger.sponge_state[tid];
+        }
         if (tid < 8u) {
             s_ch.input_buffer[tid] = is_first ? init_header.challenger.input_buffer[tid]
                                               : state->challenger.input_buffer[tid];
@@ -647,11 +651,14 @@ __global__ __launch_bounds__(128, 1) void basefoldFriStepDuplex(
             state->uni_zero[round_idx] = z_reg;
             state->uni_one[round_idx] = o_reg;
         }
-        __syncwarp(0xffffu);
+        __syncwarp();
 
-        sp1_duplex::duplex_observe_16_and_sample_ext_warp16(sponge_lane, s_ch, s_obs, s_beta, tid);
+        sp1_duplex::duplex_observe_16_and_sample_ext_fullwarp32(
+            sponge_lane, s_ch, s_obs, s_beta, tid);
 
-        state->challenger.sponge_state[tid] = sponge_lane;
+        if (tid < 16u) {
+            state->challenger.sponge_state[tid] = sponge_lane;
+        }
         if (tid < 8u) {
             state->challenger.input_buffer[tid] = s_ch.input_buffer[tid];
             state->challenger.output_buffer[tid] = s_ch.output_buffer[tid];
@@ -798,23 +805,26 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
         }
 
         // 3. Level-0 root + meta-hash root compression + univariate msg + duplex observe & sample.
-        if (tid < 16u) {
-            kb31_t raw_lane;
+        if (tid < 32u) {
+            kb31_t raw_lane = kb31_t::zero();
             if (cur_log_h >= 1u) {
-                raw_lane = (tid < 8u) ? digests_r[8u + tid] : digests_r[16u + (tid - 8u)];
-                raw_lane = sp1_duplex::poseidon2_permute_warp16(raw_lane, tid);
+                if (tid < 16u) {
+                    raw_lane = (tid < 8u) ? digests_r[8u + tid] : digests_r[16u + (tid - 8u)];
+                }
+                raw_lane = sp1_duplex::poseidon2_permute_fullwarp32(raw_lane, tid);
                 if (tid < 8u) {
                     digests_r[tid] = raw_lane;
                 }
-            } else {
-                raw_lane = (tid < 8u) ? digests_r[tid] : kb31_t::zero();
+            } else if (tid < 8u) {
+                raw_lane = digests_r[tid];
             }
             if (tid < 8u) {
                 out->raw_roots[r][tid] = raw_lane;
             }
 
-            kb31_t comp_lane = (tid < 8u) ? raw_lane : bufs.meta_hashes[r][tid - 8u];
-            comp_lane = sp1_duplex::poseidon2_permute_warp16(comp_lane, tid);
+            kb31_t comp_lane =
+                (tid < 8u) ? raw_lane : ((tid < 16u) ? bufs.meta_hashes[r][tid - 8u] : kb31_t::zero());
+            comp_lane = sp1_duplex::poseidon2_permute_fullwarp32(comp_lane, tid);
             if (tid < 8u) {
                 s_obs[8u + tid] = comp_lane;
                 out->fri_commitments[r][tid] = comp_lane;
@@ -832,9 +842,9 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
                 out->uni_zero[r] = z_reg;
                 out->uni_one[r] = o_reg;
             }
-            __syncwarp(0xffffu);
+            __syncwarp();
 
-            sp1_duplex::duplex_observe_16_and_sample_ext_warp16(
+            sp1_duplex::duplex_observe_16_and_sample_ext_fullwarp32(
                 sponge_lane, s_ch, s_obs, s_beta, tid);
             if (tid == 0u) {
                 s_claim = z_reg + s_beta * o_reg;
@@ -1057,23 +1067,26 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
             __syncthreads();
         }
 
-        if (tid < 16u) {
-            kb31_t raw_lane;
+        if (tid < 32u) {
+            kb31_t raw_lane = kb31_t::zero();
             if (cur_log_h >= 1u) {
-                raw_lane = (tid < 8u) ? digests_r[8u + tid] : digests_r[16u + (tid - 8u)];
-                raw_lane = sp1_duplex::poseidon2_permute_warp16(raw_lane, tid);
+                if (tid < 16u) {
+                    raw_lane = (tid < 8u) ? digests_r[8u + tid] : digests_r[16u + (tid - 8u)];
+                }
+                raw_lane = sp1_duplex::poseidon2_permute_fullwarp32(raw_lane, tid);
                 if (tid < 8u) {
                     digests_r[tid] = raw_lane;
                 }
-            } else {
-                raw_lane = (tid < 8u) ? digests_r[tid] : kb31_t::zero();
+            } else if (tid < 8u) {
+                raw_lane = digests_r[tid];
             }
             if (tid < 8u) {
                 state->raw_roots[out_r][tid] = raw_lane;
             }
 
-            kb31_t comp_lane = (tid < 8u) ? raw_lane : bufs.meta_hashes[r][tid - 8u];
-            comp_lane = sp1_duplex::poseidon2_permute_warp16(comp_lane, tid);
+            kb31_t comp_lane =
+                (tid < 8u) ? raw_lane : ((tid < 16u) ? bufs.meta_hashes[r][tid - 8u] : kb31_t::zero());
+            comp_lane = sp1_duplex::poseidon2_permute_fullwarp32(comp_lane, tid);
             if (tid < 8u) {
                 s_obs[8u + tid] = comp_lane;
                 state->fri_commitments[out_r][tid] = comp_lane;
@@ -1091,9 +1104,9 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
                 state->uni_zero[out_r] = z_reg;
                 state->uni_one[out_r] = o_reg;
             }
-            __syncwarp(0xffffu);
+            __syncwarp();
 
-            sp1_duplex::duplex_observe_16_and_sample_ext_warp16(
+            sp1_duplex::duplex_observe_16_and_sample_ext_fullwarp32(
                 sponge_lane, s_ch, s_obs, s_beta, tid);
             if (tid == 0u) {
                 s_claim = z_reg + s_beta * o_reg;
