@@ -3,7 +3,7 @@ use sp1_core_executor::{
     publish_output_line, ExecutionError, MinimalTranspiler, Opcode, OutputConsumers, Program,
     UnsafeMemory, DEFAULT_MEMORY_LIMIT, DEFAULT_TRACE_CHUNK_SLOTS,
 };
-use sp1_core_executor_runner_binary::{Input, Output};
+use sp1_core_executor_runner_binary::{Input, NextRun, Output};
 use sp1_jit::{
     memory::SharedMemory,
     shm::{ShmTraceRing, TraceResult},
@@ -14,11 +14,11 @@ use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, BufWriter, Write},
     os::unix::process::ExitStatusExt,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     ptr::NonNull,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -28,6 +28,25 @@ use sysinfo::{Pid, System};
 const MEMORY_MONITOR_INTERAL_MILLIS: u64 = 100;
 const CONSUMER_TIMEOUT_MILLIS: u64 = 100;
 
+struct PersistentChild {
+    child: Child,
+    stdin: Option<BufWriter<ChildStdin>>,
+    stdout: BufReader<ChildStdout>,
+    log_thread: JoinHandle<()>,
+    monitor: Arc<MonitorState>,
+    running: bool,
+}
+
+impl PersistentChild {
+    fn kill_and_reap(mut self) {
+        self.monitor.stop.store(true, Ordering::SeqCst);
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.log_thread.join();
+    }
+}
+
 /// Minimal trace native executor that runs SP1 program in child process
 pub struct MinimalExecutorRunner {
     input: Input,
@@ -35,9 +54,9 @@ pub struct MinimalExecutorRunner {
     memory: SharedMemory,
     consumer: Option<ShmTraceRing>,
 
-    process: Option<(Child, JoinHandle<()>, Arc<MonitorState>)>,
+    process: Option<PersistentChild>,
     output: Option<Result<Output, ExecutionError>>,
-    output_consumers: OutputConsumers,
+    output_consumers: Arc<Mutex<OutputConsumers>>,
 
     global_clk: u64,
     clk: u64,
@@ -81,7 +100,7 @@ impl MinimalExecutorRunner {
             memory,
             process: None,
             output: None,
-            output_consumers: OutputConsumers::default(),
+            output_consumers: Arc::new(Mutex::new(OutputConsumers::default())),
             global_clk: 0,
             clk: 0,
         }
@@ -89,7 +108,7 @@ impl MinimalExecutorRunner {
 
     /// Redirect guest output to the configured channels.
     pub fn set_output_consumers(&mut self, consumers: OutputConsumers) {
-        self.output_consumers = consumers;
+        *self.output_consumers.lock().unwrap_or_else(|e| e.into_inner()) = consumers;
     }
 
     /// Create a new minimal executor with no tracing or debugging.
@@ -126,14 +145,93 @@ impl MinimalExecutorRunner {
 
     /// Add input to the executor.
     pub fn with_input(&mut self, input: &[u8]) {
-        // Input can only be added when process hasn't been started yet.
-        assert!(self.process.is_none());
+        // Input can only be added when the current run hasn't been started yet.
+        assert!(!self.process.as_ref().is_some_and(|p| p.running));
         self.input.input.push_back(input.to_vec());
     }
 
     /// Execute the program. Returning a trace chunk if the program has not completed.
     pub fn execute_chunk(&mut self) -> Option<TraceChunkRaw> {
         self.try_execute_chunk().expect("execute chunk")
+    }
+
+    fn ensure_running(&mut self) -> Result<(), ExecutionError> {
+        // Fast path: reuse an idle persistent child process that already has this program
+        // JIT-transpiled, avoiding child spawn, bincode Program serialization, and re-transpile.
+        if let Some(proc) = self.process.as_mut() {
+            if proc.running {
+                return Ok(());
+            }
+            let next = NextRun { id: self.input.id.clone(), input: self.input.input.clone() };
+            let send_ok = proc.stdin.as_mut().is_some_and(|writer| {
+                bincode::serialize_into(&mut *writer, &Some(&next)).is_ok()
+                    && writer.flush().is_ok()
+            });
+            if send_ok {
+                proc.running = true;
+                return Ok(());
+            }
+            // Idle child died unexpectedly; reap and fall through to spawn a fresh child.
+            if let Some(dead) = self.process.take() {
+                dead.kill_and_reap();
+            }
+        }
+
+        // Start a fresh child process.
+        let (mut child, monitor) = spawn_restricted(
+            Command::new(crate::binary::get_binary_path()),
+            self.input.memory_limit,
+        )
+        .map_err(|e| ExecutionError::Other(format!("failed to spawn child process: {e}")))?;
+
+        // Start draining stderr before sending input. The input write is blocking, so a
+        // child that fills its stderr pipe first would deadlock the exchange; draining
+        // from the start also preserves its diagnostics if it dies before reading input.
+        let stderr = child.stderr.take().expect("open stderr");
+        let id = self.input.id.clone();
+        let output_consumers = self.output_consumers.clone();
+        let log_handle = thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for l in reader.lines().map_while(Result::ok) {
+                let consumers = output_consumers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if !redirect_output(&consumers, &l) {
+                    tracing::debug!("CHILD {}: {}", id, l);
+                }
+            }
+        });
+
+        // Send the initial program + input, keeping stdin and stdout open for subsequent runs.
+        let stdin = child.stdin.take().expect("open stdin");
+        let stdout = child.stdout.take().expect("open stdout");
+        let mut writer = BufWriter::new(stdin);
+        let send_result = match bincode::serialize_into(&mut writer, &self.input) {
+            Ok(()) => writer.flush().map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(send_err) = send_result {
+            drop(writer);
+            let _ = child.kill();
+            let status = child.wait().expect("wait for child to exit");
+            monitor.stop.store(true, Ordering::SeqCst);
+            let _ = log_handle.join();
+            let error = if status.success() {
+                ExecutionError::Other(format!("failed sending input to child: {send_err}"))
+            } else {
+                child_exit_error(&status, &monitor)
+            };
+            self.output = Some(Err(error.clone()));
+            return Err(error);
+        }
+
+        self.process = Some(PersistentChild {
+            child,
+            stdin: Some(writer),
+            stdout: BufReader::new(stdout),
+            log_thread: log_handle,
+            monitor,
+            running: true,
+        });
+        Ok(())
     }
 
     /// Try executing the program, when errors happen, returns ExecutionError with more
@@ -145,57 +243,7 @@ impl MinimalExecutorRunner {
             None => (),
         }
 
-        if self.process.is_none() {
-            // Start the process
-            let (mut child, monitor) = spawn_restricted(
-                Command::new(crate::binary::get_binary_path()),
-                self.input.memory_limit,
-            )
-            .map_err(|e| ExecutionError::Other(format!("failed to spawn child process: {e}")))?;
-
-            // Start draining stderr before sending input. The input write is blocking, so a
-            // child that fills its stderr pipe first would deadlock the exchange; draining
-            // from the start also preserves its diagnostics if it dies before reading input.
-            let stderr = child.stderr.take().expect("open stderr");
-            let id = self.input.id.clone();
-            let output_consumers = self.output_consumers.clone();
-            let log_handle = thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for l in reader.lines().map_while(Result::ok) {
-                    if !redirect_output(&output_consumers, &l) {
-                        tracing::debug!("CHILD {}: {}", id, l);
-                    }
-                }
-            });
-
-            // Send the program input. If the child died during startup (e.g. OOM-killed) the
-            // pipe breaks; surface its exit cause instead of panicking on the write.
-            let send_result = {
-                let stdin = child.stdin.take().expect("open stdin");
-                let mut writer = BufWriter::new(stdin);
-                match bincode::serialize_into(&mut writer, &self.input) {
-                    Ok(()) => writer.flush().map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                }
-            };
-            if let Err(send_err) = send_result {
-                // The write almost always fails because the child already died. Kill defensively
-                // in case it didn't, so the reap can't block; then collect its exit status and logs.
-                let _ = child.kill();
-                let status = child.wait().expect("wait for child to exit");
-                monitor.stop.store(true, Ordering::SeqCst);
-                let _ = log_handle.join();
-                let error = if status.success() {
-                    ExecutionError::Other(format!("failed sending input to child: {send_err}"))
-                } else {
-                    child_exit_error(&status, &monitor)
-                };
-                self.output = Some(Err(error.clone()));
-                return Err(error);
-            }
-
-            self.process = Some((child, log_handle, monitor));
-        }
+        self.ensure_running()?;
 
         if let Some(consumer) = &self.consumer {
             // Looking for the next chunk
@@ -214,9 +262,11 @@ impl MinimalExecutorRunner {
                     }
                     TraceResult::Crashed(details) => {
                         // Process logs, they might provide insight into why the program crashed.
-                        let (_, log_thread, monitor) = self.process.take().unwrap();
-                        monitor.stop.store(true, Ordering::SeqCst);
-                        log_thread.join().expect("wait for log thread to finish");
+                        let mut proc = self.process.take().unwrap();
+                        proc.monitor.stop.store(true, Ordering::SeqCst);
+                        drop(proc.stdin.take());
+                        let _ = proc.child.wait();
+                        proc.log_thread.join().expect("wait for log thread to finish");
                         let opcode = match details.operation {
                             1 => Opcode::LD,
                             2 => Opcode::SD,
@@ -239,22 +289,28 @@ impl MinimalExecutorRunner {
                     TraceResult::Timeout => {
                         // Consumer times out, we will need to check if child process is still running.
                         if let Some(status) =
-                            self.process.as_mut().unwrap().0.try_wait().expect("try wait")
+                            self.process.as_mut().unwrap().child.try_wait().expect("try wait")
                         {
                             if status.success() {
-                                // The child terminates as normals, we need to process its output.
-                                self.wait_for_success()?;
+                                // The child exited cleanly; read its output and drop the exited handle.
+                                let res = self.wait_for_success();
+                                if let Some(exited) = self.process.take() {
+                                    exited.monitor.stop.store(true, Ordering::SeqCst);
+                                    let _ = exited.log_thread.join();
+                                }
+                                res?;
                                 return Ok(None);
                             }
                             // The child terminates with some errors. We still want to process logs.
-                            let (_, log_thread, monitor) = self.process.take().unwrap();
-                            monitor.stop.store(true, Ordering::SeqCst);
-                            log_thread.join().expect("wait for log thread to finish");
+                            let mut proc = self.process.take().unwrap();
+                            proc.monitor.stop.store(true, Ordering::SeqCst);
+                            drop(proc.stdin.take());
+                            proc.log_thread.join().expect("wait for log thread to finish");
                             // Child process is terminated, let's find out why
                             if status.signal() == Some(libc::SIGBUS) {
                                 tracing::warn!("SIGBUS signal is received, there is a chance /dev/shm is full!");
                             }
-                            let error = child_exit_error(&status, &monitor);
+                            let error = child_exit_error(&status, &proc.monitor);
                             self.output = Some(Err(error.clone()));
                             return Err(error);
                         }
@@ -264,36 +320,37 @@ impl MinimalExecutorRunner {
                 }
             }
         } else {
-            // Tracing mode is disabled, wait for process termination
+            // Tracing mode is disabled, wait for run completion output
             self.wait_for_success()?;
             Ok(None)
         }
     }
 
     fn wait_for_success(&mut self) -> Result<(), ExecutionError> {
-        // SP1 program terminates, wait for output and terminate child process.
-        let (mut child, log_thread, monitor) = self.process.take().unwrap();
-        let stdout = child.stdout.take().expect("open stdout");
-        let mut stdout_reader = BufReader::new(stdout);
-
-        // Read stdout before waiting to avoid a pipe-fill deadlock; a crashed child
-        // closes the pipe (EOF) rather than blocking.
-        let output: Result<Output, _> = bincode::deserialize_from(&mut stdout_reader);
-        let status = child.wait().expect("wait for child to exit");
-        monitor.stop.store(true, Ordering::SeqCst);
-        log_thread.join().expect("wait for log thread to finish");
+        // Read the run's output over stdout while keeping the persistent child alive for reuse.
+        let output: Result<Output, _> = {
+            let proc = self.process.as_mut().unwrap();
+            bincode::deserialize_from(&mut proc.stdout)
+        };
 
         match output {
-            Ok(output) if status.success() => {
+            Ok(output) => {
+                if let Some(proc) = self.process.as_mut() {
+                    proc.running = false;
+                }
                 self.global_clk = output.global_clk;
                 self.clk = output.clk;
                 self.output = Some(Ok(output));
                 Ok(())
             }
-            // Non-tracing runner has no crash handler, so map the exit signal to a
-            // typed cause here instead of panicking (mirrors the Timeout branch).
-            _ => {
-                let error = child_exit_error(&status, &monitor);
+            // Child crashed or closed stdout prematurely: reap and map exit signal to typed error.
+            Err(_) => {
+                let mut proc = self.process.take().unwrap();
+                drop(proc.stdin.take());
+                let status = proc.child.wait().expect("wait for child to exit");
+                proc.monitor.stop.store(true, Ordering::SeqCst);
+                proc.log_thread.join().expect("wait for log thread to finish");
+                let error = child_exit_error(&status, &proc.monitor);
                 self.output = Some(Err(error.clone()));
                 Err(error)
             }
@@ -415,9 +472,12 @@ impl MinimalExecutorRunner {
     }
 
     pub fn reset(&mut self) {
-        if let Some((mut child, _, monitor)) = self.process.take() {
-            monitor.stop.store(true, Ordering::SeqCst);
-            child.kill().expect("running child cannot be killed");
+        // Only kill the child if a previous run was aborted mid-flight; if the previous run
+        // completed cleanly (`running == false`), keep the transpiled child alive for reuse.
+        if self.process.as_ref().is_some_and(|p| p.running) {
+            if let Some(proc) = self.process.take() {
+                proc.kill_and_reap();
+            }
         }
         self.output = None;
         self.input.input.clear();
@@ -576,9 +636,8 @@ fn spawn_restricted(
 
 impl Drop for MinimalExecutorRunner {
     fn drop(&mut self) {
-        if let Some((mut child, _, monitor)) = self.process.take() {
-            monitor.stop.store(true, Ordering::SeqCst);
-            let _ = child.kill();
+        if let Some(proc) = self.process.take() {
+            proc.kill_and_reap();
         }
     }
 }
