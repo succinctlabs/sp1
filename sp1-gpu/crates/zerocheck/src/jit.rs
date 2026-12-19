@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::fmt::Write as FmtWrite;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use slop_algebra::PrimeField32;
 use sp1_gpu_air::ir::bytecode::{LEAF_SOURCE_MAIN_LOCAL, LEAF_SOURCE_PREPROCESSED_LOCAL};
@@ -46,16 +46,17 @@ const MAX_CHUNKS_PER_GROUP: usize = 4;
 /// Maximum live SSA nodes fused into a single kernel group (keeps register usage bounded and
 /// prevents `ptxas` stack spills and quadratic compile times on wide chips like KeccakPermute).
 const MAX_GROUP_LIVE_NODES: usize = 250;
-/// Maximum number of fused kernel groups dispatched via `blockIdx.y` in a single NVRTC module.
-/// Each multi-group callee is marked `__noinline__`, so `ptxas` compiles every group independently
-/// with linear compile time and zero cross-group register inflation while cutting kernel launches.
-const MAX_GROUPS_PER_MODULE: usize = 8;
-/// Maximum live SSA nodes compiled in one NVRTC translation unit.
-const MAX_MODULE_LIVE_NODES: usize = 1600;
+/// Maximum number of fused kernel groups (across multiple chips in the same register tier)
+/// packed into a single shared NVRTC batch module. Each multi-group callee is marked `__noinline__`,
+/// so `ptxas` compiles every group independently with linear compile time and zero cross-group
+/// register inflation while collapsing ~25-40 per-chip launches down to ~2-4 batch launches/round.
+const MAX_GROUPS_PER_BATCH_MODULE: usize = 16;
+/// Maximum live SSA nodes compiled in one NVRTC batch translation unit.
+const MAX_BATCH_MODULE_LIVE_NODES: usize = 2000;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v20";
+const CACHE_VERSION: &str = "zc_jit_v21";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -341,15 +342,6 @@ impl JitStreamPoolGuard {
             assert_eq!(wait(main_stream, pool.ev_done[w], 0), 0);
         }
     }
-
-    /// Fan out `count` independent launches across `main_stream` and worker streams and join.
-    pub(crate) unsafe fn fan_out<F>(&self, main_stream: *mut c_void, count: usize, f: F)
-    where
-        F: FnMut(usize, *mut c_void),
-    {
-        let n_aux = self.fan_out_begin(main_stream, count, f);
-        self.fan_out_join(main_stream, n_aux);
-    }
 }
 
 // ============================================================================
@@ -377,88 +369,108 @@ impl Drop for JitModule {
     }
 }
 
-/// Non-owning `CUfunction` handles for one compiled module (valid as long as its `JitModule`
-/// lives in `MachineBytecode`). Each module dispatches `n_groups` fused chunk groups via
-/// `blockIdx.y` in a single kernel launch.
+/// Non-owning `CUfunction` handles for one compiled multi-chip batch module (valid as long as its
+/// `JitModule` lives in `MachineJit`). Each batch module dispatches multiple `(chip, group)` items
+/// in a single kernel launch via binary search over `items[0..n_items]`.
 #[derive(Clone, Copy)]
-pub(crate) struct JitChunkKernels {
-    pub uni_ext: CuFunction,
-    pub biv_kb: CuFunction,
-    pub n_groups: u32,
+pub(crate) struct BatchKernels {
+    pub uni_ext_batch: CuFunction,
+    pub biv_kb_batch: CuFunction,
 }
 
 // SAFETY: `CUfunction` handles are immutable handles owned by `JitModule`.
-unsafe impl Send for JitChunkKernels {}
-unsafe impl Sync for JitChunkKernels {}
+unsafe impl Send for BatchKernels {}
+unsafe impl Sync for BatchKernels {}
 
-/// Kernel arguments for launching a JIT extension-field univariate kernel (`zc_uni_ext_mod`).
-pub(crate) struct UniLaunchArgs {
+/// Per-item dispatch descriptor for `zc_uni_ext_batch`. Matches `struct UniBatchItem` in CUDA.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UniBatchItem {
+    pub tile_end: u32,
+    pub tile_start: u32,
+    pub chip_idx: u32,
+    pub chip_alpha_offset: u32,
+    pub row_count: u32,
+    pub group_id: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+/// Per-item dispatch descriptor for `zc_biv_kb_batch`. Matches `struct BivBatchItem` in CUDA.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BivBatchItem {
+    pub tile_end: u32,
+    pub tile_start: u32,
+    pub chip_idx: u32,
+    pub chip_alpha_offset: u32,
+    pub chip_height: u32,
+    pub quad_count: u32,
+    pub group_id: u32,
+    pub _pad: u32,
+}
+
+/// Kernel arguments for launching a batched JIT extension-field univariate kernel (`zc_uni_ext_batch`).
+pub(crate) struct UniBatchLaunchArgs {
     pub chip_layouts: *const ChipLayoutC,
     pub trace_data: *const c_void,
     pub public_values: *const Felt,
     pub powers_of_alpha: *const Ext,
     pub partial_lagrange: *const Ext,
     pub powers_of_lambda: *const Ext,
-    pub chip_idx: u32,
-    pub chip_alpha_offset: u32,
-    pub row_count: u32,
-    pub tile_rows: u32,
+    pub items: *const UniBatchItem,
+    pub n_items: u32,
     pub rest_point_dim: u32,
     pub partials: *mut Ext,
 }
 
-/// Kernel arguments for launching a JIT bivariate kernel (`zc_biv_kb_mod`).
-pub(crate) struct BivLaunchArgs {
+/// Kernel arguments for launching a batched JIT bivariate kernel (`zc_biv_kb_batch`).
+pub(crate) struct BivBatchLaunchArgs {
     pub chip_layouts: *const ChipLayoutC,
     pub trace_data: *const Felt,
     pub public_values: *const Felt,
     pub powers_of_alpha: *const Ext,
     pub partial_lagrange: *const Ext,
     pub powers_of_lambda: *const Ext,
-    pub chip_idx: u32,
-    pub chip_alpha_offset: u32,
-    pub chip_height: u32,
-    pub quad_count: u32,
+    pub items: *const BivBatchItem,
+    pub n_items: u32,
     pub rest_point_dim: u32,
     pub partials: *mut Ext,
 }
 
-/// Rows per block (`tile_rows`) for `zc_uni_ext_mod`: 1 warp (32 rows) shared across 3 warps
+/// Rows per block (`tile_rows`) for `zc_uni_ext_batch`: 1 warp (32 rows) shared across 3 warps
 /// (`e_idx = 0, 1, 2`) in lockstep so all 3 evaluations hit the exact same 32-row L1 lines.
 #[inline]
 pub(crate) fn adaptive_uni_tile_rows(_row_count: u32) -> u32 {
     JIT_TILE_SIZE
 }
 
-/// Launch a JIT univariate module kernel (`grid = (n_tiles, n_groups, 1)`, `block = 96`) on `stream`.
+/// Launch a batched JIT univariate kernel (`grid = (total_tiles, 1, 1)`, `block = 96`) on `stream`.
 /// Each 96-thread block runs all 3 evaluation points (`e_idx = threadIdx.x >> 5`) in lockstep
 /// over the same 32 rows, cutting DRAM/L2 traffic 3x with pure warp-shuffle reduction (0 SMEM).
-pub(crate) unsafe fn launch_jit_uni(
+pub(crate) unsafe fn launch_jit_uni_batch(
     func: CuFunction,
-    n_blocks: u32,
-    n_groups: u32,
+    total_tiles: u32,
     stream: *mut c_void,
-    mut a: UniLaunchArgs,
+    mut a: UniBatchLaunchArgs,
 ) {
     let api = jit_api().expect("CUDA JIT API must be initialized when launching JIT kernel");
-    let mut params: [*mut c_void; 12] = [
+    let mut params: [*mut c_void; 10] = [
         (&mut a.chip_layouts as *mut *const ChipLayoutC).cast(),
         (&mut a.trace_data as *mut *const c_void).cast(),
         (&mut a.public_values as *mut *const Felt).cast(),
         (&mut a.powers_of_alpha as *mut *const Ext).cast(),
         (&mut a.partial_lagrange as *mut *const Ext).cast(),
         (&mut a.powers_of_lambda as *mut *const Ext).cast(),
-        (&mut a.chip_idx as *mut u32).cast(),
-        (&mut a.chip_alpha_offset as *mut u32).cast(),
-        (&mut a.row_count as *mut u32).cast(),
-        (&mut a.tile_rows as *mut u32).cast(),
+        (&mut a.items as *mut *const UniBatchItem).cast(),
+        (&mut a.n_items as *mut u32).cast(),
         (&mut a.rest_point_dim as *mut u32).cast(),
         (&mut a.partials as *mut *mut Ext).cast(),
     ];
     let rc = (api.cu_launch_kernel)(
         func,
-        n_blocks,
-        n_groups,
+        total_tiles,
+        1,
         1,
         JIT_UNI_BLOCK_SIZE,
         1,
@@ -468,38 +480,35 @@ pub(crate) unsafe fn launch_jit_uni(
         params.as_mut_ptr(),
         std::ptr::null_mut(),
     );
-    assert_eq!(rc, 0, "cuLaunchKernel failed for zerocheck JIT uni kernel: err={rc}");
+    assert_eq!(rc, 0, "cuLaunchKernel failed for zerocheck JIT uni batch kernel: err={rc}");
 }
 
-/// Launch a JIT bivariate module kernel (`grid = (n_tiles, n_groups, 1)`, `block = 384`) on `stream`.
+/// Launch a batched JIT bivariate kernel (`grid = (total_tiles, 1, 1)`, `block = 384`) on `stream`.
 /// Each 384-thread block runs all 12 evaluation nodes (`e = threadIdx.x >> 5`) in lockstep over
 /// the same 32 quads, cutting L2 cache traffic ~10-12x with pure warp-shuffle reduction (0 SMEM).
-pub(crate) unsafe fn launch_jit_biv(
+pub(crate) unsafe fn launch_jit_biv_batch(
     func: CuFunction,
-    n_blocks: u32,
-    n_groups: u32,
+    total_tiles: u32,
     stream: *mut c_void,
-    mut a: BivLaunchArgs,
+    mut a: BivBatchLaunchArgs,
 ) {
     let api = jit_api().expect("CUDA JIT API must be initialized when launching JIT kernel");
-    let mut params: [*mut c_void; 12] = [
+    let mut params: [*mut c_void; 10] = [
         (&mut a.chip_layouts as *mut *const ChipLayoutC).cast(),
         (&mut a.trace_data as *mut *const Felt).cast(),
         (&mut a.public_values as *mut *const Felt).cast(),
         (&mut a.powers_of_alpha as *mut *const Ext).cast(),
         (&mut a.partial_lagrange as *mut *const Ext).cast(),
         (&mut a.powers_of_lambda as *mut *const Ext).cast(),
-        (&mut a.chip_idx as *mut u32).cast(),
-        (&mut a.chip_alpha_offset as *mut u32).cast(),
-        (&mut a.chip_height as *mut u32).cast(),
-        (&mut a.quad_count as *mut u32).cast(),
+        (&mut a.items as *mut *const BivBatchItem).cast(),
+        (&mut a.n_items as *mut u32).cast(),
         (&mut a.rest_point_dim as *mut u32).cast(),
         (&mut a.partials as *mut *mut Ext).cast(),
     ];
     let rc = (api.cu_launch_kernel)(
         func,
-        n_blocks,
-        n_groups,
+        total_tiles,
+        1,
         1,
         JIT_BIV_BLOCK_SIZE,
         1,
@@ -509,11 +518,11 @@ pub(crate) unsafe fn launch_jit_biv(
         params.as_mut_ptr(),
         std::ptr::null_mut(),
     );
-    assert_eq!(rc, 0, "cuLaunchKernel failed for zerocheck JIT biv kernel: err={rc}");
+    assert_eq!(rc, 0, "cuLaunchKernel failed for zerocheck JIT biv batch kernel: err={rc}");
 }
 
 // ============================================================================
-// Lazy Per-Chip Compilation + Disk Cache Orchestrator
+// Multi-Chip Greedy Disjoint Batch Cover + Disk Cache Orchestrator
 // ============================================================================
 
 /// Bounds concurrent NVRTC compilations across threads/machines so cold compile stays fast
@@ -555,217 +564,458 @@ fn nvrtc_sem() -> &'static NvrtcSemaphore {
         .get_or_init(|| NvrtcSemaphore { active: Mutex::new(0), cv: std::sync::Condvar::new() })
 }
 
-struct LoadedChipJit {
-    _modules: Vec<JitModule>,
-    /// One `blockIdx.y`-dispatched kernel pair per NVRTC module covering all Sequential chunks.
-    groups: Vec<JitChunkKernels>,
+struct LoadedBatchModule {
+    _module: JitModule,
+    kernels: BatchKernels,
 }
 
-/// Lazily compiled & disk-cached native SSA CUDA kernels for a single chip.
-///
-/// Unused chips (the majority of core precompiles on any given program) never
-/// pay NVRTC compile time, host memory, or device CUBIN memory. On first use,
-/// the chip's Sequential chunks are fused into kernel groups, bucketed by
-/// register tier, and compiled into `blockIdx.y`-dispatched NVRTC modules
-/// (or loaded from `~/.sp1/cache/zerocheck_jit/`), freeing host bytecode immediately.
-pub(crate) struct LazyChipJit {
-    chip_name: String,
-    pending: Mutex<Option<Vec<(usize, ChunkBytecode)>>>,
-    loaded: OnceLock<Option<LoadedChipJit>>,
+struct PendingBatchData {
+    groups: Vec<Vec<(ChunkBytecode, SsaChunk, usize)>>,
 }
 
-impl LazyChipJit {
-    /// Returns the module-level JIT kernels covering all Sequential chunks of this chip,
-    /// compiling/loading on first access. Returns `None` if JIT is disabled or compilation failed.
-    pub(crate) fn get_groups(&self) -> Option<&[JitChunkKernels]> {
-        let loaded = self.loaded.get_or_init(|| self.compile_and_load());
-        loaded.as_ref().map(|l| l.groups.as_slice())
-    }
+/// One shared NVRTC batch module containing up to `MAX_GROUPS_PER_BATCH_MODULE` fused chunk
+/// groups from one or more chips sharing the same `(uni_min_blocks, biv_min_blocks)` register
+/// tier. Compiled at most once (with disk CUBIN caching) and loaded into the active CUDA context
+/// on first use, freeing all host bytecode/SSA/CUBIN bytes immediately.
+struct LazyBatchModule {
+    label: String,
+    uni_min_blocks: u32,
+    biv_min_blocks: u32,
+    pending: Mutex<Option<PendingBatchData>>,
+    /// Holds the compiled/cached CUBIN bytes transiently until `loaded` takes them for
+    /// `cuModuleLoadData` and frees them.
+    prepared_bin: OnceLock<Mutex<Option<Vec<u8>>>>,
+    loaded: OnceLock<Option<LoadedBatchModule>>,
+}
 
-    /// Returns already-loaded JIT kernels without triggering compilation.
-    pub(crate) fn get_groups_if_loaded(&self) -> Option<&[JitChunkKernels]> {
-        self.loaded.get()?.as_ref().map(|l| l.groups.as_slice())
-    }
-
-    fn compile_and_load(&self) -> Option<LoadedChipJit> {
-        let seq_chunks = self.pending.lock().unwrap().take()?;
-        if seq_chunks.is_empty() {
-            return None;
-        }
-        let api = jit_api()?;
-        let (cc_major, cc_minor) = current_device_cc(api)?;
-
-        let total_chunks = seq_chunks.len();
-        let chunk_ssas: Vec<(ChunkBytecode, SsaChunk, usize)> = seq_chunks
-            .into_iter()
-            .map(|(_, bc)| {
-                let ssa = build_ssa_chunk(&bc);
-                let live_nodes = ssa.live.iter().filter(|&&l| l).count();
-                (bc, ssa, live_nodes)
-            })
-            .collect();
-
-        // Greedily pack chunks into fused kernel groups within `(MAX_CHUNKS_PER_GROUP, MAX_GROUP_LIVE_NODES)`.
-        let mut group_ranges: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
-        let mut g_start = 0usize;
-        let mut g_nodes = 0usize;
-        for (idx, (_, _, nodes)) in chunk_ssas.iter().enumerate() {
-            let count = idx - g_start;
-            if count > 0
-                && (count >= MAX_CHUNKS_PER_GROUP || g_nodes + nodes > MAX_GROUP_LIVE_NODES)
-            {
-                group_ranges.push((g_start..idx, g_nodes));
-                g_start = idx;
-                g_nodes = 0;
-            }
-            g_nodes += nodes;
-        }
-        if g_start < chunk_ssas.len() {
-            group_ranges.push((g_start..chunk_ssas.len(), g_nodes));
-        }
-
-        // Precompute schedules and classify each group by its `uni_ext` register tier (`5`, `4`,
-        // or `2` blocks/SM for 96-thread = 3-warp blocks, corresponding to 128, 168, and 255
-        // regs/thread across the 4 SM sub-partitions) so high-register groups never drag
-        // lower-register groups down in occupancy or suffer heavy register spilling.
-        struct GroupSpec {
-            range: std::ops::Range<usize>,
-            live_nodes: usize,
-            uni_min_blocks: u32,
-            biv_min_blocks: u32,
-        }
-        let mut tier_hi_occ: Vec<GroupSpec> = Vec::new();
-        let mut tier_mid_occ: Vec<GroupSpec> = Vec::new();
-        let mut tier_lo_occ: Vec<GroupSpec> = Vec::new();
-        for (range, live_nodes) in group_ranges {
-            let mut max_uni_regs = 0i32;
-            let mut max_biv_regs = 0i32;
-            for (_, ssa, _) in &chunk_ssas[range.clone()] {
-                let (_, pu) = plan_ssa_chunk(ssa, true);
-                let (_, pb) = plan_ssa_chunk(ssa, false);
-                max_uni_regs = max_uni_regs.max(pu);
-                max_biv_regs = max_biv_regs.max(pb);
-            }
-            // 96 threads = 3 warps/block across 4 sub-partitions:
-            //   5 blocks/SM -> 15 warps (max 4/subp) -> 128 regs/thread (31.3% occ)
-            //   4 blocks/SM -> 12 warps (3/subp)     -> 168 regs/thread (25.0% occ)
-            //   2 blocks/SM ->  6 warps (max 2/subp) -> 255 regs/thread (12.5% occ)
-            let uni_min_blocks = if max_uni_regs <= 56 {
-                5
-            } else if max_uni_regs <= 96 {
-                4
-            } else {
-                2
+impl LazyBatchModule {
+    /// Compile (or load from disk cache) the CUBIN/PTX bytes for this batch module.
+    /// Safe to invoke from background worker threads without an active CUDA context.
+    /// Returns `true` if NVRTC actually ran (cache miss).
+    fn prepare_bin(&self, api: &CudaJitApi, cc_major: i32, cc_minor: i32) -> bool {
+        let mut ran_nvrtc = false;
+        let _ = self.prepared_bin.get_or_init(|| {
+            let Some(pending) = self.pending.lock().unwrap().take() else {
+                return Mutex::new(None);
             };
-            // 384 threads = 12 warps/block (exact 3 warps/sub-partition):
-            //   2 blocks/SM -> 24 warps (6/subp) ->  80 regs/thread (50.0% occ, 1 KiB/col L1)
-            //   1 block /SM -> 12 warps (3/subp) -> 168 regs/thread (25.0% occ, 512 B/col L1)
-            let biv_min_blocks = if max_biv_regs <= 48 { 2 } else { 1 };
-            let spec = GroupSpec { range, live_nodes, uni_min_blocks, biv_min_blocks };
-            match uni_min_blocks {
-                5 => tier_hi_occ.push(spec),
-                4 => tier_mid_occ.push(spec),
-                _ => tier_lo_occ.push(spec),
-            }
-        }
+            let group_slices: Vec<&[(ChunkBytecode, SsaChunk, usize)]> =
+                pending.groups.iter().map(|g| g.as_slice()).collect();
+            let source = generate_module_cuda_source(
+                &group_slices,
+                self.uni_min_blocks,
+                self.biv_min_blocks,
+            );
+            drop(pending);
 
-        let total_groups = tier_hi_occ.len() + tier_mid_occ.len() + tier_lo_occ.len();
-        let mut mod_groups_list: Vec<Vec<GroupSpec>> = Vec::new();
-        for tier_groups in [tier_hi_occ, tier_mid_occ, tier_lo_occ] {
-            let mut cur: Vec<GroupSpec> = Vec::new();
-            let mut m_nodes = 0usize;
-            for spec in tier_groups {
-                if !cur.is_empty()
-                    && (cur.len() >= MAX_GROUPS_PER_MODULE
-                        || m_nodes + spec.live_nodes > MAX_MODULE_LIVE_NODES)
-                {
-                    mod_groups_list.push(std::mem::take(&mut cur));
-                    m_nodes = 0;
-                }
-                m_nodes += spec.live_nodes;
-                cur.push(spec);
-            }
-            if !cur.is_empty() {
-                mod_groups_list.push(cur);
-            }
-        }
+            let cache_dir = cache_directory();
+            let (h1, h2) = fnv1a_128(CACHE_VERSION, cc_major, cc_minor, &source);
+            let cache_path = cache_dir.as_ref().map(|dir| {
+                dir.join(format!("{CACHE_VERSION}_sm{cc_major}{cc_minor}_{h1:016x}{h2:016x}.bin"))
+            });
 
-        let cache_dir = cache_directory();
-        let t0 = std::time::Instant::now();
-        let compiled_any = std::sync::atomic::AtomicBool::new(false);
-
-        // Compile/read all module binaries with bounded concurrency (NVRTC is thread-safe and
-        // does not require a CUDA context), then load CUmodules on this CUDA thread.
-        let num_mods = mod_groups_list.len();
-        let mut mod_bins: Vec<Option<Vec<u8>>> = (0..num_mods).map(|_| None).collect();
-        let next_mod = std::sync::atomic::AtomicUsize::new(0);
-        let worker_count = num_mods.min(MAX_CONCURRENT_NVRTC);
-
-        let chunk_ssas_ref = &chunk_ssas;
-        let mod_groups_ref = &mod_groups_list;
-        let cache_dir_ref = &cache_dir;
-        let chip_name = self.chip_name.as_str();
-        let compiled_any_ref = &compiled_any;
-        let next_mod_ref = &next_mod;
-        let results_mutex = Mutex::new(&mut mod_bins);
-
-        std::thread::scope(|s| {
-            for _ in 0..worker_count {
-                let results_mutex = &results_mutex;
-                s.spawn(move || loop {
-                    let mod_idx = next_mod_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if mod_idx >= num_mods {
-                        break;
-                    }
-                    let specs = &mod_groups_ref[mod_idx];
-                    let uni_min_blocks = specs.iter().map(|g| g.uni_min_blocks).min().unwrap_or(2);
-                    let biv_min_blocks = specs.iter().map(|g| g.biv_min_blocks).min().unwrap_or(2);
-                    let mod_group_slices: Vec<&[(ChunkBytecode, SsaChunk, usize)]> =
-                        specs.iter().map(|g| &chunk_ssas_ref[g.range.clone()]).collect();
-                    let source = generate_module_cuda_source(
-                        &mod_group_slices,
-                        uni_min_blocks,
-                        biv_min_blocks,
-                    );
-                    let (h1, h2) = fnv1a_128(CACHE_VERSION, cc_major, cc_minor, &source);
-                    let cache_path = cache_dir_ref.as_ref().map(|dir| {
-                        dir.join(format!(
-                            "{CACHE_VERSION}_sm{cc_major}{cc_minor}_{h1:016x}{h2:016x}.bin"
-                        ))
-                    });
-
-                    let bin = if let Some(cached) =
-                        cache_path.as_ref().and_then(|p| std::fs::read(p).ok())
-                    {
-                        drop(source);
+            let bin = if let Some(cached) = cache_path.as_ref().and_then(|p| std::fs::read(p).ok())
+            {
+                drop(source);
+                Some(cached)
+            } else {
+                ran_nvrtc = true;
+                let _permit = nvrtc_sem().acquire();
+                let b =
+                    if let Some(cached) = cache_path.as_ref().and_then(|p| std::fs::read(p).ok()) {
                         Some(cached)
                     } else {
-                        compiled_any_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                        let _permit = nvrtc_sem().acquire();
-                        let b = if let Some(cached) =
-                            cache_path.as_ref().and_then(|p| std::fs::read(p).ok())
-                        {
-                            Some(cached)
-                        } else {
-                            let mod_name = format!("{chip_name}_m{mod_idx}");
-                            let compiled =
-                                compile_nvrtc(api, &mod_name, &source, cc_major, cc_minor);
-                            if let (Some(bytes), Some(path)) = (&compiled, &cache_path) {
-                                if let Some(dir) = cache_dir_ref {
-                                    let _ = std::fs::create_dir_all(dir);
-                                }
-                                write_cache_atomic(path, bytes);
+                        let t0 = std::time::Instant::now();
+                        let compiled = compile_nvrtc(api, &self.label, &source, cc_major, cc_minor);
+                        if let (Some(bytes), Some(path)) = (&compiled, &cache_path) {
+                            if let Some(dir) = &cache_dir {
+                                let _ = std::fs::create_dir_all(dir);
                             }
-                            compiled
-                        };
-                        drop(source);
-                        b
+                            write_cache_atomic(path, bytes);
+                            if std::env::var("SP1_GPU_ZEROCHECK_TIMING").is_ok() {
+                                tracing::info!(
+                                    "zerocheck JIT: compiled batch {} (uni={}, biv={}) in {:?}",
+                                    self.label,
+                                    self.uni_min_blocks,
+                                    self.biv_min_blocks,
+                                    t0.elapsed()
+                                );
+                            }
+                        }
+                        compiled
                     };
-                    results_mutex.lock().unwrap()[mod_idx] = bin;
-                });
+                drop(source);
+                b
+            };
+            Mutex::new(bin)
+        });
+        ran_nvrtc
+    }
+
+    /// Load the `CUmodule` on the calling CUDA thread (at most once) and return its kernels.
+    fn get_or_load(&self, api: &CudaJitApi, cc_major: i32, cc_minor: i32) -> Option<BatchKernels> {
+        let loaded = self.loaded.get_or_init(|| {
+            self.prepare_bin(api, cc_major, cc_minor);
+            let bin = self.prepared_bin.get()?.lock().unwrap().take()?;
+            let mut module: CuModule = std::ptr::null_mut();
+            let rc = unsafe { (api.cu_module_load_data)(&mut module, bin.as_ptr().cast()) };
+            drop(bin);
+            if rc != 0 || module.is_null() {
+                tracing::warn!(
+                    "zerocheck JIT: cuModuleLoadData failed for batch {} (err={rc}); using interpreter",
+                    self.label
+                );
+                return None;
+            }
+            let jit_mod = JitModule { module };
+            let uni_ext_batch = get_module_fn(api, module, "zc_uni_ext_batch");
+            let biv_kb_batch = get_module_fn(api, module, "zc_biv_kb_batch");
+            match (uni_ext_batch, biv_kb_batch) {
+                (Some(ue), Some(bk)) => Some(LoadedBatchModule {
+                    _module: jit_mod,
+                    kernels: BatchKernels { uni_ext_batch: ue, biv_kb_batch: bk },
+                }),
+                _ => {
+                    tracing::warn!(
+                        "zerocheck JIT: failed to resolve batch {}; using interpreter",
+                        self.label
+                    );
+                    None
+                }
             }
         });
-        drop(results_mutex);
+        loaded.as_ref().map(|l| l.kernels)
+    }
+
+    #[inline]
+    fn get_loaded_fast(&self) -> Option<Option<BatchKernels>> {
+        self.loaded.get().map(|opt| opt.as_ref().map(|l| l.kernels))
+    }
+}
+
+/// Identifies one fused chunk group of a chip inside its assigned multi-chip batch module.
+#[derive(Clone, Copy)]
+pub(crate) struct ChipGroupLoc {
+    pub batch_id: usize,
+    pub local_group_id: u32,
+}
+
+enum ChipJitSlot {
+    Empty,
+    Pending(String, Vec<ChunkBytecode>),
+    Assigned(Arc<[ChipGroupLoc]>),
+}
+
+struct MachineJitState {
+    chips: Vec<ChipJitSlot>,
+    batches: Vec<Arc<LazyBatchModule>>,
+}
+
+/// Machine-wide lazy multi-chip batch JIT manager.
+///
+/// Uses a **Greedy Disjoint Batch Cover**:
+/// - Unused chips (e.g. uninvoked precompiles) are never compiled.
+/// - Every active chip is assigned to batch modules **at most once**, packing all newly seen
+///   active chips' fused groups together by `(uni_min_blocks, biv_min_blocks)` register tier into
+///   shared `zc_uni_ext_batch` / `zc_biv_kb_batch` modules.
+/// - Hot-path lookups acquire only a shared `RwLock::read` with zero NVRTC/CUDA-load locking.
+pub(crate) struct MachineJit {
+    state: RwLock<MachineJitState>,
+}
+
+/// Resolved batch-module assignment for a shard's active chips.
+pub(crate) struct ShardBatchResolution {
+    /// For each active chip that is 100% covered by successfully loaded batch modules:
+    /// `(shard_chip_idx, chip_group_locs)`.
+    pub handled_chips: Vec<(u32, Arc<[ChipGroupLoc]>)>,
+    /// Loaded `BatchKernels` indexed by `batch_id` (only entries referenced by `handled_chips`
+    /// are guaranteed `Some`).
+    pub batch_kernels: Vec<Option<BatchKernels>>,
+}
+
+impl MachineJit {
+    /// Resolve batch modules for a shard's active chips.
+    ///
+    /// - `chips`: slice of `(shard_chip_idx, machine_chip_idx, allow_compile)`.
+    ///   Chips with `allow_compile == true` trigger greedy disjoint batch assignment & compilation
+    ///   if they have not yet been assigned; chips with `allow_compile == false` are included only
+    ///   if already assigned and loaded.
+    pub(crate) fn resolve_shard_batches(
+        &self,
+        chips: &[(u32, u32, bool)],
+    ) -> Option<ShardBatchResolution> {
+        let api = jit_api()?;
+
+        // ---- Fast path: shared read lock (99.9% of all rounds/shards) ----
+        {
+            let state = self.state.read().unwrap();
+            let mut needs_slow = false;
+            let mut max_batch_id = 0usize;
+            for &(_, m_idx, allow_compile) in chips {
+                match &state.chips[m_idx as usize] {
+                    ChipJitSlot::Pending(_, _) if allow_compile => {
+                        needs_slow = true;
+                        break;
+                    }
+                    ChipJitSlot::Assigned(locs) => {
+                        for loc in locs.iter() {
+                            if state.batches[loc.batch_id].get_loaded_fast().is_none() {
+                                needs_slow = true;
+                                break;
+                            }
+                            max_batch_id = max_batch_id.max(loc.batch_id + 1);
+                        }
+                        if needs_slow {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !needs_slow {
+                let mut batch_kernels: Vec<Option<BatchKernels>> = vec![None; max_batch_id];
+                let mut handled_chips: Vec<(u32, Arc<[ChipGroupLoc]>)> =
+                    Vec::with_capacity(chips.len());
+                for &(shard_idx, m_idx, _) in chips {
+                    if let ChipJitSlot::Assigned(locs) = &state.chips[m_idx as usize] {
+                        let mut all_ok = !locs.is_empty();
+                        for loc in locs.iter() {
+                            match state.batches[loc.batch_id].get_loaded_fast() {
+                                Some(Some(k)) => batch_kernels[loc.batch_id] = Some(k),
+                                _ => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_ok {
+                            handled_chips.push((shard_idx, Arc::clone(locs)));
+                        }
+                    }
+                }
+                return Some(ShardBatchResolution { handled_chips, batch_kernels });
+            }
+        }
+
+        // ---- Slow path: assign any pending chips, then compile/load outside the lock ----
+        let (cc_major, cc_minor) = current_device_cc(api)?;
+
+        let (chip_locs, batches_to_load): (
+            Vec<(u32, Arc<[ChipGroupLoc]>)>,
+            Vec<(usize, Arc<LazyBatchModule>)>,
+        ) = {
+            let mut state = self.state.write().unwrap();
+
+            // Collect newly active pending chips in deterministic `machine_chip_idx` order so
+            // batch groupings and on-disk CUBIN cache keys stay stable across runs.
+            let mut pending_m_indices: Vec<usize> = chips
+                .iter()
+                .filter_map(|&(_, m_idx, allow_compile)| {
+                    if allow_compile
+                        && matches!(state.chips[m_idx as usize], ChipJitSlot::Pending(_, _))
+                    {
+                        Some(m_idx as usize)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            pending_m_indices.sort_unstable();
+            pending_m_indices.dedup();
+
+            if !pending_m_indices.is_empty() {
+                struct PendingGroupSpec {
+                    m_idx: usize,
+                    chip_name: String,
+                    chunks: Vec<(ChunkBytecode, SsaChunk, usize)>,
+                    live_nodes: usize,
+                    uni_min_blocks: u32,
+                    biv_min_blocks: u32,
+                }
+
+                // 6 buckets keyed by `(uni_min_blocks, biv_min_blocks)`.
+                const TIER_KEYS: [(u32, u32); 6] = [(5, 2), (5, 1), (4, 2), (4, 1), (2, 2), (2, 1)];
+                let mut buckets: [Vec<PendingGroupSpec>; 6] = std::array::from_fn(|_| Vec::new());
+
+                for &m_idx in &pending_m_indices {
+                    let slot = std::mem::replace(&mut state.chips[m_idx], ChipJitSlot::Empty);
+                    let ChipJitSlot::Pending(chip_name, seq_chunks) = slot else {
+                        continue;
+                    };
+                    if seq_chunks.is_empty() {
+                        continue;
+                    }
+                    let chunk_ssas: Vec<(ChunkBytecode, SsaChunk, usize)> = seq_chunks
+                        .into_iter()
+                        .map(|bc| {
+                            let ssa = build_ssa_chunk(&bc);
+                            let live_nodes = ssa.live.iter().filter(|&&l| l).count();
+                            (bc, ssa, live_nodes)
+                        })
+                        .collect();
+
+                    // Greedily pack chunks of this chip into fused kernel groups.
+                    let mut group_ranges: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+                    let mut g_start = 0usize;
+                    let mut g_nodes = 0usize;
+                    for (idx, (_, _, nodes)) in chunk_ssas.iter().enumerate() {
+                        let count = idx - g_start;
+                        if count > 0
+                            && (count >= MAX_CHUNKS_PER_GROUP
+                                || g_nodes + nodes > MAX_GROUP_LIVE_NODES)
+                        {
+                            group_ranges.push((g_start..idx, g_nodes));
+                            g_start = idx;
+                            g_nodes = 0;
+                        }
+                        g_nodes += nodes;
+                    }
+                    if g_start < chunk_ssas.len() {
+                        group_ranges.push((g_start..chunk_ssas.len(), g_nodes));
+                    }
+
+                    // Split `chunk_ssas` into owned per-group vecs without cloning.
+                    let mut chunk_iter = chunk_ssas.into_iter();
+                    for (range, live_nodes) in group_ranges {
+                        let group_chunks: Vec<(ChunkBytecode, SsaChunk, usize)> =
+                            chunk_iter.by_ref().take(range.len()).collect();
+                        let mut max_uni_regs = 0i32;
+                        let mut max_biv_regs = 0i32;
+                        for (_, ssa, _) in &group_chunks {
+                            let (_, pu) = plan_ssa_chunk(ssa, true);
+                            let (_, pb) = plan_ssa_chunk(ssa, false);
+                            max_uni_regs = max_uni_regs.max(pu);
+                            max_biv_regs = max_biv_regs.max(pb);
+                        }
+                        let uni_min_blocks = if max_uni_regs <= 56 {
+                            5
+                        } else if max_uni_regs <= 96 {
+                            4
+                        } else {
+                            2
+                        };
+                        let biv_min_blocks = if max_biv_regs <= 48 { 2 } else { 1 };
+                        let b_idx = TIER_KEYS
+                            .iter()
+                            .position(|&k| k == (uni_min_blocks, biv_min_blocks))
+                            .unwrap_or(5);
+                        buckets[b_idx].push(PendingGroupSpec {
+                            m_idx,
+                            chip_name: chip_name.clone(),
+                            chunks: group_chunks,
+                            live_nodes,
+                            uni_min_blocks,
+                            biv_min_blocks,
+                        });
+                    }
+                }
+
+                // Pack each register-tier bucket into shared `LazyBatchModule`s.
+                let mut per_chip_locs: HashMap<usize, Vec<ChipGroupLoc>> =
+                    HashMap::with_capacity(pending_m_indices.len());
+                for bucket in buckets {
+                    if bucket.is_empty() {
+                        continue;
+                    }
+                    let mut cur: Vec<PendingGroupSpec> = Vec::new();
+                    let mut m_nodes = 0usize;
+                    let flush = |cur: &mut Vec<PendingGroupSpec>,
+                                 state: &mut MachineJitState,
+                                 per_chip_locs: &mut HashMap<usize, Vec<ChipGroupLoc>>| {
+                        if cur.is_empty() {
+                            return;
+                        }
+                        let batch_id = state.batches.len();
+                        let uni_min_blocks = cur[0].uni_min_blocks;
+                        let biv_min_blocks = cur[0].biv_min_blocks;
+                        let first_name = cur[0].chip_name.clone();
+                        let n_groups = cur.len();
+                        let label = format!("b{batch_id}_{first_name}_g{n_groups}");
+                        let mut groups_data = Vec::with_capacity(n_groups);
+                        for (local_g, spec) in cur.drain(..).enumerate() {
+                            per_chip_locs.entry(spec.m_idx).or_default().push(ChipGroupLoc {
+                                batch_id,
+                                local_group_id: local_g as u32,
+                            });
+                            groups_data.push(spec.chunks);
+                        }
+                        state.batches.push(Arc::new(LazyBatchModule {
+                            label,
+                            uni_min_blocks,
+                            biv_min_blocks,
+                            pending: Mutex::new(Some(PendingBatchData { groups: groups_data })),
+                            prepared_bin: OnceLock::new(),
+                            loaded: OnceLock::new(),
+                        }));
+                    };
+
+                    for spec in bucket {
+                        if !cur.is_empty()
+                            && (cur.len() >= MAX_GROUPS_PER_BATCH_MODULE
+                                || m_nodes + spec.live_nodes > MAX_BATCH_MODULE_LIVE_NODES)
+                        {
+                            flush(&mut cur, &mut state, &mut per_chip_locs);
+                            m_nodes = 0;
+                        }
+                        m_nodes += spec.live_nodes;
+                        cur.push(spec);
+                    }
+                    flush(&mut cur, &mut state, &mut per_chip_locs);
+                }
+
+                for (m_idx, locs) in per_chip_locs {
+                    state.chips[m_idx] = ChipJitSlot::Assigned(locs.into());
+                }
+            }
+
+            // Collect assigned chip locations and unique batch handles referenced by this shard.
+            let mut chip_locs: Vec<(u32, Arc<[ChipGroupLoc]>)> = Vec::with_capacity(chips.len());
+            let mut seen_batches: Vec<bool> = vec![false; state.batches.len()];
+            let mut batches_to_load: Vec<(usize, Arc<LazyBatchModule>)> = Vec::new();
+            for &(shard_idx, m_idx, _) in chips {
+                if let ChipJitSlot::Assigned(locs) = &state.chips[m_idx as usize] {
+                    chip_locs.push((shard_idx, Arc::clone(locs)));
+                    for loc in locs.iter() {
+                        if !seen_batches[loc.batch_id] {
+                            seen_batches[loc.batch_id] = true;
+                            batches_to_load
+                                .push((loc.batch_id, Arc::clone(&state.batches[loc.batch_id])));
+                        }
+                    }
+                }
+            }
+            (chip_locs, batches_to_load)
+        };
+
+        // Parallel NVRTC compile / disk cache read for any uncompiled batches (no CUDA context needed).
+        let uncompiled: Vec<&Arc<LazyBatchModule>> = batches_to_load
+            .iter()
+            .filter_map(|(_, b)| (b.prepared_bin.get().is_none()).then_some(b))
+            .collect();
+        let compiled_any = std::sync::atomic::AtomicBool::new(false);
+        if uncompiled.len() > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = uncompiled.len().min(MAX_CONCURRENT_NVRTC);
+            let uncompiled_ref = &uncompiled;
+            let next_ref = &next;
+            let compiled_any_ref = &compiled_any;
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(move || loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= uncompiled_ref.len() {
+                            break;
+                        }
+                        if uncompiled_ref[idx].prepare_bin(api, cc_major, cc_minor) {
+                            compiled_any_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+        } else if let Some(b) = uncompiled.first() {
+            if b.prepare_bin(api, cc_major, cc_minor) {
+                compiled_any.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         #[cfg(target_os = "linux")]
         if compiled_any.load(std::sync::atomic::Ordering::Relaxed) {
             extern "C" {
@@ -776,99 +1026,57 @@ impl LazyChipJit {
             }
         }
 
-        let mut modules: Vec<JitModule> = Vec::with_capacity(num_mods);
-        let mut groups: Vec<JitChunkKernels> = Vec::with_capacity(num_mods);
-
-        for (mod_idx, (specs, bin_opt)) in
-            mod_groups_list.into_iter().zip(mod_bins.into_iter()).enumerate()
-        {
-            let bin = bin_opt?;
-            let mut module: CuModule = std::ptr::null_mut();
-            let rc = unsafe { (api.cu_module_load_data)(&mut module, bin.as_ptr().cast()) };
-            drop(bin);
-            if rc != 0 || module.is_null() {
-                tracing::warn!(
-                    "zerocheck JIT: cuModuleLoadData failed for chip {} mod {mod_idx} (err={rc}); using interpreter",
-                    self.chip_name
-                );
-                return None;
-            }
-            let jit_mod = JitModule { module };
-            let uni_ext = get_module_fn(api, module, "zc_uni_ext_mod");
-            let biv_kb = get_module_fn(api, module, "zc_biv_kb_mod");
-            match (uni_ext, biv_kb) {
-                (Some(ue), Some(bk)) => {
-                    groups.push(JitChunkKernels {
-                        uni_ext: ue,
-                        biv_kb: bk,
-                        n_groups: specs.len() as u32,
-                    });
-                }
-                _ => {
-                    tracing::warn!(
-                        "zerocheck JIT: failed to resolve module {mod_idx} for chip {}; using interpreter",
-                        self.chip_name
-                    );
-                    return None;
-                }
-            }
-            modules.push(jit_mod);
+        // Load CUmodules on the calling CUDA thread.
+        let max_batch_id = batches_to_load.iter().map(|&(id, _)| id + 1).max().unwrap_or(0);
+        let mut batch_kernels: Vec<Option<BatchKernels>> = vec![None; max_batch_id];
+        for (batch_id, batch) in &batches_to_load {
+            batch_kernels[*batch_id] = batch.get_or_load(api, cc_major, cc_minor);
         }
 
-        // Free host bytecode & SSA immediately once all modules are loaded.
-        drop(chunk_ssas);
+        // Only mark a chip as JIT-handled if EVERY batch containing one of its groups loaded cleanly.
+        let handled_chips: Vec<(u32, Arc<[ChipGroupLoc]>)> = chip_locs
+            .into_iter()
+            .filter(|(_, locs)| {
+                !locs.is_empty() && locs.iter().all(|loc| batch_kernels[loc.batch_id].is_some())
+            })
+            .collect();
 
-        if compiled_any.load(std::sync::atomic::Ordering::Relaxed)
-            && std::env::var("SP1_GPU_ZEROCHECK_TIMING").is_ok()
-        {
-            tracing::info!(
-                "zerocheck JIT: compiled chip {} ({} chunks -> {} fused groups, {} modules) in {:?}",
-                self.chip_name,
-                total_chunks,
-                total_groups,
-                modules.len(),
-                t0.elapsed()
-            );
-        }
-
-        Some(LoadedChipJit { _modules: modules, groups })
+        Some(ShardBatchResolution { handled_chips, batch_kernels })
     }
 }
 
-/// Prepare lazy per-chip JIT handles for all chips in `compiled`, consuming their
-/// Sequential [`ChunkBytecode`]s without extra cloning.
+/// Prepare a machine-wide lazy multi-chip batch JIT manager, consuming every chip's Sequential
+/// [`ChunkBytecode`]s without extra cloning.
 ///
-/// Returns `None` entries if `SP1_GPU_ZEROCHECK_NO_JIT` is set, if `libcuda`/`libnvrtc`
-/// are unavailable, or for chips without Sequential chunks.
-pub(crate) fn prepare_machine_jit(compiled: Vec<CompiledChip>) -> Vec<Option<Arc<LazyChipJit>>> {
+/// Returns `None` if `SP1_GPU_ZEROCHECK_NO_JIT` is set or `libcuda`/`libnvrtc` are unavailable.
+pub(crate) fn prepare_machine_jit(compiled: Vec<CompiledChip>) -> Option<Arc<MachineJit>> {
     let jit_enabled = std::env::var("SP1_GPU_ZEROCHECK_NO_JIT").is_err() && jit_api().is_some();
     if !jit_enabled {
-        return vec![None; compiled.len()];
+        return None;
     }
 
-    compiled
+    let chips: Vec<ChipJitSlot> = compiled
         .into_iter()
         .map(|chip| {
-            let seq_chunks: Vec<(usize, ChunkBytecode)> = chip
+            let seq_chunks: Vec<ChunkBytecode> = chip
                 .chunks
                 .into_iter()
-                .enumerate()
-                .filter_map(|(ci, ch)| match ch {
-                    CompiledChunk::Sequential(bc) => Some((ci, bc)),
+                .filter_map(|ch| match ch {
+                    CompiledChunk::Sequential(bc) => Some(bc),
                     CompiledChunk::ColumnTile(_) => None,
                 })
                 .collect();
             if seq_chunks.is_empty() {
-                None
+                ChipJitSlot::Empty
             } else {
-                Some(Arc::new(LazyChipJit {
-                    chip_name: chip.name,
-                    pending: Mutex::new(Some(seq_chunks)),
-                    loaded: OnceLock::new(),
-                }))
+                ChipJitSlot::Pending(chip.name, seq_chunks)
             }
         })
-        .collect()
+        .collect();
+
+    Some(Arc::new(MachineJit {
+        state: RwLock::new(MachineJitState { chips, batches: Vec::new() }),
+    }))
 }
 
 fn current_device_cc(api: &CudaJitApi) -> Option<(i32, i32)> {
@@ -1316,6 +1524,28 @@ struct ChipLayout {
     uint32_t _pad;
 };
 
+struct __align__(16) UniBatchItem {
+    uint32_t tile_end;
+    uint32_t tile_start;
+    uint32_t chip_idx;
+    uint32_t chip_alpha_offset;
+    uint32_t row_count;
+    uint32_t group_id;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+
+struct __align__(16) BivBatchItem {
+    uint32_t tile_end;
+    uint32_t tile_start;
+    uint32_t chip_idx;
+    uint32_t chip_alpha_offset;
+    uint32_t chip_height;
+    uint32_t quad_count;
+    uint32_t group_id;
+    uint32_t _pad;
+};
+
 __device__ __forceinline__ uint32_t kb_add(uint32_t a, uint32_t b) {
     uint32_t s = a + b;
     return min(s, s - KB_MOD);
@@ -1566,26 +1796,28 @@ __device__ __noinline__ Acc64 ext_mul_add64_ptr(
     return acc;
 }
 
-// Branchless linear interpolation of an Ext4 pair at e_idx in {0, 1, 2} (e in {0, 2, 4}) using
-// block-uniform weights (w0, w1, w_bias) = (1, 0, 0), (-1, 2, p), (-3, 4, 3p).
-// Straight-line (0 CFG branches) and __forceinline__ so ptxas overlaps all leaf LDG.128 loads
-// across the SSA DAG (full MLP) without CALL.ABS ABI register-save overhead or NVRTC CFG blowup.
+// Zero-IMAD branchless linear interpolation of an Ext4 pair at e_idx in {0, 1, 2} (e in {0, 2, 4})
+// using warp-uniform masks `m1 = -(e_idx >= 1u)` and `m2 = -(e_idx == 2u)`:
+//   e_idx=0: z
+//   e_idx=1: z + 2*(o - z)
+//   e_idx=2: z + 4*(o - z)
+// Eliminates 20 FMA-Heavy IMADs + 64-bit shifts per leaf load, offloading leaf interpolation
+// completely onto the underutilized ALU pipe while keeping 0 CFG branches for full LDG.128 MLP.
 // Both p[0] and p[1] reside in the same 32-byte L2/DRAM sector (`row_idx << 1`).
 __device__ __forceinline__ Ext4 interp_pair_ext_fast(
     const Ext4* __restrict__ p,
-    int w0,
-    int w1,
-    int64_t w_bias
+    uint32_t m1,
+    uint32_t m2
 ) {
     Ext4 z = load_ext(p, 0ULL);
     Ext4 o = load_ext(p, 1ULL);
     Ext4 r;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        int64_t s = w_bias + (int64_t)w0 * (int64_t)z.v[i] + (int64_t)w1 * (int64_t)o.v[i];
-        uint32_t q = (uint32_t)((uint64_t)s >> 31);
-        uint32_t u = (uint32_t)s + q * (0u - KB_MOD);
-        r.v[i] = min(u, u - KB_MOD);
+        uint32_t d = kb_sub(o.v[i], z.v[i]);
+        uint32_t d2 = kb_double(d) & m1;
+        uint32_t r1 = kb_add(z.v[i], d2);
+        r.v[i] = kb_add(r1, d2 & m2);
     }
     return r;
 }
@@ -2121,9 +2353,8 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
     const Ext4* __restrict__ powers_of_alpha,
     uint64_t h64,
     uint32_t chip_alpha_offset,
-    int w0,
-    int w1,
-    int64_t w_bias
+    uint32_t m1,
+    uint32_t m2
 ) {{"#
     );
     emit_hoisted_publics_group(out, ssas, "    ");
@@ -2177,7 +2408,7 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                     };
                     let _ = writeln!(
                         out,
-                        "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, w0, w1, w_bias);",
+                        "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, m1, m2);",
                         leaf.col
                     );
                     if emit_asserts {
@@ -2336,34 +2567,41 @@ fn emit_uni_ext_module_kernel(
     let _ = writeln!(
         out,
         r#"
-extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext_mod(
+extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext_batch(
     const ChipLayout* __restrict__ chip_layouts,
     const Ext4* __restrict__ trace_data,
     const uint32_t* __restrict__ public_values,
     const Ext4* __restrict__ powers_of_alpha,
     const Ext4* __restrict__ partial_lagrange,
     const Ext4* __restrict__ powers_of_lambda,
-    uint32_t chip_idx,
-    uint32_t chip_alpha_offset,
-    uint32_t row_count,
-    uint32_t tile_rows,
+    const UniBatchItem* __restrict__ items,
+    uint32_t n_items,
     uint32_t rest_point_dim,
     Ext4* __restrict__ partials
 ) {{
-    (void)tile_rows;
-    const uint32_t tile_idx = blockIdx.x;
+    const uint32_t bid = blockIdx.x;
+    uint32_t lo = 0u, hi = n_items - 1u;
+    while (lo < hi) {{
+        uint32_t mid = (lo + hi) >> 1;
+        if (bid < __ldg(&items[mid].tile_end)) {{
+            hi = mid;
+        }} else {{
+            lo = mid + 1u;
+        }}
+    }}
+    const UniBatchItem it = items[lo];
+    const uint32_t local_tile = bid - it.tile_start;
     const uint32_t e_idx = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t row_idx = tile_idx * 32u + lane;
+    const uint32_t row_idx = local_tile * 32u + lane;
     const uint32_t row_limit = 1u << rest_point_dim;
-    const bool active = (row_idx < row_count) && (row_idx < row_limit);
+    const bool active = (row_idx < it.row_count) && (row_idx < row_limit);
     Ext4 thread_acc = ext_zero();
     if (active) {{
-        const ChipLayout lay = chip_layouts[chip_idx];
-        const uint64_t h64 = (uint64_t)row_count << 1;
-        const int w0 = 1 - 2 * (int)e_idx;
-        const int w1 = 2 * (int)e_idx;
-        const int64_t w_bias = (int64_t)(w0 < 0 ? -w0 : 0) * (int64_t)KB_MOD;
+        const ChipLayout lay = chip_layouts[it.chip_idx];
+        const uint64_t h64 = (uint64_t)it.row_count << 1;
+        const uint32_t m1 = 0u - (uint32_t)(e_idx >= 1u);
+        const uint32_t m2 = 0u - (uint32_t)(e_idx == 2u);
         const Ext4* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1);
         const Ext4* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1);
         Ext4 acc = ext_zero();"#
@@ -2372,14 +2610,14 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
     if mod_groups.len() == 1 {
         let _ = writeln!(
             out,
-            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, w0, w1, w_bias);"
+            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, m1, m2);"
         );
     } else {
-        let _ = writeln!(out, "        switch (blockIdx.y) {{");
+        let _ = writeln!(out, "        switch (it.group_id) {{");
         for local_g in 0..mod_groups.len() {
             let _ = writeln!(
                 out,
-                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, w0, w1, w_bias); break;"
+                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, m1, m2); break;"
             );
         }
         let _ = writeln!(out, "        default: break;\n        }}");
@@ -2392,9 +2630,8 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
     }}
     Ext4 warp_sum = warp_reduce_ext(thread_acc);
     if (lane == 0u) {{
-        Ext4 lambda = load_ext(powers_of_lambda, chip_idx);
-        const uint64_t out_block = (uint64_t)blockIdx.y * (uint64_t)gridDim.x + (uint64_t)tile_idx;
-        store_ext(partials, out_block * 3ULL + (uint64_t)e_idx, ext_mul(warp_sum, lambda));
+        Ext4 lambda = load_ext(powers_of_lambda, it.chip_idx);
+        store_ext(partials, (uint64_t)bid * 3ULL + (uint64_t)e_idx, ext_mul(warp_sum, lambda));
     }}
 }}"#
     );
@@ -2548,31 +2785,40 @@ fn emit_biv_kb_module_kernel(
     let _ = writeln!(
         out,
         r#"
-extern "C" __global__ __launch_bounds__(384, {min_blocks_per_sm}) void zc_biv_kb_mod(
+extern "C" __global__ __launch_bounds__(384, {min_blocks_per_sm}) void zc_biv_kb_batch(
     const ChipLayout* __restrict__ chip_layouts,
     const uint32_t* __restrict__ trace_data,
     const uint32_t* __restrict__ public_values,
     const Ext4* __restrict__ powers_of_alpha,
     const Ext4* __restrict__ partial_lagrange,
     const Ext4* __restrict__ powers_of_lambda,
-    uint32_t chip_idx,
-    uint32_t chip_alpha_offset,
-    uint32_t chip_height,
-    uint32_t quad_count,
+    const BivBatchItem* __restrict__ items,
+    uint32_t n_items,
     uint32_t rest_point_dim,
     Ext4* __restrict__ partials
 ) {{
-    const uint32_t tile_idx = blockIdx.x;
+    const uint32_t bid = blockIdx.x;
+    uint32_t lo = 0u, hi = n_items - 1u;
+    while (lo < hi) {{
+        uint32_t mid = (lo + hi) >> 1;
+        if (bid < __ldg(&items[mid].tile_end)) {{
+            hi = mid;
+        }} else {{
+            lo = mid + 1u;
+        }}
+    }}
+    const BivBatchItem it = items[lo];
+    const uint32_t local_tile = bid - it.tile_start;
     const int e = (int)(threadIdx.x >> 5);
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t quad_idx = tile_idx * 32u + lane;
+    const uint32_t quad_idx = local_tile * 32u + lane;
     const uint32_t row_limit = 1u << rest_point_dim;
-    const bool active = (quad_idx < quad_count) && (quad_idx < row_limit);
+    const bool active = (quad_idx < it.quad_count) && (quad_idx < row_limit);
     Ext4 thread_acc = ext_zero();
     if (active) {{
-        const ChipLayout lay = chip_layouts[chip_idx];
-        const uint64_t h64 = (uint64_t)chip_height;
-        const bool full_quad = ((quad_idx << 2) | 3u) < chip_height;
+        const ChipLayout lay = chip_layouts[it.chip_idx];
+        const uint64_t h64 = (uint64_t)it.chip_height;
+        const bool full_quad = ((quad_idx << 2) | 3u) < it.chip_height;
         const uint32_t hi_off = full_quad ? 2u : 0u;
         int ax0, ax1, ay0, ay1;
         switch (e) {{
@@ -2604,14 +2850,14 @@ extern "C" __global__ __launch_bounds__(384, {min_blocks_per_sm}) void zc_biv_kb
     if mod_groups.len() == 1 {
         let _ = writeln!(
             out,
-            "        acc = zc_biv_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, hi_off, w00, w01, w10, w11, w_bias);"
+            "        acc = zc_biv_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, hi_off, w00, w01, w10, w11, w_bias);"
         );
     } else {
-        let _ = writeln!(out, "        switch (blockIdx.y) {{");
+        let _ = writeln!(out, "        switch (it.group_id) {{");
         for local_g in 0..mod_groups.len() {
             let _ = writeln!(
                 out,
-                "        case {local_g}u: acc = zc_biv_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, chip_alpha_offset, hi_off, w00, w01, w10, w11, w_bias); break;"
+                "        case {local_g}u: acc = zc_biv_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, hi_off, w00, w01, w10, w11, w_bias); break;"
             );
         }
         let _ = writeln!(out, "        default: break;\n        }}");
@@ -2624,9 +2870,8 @@ extern "C" __global__ __launch_bounds__(384, {min_blocks_per_sm}) void zc_biv_kb
     }}
     Ext4 warp_sum = warp_reduce_ext(thread_acc);
     if (lane == 0u) {{
-        Ext4 lambda = load_ext(powers_of_lambda, chip_idx);
-        const uint64_t out_block = (uint64_t)blockIdx.y * (uint64_t)gridDim.x + (uint64_t)tile_idx;
-        store_ext(partials, out_block * 12ULL + (uint64_t)e, ext_mul(warp_sum, lambda));
+        Ext4 lambda = load_ext(powers_of_lambda, it.chip_idx);
+        store_ext(partials, (uint64_t)bid * 12ULL + (uint64_t)e, ext_mul(warp_sum, lambda));
     }}
 }}"#
     );

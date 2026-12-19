@@ -697,11 +697,11 @@ impl ZeroTraceEval {
 #[derive(Clone)]
 pub(crate) struct CompiledChipDevice {
     pub chip_idx: u32,
+    /// Stable index of this chip inside `MachineBytecode::chips` / `MachineJit`.
+    pub machine_chip_idx: u32,
     pub main_width: u32,
     pub prep_width: u32,
     pub chunks: Vec<ChunkDeviceBufs>,
-    /// Lazy per-chip native SSA CUDA JIT compiler/cache handle.
-    pub jit: Option<std::sync::Arc<crate::jit::LazyChipJit>>,
     /// Pre-folded host evaluator for `padded_row_adjustment`.
     pub zero_trace_eval: Arc<ZeroTraceEval>,
 }
@@ -735,6 +735,8 @@ pub struct MachineBytecode {
     pub(crate) chips: Vec<CompiledChipDevice>,
     /// Chip name → index into `chips`, for per-shard subset selection.
     pub(crate) chip_index: BTreeMap<String, usize>,
+    /// Machine-wide lazy multi-chip batch native SSA CUDA JIT compiler/cache.
+    pub(crate) jit: Option<Arc<crate::jit::MachineJit>>,
 }
 
 // SAFETY: `ChunkDeviceBufs`/`CompiledChipDevice` hold raw device pointers
@@ -886,12 +888,12 @@ pub(crate) fn upload_compiled_bytecode(
             )
         })
         .collect();
-    let lazy_jits = crate::jit::prepare_machine_jit(compiled);
+    let machine_jit = crate::jit::prepare_machine_jit(compiled);
 
     let mut device_chips = Vec::with_capacity(chip_meta.len());
     let mut chip_index = BTreeMap::new();
-    for (((name, chip_idx, main_width, prep_width, zero_trace_eval), offsets), jit) in
-        chip_meta.into_iter().zip(chip_offsets.iter()).zip(lazy_jits)
+    for ((name, chip_idx, main_width, prep_width, zero_trace_eval), offsets) in
+        chip_meta.into_iter().zip(chip_offsets.iter())
     {
         // SAFETY: each `o.<arr>.0` is the start offset into its corresponding
         // flat buffer, computed during the upload pass above by running a
@@ -922,13 +924,14 @@ pub(crate) fn upload_compiled_bytecode(
                 n_terms: o.terms.1 as u32,
             })
             .collect();
+        let machine_chip_idx = device_chips.len() as u32;
         chip_index.insert(name, device_chips.len());
         device_chips.push(CompiledChipDevice {
             chip_idx,
+            machine_chip_idx,
             main_width,
             prep_width,
             chunks,
-            jit,
             zero_trace_eval,
         });
     }
@@ -956,6 +959,7 @@ pub(crate) fn upload_compiled_bytecode(
         host_flat_assert_alphas: flat_assert_alphas,
         chips: device_chips,
         chip_index,
+        jit: machine_jit,
     }
 }
 
@@ -1038,6 +1042,8 @@ pub(crate) struct ZeroCheckJaggedPoly<'b, K: Field> {
     // buffer and refill in place; only re-allocate when the new payload
     // exceeds the cached capacity.
     pub cached_seq_dispatch: [Option<Buffer<BlockDispatchC, TaskScope>>; 2],
+    pub cached_jit_uni_items: Option<Buffer<crate::jit::UniBatchItem, TaskScope>>,
+    pub cached_jit_biv_items: Option<Buffer<crate::jit::BivBatchItem, TaskScope>>,
     pub cached_shared_output: Option<Buffer<Ext, TaskScope>>,
     pub cached_totals_buf: Option<Buffer<Ext, TaskScope>>,
 
@@ -1324,6 +1330,8 @@ where
         gkr_vec: None,
         gkr_scratch: None,
         cached_seq_dispatch: [None, None],
+        cached_jit_uni_items: None,
+        cached_jit_biv_items: None,
         cached_shared_output: None,
         cached_totals_buf: None,
         scan_block_counter,
@@ -1795,8 +1803,7 @@ where
         }
     }
 
-    // ---- Sequential chunks: module-level `blockIdx.y` JIT native SSA + interpreter fallback ----
-    // `(chip_idx, func, n_groups, row_count, tile_rows, n_blocks)`
+    // ---- Sequential chunks: multi-chip batched JIT native SSA + interpreter fallback ----
     let jit_min_rows: u32 = {
         static JIT_MIN_ROWS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         *JIT_MIN_ROWS.get_or_init(|| {
@@ -1806,28 +1813,77 @@ where
                 .unwrap_or(128)
         })
     };
-    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32, u32, u32)> = Vec::new();
+    struct JitUniBatchLaunch {
+        func: *mut std::ffi::c_void,
+        items_offset: usize,
+        n_items: u32,
+        total_tiles: u32,
+    }
+    let mut all_uni_items: Vec<crate::jit::UniBatchItem> = Vec::new();
+    let mut jit_launches: Vec<JitUniBatchLaunch> = Vec::new();
     let mut chip_jit_handled = vec![false; poly.compiled.len()];
     if <TaskScope as EvalKernels<K>>::supports_jit_uni() {
-        for chip in poly.compiled.iter() {
-            let chip_idx = chip.chip_idx;
-            let row_count = poly.layout_tracker.chip_height_elements(chip_idx as usize) / 2;
-            if row_count == 0 {
-                continue;
-            }
-            let modules = if row_count >= jit_min_rows {
-                chip.jit.as_ref().and_then(|j| j.get_groups())
-            } else {
-                chip.jit.as_ref().and_then(|j| j.get_groups_if_loaded())
-            };
-            if let Some(modules) = modules {
-                let tile_rows = crate::jit::adaptive_uni_tile_rows(row_count);
-                let n_blocks = row_count.div_ceil(tile_rows);
-                for m in modules {
-                    jit_launches
-                        .push((chip_idx, m.uni_ext, m.n_groups, row_count, tile_rows, n_blocks));
+        if let Some(machine_jit) = poly.machine_bytecode.jit.as_ref() {
+            let mut chip_row_counts = vec![0u32; poly.compiled.len()];
+            let mut chip_reqs: Vec<(u32, u32, bool)> = Vec::with_capacity(poly.compiled.len());
+            for chip in poly.compiled.iter() {
+                let chip_idx = chip.chip_idx;
+                let row_count = poly.layout_tracker.chip_height_elements(chip_idx as usize) / 2;
+                if row_count == 0 {
+                    continue;
                 }
-                chip_jit_handled[chip_idx as usize] = true;
+                chip_row_counts[chip_idx as usize] = row_count;
+                chip_reqs.push((chip_idx, chip.machine_chip_idx, row_count >= jit_min_rows));
+            }
+            if let Some(res) = machine_jit.resolve_shard_batches(&chip_reqs) {
+                let n_batches = res.batch_kernels.len();
+                let mut per_batch: Vec<Vec<(u32, u32, u32, u32)>> =
+                    (0..n_batches).map(|_| Vec::new()).collect();
+                for (chip_idx, locs) in res.handled_chips {
+                    let row_count = chip_row_counts[chip_idx as usize];
+                    let tile_rows = crate::jit::adaptive_uni_tile_rows(row_count);
+                    let n_tiles = row_count.div_ceil(tile_rows);
+                    for loc in locs.iter() {
+                        per_batch[loc.batch_id].push((
+                            chip_idx,
+                            row_count,
+                            n_tiles,
+                            loc.local_group_id,
+                        ));
+                    }
+                    chip_jit_handled[chip_idx as usize] = true;
+                }
+                for (batch_id, mut entries) in per_batch.into_iter().enumerate() {
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    let func = res.batch_kernels[batch_id].unwrap().uni_ext_batch;
+                    // Longest-processing-time-first within each batch to avoid wave-tail stragglers.
+                    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+                    let items_offset = all_uni_items.len();
+                    let n_items = entries.len() as u32;
+                    let mut tile_cursor = 0u32;
+                    for (chip_idx, row_count, n_tiles, group_id) in entries {
+                        let tile_start = tile_cursor;
+                        tile_cursor += n_tiles;
+                        all_uni_items.push(crate::jit::UniBatchItem {
+                            tile_end: tile_cursor,
+                            tile_start,
+                            chip_idx,
+                            chip_alpha_offset: poly.chip_alpha_offset[chip_idx as usize],
+                            row_count,
+                            group_id,
+                            _pad0: 0,
+                            _pad1: 0,
+                        });
+                    }
+                    jit_launches.push(JitUniBatchLaunch {
+                        func,
+                        items_offset,
+                        n_items,
+                        total_tiles: tile_cursor,
+                    });
+                }
             }
         }
     }
@@ -1855,7 +1911,7 @@ where
         }
     }
     // Longest-processing-time-first ordering for multi-stream load balancing.
-    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.5 * a.2));
+    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.total_tiles));
 
     // ---- 1D pre-collapsed GKR evaluation sizing ----
     let gkr_eval_params: Option<(u32, u32)> = poly.gkr_vec.as_ref().and_then(|(_, n_elems)| {
@@ -1873,9 +1929,9 @@ where
     let mut tier_slot: [usize; 2] = [0, 0];
     let mut jit_slots: Vec<usize> = Vec::with_capacity(jit_launches.len());
     let mut total_slots: usize = 0;
-    for &(_, _, n_groups, _, _, n_blocks) in &jit_launches {
+    for launch in &jit_launches {
         jit_slots.push(total_slots);
-        total_slots += (n_blocks as usize) * (n_groups as usize) * NUM_EVAL_POINT;
+        total_slots += (launch.total_tiles as usize) * NUM_EVAL_POINT;
     }
     for t in 0..2 {
         tier_slot[t] = total_slots;
@@ -1905,7 +1961,7 @@ where
     let shared_output_ptr =
         ensure_uninit_buffer(&mut poly.cached_shared_output, total_slots, backend).as_mut_ptr();
 
-    // ---- Launch Sequential chunks (JIT native SSA kernels + any interpreter tiers) ----
+    // ---- Launch Sequential chunks (batched JIT native SSA kernels + any interpreter tiers) ----
     let jit_pool_guard = if jit_launches.len() > 1 {
         Some(crate::jit::JitStreamPoolGuard::checkout())
     } else {
@@ -1914,26 +1970,25 @@ where
     let mut jit_n_aux: usize = 0;
     let raw_stream = backend.raw_stream();
     if !jit_launches.is_empty() {
+        let items_dev_ptr =
+            refill_buffer(&mut poly.cached_jit_uni_items, &all_uni_items, backend).as_ptr();
         let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
-            let (chip_idx, func, n_groups, row_count, tile_rows, n_blocks) = jit_launches[i];
+            let launch = &jit_launches[i];
             let out_ptr = unsafe { shared_output_ptr.add(jit_slots[i]) };
             unsafe {
-                crate::jit::launch_jit_uni(
-                    func,
-                    n_blocks,
-                    n_groups,
+                crate::jit::launch_jit_uni_batch(
+                    launch.func,
+                    launch.total_tiles,
                     stream,
-                    crate::jit::UniLaunchArgs {
+                    crate::jit::UniBatchLaunchArgs {
                         chip_layouts: chip_layouts_ptr,
                         trace_data: trace_ptr.cast(),
                         public_values: poly.public_values.as_ptr(),
                         powers_of_alpha: poly.powers_of_alpha.as_ptr(),
                         partial_lagrange: partial_lagrange.as_ptr(),
                         powers_of_lambda: poly.powers_of_lambda.as_ptr(),
-                        chip_idx,
-                        chip_alpha_offset: poly.chip_alpha_offset[chip_idx as usize],
-                        row_count,
-                        tile_rows,
+                        items: items_dev_ptr.add(launch.items_offset),
+                        n_items: launch.n_items,
                         rest_point_dim,
                         partials: out_ptr,
                     },
@@ -2281,30 +2336,77 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         }
     };
 
-    // ---- Sequential chunks over row QUADRUPLES: module-level JIT + interpreter fallback ----
-    // `(chip_idx, biv_fn, n_groups, chip_height, quad_count, n_tiles)`
-    let mut jit_launches: Vec<(u32, *mut std::ffi::c_void, u32, u32, u32, u32)> = Vec::new();
+    // ---- Sequential chunks over row QUADRUPLES: multi-chip batched JIT + interpreter fallback ----
+    struct JitBivBatchLaunch {
+        func: *mut std::ffi::c_void,
+        items_offset: usize,
+        n_items: u32,
+        total_tiles: u32,
+    }
+    let mut all_biv_items: Vec<crate::jit::BivBatchItem> = Vec::new();
+    let mut jit_launches: Vec<JitBivBatchLaunch> = Vec::new();
     let mut chip_jit_handled = vec![false; poly.compiled.len()];
-    for chip in poly.compiled.iter() {
-        let chip_idx = chip.chip_idx;
-        let chip_height = poly.layout_tracker.chip_height_elements(chip_idx as usize);
-        let quad_count = chip_height.div_ceil(4);
-        if quad_count == 0 {
-            continue;
-        }
-        if let Some(modules) = chip.jit.as_ref().and_then(|j| j.get_groups()) {
-            let n_tiles = quad_count.div_ceil(crate::jit::JIT_TILE_SIZE);
-            for m in modules {
-                jit_launches.push((
-                    chip_idx,
-                    m.biv_kb,
-                    m.n_groups,
-                    chip_height,
-                    quad_count,
-                    n_tiles,
-                ));
+    if let Some(machine_jit) = poly.machine_bytecode.jit.as_ref() {
+        let mut chip_heights = vec![(0u32, 0u32); poly.compiled.len()];
+        let mut chip_reqs: Vec<(u32, u32, bool)> = Vec::with_capacity(poly.compiled.len());
+        for chip in poly.compiled.iter() {
+            let chip_idx = chip.chip_idx;
+            let chip_height = poly.layout_tracker.chip_height_elements(chip_idx as usize);
+            let quad_count = chip_height.div_ceil(4);
+            if quad_count == 0 {
+                continue;
             }
-            chip_jit_handled[chip_idx as usize] = true;
+            chip_heights[chip_idx as usize] = (chip_height, quad_count);
+            chip_reqs.push((chip_idx, chip.machine_chip_idx, true));
+        }
+        if let Some(res) = machine_jit.resolve_shard_batches(&chip_reqs) {
+            let n_batches = res.batch_kernels.len();
+            let mut per_batch: Vec<Vec<(u32, u32, u32, u32, u32)>> =
+                (0..n_batches).map(|_| Vec::new()).collect();
+            for (chip_idx, locs) in res.handled_chips {
+                let (chip_height, quad_count) = chip_heights[chip_idx as usize];
+                let n_tiles = quad_count.div_ceil(crate::jit::JIT_TILE_SIZE);
+                for loc in locs.iter() {
+                    per_batch[loc.batch_id].push((
+                        chip_idx,
+                        chip_height,
+                        quad_count,
+                        n_tiles,
+                        loc.local_group_id,
+                    ));
+                }
+                chip_jit_handled[chip_idx as usize] = true;
+            }
+            for (batch_id, mut entries) in per_batch.into_iter().enumerate() {
+                if entries.is_empty() {
+                    continue;
+                }
+                let func = res.batch_kernels[batch_id].unwrap().biv_kb_batch;
+                entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.3));
+                let items_offset = all_biv_items.len();
+                let n_items = entries.len() as u32;
+                let mut tile_cursor = 0u32;
+                for (chip_idx, chip_height, quad_count, n_tiles, group_id) in entries {
+                    let tile_start = tile_cursor;
+                    tile_cursor += n_tiles;
+                    all_biv_items.push(crate::jit::BivBatchItem {
+                        tile_end: tile_cursor,
+                        tile_start,
+                        chip_idx,
+                        chip_alpha_offset: poly.chip_alpha_offset[chip_idx as usize],
+                        chip_height,
+                        quad_count,
+                        group_id,
+                        _pad: 0,
+                    });
+                }
+                jit_launches.push(JitBivBatchLaunch {
+                    func,
+                    items_offset,
+                    n_items,
+                    total_tiles: tile_cursor,
+                });
+            }
         }
     }
     let mut dispatch_tiers: [Vec<BlockDispatchC>; 2] = [Vec::new(), Vec::new()];
@@ -2331,7 +2433,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
             }
         }
     }
-    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.5 * a.2));
+    jit_launches.sort_unstable_by_key(|a| std::cmp::Reverse(a.total_tiles));
 
     // ---- 1D GKR pre-collapse + corner-reduction sizing ----
     const GKR_BUILD_BLOCK: u32 = 128;
@@ -2355,9 +2457,9 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     let mut tier_slot: [usize; 2] = [0, 0];
     let mut jit_slots: Vec<usize> = Vec::with_capacity(jit_launches.len());
     let mut node_slots: usize = 0;
-    for &(_, _, n_groups, _, _, n_tiles) in &jit_launches {
+    for launch in &jit_launches {
         jit_slots.push(node_slots);
-        node_slots += (n_tiles as usize) * (n_groups as usize) * NUM_NODES;
+        node_slots += (launch.total_tiles as usize) * NUM_NODES;
     }
     for t in 0..2 {
         tier_slot[t] = node_slots;
@@ -2378,34 +2480,34 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     let node_partials_ptr = node_partials.as_mut_ptr();
     let corner_partials_ptr = corner_partials.as_mut_ptr();
 
-    // ---- Launch bivariate Sequential chunks (JIT + any interpreter tiers) ----
+    // ---- Launch bivariate Sequential chunks (batched JIT + any interpreter tiers) ----
     let jit_pool_guard = if jit_launches.len() > 1 {
         Some(crate::jit::JitStreamPoolGuard::checkout())
     } else {
         None
     };
+    let mut jit_n_aux: usize = 0;
+    let raw_stream = backend.raw_stream();
     if !jit_launches.is_empty() {
-        let raw_stream = backend.raw_stream();
+        let items_dev_ptr =
+            refill_buffer(&mut poly.cached_jit_biv_items, &all_biv_items, backend).as_ptr();
         let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
-            let (chip_idx, func, n_groups, chip_height, quad_count, n_tiles) = jit_launches[i];
+            let launch = &jit_launches[i];
             let out_ptr = unsafe { node_partials_ptr.add(jit_slots[i]) };
             unsafe {
-                crate::jit::launch_jit_biv(
-                    func,
-                    n_tiles,
-                    n_groups,
+                crate::jit::launch_jit_biv_batch(
+                    launch.func,
+                    launch.total_tiles,
                     stream,
-                    crate::jit::BivLaunchArgs {
+                    crate::jit::BivBatchLaunchArgs {
                         chip_layouts: chip_layouts_ptr,
                         trace_data: trace_ptr,
                         public_values: poly.public_values.as_ptr(),
                         powers_of_alpha: poly.powers_of_alpha.as_ptr(),
                         partial_lagrange: partial_lagrange.as_ptr(),
                         powers_of_lambda: poly.powers_of_lambda.as_ptr(),
-                        chip_idx,
-                        chip_alpha_offset: poly.chip_alpha_offset[chip_idx as usize],
-                        chip_height,
-                        quad_count,
+                        items: items_dev_ptr.add(launch.items_offset),
+                        n_items: launch.n_items,
                         rest_point_dim,
                         partials: out_ptr,
                     },
@@ -2414,7 +2516,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         };
         if let Some(pool) = jit_pool_guard.as_ref() {
             unsafe {
-                pool.fan_out(raw_stream, jit_launches.len(), launch_one);
+                jit_n_aux = pool.fan_out_begin(raw_stream, jit_launches.len(), launch_one);
             }
         } else {
             launch_one(0, raw_stream);
@@ -2504,6 +2606,13 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     );
     debug_assert_eq!(built_blocks, corner_blocks);
     poly.gkr_vec = gkr_vec;
+
+    // Join JIT worker streams before aggregating all node partial sums.
+    if let Some(pool) = jit_pool_guard.as_ref() {
+        unsafe {
+            pool.fan_out_join(raw_stream, jit_n_aux);
+        }
+    }
 
     // ---- Device-side aggregation into 16 totals ----
     //
@@ -2712,6 +2821,8 @@ where
         gkr_vec: new_gkr_vec,
         gkr_scratch: new_gkr_scratch,
         cached_seq_dispatch: input.cached_seq_dispatch,
+        cached_jit_uni_items: input.cached_jit_uni_items,
+        cached_jit_biv_items: input.cached_jit_biv_items,
         cached_shared_output: input.cached_shared_output,
         cached_totals_buf: input.cached_totals_buf,
         scan_block_counter,
@@ -2854,6 +2965,8 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
         gkr_vec: new_gkr_vec,
         gkr_scratch: None,
         cached_seq_dispatch: input.cached_seq_dispatch,
+        cached_jit_uni_items: input.cached_jit_uni_items,
+        cached_jit_biv_items: input.cached_jit_biv_items,
         cached_shared_output: input.cached_shared_output,
         cached_totals_buf: input.cached_totals_buf,
         scan_block_counter,
@@ -2945,6 +3058,8 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
     drop(poly.gkr_vec);
     drop(poly.gkr_scratch);
     drop(poly.cached_seq_dispatch);
+    drop(poly.cached_jit_uni_items);
+    drop(poly.cached_jit_biv_items);
     drop(poly.cached_shared_output);
     drop(poly.cached_totals_buf);
     drop(poly.scan_block_counter);
