@@ -19,6 +19,7 @@
 #include "poseidon2/duplex_challenger_warp16.cuh"
 #include "sum_and_reduce/reduce.cuh"
 
+#include <atomic>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 
@@ -118,6 +119,52 @@ build_partial_lagrange_block(const ext_t* pt, uint32_t n_vars, ext_t* buf_a, ext
         nxt = tmp;
     }
     return cur;
+}
+
+__device__ __forceinline__ void build_partial_lagrange_to_dst(
+    const ext_t* pt,
+    uint32_t n_vars,
+    ext_t* dst,
+    ext_t* smem_a,
+    ext_t* smem_b,
+    ext_t* ws_tmp,
+    uint32_t smem_limit) {
+    const uint32_t tid = threadIdx.x;
+    if (n_vars == 0u) {
+        if (tid == 0u) {
+            ext_t::store(dst, 0u, ext_t::one());
+        }
+        __syncthreads();
+        return;
+    }
+    const uint32_t out_len = 1u << n_vars;
+    if (smem_a != nullptr && out_len <= smem_limit) {
+        if (tid == 0u) {
+            smem_a[0] = ext_t::one();
+        }
+        __syncthreads();
+        ext_t* cur = smem_a;
+        ext_t* nxt = smem_b;
+        for (uint32_t k = 0; k < n_vars; k++) {
+            const uint32_t half = 1u << k;
+            const ext_t z = ext_t::load(pt, k);
+            const ext_t one_minus_z = ext_t::one() - z;
+            ext_t* out = (k + 1u == n_vars) ? dst : nxt;
+            for (uint32_t i = tid; i < half; i += blockDim.x) {
+                const ext_t v = cur[i];
+                ext_t::store(out, i << 1, v * one_minus_z);
+                ext_t::store(out, (i << 1) | 1u, v * z);
+            }
+            __syncthreads();
+            ext_t* tmp = cur;
+            cur = nxt;
+            nxt = tmp;
+        }
+    } else {
+        ext_t* ba = (n_vars & 1u) ? ws_tmp : dst;
+        ext_t* bb = (n_vars & 1u) ? dst : ws_tmp;
+        build_partial_lagrange_block(pt, n_vars, ba, bb);
+    }
 }
 
 // Build an in-place partial Lagrange table of size 2^n_bits (n_bits <= 6) inside a single warp.
@@ -224,7 +271,7 @@ eval_cubic_device(const ext_t& c0, const ext_t& c1, const ext_t& c2, const ext_t
     return ((c3 * x + c2) * x + c1) * x + c0;
 }
 
-template <bool AlwaysPendingAlpha>
+template <bool AlwaysPendingAlpha, uint32_t SmemLayerExts = 1024u, uint32_t SmemEqIntExts = 256u>
 __device__ __forceinline__ void run_fused_tail_body(
     const ext_t* __restrict__ init_layer,
     const ext_t* __restrict__ init_eq_int,
@@ -252,7 +299,8 @@ __device__ __forceinline__ void run_fused_tail_body(
     ext_t s_eq_lo[64],
     ext_t s_eq_hi[64],
     ext_t* s_eq_int_a,
-    ext_t* s_eq_int_b) {
+    ext_t* s_eq_int_b,
+    ext_t* s_evals_out = nullptr) {
 
     const uint32_t tid = threadIdx.x;
     auto block = cg::this_thread_block();
@@ -261,8 +309,8 @@ __device__ __forceinline__ void run_fused_tail_body(
 
     constexpr size_t LAYER_STRIDE = static_cast<size_t>(LOGUP_FUSED_MAX_PAIRS) * 8u;
     constexpr size_t EQ_INT_STRIDE = static_cast<size_t>(1u) << LOGUP_FUSED_MAX_INT_VARS;
-    constexpr uint32_t SMEM_LAYER_EXTS = 1024u;
-    constexpr uint32_t SMEM_EQ_INT_EXTS = 256u;
+    constexpr uint32_t SMEM_LAYER_EXTS = SmemLayerExts;
+    constexpr uint32_t SMEM_EQ_INT_EXTS = SmemEqIntExts;
 
     ext_t* ws_layer_a = workspace;
     ext_t* ws_layer_b = ws_layer_a + LAYER_STRIDE;
@@ -282,7 +330,7 @@ __device__ __forceinline__ void run_fused_tail_body(
         return (cur == ws_eq_int_a) ? ws_eq_int_b : ws_eq_int_a;
     };
 
-    // Initialize eq_interaction (in SMEM whenever <= 256 ext_t).
+    // Initialize eq_interaction (in SMEM whenever <= SMEM_EQ_INT_EXTS ext_t).
     const ext_t* cur_eq_int = init_eq_int;
     if (cur_eq_int == nullptr) {
         ext_t* ba = ((1u << init_num_int_vars) <= SMEM_EQ_INT_EXTS) ? s_eq_int_a : ws_eq_int_a;
@@ -326,8 +374,16 @@ __device__ __forceinline__ void run_fused_tail_body(
             out_evals[1] = vf.numeratorOne;
             out_evals[2] = vf.denominatorZero;
             out_evals[3] = vf.denominatorOne;
+            if (s_evals_out != nullptr) {
+                s_evals_out[0] = vf.numeratorZero;
+                s_evals_out[1] = vf.numeratorOne;
+                s_evals_out[2] = vf.denominatorZero;
+                s_evals_out[3] = vf.denominatorOne;
+            }
             *out_final_claim = s_claim;
-            *out_challenger = s_ch;
+            if (out_challenger != nullptr) {
+                *out_challenger = s_ch;
+            }
         }
     };
 
@@ -1199,6 +1255,455 @@ __global__ void logupGkrEqRowFold2DevAlpha(
     }
 }
 
+__global__ void logupGkrChainInit(
+    AsyncGkrChainState* __restrict__ chain,
+    AsyncGkrLayerOutput* __restrict__ first_layer_out,
+    AsyncGkrChainInit init,
+    uint32_t init_dim,
+    uint32_t num_int_vars,
+    uint32_t build_eq_int,
+    ext_t* __restrict__ workspace) {
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        chain->hdr.challenger = init.challenger;
+        chain->hdr.claim = init.claim;
+        chain->hdr.eq_adjustment = init.eq_adjustment;
+        chain->hdr.padding_adjustment = init.padding_adjustment;
+        chain->hdr.lambda = init.lambda;
+        first_layer_out->claimed_sum = init.claim;
+    }
+    if (tid < init_dim) {
+        ext_t::store(chain->hdr.eval_point, tid, init.eval_point[tid]);
+    }
+    __syncthreads();
+    if (build_eq_int != 0u) {
+        __shared__ ext_t s_eq_a[512];
+        __shared__ ext_t s_eq_b[512];
+        constexpr size_t LAYER_STRIDE = static_cast<size_t>(LOGUP_FUSED_MAX_PAIRS) * 8u;
+        ext_t* ws_eq_int_a = workspace + 2u * LAYER_STRIDE;
+        build_partial_lagrange_to_dst(
+            chain->hdr.eval_point,
+            num_int_vars,
+            chain->eq_int,
+            s_eq_a,
+            s_eq_b,
+            ws_eq_int_a,
+            512u);
+    }
+}
+
+__global__ void logupGkrStepTwoRoundChain(
+    AsyncGkrChainState* __restrict__ chain,
+    AsyncGkrLayerOutput* __restrict__ layer_out,
+    const ext_t* __restrict__ grid_partials,
+    uint32_t grid_dim,
+    uint32_t round_idx,
+    uint32_t z_y_idx,
+    uint32_t z_x_idx) {
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;  // 0..8
+    const uint32_t lane = tid & 31u; // 0..31
+    auto block = cg::this_thread_block();
+    auto tile = cg::tiled_partition<32>(block);
+
+    __shared__ ext_t s_u[9];
+    __shared__ ext_t s_g[8];
+    __shared__ ext_t s_fac[3];
+    __shared__ ext_t s_inv[2];
+    __shared__ ext_t s_hdr[3]; // 0: eq_adj, 1: pad_adj, 2: claim
+    __shared__ ext_t s_fold[2];
+    __shared__ PackedDuplexState s_ch;
+    __shared__ ext_t s_poly[4];
+    __shared__ ext_t s_alpha;
+
+    if (warp < 9u) {
+        ext_t acc = ext_t::zero();
+        const ext_t* row = grid_partials + static_cast<size_t>(warp) * grid_dim;
+        for (uint32_t i = lane; i < grid_dim; i += 32u) {
+            acc += ext_t::load(row, i);
+        }
+        const ext_t slot_sum = cg::reduce(tile, acc, cg::plus<ext_t>());
+        if (lane == 0u) {
+            s_u[warp] = slot_sum;
+        }
+    }
+    __syncthreads();
+    if (warp != 0u) {
+        return;
+    }
+
+    const ext_t z_y = ext_t::load(chain->hdr.eval_point, z_y_idx);
+    const ext_t z_x = ext_t::load(chain->hdr.eval_point, z_x_idx);
+    const ext_t zero = ext_t::zero();
+    const ext_t one = ext_t::one();
+    const kb31_t inv_eight_kb = kb31_t::from_canonical_u32(1864368129u);
+    auto ext_mul4 = [](const ext_t& x) -> ext_t {
+        const ext_t x2 = x + x;
+        return x2 + x2;
+    };
+    const ext_t omzy = one - z_y;
+    const ext_t omzx = one - z_x;
+
+    if (tid == 0u) {
+        s_ch = chain->hdr.challenger;
+        s_hdr[0] = chain->hdr.eq_adjustment;
+        s_hdr[1] = chain->hdr.padding_adjustment;
+        s_hdr[2] = chain->hdr.claim;
+    }
+    if (tid < 2u) {
+        const ext_t z_mine = (tid == 0u) ? z_y : z_x;
+        const ext_t a_mine = one - z_mine;
+        const ext_t two_z_mine = z_mine + z_mine;
+        s_inv[tid] = (z_mine != zero && z_mine != one && two_z_mine != one)
+            ? (z_mine * a_mine).reciprocal()
+            : zero;
+    } else if (tid < 5u) {
+        const ext_t lhs = (tid < 4u) ? omzx : z_x;
+        const ext_t rhs = (tid == 3u) ? z_y : omzy;
+        s_fac[tid - 2u] = lhs * rhs;
+    }
+    __syncwarp();
+
+    if (tid < 9u) {
+        ext_t u_mine = s_u[tid];
+        if (round_idx > 0u) {
+            u_mine = u_mine * s_hdr[1];
+            s_u[tid] = u_mine;
+        }
+        if (tid < 7u) {
+            ext_t fac;
+            switch (tid) {
+                case 0u: fac = s_fac[0]; break;
+                case 1u: fac = s_fac[1]; break;
+                case 2u: fac = omzx; break;
+                case 3u: fac = s_fac[2]; break;
+                case 4u: fac = z_x; break;
+                case 5u: fac = omzy; break;
+                default: fac = z_y; break;
+            }
+            s_g[tid] = u_mine * fac;
+        } else if (tid == 7u) {
+            s_g[7] = u_mine;
+        }
+    }
+    __syncwarp();
+
+    kb31_t sponge_lane = (tid < 16u) ? s_ch.sponge_state[tid] : kb31_t::zero();
+    ext_t eq_adj = s_hdr[0];
+    ext_t pad_adj = s_hdr[1];
+    ext_t claim = s_hdr[2];
+    ext_t pad_adj_1 = zero;
+    ext_t alpha_1 = zero;
+
+#pragma unroll 1
+    for (uint32_t step = 0u; step < 2u; ++step) {
+        if (step == 1u) {
+            if (tid < 2u) {
+                const ext_t y0 = (tid == 0u) ? s_g[0] : s_g[5];
+                const ext_t y1 = (tid == 0u) ? s_g[1] : s_g[6];
+                const ext_t yh = ((tid == 0u) ? s_g[2] : s_g[7]) * inv_eight_kb;
+                ext_t c0, c1, c2, c3;
+                interpolate_gkr_with_inv_device(z_y, s_inv[0], y0, y1, yh, c0, c1, c2, c3);
+                s_fold[tid] = eval_cubic_device(c0, c1, c2, c3, s_alpha);
+            }
+            __syncwarp();
+        }
+
+        if (tid == 0u) {
+            ext_t ez, eh, z_cur, inv_cur;
+            if (step == 0u) {
+                const ext_t eq_corr = pad_adj - s_u[8];
+                ez = (s_g[0] + s_g[3] + eq_corr * omzy) * eq_adj;
+                eh = ((s_g[2] + s_g[4] + ext_mul4(eq_corr)) * inv_eight_kb) * eq_adj;
+                z_cur = z_y;
+                inv_cur = s_inv[0];
+            } else {
+                const ext_t eq_y_a1 = z_y * alpha_1 + omzy * (one - alpha_1);
+                pad_adj_1 = pad_adj * eq_y_a1;
+                const ext_t eq_corr2 = pad_adj_1 - s_u[8] * eq_y_a1;
+                ez = (s_fold[0] + eq_corr2 * omzx) * eq_adj;
+                eh = ((s_fold[1] + ext_mul4(eq_corr2)) * inv_eight_kb) * eq_adj;
+                z_cur = z_x;
+                inv_cur = s_inv[1];
+            }
+            const ext_t e1 = claim - ez;
+            ext_t c0, c1, c2, c3;
+            interpolate_gkr_with_inv_device(z_cur, inv_cur, ez, e1, eh, c0, c1, c2, c3);
+            s_poly[0] = c0;
+            s_poly[1] = c1;
+            s_poly[2] = c2;
+            s_poly[3] = c3;
+            const uint32_t p_off = (round_idx + step) * 4u;
+            layer_out->polys[p_off + 0u] = c0;
+            layer_out->polys[p_off + 1u] = c1;
+            layer_out->polys[p_off + 2u] = c2;
+            layer_out->polys[p_off + 3u] = c3;
+        }
+        __syncwarp();
+
+        if (tid < 16u) {
+            duplex_observe_poly4_and_sample_warp16(sponge_lane, s_ch, s_poly, s_alpha, tid);
+        }
+        __syncwarp();
+
+        if (tid == 0u) {
+            const ext_t alpha = s_alpha;
+            layer_out->alphas[round_idx + step] = alpha;
+            claim = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha);
+            if (step == 0u) {
+                alpha_1 = alpha;
+            } else {
+                chain->hdr.prev_alpha = alpha_1;
+                chain->hdr.cur_alpha = alpha;
+                chain->hdr.claim = claim;
+                chain->hdr.padding_adjustment = pad_adj_1 * (z_x * alpha + omzx * (one - alpha));
+            }
+        }
+        __syncwarp();
+    }
+
+    if (tid < 16u) {
+        s_ch.sponge_state[tid] = sponge_lane;
+    }
+    __syncwarp();
+    if (tid == 0u) {
+        chain->hdr.challenger = s_ch;
+    }
+}
+
+__global__ void logupGkrStepUnivarChain(
+    AsyncGkrChainState* __restrict__ chain,
+    AsyncGkrLayerOutput* __restrict__ layer_out,
+    const ext_t* __restrict__ univar_partials,
+    uint32_t grid_dim,
+    uint32_t round_idx,
+    uint32_t z_cur_idx,
+    uint32_t apply_prev_eq,
+    uint32_t z_prev_idx) {
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;  // 0..2
+    const uint32_t lane = tid & 31u; // 0..31
+    auto block = cg::this_thread_block();
+    auto tile = cg::tiled_partition<32>(block);
+
+    __shared__ ext_t s_u[3];
+    if (warp < 3u) {
+        ext_t acc = ext_t::zero();
+        const ext_t* row = univar_partials + static_cast<size_t>(warp) * grid_dim;
+        for (uint32_t i = lane; i < grid_dim; i += 32u) {
+            acc += ext_t::load(row, i);
+        }
+        const ext_t slot_sum = cg::reduce(tile, acc, cg::plus<ext_t>());
+        if (lane == 0u) {
+            s_u[warp] = slot_sum;
+        }
+    }
+    __syncthreads();
+    if (warp != 0u) {
+        return;
+    }
+
+    const ext_t uZero = s_u[0];
+    const ext_t uHalf = s_u[1];
+    const ext_t uEq = s_u[2];
+
+    __shared__ PackedDuplexState s_ch;
+    __shared__ ext_t s_poly[4];
+    __shared__ ext_t s_alpha;
+
+    if (tid == 0u) {
+        const ext_t z_cur = ext_t::load(chain->hdr.eval_point, z_cur_idx);
+        s_ch = chain->hdr.challenger;
+        const ext_t one = ext_t::one();
+        const ext_t inv_eight = ext_t(kb31_t::from_canonical_u32(1864368129u));
+        const ext_t four = ext_t(kb31_t::from_canonical_u32(4u));
+
+        ext_t pad_adj = chain->hdr.padding_adjustment;
+        if (apply_prev_eq != 0u) {
+            const ext_t z_prev = ext_t::load(chain->hdr.eval_point, z_prev_idx);
+            const ext_t a_prev = chain->hdr.cur_alpha;
+            pad_adj = pad_adj * (z_prev * a_prev + (one - z_prev) * (one - a_prev));
+            chain->hdr.padding_adjustment = pad_adj;
+        }
+        const ext_t eq_adj = chain->hdr.eq_adjustment;
+        const ext_t blkZero = uZero * pad_adj;
+        const ext_t blkHalf = uHalf * pad_adj;
+        const ext_t blkEq = uEq * pad_adj;
+        const ext_t eq_corr = pad_adj - blkEq;
+        const ext_t ez = (blkZero + eq_corr) * (one - z_cur) * eq_adj;
+        const ext_t eh = (blkHalf + eq_corr * four) * inv_eight * eq_adj;
+        const ext_t e1 = chain->hdr.claim - ez;
+
+        ext_t c0, c1, c2, c3;
+        interpolate_gkr_device(z_cur, ez, e1, eh, c0, c1, c2, c3);
+        s_poly[0] = c0;
+        s_poly[1] = c1;
+        s_poly[2] = c2;
+        s_poly[3] = c3;
+        layer_out->polys[round_idx * 4u + 0u] = c0;
+        layer_out->polys[round_idx * 4u + 1u] = c1;
+        layer_out->polys[round_idx * 4u + 2u] = c2;
+        layer_out->polys[round_idx * 4u + 3u] = c3;
+    }
+    __syncwarp();
+    if (tid < 16u) {
+        kb31_t sponge_lane = s_ch.sponge_state[tid];
+        duplex_observe_poly4_and_sample_warp16(sponge_lane, s_ch, s_poly, s_alpha, tid);
+        s_ch.sponge_state[tid] = sponge_lane;
+    }
+    __syncwarp();
+    if (tid == 0u) {
+        const ext_t alpha = s_alpha;
+        layer_out->alphas[round_idx] = alpha;
+        chain->hdr.cur_alpha = alpha;
+        chain->hdr.claim = eval_cubic_device(s_poly[0], s_poly[1], s_poly[2], s_poly[3], alpha);
+        chain->hdr.challenger = s_ch;
+    }
+}
+
+__global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
+    const ext_t* __restrict__ init_layer,
+    const ext_t* __restrict__ init_eq_int,
+    uint32_t init_height,
+    uint32_t init_num_row_vars,
+    uint32_t init_num_int_vars,
+    FusedDepthMeta meta,
+    uint32_t round_offset,
+    uint32_t total_vars,
+    uint32_t has_pending_alpha,
+    uint32_t do_observe_evals,
+    uint32_t has_next_layer,
+    uint32_t next_needs_eq_int,
+    ext_t* __restrict__ workspace,
+    AsyncGkrChainState* __restrict__ chain,
+    AsyncGkrLayerOutput* __restrict__ layer_out,
+    AsyncGkrLayerOutput* __restrict__ next_layer_out) {
+
+    const uint32_t tid = threadIdx.x;
+    extern __shared__ ext_t s_dyn[];
+    ext_t* s_layer_a = s_dyn;
+    ext_t* s_layer_b = s_layer_a + LOGUP_FUSED_SMEM_LAYER_EXTS;
+    ext_t* s_eq_int_a = s_layer_b + LOGUP_FUSED_SMEM_LAYER_EXTS;
+    ext_t* s_eq_int_b = s_eq_int_a + LOGUP_FUSED_SMEM_EQ_INT_EXTS;
+
+    __shared__ ext_t s_eq_lo[64];
+    __shared__ ext_t s_eq_hi[64];
+    __shared__ FusedPointArg s_point;
+    __shared__ FusedDepthMeta s_meta;
+    __shared__ ext_t s_reduce[3][8];
+    __shared__ ext_t s_alpha;
+    __shared__ ext_t s_claim;
+    __shared__ ext_t s_eq_adj;
+    __shared__ ext_t s_pad_adj;
+    __shared__ ext_t s_lambda;
+    __shared__ PackedDuplexState s_ch;
+    __shared__ ext_t s_evals[4];
+    __shared__ ext_t s_last_coord;
+
+    const uint32_t rem_vars = init_num_row_vars + init_num_int_vars;
+    if (tid == 0u) {
+        s_claim = chain->hdr.claim;
+        s_eq_adj = chain->hdr.eq_adjustment;
+        s_pad_adj = chain->hdr.padding_adjustment;
+        s_alpha = chain->hdr.cur_alpha;
+        s_lambda = chain->hdr.lambda;
+        s_ch = chain->hdr.challenger;
+        s_meta = meta;
+    }
+    if (tid < rem_vars) {
+        s_point.coords[tid] = ext_t::load(chain->hdr.eval_point, tid);
+    }
+    __syncthreads();
+
+    run_fused_tail_body<false, LOGUP_FUSED_SMEM_LAYER_EXTS, LOGUP_FUSED_SMEM_EQ_INT_EXTS>(
+        init_layer,
+        init_eq_int,
+        init_height,
+        init_num_row_vars,
+        init_num_int_vars,
+        s_lambda,
+        has_pending_alpha,
+        s_point,
+        s_meta,
+        workspace,
+        layer_out->polys + round_offset * 4u,
+        layer_out->alphas + round_offset,
+        layer_out->evals,
+        &layer_out->final_claim,
+        (do_observe_evals == 0u) ? &chain->hdr.challenger : nullptr,
+        s_claim,
+        s_eq_adj,
+        s_pad_adj,
+        s_alpha,
+        s_ch,
+        s_reduce,
+        s_layer_a,
+        s_layer_b,
+        s_eq_lo,
+        s_eq_hi,
+        s_eq_int_a,
+        s_eq_int_b,
+        s_evals);
+
+    if (do_observe_evals == 0u) {
+        return;
+    }
+    __syncthreads();
+
+    if (tid < 16u) {
+        kb31_t sponge_lane = s_ch.sponge_state[tid];
+        duplex_observe_poly4_and_sample_warp16(sponge_lane, s_ch, s_evals, s_last_coord, tid);
+        s_ch.sponge_state[tid] = sponge_lane;
+    }
+    __syncthreads();
+
+    if (tid < total_vars) {
+        ext_t::store(
+            chain->hdr.eval_point, tid, ext_t::load(layer_out->alphas, total_vars - 1u - tid));
+    }
+    if (tid == 0u) {
+        const ext_t last_coord = s_last_coord;
+        ext_t::store(chain->hdr.eval_point, total_vars, last_coord);
+        if (has_next_layer != 0u) {
+            ext_t next_lambda;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                s_ch.out_len -= 1u;
+                next_lambda.value[i] = s_ch.output_buffer[s_ch.out_len];
+            }
+            const ext_t n0 = s_evals[0];
+            const ext_t n1 = s_evals[1];
+            const ext_t d0 = s_evals[2];
+            const ext_t d1 = s_evals[3];
+            const ext_t next_num = n0 + (n1 - n0) * last_coord;
+            const ext_t next_den = d0 + (d1 - d0) * last_coord;
+            const ext_t next_claim = next_num * next_lambda + next_den;
+            chain->hdr.lambda = next_lambda;
+            chain->hdr.claim = next_claim;
+            chain->hdr.eq_adjustment = ext_t::one();
+            chain->hdr.padding_adjustment = ext_t::one();
+            next_layer_out->claimed_sum = next_claim;
+        }
+        chain->hdr.challenger = s_ch;
+    }
+    __syncthreads();
+
+    if (has_next_layer != 0u && next_needs_eq_int != 0u) {
+        constexpr size_t LAYER_STRIDE = static_cast<size_t>(LOGUP_FUSED_MAX_PAIRS) * 8u;
+        ext_t* ws_eq_int_a = workspace + 2u * LAYER_STRIDE;
+        build_partial_lagrange_to_dst(
+            chain->hdr.eval_point,
+            init_num_int_vars,
+            chain->eq_int,
+            s_eq_int_a,
+            s_eq_int_b,
+            ws_eq_int_a,
+            LOGUP_FUSED_SMEM_EQ_INT_EXTS);
+    }
+}
+
 } // namespace
 
 extern "C" void* logup_gkr_fused_tail_sumcheck_duplex() {
@@ -1227,4 +1732,32 @@ extern "C" void* logup_gkr_eq_row_fold1_dev_alpha() {
 
 extern "C" void* logup_gkr_eq_row_fold2_dev_alpha() {
     return (void*)logupGkrEqRowFold2DevAlpha;
+}
+
+extern "C" void* logup_gkr_chain_init() {
+    return (void*)logupGkrChainInit;
+}
+
+extern "C" void* logup_gkr_step_two_round_chain() {
+    return (void*)logupGkrStepTwoRoundChain;
+}
+
+extern "C" void* logup_gkr_step_univar_chain() {
+    return (void*)logupGkrStepUnivarChain;
+}
+
+extern "C" void* logup_gkr_fused_tail_chain() {
+    static std::atomic<bool> configured{false};
+    if (!configured.load(std::memory_order_relaxed)) {
+        cudaFuncSetAttribute(
+            logupGkrFusedTailChain,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(LOGUP_FUSED_DYN_SMEM_BYTES));
+        cudaFuncSetAttribute(
+            logupGkrFusedTailChain,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        configured.store(true, std::memory_order_relaxed);
+    }
+    return (void*)logupGkrFusedTailChain;
 }

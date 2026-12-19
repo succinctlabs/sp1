@@ -4,6 +4,7 @@ extern "C" {
     pub fn leaf_hash_merkle_tree_koala_bear_16_kernel() -> KernelPtr;
     pub fn leaf_hash_compress_bottom5_koala_bear_16_kernel() -> KernelPtr;
     pub fn leaf_hash_compress_bottom5_w8_256_koala_bear_16_kernel() -> KernelPtr;
+    pub fn leaf_hash_compress_bottom5_w8_128_koala_bear_16_kernel() -> KernelPtr;
     pub fn leaf_hash_compress_bottom5_w8_64_koala_bear_16_kernel() -> KernelPtr;
     pub fn leaf_hash_compress_full_koala_bear_16_kernel() -> KernelPtr;
     pub fn compress_merkle_tree_koala_bear_16_kernel() -> KernelPtr;

@@ -44,8 +44,9 @@ pub use execution::{extract_outputs, gkr_transition};
 use crate::sumcheck::{
     active_round_sumcheck_with_context, first_round_sumcheck_with_context,
     try_prove_async_circuit_layer_duplex, try_prove_async_first_layer_duplex,
-    try_prove_async_virtual_first_layer_duplex, try_prove_fused_fresh_layer, ActiveCircuitLayer,
-    ActiveRoundPoly, CachedDepthMeta, FusedTailWorkspace,
+    try_prove_async_virtual_first_layer_duplex, try_prove_chained_gkr_circuit,
+    try_prove_fused_fresh_layer, ActiveCircuitLayer, ActiveRoundPoly, CachedDepthMeta,
+    FusedTailWorkspace,
 };
 
 /// Single-threaded evaluation of two equal-length multilinear polynomials at `point`
@@ -292,6 +293,20 @@ pub fn prove_gkr_circuit<'a, C: FieldChallenger<Felt> + 'static>(
     recompute_first_layer: bool,
 ) -> (Point<Ext>, Vec<LogupGkrRoundProof<Ext>>) {
     let backend = circuit.backend().clone();
+    let mut fused_ws = FusedTailWorkspace::new(&backend);
+    let _ = recompute_first_layer;
+
+    if let Some(res) = try_prove_chained_gkr_circuit(
+        numerator_value,
+        denominator_value,
+        &eval_point,
+        &mut circuit,
+        challenger,
+        &mut fused_ws,
+    ) {
+        return res;
+    }
+
     let mut heights = Vec::new();
     for layer in &circuit.materialized_layers {
         if let GkrCircuitLayer::Materialized(layer) = layer {
@@ -301,13 +316,11 @@ pub fn prove_gkr_circuit<'a, C: FieldChallenger<Felt> + 'static>(
         }
     }
     let mut cached_meta: Vec<Option<CachedDepthMeta>> = (0..heights.len()).map(|_| None).collect();
-    let mut fused_ws = FusedTailWorkspace::new(&backend);
 
     let mut round_proofs = Vec::new();
     let mut numerator_eval = numerator_value;
     let mut denominator_eval = denominator_value;
     let mut eval_point = eval_point;
-    let _ = recompute_first_layer;
 
     fn finish_gkr_round<C: FieldChallenger<Felt>>(
         round_proof: LogupGkrRoundProof<Ext>,

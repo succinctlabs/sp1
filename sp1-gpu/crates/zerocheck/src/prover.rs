@@ -2186,8 +2186,7 @@ where
     drop(jit_pool_guard);
 
     // Apply last_var_eq and eq_adjustment (mirror v1's evaluate_zerocheck).
-    let mut xs =
-        vec![Ext::from_canonical_u32(0), Ext::from_canonical_u32(2), Ext::from_canonical_u32(4)];
+    let mut xs = vec![Ext::from_canonical_u32(0), Ext::from_canonical_u32(2), -Ext::one()];
     let mut ys: Vec<Ext> = xs
         .iter()
         .zip(totals.iter())
@@ -3104,8 +3103,7 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
     let op_neg = BcOp::NegF as u8;
     let op_mul_const = BcOp::MulConst as u8;
 
-    let eval_xs =
-        [Ext::from_canonical_u32(0), Ext::from_canonical_u32(2), Ext::from_canonical_u32(4)];
+    let eval_xs = [Ext::from_canonical_u32(0), Ext::from_canonical_u32(2), -Ext::one()];
 
     for _ in 0..rounds_left {
         let (rest, last) = zeta.split_at(zeta.dimension() - 1);
@@ -3116,7 +3114,7 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
 
         let mut totals = [Ext::zero(); 3];
 
-        // 1. Evaluate all chips' Sequential chunks across rows for e ∈ {0, 2, 4} in one pass.
+        // 1. Evaluate all chips' Sequential chunks across rows for e ∈ {0, 2, -1} in one pass.
         // Parallelize across `(chip, chunk, row_tile)` with rayon when there is enough work
         // (early tail rounds with `row_count >= 64`) so CPU tail finishes in <1ms overlapped
         // with other shards on GPU while keeping tiny rounds overhead-free on the current thread.
@@ -3187,11 +3185,9 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
                         let idx = base + (leaf.col as usize) * h + row2;
                         let z = dense[idx];
                         let o = dense[idx + 1];
-                        let diff = o - z;
-                        let d2 = diff + diff;
-                        let e2 = z + d2;
-                        let e4 = e2 + d2;
-                        local_regs[out] = [z, e2, e4];
+                        let e2 = (o + o) - z;
+                        let em1 = (z + z) - o;
+                        local_regs[out] = [z, e2, em1];
                     } else if op == op_add {
                         let a = local_regs[instr.a as usize];
                         let b = local_regs[instr.b as usize];
@@ -3346,11 +3342,9 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
                     ao += lagr * geq_plus_eq;
                 }
             }
-            let diff = ao - az;
-            let d2 = diff + diff;
             let s0 = az;
-            let s1 = az + d2;
-            let s2 = s1 + d2;
+            let s1 = (ao + ao) - az;
+            let s2 = (az + az) - ao;
             let coeff = powers_of_lambda[chip_idx] * padded_row_adjustment[chip_idx];
             totals[0] -= coeff * s0;
             totals[1] -= coeff * s1;
@@ -3370,11 +3364,9 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
                 sum0 += v0 * eq;
                 sum1 += v1 * eq;
             }
-            let diff = sum1 - sum0;
-            let d2 = diff + diff;
             totals[0] += sum0;
-            totals[1] += sum0 + d2;
-            totals[2] += sum0 + d2 + d2;
+            totals[1] += (sum1 + sum1) - sum0;
+            totals[2] += (sum0 + sum0) - sum1;
         }
 
         // 4. Interpolate round univariate polynomial and update challenger.

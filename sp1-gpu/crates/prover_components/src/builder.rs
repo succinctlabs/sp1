@@ -123,8 +123,7 @@ pub async fn cuda_worker_builder_with_machine(
         // proof takes is an estimate, so an eighth of that stays out of the budget.
         ProverSemaphore::with_trace_budget(DEVICE_PERMITS, || {
             cuda_pool_available_memory().map_or(0, |available| {
-                let reserve =
-                    if available >= 26usize << 30 { 2usize << 30 } else { available / 8 };
+                let reserve = if available >= 26usize << 30 { 2usize << 30 } else { available / 8 };
                 available.saturating_sub(reserve) / DEVICE_PERMITS as usize
             })
         })
@@ -191,21 +190,55 @@ pub async fn cuda_worker_builder_with_machine(
     let base_builder = SP1WorkerBuilder::new_with_machine(machine)
         .with_core_opts(opts)
         .with_config(|config| {
+            // Keep splicing, core proving, and recursion execution ahead of the GPU so the
+            // device stays saturated without mid-run stalls while keeping host RAM under 16 GiB.
+            let controller = &mut config.controller_config;
+            if std::env::var_os("SP1_WORKER_NUM_SPLICING_WORKERS").is_none() {
+                controller.num_splicing_workers = 4;
+                if std::env::var_os("SP1_WORKER_GLOBAL_MEMORY_BUFFER_SIZE").is_none() {
+                    controller.global_memory_buffer_size = 2 * controller.num_splicing_workers;
+                }
+            }
+            if std::env::var_os("SP1_WORKER_SPLICING_BUFFER_SIZE").is_none() {
+                controller.splicing_buffer_size = 4;
+            }
+            if std::env::var_os("SP1_WORKER_NUMBER_OF_SEND_SPLICE_WORKERS_PER_SPLICE").is_none() {
+                controller.number_of_send_splice_workers_per_splice = 4;
+            }
+
             // A shard gives its record up when it gets the device, and its worker stays with it
             // until its normalize proof. More workers than records keep the device busy while
             // keeping host memory strictly under 16 GiB.
             let core = &mut config.prover_config.core_prover_config;
             if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
-                core.num_core_workers = 12;
+                core.num_core_workers = 16;
             }
             if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
-                core.num_record_slots = 4;
+                core.num_record_slots = 6;
             }
             if std::env::var_os("SP1_WORKER_NORMALIZE_PROGRAM_CACHE_SIZE").is_none() {
-                core.normalize_program_cache_size = 8;
+                core.normalize_program_cache_size = 16;
             }
 
             let recursion = &mut config.prover_config.recursion_prover_config;
+            if std::env::var_os("SP1_WORKER_NUM_RECURSION_EXECUTOR_WORKERS").is_none() {
+                recursion.num_recursion_executor_workers = 8;
+            }
+            if std::env::var_os("SP1_WORKER_RECURSION_EXECUTOR_BUFFER_SIZE").is_none() {
+                recursion.recursion_executor_buffer_size = 8;
+            }
+            if std::env::var_os("SP1_WORKER_NUM_PREPARE_REDUCE_WORKERS").is_none() {
+                recursion.num_prepare_reduce_workers = 8;
+            }
+            if std::env::var_os("SP1_WORKER_PREPARE_REDUCE_BUFFER_SIZE").is_none() {
+                recursion.prepare_reduce_buffer_size = 8;
+            }
+            if std::env::var_os("SP1_WORKER_NUM_RECURSION_PROVER_WORKERS").is_none() {
+                recursion.num_recursion_prover_workers = 12;
+            }
+            if std::env::var_os("SP1_WORKER_RECURSION_PROVER_BUFFER_SIZE").is_none() {
+                recursion.recursion_prover_buffer_size = 12;
+            }
 
             // Local GPU recursion verifies every intermediate proof inside its parent circuit,
             // and the caller verifies the final compressed proof. Skip redundant CPU verification

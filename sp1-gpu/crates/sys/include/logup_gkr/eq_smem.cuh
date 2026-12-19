@@ -40,7 +40,7 @@ build_eq_table_block_u8(const ext_t* pt, uint32_t n_bits, ext_t* s_out, uint32_t
 //   m <= 22: (s_eq_hi[r >> 16] * s_eq_mid[(r >> 8) & 255]) * s_eq_lo[r & 255]
 // Total SMEM: (256 + 256 + 64) * 16B = 9216 bytes.
 __device__ __forceinline__ void build_eq_smem_tables(
-    const EqRowPointArg& pt,
+    const ext_t* __restrict__ pt,
     uint32_t m,
     ext_t s_eq_lo[256],
     ext_t s_eq_mid[256],
@@ -51,13 +51,23 @@ __device__ __forceinline__ void build_eq_smem_tables(
     const uint32_t mid_bits = (rem > 8u) ? 8u : rem;
     const uint32_t hi_bits = rem - mid_bits;
 
-    build_eq_table_block_u8(pt.coords + (m - lo_bits), lo_bits, s_eq_lo, tid);
+    build_eq_table_block_u8(pt + (m - lo_bits), lo_bits, s_eq_lo, tid);
     if (mid_bits > 0u) {
-        build_eq_table_block_u8(pt.coords + hi_bits, mid_bits, s_eq_mid, tid);
+        build_eq_table_block_u8(pt + hi_bits, mid_bits, s_eq_mid, tid);
     }
     if (hi_bits > 0u) {
-        build_eq_table_block_u8(pt.coords, hi_bits, s_eq_hi, tid);
+        build_eq_table_block_u8(pt, hi_bits, s_eq_hi, tid);
     }
+}
+
+__device__ __forceinline__ void build_eq_smem_tables(
+    const EqRowPointArg& pt,
+    uint32_t m,
+    ext_t s_eq_lo[256],
+    ext_t s_eq_mid[256],
+    ext_t s_eq_hi[64],
+    uint32_t tid) {
+    build_eq_smem_tables(pt.coords, m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
 }
 
 __device__ __forceinline__ ext_t eval_eq_smem(

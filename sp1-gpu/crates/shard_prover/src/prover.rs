@@ -103,7 +103,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
         let max_program_setups = if drop_ldes {
             let total_vram = sp1_gpu_cudart::cuda_memory_info().map_or(0, |(_, total)| total);
             if total_vram >= 28usize << 30 {
-                16
+                12
             } else {
                 3
             }
@@ -1123,6 +1123,15 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                     recompute_first_layer |= available < workspace;
                 }
             }
+        }
+        // When `drop_ldes` is enabled, `commit_traces` has already dropped its fused NTT/sponge
+        // scratch (`d_chunk` + `d_sponge`). Release those VRAM permits before LogUp GKR so other
+        // shards can overlap sooner.
+        if self.drop_ldes && permit.shares_device() {
+            let cells = traces.dense().dense.len();
+            let parts = ShardWorkspace::new(0, cells, interaction_rows);
+            let post_commit_peak = parts.logup.max(parts.zerocheck).max(parts.openings);
+            permit.shrink_to(6 * cells + post_commit_peak);
         }
         let logup_gkr_proof = tracing::debug_span!("logup gkr proof").in_scope(|| {
             prove_logup_gkr::<GC, _>(

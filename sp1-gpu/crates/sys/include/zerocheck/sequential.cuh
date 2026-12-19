@@ -113,9 +113,7 @@ __device__ __forceinline__ K interp_load_pair(
         return z;
     }
     K o = K::load(trace_data, base + col_off + (row_idx << 1 | 1));
-    K diff = o - z;
-    K d2 = diff + diff;
-    return (e == 1) ? (z + d2) : (z + d2 + d2);
+    return (e == 1) ? ((o + o) - z) : ((z + z) - o);
 }
 
 // Fused dispatch kernel. One launch handles every Sequential chunk tile

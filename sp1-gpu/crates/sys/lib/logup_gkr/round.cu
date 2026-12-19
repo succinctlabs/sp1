@@ -514,16 +514,17 @@ __global__ void fixAndSumCircuitLayerDevAlphaEqSmem(
     const JaggedMle<JaggedGkrLayer> inputJaggedMle,
     JaggedMle<JaggedGkrLayer> outputJaggedMle,
     const ext_t* __restrict__ alpha_ptr,
-    EqRowPointArg row_pt,
+    const ext_t* __restrict__ row_pt_ptr,
     uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
-    const ext_t lambda) {
+    const ext_t* __restrict__ lambda_ptr) {
     __shared__ ext_t s_eq_lo[256];
     __shared__ ext_t s_eq_mid[256];
     __shared__ ext_t s_eq_hi[64];
-    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, threadIdx.x);
+    build_eq_smem_tables(row_pt_ptr, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, threadIdx.x);
 
     const ext_t alpha = ext_t::load(alpha_ptr, 0);
+    const ext_t lambda = ext_t::load(lambda_ptr, 0);
     fixAndSumCircuitLayerBody<true>(
         univariate_result,
         inputJaggedMle,

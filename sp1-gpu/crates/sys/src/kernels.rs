@@ -231,6 +231,10 @@ extern "C" {
     pub fn logup_gkr_step_univar_duplex() -> KernelPtr;
     pub fn logup_gkr_eq_row_fold1_dev_alpha() -> KernelPtr;
     pub fn logup_gkr_eq_row_fold2_dev_alpha() -> KernelPtr;
+    pub fn logup_gkr_chain_init() -> KernelPtr;
+    pub fn logup_gkr_step_two_round_chain() -> KernelPtr;
+    pub fn logup_gkr_step_univar_chain() -> KernelPtr;
+    pub fn logup_gkr_fused_tail_chain() -> KernelPtr;
 
     // ******** Jagged sumcheck kernels ********
     pub fn jagged_two_round_sum_as_poly() -> KernelPtr;

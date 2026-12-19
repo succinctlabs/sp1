@@ -75,16 +75,12 @@ __global__ void zerocheck_column_tile(
         const size_t col_off = (size_t)leaf.col * (size_t)height;
         K z = K::load(trace_data, base + col_off + (row << 1));
         K o = K::load(trace_data, base + col_off + (row << 1 | 1));
-        K diff = o - z;
-        // Eval points are {0, 2, 4}; compute the two doublings as adds rather
-        // than felt-by-K mults (~12 ops each for K = ext_t).
-        K d2 = diff + diff;        // 2 * diff
-
+        // Eval points are {0, 2, -1}: z, 2*o - z, 2*z - o.
         ext_t alpha = ext_t::load(powers_of_alpha, t.alpha_idx);
 
         K v0 = z;
-        K v1 = z + d2;             // z + 2*diff
-        K v2 = z + d2 + d2;        // z + 4*diff
+        K v1 = (o + o) - z;
+        K v2 = (z + z) - o;
 
         // `coeff_kind` packs kind (low 31 bits) + negate flag (high bit).
         // The negate flag tracks `SubF` parity in the original linear-sum

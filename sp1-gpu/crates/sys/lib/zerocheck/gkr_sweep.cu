@@ -107,12 +107,10 @@ __global__ void zerocheck_gkr_sweep(
         sum0 = sum0 * lambda;
         sum1 = sum1 * lambda;
         // The column sweep is linear in the evaluation point. Reconstruct
-        // A(2) and A(4) from its endpoints after reducing, instead of
-        // loading and interpolating every trace pair for all three nodes.
-        ext_t delta2 = (sum1 - sum0) + (sum1 - sum0);
+        // A(2) = 2·sum1 - sum0 and A(-1) = 2·sum0 - sum1 from its endpoints.
         ext_t::store(partials, blockIdx.x * 3, sum0);
-        ext_t::store(partials, blockIdx.x * 3 + 1, sum0 + delta2);
-        ext_t::store(partials, blockIdx.x * 3 + 2, sum0 + delta2 + delta2);
+        ext_t::store(partials, blockIdx.x * 3 + 1, (sum1 + sum1) - sum0);
+        ext_t::store(partials, blockIdx.x * 3 + 2, (sum0 + sum0) - sum1);
     }
 }
 
@@ -545,11 +543,10 @@ __global__ void zerocheck_gkr_1d_eval(
     block.sync();
     ext_t sum1 = partialBlockReduce(block, tile_warp, acc1, sh_red);
     if (threadIdx.x == 0) {
-        ext_t delta2 = (sum1 - sum0) + (sum1 - sum0);
         const size_t pbase = (size_t)blockIdx.x * 3u;
         ext_t::store(partials, pbase + 0, sum0);
-        ext_t::store(partials, pbase + 1, sum0 + delta2);
-        ext_t::store(partials, pbase + 2, sum0 + delta2 + delta2);
+        ext_t::store(partials, pbase + 1, (sum1 + sum1) - sum0);
+        ext_t::store(partials, pbase + 2, (sum0 + sum0) - sum1);
     }
 }
 

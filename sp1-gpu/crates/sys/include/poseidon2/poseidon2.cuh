@@ -225,7 +225,7 @@ class StaticHasher : public Hasher<Params> {
             }
             KB::externalLinearLayer(state);
 
-#pragma unroll 1
+#pragma unroll 2
             for (int i = 0; i < ROUNDS_P; i++) {
                 KB::internalRoundLazy(state, INTERNAL_ROUND_CONSTANTS[i]);
             }

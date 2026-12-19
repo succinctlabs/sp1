@@ -50,13 +50,13 @@ const MAX_GROUP_LIVE_NODES: usize = 250;
 /// packed into a single shared NVRTC batch module. Each multi-group callee is marked `__noinline__`,
 /// so `ptxas` compiles every group independently with linear compile time and zero cross-group
 /// register inflation while collapsing ~25-40 per-chip launches down to ~2-4 batch launches/round.
-const MAX_GROUPS_PER_BATCH_MODULE: usize = 16;
+const MAX_GROUPS_PER_BATCH_MODULE: usize = 24;
 /// Maximum live SSA nodes compiled in one NVRTC batch translation unit.
-const MAX_BATCH_MODULE_LIVE_NODES: usize = 2000;
+const MAX_BATCH_MODULE_LIVE_NODES: usize = 3000;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v23";
+const CACHE_VERSION: &str = "zc_jit_v25";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -832,10 +832,11 @@ impl MachineJit {
                     biv_min_blocks: u32,
                 }
 
-                // 8 buckets keyed by `(uni_min_blocks, biv_min_blocks)`.
-                const TIER_KEYS: [(u32, u32); 8] =
-                    [(5, 2), (5, 1), (4, 2), (4, 1), (3, 2), (3, 1), (2, 2), (2, 1)];
-                let mut buckets: [Vec<PendingGroupSpec>; 8] = std::array::from_fn(|_| Vec::new());
+                // 4 buckets keyed by `(uni_min_blocks, biv_min_blocks)` — fewer buckets
+                // halve per-round `zc_uni_ext_batch` kernel launches while preventing
+                // local-memory stack spills at tight register caps (128 regs uni, 80 regs biv).
+                const TIER_KEYS: [(u32, u32); 4] = [(4, 2), (4, 1), (3, 2), (3, 1)];
+                let mut buckets: [Vec<PendingGroupSpec>; 4] = std::array::from_fn(|_| Vec::new());
 
                 for &m_idx in &pending_m_indices {
                     let slot = std::mem::replace(&mut state.chips[m_idx], ChipJitSlot::Empty);
@@ -887,23 +888,19 @@ impl MachineJit {
                             max_uni_regs = max_uni_regs.max(pu);
                             max_biv_regs = max_biv_regs.max(pb);
                         }
-                        let uni_min_blocks = if max_uni_regs <= 56 {
-                            5
-                        } else if max_uni_regs <= 96 {
-                            4
-                        } else if max_uni_regs <= 148 {
-                            3
-                        } else {
-                            2
-                        };
+                        // At 96 threads/block, min_blocks=4 caps registers at 168/thread while
+                        // fixed kernel state + inlined ext_mul scratch uses ~55-75 regs; route
+                        // wide chips (> 76 SSA regs) to min_blocks=3 (216-reg cap) to eliminate
+                        // L1-thrashing 300-984B local-memory stack spills.
+                        let uni_min_blocks = if max_uni_regs <= 76 { 4 } else { 3 };
                         // At 384 threads/block, min_blocks=2 caps registers at 80/thread while
-                        // fixed kernel state + call ABI uses ~46 regs; only use min_blocks=2
-                        // when live SSA values fit cleanly without L1-thrashing stack spills.
-                        let biv_min_blocks = if max_biv_regs <= 30 { 2 } else { 1 };
+                        // fixed kernel state + call ABI uses ~56 regs; only use min_blocks=2
+                        // when live SSA values fit cleanly without 300-400B stack spills.
+                        let biv_min_blocks = if max_biv_regs <= 18 { 2 } else { 1 };
                         let b_idx = TIER_KEYS
                             .iter()
                             .position(|&k| k == (uni_min_blocks, biv_min_blocks))
-                            .unwrap_or(7);
+                            .unwrap_or(3);
                         buckets[b_idx].push(PendingGroupSpec {
                             m_idx,
                             chip_name: chip_name.clone(),
@@ -1764,7 +1761,7 @@ __device__ __forceinline__ uint32_t kb_monty_reduce_4p2(uint64_t x) {
     return min(hi, hi - KB_MOD);
 }
 
-__device__ __noinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
+__device__ __forceinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
     uint32_t x0 = a.v[0], x1 = a.v[1], x2 = a.v[2], x3 = a.v[3];
     uint32_t y0 = b.v[0], y1 = b.v[1], y2 = b.v[2], y3 = b.v[3];
     uint32_t w1 = kb_mul3(x1), w2 = kb_mul3(x2), w3 = kb_mul3(x3);
@@ -1782,7 +1779,7 @@ __device__ __noinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
 
 // Accumulate `alpha * b` into folded 64-bit limbs (< 1.45e17 each): 4 products + folded limb
 // <= 18.30e18 < 2^64, then one kb_fold64 (1 IMAD.WIDE) replaces kb_monty_reduce_4p2 + kb_add.
-__device__ __noinline__ Acc64 ext_mul_add64_ptr(
+__device__ __forceinline__ Acc64 ext_mul_add64_ptr(
     Acc64 acc,
     const Ext4* __restrict__ alpha_ptr,
     Ext4 b
@@ -1802,28 +1799,24 @@ __device__ __noinline__ Acc64 ext_mul_add64_ptr(
     return acc;
 }
 
-// Zero-IMAD branchless linear interpolation of an Ext4 pair at e_idx in {0, 1, 2} (e in {0, 2, 4})
-// using warp-uniform masks `m1 = -(e_idx >= 1u)` and `m2 = -(e_idx == 2u)`:
-//   e_idx=0: z
-//   e_idx=1: z + 2*(o - z)
-//   e_idx=2: z + 4*(o - z)
-// Eliminates 20 FMA-Heavy IMADs + 64-bit shifts per leaf load, offloading leaf interpolation
-// completely onto the underutilized ALU pipe while keeping 0 CFG branches for full LDG.128 MLP.
-// Both p[0] and p[1] reside in the same 32-byte L2/DRAM sector (`row_idx << 1`).
+// Zero-IMAD, zero-LOP3 branchless linear interpolation of an Ext4 pair at e_idx in {0, 1, 2}
+// (e in {0, 2, -1}) using warp-uniform offsets `(off_a, off_b)`:
+//   e_idx=0 (e= 0): off_a=0, off_b=0 -> 2*z - z = z (never loads p[1])
+//   e_idx=1 (e= 2): off_a=1, off_b=0 -> 2*o - z
+//   e_idx=2 (e=-1): off_a=0, off_b=1 -> 2*z - o
+// Cuts leaf interpolation from 56 ALU ops (8 IADD + 4 VIMNMX + 2 LOP3 per limb) to 24 ALU ops
+// (4 IADD + 2 VIMNMX, 0 LOP3) while keeping 0 CFG branches for full LDG.128 MLP and fast NVRTC.
 __device__ __forceinline__ Ext4 interp_pair_ext_fast(
     const Ext4* __restrict__ p,
-    uint32_t m1,
-    uint32_t m2
+    uint32_t off_a,
+    uint32_t off_b
 ) {
-    Ext4 z = load_ext(p, 0ULL);
-    Ext4 o = load_ext(p, 1ULL);
+    Ext4 a = load_ext(p, off_a);
+    Ext4 b = load_ext(p, off_b);
     Ext4 r;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        uint32_t d = kb_sub(o.v[i], z.v[i]);
-        uint32_t d2 = kb_double(d) & m1;
-        uint32_t r1 = kb_add(z.v[i], d2);
-        r.v[i] = kb_add(r1, d2 & m2);
+        r.v[i] = kb_sub(kb_double(a.v[i]), b.v[i]);
     }
     return r;
 }
@@ -2359,8 +2352,8 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
     const Ext4* __restrict__ powers_of_alpha,
     uint64_t h64,
     uint32_t chip_alpha_offset,
-    uint32_t m1,
-    uint32_t m2
+    uint32_t off_a,
+    uint32_t off_b
 ) {{"#
     );
     emit_hoisted_publics_group(out, ssas, "    ");
@@ -2414,7 +2407,7 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                     };
                     let _ = writeln!(
                         out,
-                        "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, m1, m2);",
+                        "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, off_a, off_b);",
                         leaf.col
                     );
                     if emit_asserts {
@@ -2606,8 +2599,8 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
     if (active) {{
         const ChipLayout lay = chip_layouts[it.chip_idx];
         const uint64_t h64 = (uint64_t)it.row_count << 1;
-        const uint32_t m1 = 0u - (uint32_t)(e_idx >= 1u);
-        const uint32_t m2 = 0u - (uint32_t)(e_idx == 2u);
+        const uint32_t off_a = (e_idx == 1u) ? 1u : 0u;
+        const uint32_t off_b = (e_idx == 2u) ? 1u : 0u;
         const Ext4* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1);
         const Ext4* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1);
         Ext4 acc = ext_zero();"#
@@ -2616,14 +2609,14 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
     if mod_groups.len() == 1 {
         let _ = writeln!(
             out,
-            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, m1, m2);"
+            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, off_a, off_b);"
         );
     } else {
         let _ = writeln!(out, "        switch (it.group_id) {{");
         for local_g in 0..mod_groups.len() {
             let _ = writeln!(
                 out,
-                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, m1, m2); break;"
+                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, off_a, off_b); break;"
             );
         }
         let _ = writeln!(out, "        default: break;\n        }}");

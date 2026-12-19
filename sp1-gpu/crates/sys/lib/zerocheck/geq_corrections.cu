@@ -121,13 +121,11 @@ __global__ void zerocheck_geq_corrections(
     ext_t A_o = partialBlockReduce(block, tile, thread_o, shared);
 
     if (threadIdx.x == 0) {
-        // S(e) = A_z + ep·(A_o − A_z) for ep ∈ {0, 2, 4}. Add doublings
-        // (same diff trick as elsewhere) avoid felt-by-ext mults.
-        ext_t diff = A_o - A_z;
-        ext_t d2 = diff + diff;
+        // S(e) = A_z + ep·(A_o − A_z) for ep ∈ {0, 2, -1}:
+        //   S(0) = A_z, S(2) = 2·A_o - A_z, S(-1) = 2·A_z - A_o.
         ext_t S0 = A_z;
-        ext_t S1 = A_z + d2;
-        ext_t S2 = A_z + d2 + d2;
+        ext_t S1 = (A_o + A_o) - A_z;
+        ext_t S2 = (A_z + A_z) - A_o;
 
         // Each chip subtracts `λ · pad_adj · S(e)` from totals[e]. Host
         // aggregation ADDS our slots, so we write the negation.

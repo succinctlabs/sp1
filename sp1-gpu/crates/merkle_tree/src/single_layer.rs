@@ -20,6 +20,7 @@ use sp1_gpu_cudart::{
             compute_openings_merkle_tree_koala_bear_16_kernel,
             compute_paths_merkle_tree_bn254_kernel, compute_paths_merkle_tree_koala_bear_16_kernel,
             leaf_hash_compress_bottom5_koala_bear_16_kernel,
+            leaf_hash_compress_bottom5_w8_128_koala_bear_16_kernel,
             leaf_hash_compress_bottom5_w8_256_koala_bear_16_kernel,
             leaf_hash_compress_bottom5_w8_64_koala_bear_16_kernel,
             leaf_hash_compress_full_koala_bear_16_kernel, leaf_hash_merkle_tree_bn254_kernel,
@@ -50,6 +51,10 @@ pub unsafe trait MerkleTreeSingleLayerKernels<GC: IopCtx>: 'static + Send + Sync
     }
 
     fn leaf_hash_compress_bottom5_w8_256_kernel() -> Option<KernelPtr> {
+        None
+    }
+
+    fn leaf_hash_compress_bottom5_w8_128_kernel() -> Option<KernelPtr> {
         None
     }
 
@@ -236,7 +241,7 @@ where
             unsafe {
                 tree.assume_init();
                 let (kernel, block_dim, grid_dim, smem_bytes) = if width == 8
-                    && height <= 16
+                    && height <= 15
                     && K::leaf_hash_compress_bottom5_w8_64_kernel().is_some()
                 {
                     // 64 leaves -> 2 stored digests per block: high parallelism for small trees.
@@ -246,6 +251,21 @@ where
                         (1usize << stored_height) / 2,
                         0usize,
                     )
+                } else if width == 8
+                    && height <= 17
+                    && K::leaf_hash_compress_bottom5_w8_128_kernel().is_some()
+                {
+                    // 128 leaves -> 4 stored digests per warp, 2 KiB dynamic SMEM per warp.
+                    // 2 warps/CTA (64 threads, 4 KiB SMEM -> 16 CTAs/SM = 32 warps/SM) is
+                    // 1.7x-2.1x faster than 512/warp on h=16..17 FRI trees.
+                    let warps_per_block = 2usize;
+                    let stored_per_block = 4usize * warps_per_block;
+                    (
+                        K::leaf_hash_compress_bottom5_w8_128_kernel().unwrap(),
+                        32usize * warps_per_block,
+                        (1usize << stored_height) / stored_per_block,
+                        2048usize * warps_per_block,
+                    )
                 } else {
                     let kernel = if width == 8
                         && K::leaf_hash_compress_bottom5_w8_256_kernel().is_some()
@@ -254,17 +274,17 @@ where
                     } else {
                         K::leaf_hash_compress_bottom5_kernel().unwrap()
                     };
-                    // 512 leaves -> 16 stored digests per warp, 4 KiB dynamic SMEM per warp.
-                    // 2 warps/CTA (64 threads, 8 KiB + 1 KiB driver = 9 KiB -> 11 CTAs/SM = 22
-                    // warps/SM on SM89/SM120) maximizes occupancy while minimizing power-of-2
-                    // wave-tail stragglers across 170 SMs.
+                    // 256 leaves -> 8 stored digests per warp, 3 KiB dynamic SMEM per warp.
+                    // 2 warps/CTA (64 threads, 6 KiB SMEM -> 14 CTAs/SM = 28 warps/SM for w=8,
+                    // 12 CTAs/SM = 24 warps/SM general) doubles grid parallelism and boosts
+                    // occupancy across h=18..22 trees.
                     let warps_per_block = 2usize;
-                    let stored_per_block = 16usize * warps_per_block;
+                    let stored_per_block = 8usize * warps_per_block;
                     (
                         kernel,
                         32usize * warps_per_block,
                         (1usize << stored_height) / stored_per_block,
-                        4096usize * warps_per_block,
+                        3072usize * warps_per_block,
                     )
                 };
                 let args = args!(
@@ -858,6 +878,11 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
     #[inline]
     fn leaf_hash_compress_bottom5_w8_256_kernel() -> Option<KernelPtr> {
         Some(unsafe { leaf_hash_compress_bottom5_w8_256_koala_bear_16_kernel() })
+    }
+
+    #[inline]
+    fn leaf_hash_compress_bottom5_w8_128_kernel() -> Option<KernelPtr> {
+        Some(unsafe { leaf_hash_compress_bottom5_w8_128_koala_bear_16_kernel() })
     }
 
     #[inline]

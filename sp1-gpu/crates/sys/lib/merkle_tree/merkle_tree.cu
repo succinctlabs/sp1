@@ -72,26 +72,38 @@ __global__ void leafHashPacked(
 }
 
 // Warp-independent fused leaf hashing + bottom-5 Merkle compression for KoalaBear16.
-// Each warp (32 threads) processes 512 consecutive leaves -> 16 stored digests in 4 KiB dynamic
-// SMEM using a binary-carry reduction stack + warp-shuffle right-half forwarding:
-//   - ZERO __syncthreads() (every warp is 100% independent)
-//   - 98.44% SIMD utilization (1008 perms across 32 warp-slots; 100% SIMD on leaves..L3, 50% on L4)
-//   - Half the SMEM traffic (only left halves touch SMEM; right halves stay in registers + shfl)
-//   - Multi-warp CTAs (blockDim.x = 64 = 2 warps -> 8 KiB + 1 KiB driver = 9 KiB -> 11 CTAs/SM
-//     = 22 warps/SM on SM89/SM120, 80 regs/thread budget, minimal power-of-2 wave-tail stragglers).
-// Must be launched with blockDim.x == 32 * warps_per_block, dynamic smem == 4096 * warps_per_block,
-// and gridDim.x == (1 << stored_height) / (16 * warps_per_block).
-template <typename Hasher_t, typename HashParams, bool WIDTH_IS_8>
-__global__ __launch_bounds__(64, 11) void leafHashAndCompressBottom5_256(
+// Parameterized by CHUNKS in {2, 4}:
+//   - CHUNKS = 4: 256 leaves -> 8 stored digests/warp, 3 KiB dynamic SMEM/warp (6 KiB/CTA ->
+//     14 CTAs/SM = 28 warps/SM for w=8, 12 CTAs/SM = 24 warps/SM for general w).
+//   - CHUNKS = 2: 128 leaves -> 4 stored digests/warp, 2 KiB dynamic SMEM/warp (4 KiB/CTA ->
+//     16 CTAs/SM = 32 warps/SM for h=16..17 w=8 trees, 1.7x-2.1x faster than 512/warp).
+// Uses binary-carry reduction + pure warp-shuffle right-half forwarding and upper levels (zero
+// __syncthreads(), zero SMEM on levels above the carry stack).
+// Must be launched with blockDim.x == 32 * warps_per_block,
+// dynamic smem == (CHUNKS == 2 ? 2048 : 3072) * warps_per_block,
+// and gridDim.x == (1 << stored_height) / ((2 * CHUNKS) * warps_per_block).
+template <
+    typename Hasher_t,
+    typename HashParams,
+    bool WIDTH_IS_8,
+    uint32_t CHUNKS = 4u,
+    uint32_t MIN_BLOCKS = 12u>
+__global__ __launch_bounds__(64, MIN_BLOCKS) void leafHashAndCompressBottom5_256(
     Hasher_t /*hasher*/,
     const typename HashParams::F_t* __restrict__ input,
     typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
     size_t widths,
     size_t tree_height) {
+    static_assert(CHUNKS == 2u || CHUNKS == 4u, "CHUNKS must be 2 or 4");
     using F_t = typename HashParams::F_t;
     constexpr int WIDTH = HashParams::WIDTH;
     constexpr int RATE = HashParams::RATE;
     constexpr size_t BOTTOM = 5;
+    constexpr uint32_t LEAVES_PER_WARP = CHUNKS * 64u;
+    constexpr uint32_t OUT_PER_WARP = CHUNKS * 2u;
+    constexpr uint32_t SLOTS = (CHUNKS == 2u) ? 2u : 3u;
+    constexpr uint32_t MAX_CARRY = (CHUNKS == 2u) ? 1u : 2u;
+    constexpr uint32_t REM_LEVELS = (CHUNKS == 2u) ? 3u : 2u;
 
     extern __shared__ uint4 s_mem[];
 
@@ -103,11 +115,11 @@ __global__ __launch_bounds__(64, 11) void leafHashAndCompressBottom5_256(
     const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t warps_per_block = blockDim.x >> 5;
     const size_t global_warp = static_cast<size_t>(blockIdx.x) * warps_per_block + warp_id;
-    const size_t warpLeafBase = global_warp * 512u;
+    const size_t warpLeafBase = global_warp * LEAVES_PER_WARP;
 
-    // 4 KiB per warp: 3 carry slots (s_l0, s_l1, s_l2) + 1 leaf-sub0 slot (s_leaf), 64 uint4 each.
-    uint4* const s_warp = s_mem + static_cast<size_t>(warp_id) * 256u;
-    uint4* const s_leaf = s_warp + 192u;
+    // SLOTS * 1 KiB per warp: (SLOTS - 1) carry slots + 1 leaf-sub0 slot, 64 uint4 each.
+    uint4* const s_warp = s_mem + static_cast<size_t>(warp_id) * (SLOTS * 64u);
+    uint4* const s_leaf = s_warp + (SLOTS - 1u) * 64u;
 
     auto hash_leaf = [&](size_t leafIdx, F_t state[WIDTH]) {
         const F_t* column = input + leafIdx;
@@ -192,9 +204,9 @@ __global__ __launch_bounds__(64, 11) void leafHashAndCompressBottom5_256(
 
     F_t state[WIDTH];
 
-    // Binary-carry reduction across 8 chunks of 64 leaves (= 512 leaves -> 32 L3 digests).
+    // Binary-carry reduction across CHUNKS chunks of 64 leaves -> 32 digests at level MAX_CARRY.
 #pragma unroll 1
-    for (uint32_t c = 0u; c < 8u; c++) {
+    for (uint32_t c = 0u; c < CHUNKS; c++) {
         const size_t eBase = warpLeafBase + static_cast<size_t>(c) * 64u;
 #pragma unroll 1
         for (uint32_t sub = 0u; sub < 2u; sub++) {
@@ -209,14 +221,16 @@ __global__ __launch_bounds__(64, 11) void leafHashAndCompressBottom5_256(
             const uint4* s_left = (lvl == 0u) ? s_leaf : (s_warp + (lvl - 1u) * 64u);
             compress_smem_and_reg(s_left, state);
         }
-        if (carries < 3u) {
+        if (carries < MAX_CARRY) {
             store_digest(s_warp + carries * 64u, state);
         }
     }
 
-    // Level 4: 32 L3 digests in state[0..7] -> 16 stored L4 digests (coalesced 512 B write).
-    {
-        const uint32_t src_l = (lane & 15u) << 1;
+    // Remaining levels via pure warp shuffles (32 -> ... -> OUT_PER_WARP digests).
+#pragma unroll 1
+    for (uint32_t r = 0u; r < REM_LEVELS; r++) {
+        const uint32_t half = 16u >> r;
+        const uint32_t src_l = (lane & (half - 1u)) << 1;
         const uint32_t src_r = src_l | 1u;
         uint32_t tmp_l[8];
 #pragma unroll
@@ -225,20 +239,24 @@ __global__ __launch_bounds__(64, 11) void leafHashAndCompressBottom5_256(
             tmp_l[k] = __shfl_sync(0xffffffffu, v, src_l);
             state[8 + k].val = __shfl_sync(0xffffffffu, v, src_r);
         }
-        if (lane < 16u) {
+        if (lane < half) {
 #pragma unroll
             for (int k = 0; k < 8; k++) {
                 state[k].val = tmp_l[k];
             }
             Hasher_t::permute_inline_digest(state);
-            s_warp[2u * lane + 0u] =
-                make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
-            s_warp[2u * lane + 1u] =
-                make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
         }
-        __syncwarp();
+    }
+    if (lane < OUT_PER_WARP) {
+        s_warp[2u * lane + 0u] =
+            make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        s_warp[2u * lane + 1u] =
+            make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+    }
+    __syncwarp();
+    if (lane < OUT_PER_WARP * 2u) {
         uint4* out_dst4 = reinterpret_cast<uint4*>(
-            digests[storedLeafBase + global_warp * 16u]);
+            digests[storedLeafBase + global_warp * OUT_PER_WARP]);
         out_dst4[lane] = s_warp[lane];
     }
 }
@@ -552,14 +570,27 @@ extern "C" void* leaf_hash_compress_bottom5_koala_bear_16_kernel() {
     return (void*)leafHashAndCompressBottom5_256<
         poseidon2::KoalaBearHasher,
         poseidon2_kb31_16::KoalaBear,
-        false>;
+        false,
+        4u,
+        12u>;
 }
 
 extern "C" void* leaf_hash_compress_bottom5_w8_256_koala_bear_16_kernel() {
     return (void*)leafHashAndCompressBottom5_256<
         poseidon2::KoalaBearHasher,
         poseidon2_kb31_16::KoalaBear,
-        true>;
+        true,
+        4u,
+        14u>;
+}
+
+extern "C" void* leaf_hash_compress_bottom5_w8_128_koala_bear_16_kernel() {
+    return (void*)leafHashAndCompressBottom5_256<
+        poseidon2::KoalaBearHasher,
+        poseidon2_kb31_16::KoalaBear,
+        true,
+        2u,
+        16u>;
 }
 
 extern "C" void* leaf_hash_compress_bottom5_w8_64_koala_bear_16_kernel() {

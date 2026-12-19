@@ -526,10 +526,10 @@ template <typename DenseData>
 __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumLayerEqSmem(
     ext_t* __restrict__ result,
     const JaggedMle<DenseData> inputJaggedMle,
-    EqRowPointArg row_pt,
+    const ext_t* __restrict__ row_pt_ptr,
     uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
-    const ext_t lambda) {
+    const ext_t* __restrict__ lambda_ptr) {
 
     constexpr uint32_t EMPTY_COL = ~0u;
     constexpr uint32_t MIXED_COL = EMPTY_COL - 1u;
@@ -541,7 +541,8 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumLayerEqSmem(
     __shared__ ext_t s_tot[9];
 
     const uint32_t tid = threadIdx.x;
-    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    build_eq_smem_tables(row_pt_ptr, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    const ext_t lambda = ext_t::load(lambda_ptr, 0);
 
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
@@ -737,10 +738,10 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundFixAndTwoRoundSumLayer
     JaggedMle<JaggedGkrLayer> outputJaggedMle,
     const ext_t* __restrict__ alpha1_ptr,
     const ext_t* __restrict__ alpha2_ptr,
-    EqRowPointArg row_pt,
+    const ext_t* __restrict__ row_pt_ptr,
     uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
-    const ext_t lambda) {
+    const ext_t* __restrict__ lambda_ptr) {
 
     constexpr uint32_t EMPTY_COL = ~0u;
     constexpr uint32_t MIXED_COL = EMPTY_COL - 1u;
@@ -761,7 +762,8 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundFixAndTwoRoundSumLayer
         s_alpha[1] = a2;
         initTwoRoundFeltWeights(s_w, a1, a2);
     }
-    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    build_eq_smem_tables(row_pt_ptr, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    const ext_t lambda = ext_t::load(lambda_ptr, 0);
 
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
@@ -1245,17 +1247,18 @@ __global__ void logupGkrTwoRoundFixAndSumLayerDevAlphaEqSmem(
     JaggedMle<JaggedGkrLayer> outputJaggedMle,
     const ext_t* __restrict__ alpha1_ptr,
     const ext_t* __restrict__ alpha2_ptr,
-    EqRowPointArg row_pt,
+    const ext_t* __restrict__ row_pt_ptr,
     uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
-    const ext_t lambda) {
+    const ext_t* __restrict__ lambda_ptr) {
     __shared__ ext_t s_eq_lo[256];
     __shared__ ext_t s_eq_mid[256];
     __shared__ ext_t s_eq_hi[64];
-    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, threadIdx.x);
+    build_eq_smem_tables(row_pt_ptr, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, threadIdx.x);
 
     const ext_t alpha1 = ext_t::load(alpha1_ptr, 0);
     const ext_t alpha2 = ext_t::load(alpha2_ptr, 0);
+    const ext_t lambda = ext_t::load(lambda_ptr, 0);
     twoRoundFixAndSumLayerBody<DenseData, true>(
         univariate_result,
         inputJaggedMle,

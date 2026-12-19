@@ -490,10 +490,10 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumVirtualFirstLayerEq
     uint32_t* __restrict__ workCounter,
     ext_t alpha,
     const ext_t* __restrict__ beta,
-    EqRowPointArg row_pt,
+    const ext_t* __restrict__ row_pt_ptr,
     uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
-    const ext_t lambda) {
+    const ext_t* __restrict__ lambda_ptr) {
 
     constexpr uint32_t EMPTY_COL = ~0u;
     constexpr uint32_t MAX_CHUNK = 16u;
@@ -516,7 +516,8 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumVirtualFirstLayerEq
     __shared__ uint32_t s_chunk_start;
 
     const uint32_t tid = threadIdx.x;
-    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    build_eq_smem_tables(row_pt_ptr, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    const ext_t lambda = ext_t::load(lambda_ptr, 0);
 
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
@@ -821,10 +822,10 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
     JaggedMle<JaggedGkrLayer> outputJaggedMle,
     const ext_t* __restrict__ alpha1_ptr,
     const ext_t* __restrict__ alpha2_ptr,
-    EqRowPointArg row_pt,
+    const ext_t* __restrict__ row_pt_ptr,
     uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
-    const ext_t lambda) {
+    const ext_t* __restrict__ lambda_ptr) {
 
     constexpr uint32_t EMPTY_COL = ~0u;
     constexpr uint32_t MAX_CHUNK = 8u;
@@ -853,7 +854,8 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
         const ext_t a2 = ext_t::load(alpha2_ptr, 0);
         vf_init_two_round_weights(s_w, a1, a2);
     }
-    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    build_eq_smem_tables(row_pt_ptr, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    const ext_t lambda = ext_t::load(lambda_ptr, 0);
 
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
@@ -1091,10 +1093,10 @@ logupGkrTwoRoundFixAndSumVirtualFirstLayerDevAlphaEqSmem(
     JaggedMle<JaggedGkrLayer> outputJaggedMle,
     const ext_t* __restrict__ alpha1_ptr,
     const ext_t* __restrict__ alpha2_ptr,
-    EqRowPointArg row_pt,
+    const ext_t* __restrict__ row_pt_ptr,
     uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
-    const ext_t lambda) {
+    const ext_t* __restrict__ lambda_ptr) {
 
     constexpr uint32_t EMPTY_COL = ~0u;
     constexpr uint32_t MAX_CHUNK = 8u;
@@ -1123,7 +1125,8 @@ logupGkrTwoRoundFixAndSumVirtualFirstLayerDevAlphaEqSmem(
         const ext_t a2 = ext_t::load(alpha2_ptr, 0);
         vf_init_two_round_weights(s_w, a1, a2);
     }
-    build_eq_smem_tables(row_pt, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    build_eq_smem_tables(row_pt_ptr, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
+    const ext_t lambda = ext_t::load(lambda_ptr, 0);
 
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
