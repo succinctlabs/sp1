@@ -5,9 +5,8 @@ use slop_algebra::PrimeField32;
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::{
     air::{timestamp_from_limbs, ShardRange, POSEIDON_NUM_WORDS, PROOF_NONCE_NUM_WORDS},
-    indices_arr,
-    septic_digest::SepticDigest,
-    PROOF_MAX_NUM_PVS,
+    global_digest::GlobalDigest,
+    indices_arr, PROOF_MAX_NUM_PVS,
 };
 use static_assertions::const_assert_eq;
 use std::{
@@ -107,7 +106,7 @@ pub struct RecursionPublicValues<T> {
 
     /// Current cumulative sum of lookup bus. Note that for recursive proofs for core proofs, this
     /// contains the global cumulative sum.  
-    pub global_cumulative_sum: SepticDigest<T>,
+    pub global_cumulative_sum: GlobalDigest<T>,
 
     /// Whether or not the first shard is inside the compress proof.
     pub contains_first_shard: T,

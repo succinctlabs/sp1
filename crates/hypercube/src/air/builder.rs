@@ -14,7 +14,7 @@ use slop_uni_stark::{
 use strum::{Display, EnumIter};
 
 use super::{interaction::AirInteraction, BinomialExtension};
-use crate::{lookup::InteractionKind, septic_extension::SepticExtension, ConstraintSumcheckFolder};
+use crate::{global_extension::GlobalExtension, lookup::InteractionKind, ConstraintSumcheckFolder};
 
 /// The scope of an interaction.
 #[derive(
@@ -288,13 +288,13 @@ pub trait ExtensionAirBuilder: BaseAirBuilder {
     }
 }
 
-/// A builder that can operation on septic extension elements.
-pub trait SepticExtensionAirBuilder: BaseAirBuilder {
+/// A builder that can operation on Global extension elements.
+pub trait GlobalExtensionAirBuilder: BaseAirBuilder {
     /// Asserts that the two field extensions are equal.
-    fn assert_septic_ext_eq<I: Into<Self::Expr>>(
+    fn assert_global_ext_eq<I: Into<Self::Expr>>(
         &mut self,
-        left: SepticExtension<I>,
-        right: SepticExtension<I>,
+        left: GlobalExtension<I>,
+        right: GlobalExtension<I>,
     ) {
         for (left, right) in left.0.into_iter().zip(right.0) {
             self.assert_eq(left, right);
@@ -305,7 +305,7 @@ pub trait SepticExtensionAirBuilder: BaseAirBuilder {
 /// A trait that contains the common helper methods for building `SP1 recursion` and SP1 machine
 /// AIRs.
 pub trait MachineAirBuilder:
-    BaseAirBuilder + ExtensionAirBuilder + SepticExtensionAirBuilder + AirBuilderWithPublicValues
+    BaseAirBuilder + ExtensionAirBuilder + GlobalExtensionAirBuilder + AirBuilderWithPublicValues
 {
     /// Extract public values from the air builder and convert them to the proper type.
     /// This is commonly used throughout the codebase to access public values in AIR
@@ -352,7 +352,7 @@ impl<AB: BaseAirBuilder> ByteAirBuilder for AB {}
 impl<AB: BaseAirBuilder> InstructionAirBuilder for AB {}
 
 impl<AB: BaseAirBuilder> ExtensionAirBuilder for AB {}
-impl<AB: BaseAirBuilder> SepticExtensionAirBuilder for AB {}
+impl<AB: BaseAirBuilder> GlobalExtensionAirBuilder for AB {}
 impl<AB: BaseAirBuilder + AirBuilderWithPublicValues> MachineAirBuilder for AB {}
 impl<AB: BaseAirBuilder + AirBuilderWithPublicValues> SP1AirBuilder for AB {}
 

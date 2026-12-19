@@ -1415,7 +1415,11 @@ mod tests {
         let machine = RiscvAir::machine();
         let shape = SP1RecursionProofShape::compute_compress_shape(machine).await;
 
-        let mut file = std::fs::File::create("compress_shape.json").unwrap();
+        #[cfg(not(feature = "mprotect"))]
+        let path = "compress_shape.json";
+        #[cfg(feature = "mprotect")]
+        let path = "compress_shape_mprotect.json";
+        let mut file = std::fs::File::create(path).unwrap();
         serde_json::to_writer_pretty(&mut file, &shape).unwrap();
     }
 }
