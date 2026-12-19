@@ -820,8 +820,8 @@ __global__ __launch_bounds__(256, 3) void populateLastCircuitLayerBatched(
     const uint32_t c = find_chip_for_block(descs, numChips, bid);
     const BatchedTracegenChipDesc<felt_t> desc = descs[c];
     const uint32_t localBid = bid - desc.first_block;
-    const size_t j = localBid / desc.blocks_x;
-    const size_t bx = localBid - j * desc.blocks_x;
+    const size_t bx = localBid / desc.num_interactions;
+    const size_t j = localBid - bx * desc.num_interactions;
     const size_t i = bx * 256u + threadIdx.x;
 
     const Interactions<felt_t> interactions = desc.interactions;
@@ -1108,8 +1108,8 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
     const uint32_t c = find_chip_for_block(descs, numChips, bid);
     const BatchedTracegenChipDesc<felt_t> desc = descs[c];
     const uint32_t localBid = bid - desc.first_block;
-    const size_t j = localBid / desc.blocks_x;
-    const size_t bx = localBid - j * desc.blocks_x;
+    const size_t bx = localBid / desc.num_interactions;
+    const size_t j = localBid - bx * desc.num_interactions;
 
     const bool writeFirst = (numeratorValues0 != nullptr);
     const bool writeL2 = (outLayer2 != nullptr);
@@ -1252,9 +1252,9 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
                         const ext_t cCoeff = s_val_coeff[t + u];
 #pragma unroll
                         for (int k = 0; k < 4; k++) {
-                            const uint64_t ck = cCoeff.value[k].val;
-                            a0[k] += static_cast<uint64_t>(pair.x) * ck;
-                            a1[k] += static_cast<uint64_t>(pair.y) * ck;
+                            const uint32_t ck = cCoeff.value[k].val;
+                            mad_wide(a0[k], pair.x, ck, a0[k]);
+                            mad_wide(a1[k], pair.y, ck, a1[k]);
                         }
                     }
 #pragma unroll
@@ -1274,9 +1274,9 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
                         const ext_t cCoeff = s_val_coeff[t];
 #pragma unroll
                         for (int k = 0; k < 4; k++) {
-                            const uint64_t ck = cCoeff.value[k].val;
-                            a0[k] += static_cast<uint64_t>(pair.x) * ck;
-                            a1[k] += static_cast<uint64_t>(pair.y) * ck;
+                            const uint32_t ck = cCoeff.value[k].val;
+                            mad_wide(a0[k], pair.x, ck, a0[k]);
+                            mad_wide(a1[k], pair.y, ck, a1[k]);
                         }
                     }
 #pragma unroll
@@ -1299,9 +1299,9 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
                         for (uint32_t u = 0u; u < 4u; u++) {
                             const uint2 pair =
                                 __ldg(reinterpret_cast<const uint2*>(s_mult_col[m + u]) + i);
-                            const uint64_t w = s_mult_weight[m + u].val;
-                            s0 += static_cast<uint64_t>(pair.x) * w;
-                            s1 += static_cast<uint64_t>(pair.y) * w;
+                            const uint32_t w = s_mult_weight[m + u].val;
+                            mad_wide(s0, pair.x, w, s0);
+                            mad_wide(s1, pair.y, w, s1);
                         }
                         felt_t r0, r1;
                         r0.val = tg_monty_reduce_4p2(s0);
@@ -1314,9 +1314,9 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
                         for (; m < nMult; m++) {
                             const uint2 pair =
                                 __ldg(reinterpret_cast<const uint2*>(s_mult_col[m]) + i);
-                            const uint64_t w = s_mult_weight[m].val;
-                            s0 += static_cast<uint64_t>(pair.x) * w;
-                            s1 += static_cast<uint64_t>(pair.y) * w;
+                            const uint32_t w = s_mult_weight[m].val;
+                            mad_wide(s0, pair.x, w, s0);
+                            mad_wide(s1, pair.y, w, s1);
                         }
                         felt_t r0, r1;
                         r0.val = tg_monty_reduce_4p2(s0);
@@ -1335,7 +1335,13 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
                     }
                 }
 
-                my_num = denom1 * mult0 + denom0 * mult1;
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    uint64_t acc;
+                    mul_wide(acc, denom1.value[k].val, mult0.val);
+                    mad_wide(acc, denom0.value[k].val, mult1.val, acc);
+                    my_num.value[k].val = tg_monty_reduce_4p2(acc);
+                }
                 my_den = denom0 * denom1;
             }
         } else if (i < halfTraceHeight) {
@@ -1444,7 +1450,7 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
             ext_t n2 = ext_t::zero();
             ext_t d2 = ext_t::zero();
             if (is_hi == 0u && q_store < numQuads) {
-                n2 = partner_den * num_s + den_s * partner_num;
+                n2 = ext_t::mul_add_pair(partner_den, num_s, den_s, partner_num);
                 d2 = partner_den * den_s;
             }
             const ext_t n2_s = tg_shfl_idx_ext(n2, oct_src);

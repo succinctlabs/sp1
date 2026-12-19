@@ -59,6 +59,73 @@ static __device__ __forceinline__ uint32_t find_chip_for_tile(
     return lo;
 }
 
+// Bijective tile-grouped mapping of `localTile` in `[0, desc.tiles_x * desc.num_interactions)`
+// to `(j, tx)` in `(tx_group, j, tx_in_group)` order with strip width `groupSize`.
+// All concurrent SMs working on a chip visit the same `groupSize` row-slice across every
+// interaction `j`, maximizing L2 cache reuse of shared trace columns while keeping each
+// block's `chunk`-sized grab on a single interaction `j`.
+static __device__ __forceinline__ void vf_decode_grouped_tile(
+    const VirtualFirstChipDesc<felt_t>& desc,
+    uint32_t localTile,
+    uint32_t groupSize,
+    uint32_t& j,
+    uint32_t& tx,
+    uint32_t& txBase,
+    uint32_t& txEnd) {
+    const uint32_t tilesX = desc.tiles_x;
+    const uint32_t numInter = desc.num_interactions;
+    const uint32_t numFullGroups = tilesX / groupSize;
+    const uint32_t fullTilesX = numFullGroups * groupSize;
+    const uint32_t fullTiles = fullTilesX * numInter;
+    if (localTile < fullTiles) {
+        const uint32_t groupStride = groupSize * numInter;
+        const uint32_t g = localTile / groupStride;
+        const uint32_t inGroup = localTile - g * groupStride;
+        j = inGroup / groupSize;
+        txBase = g * groupSize;
+        txEnd = txBase + groupSize;
+        tx = txBase + (inGroup - j * groupSize);
+    } else {
+        const uint32_t rem = tilesX - fullTilesX;
+        const uint32_t remLocal = localTile - fullTiles;
+        j = remLocal / rem;
+        txBase = fullTilesX;
+        txEnd = tilesX;
+        tx = txBase + (remLocal - j * rem);
+    }
+}
+
+static __device__ __forceinline__ void vf_step_grouped_tile(
+    const VirtualFirstChipDesc<felt_t>* __restrict__ descs,
+    uint32_t groupSize,
+    uint32_t& c,
+    VirtualFirstChipDesc<felt_t>& desc,
+    uint32_t& j,
+    uint32_t& tx,
+    uint32_t& txBase,
+    uint32_t& txEnd) {
+    tx++;
+    if (tx == txEnd) {
+        j++;
+        if (j < desc.num_interactions) {
+            tx = txBase;
+        } else {
+            j = 0u;
+            txBase = txEnd;
+            if (txBase < desc.tiles_x) {
+                tx = txBase;
+                txEnd = min(txBase + groupSize, desc.tiles_x);
+            } else {
+                c++;
+                desc = descs[c];
+                txBase = 0u;
+                tx = 0u;
+                txEnd = min(groupSize, desc.tiles_x);
+            }
+        }
+    }
+}
+
 static __device__ __forceinline__ void
 vf_init_two_round_weights(ext_t s_w[4], ext_t alpha1, ext_t alpha2) {
     const ext_t one = ext_t::one();
@@ -596,8 +663,8 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumVirtualFirstLayerEq
             desc = descs[c];
         }
         const uint32_t localTile = tileStart - desc.first_tile;
-        uint32_t j = localTile / desc.tiles_x;
-        uint32_t tx = localTile - j * desc.tiles_x;
+        uint32_t j, tx, txBase, txEnd;
+        vf_decode_grouped_tile(desc, localTile, chunk, j, tx, txBase, txEnd);
 
         for (uint32_t t = tileStart; t < tileEnd; t++) {
             const uint32_t colIdx = static_cast<uint32_t>(desc.interaction_offset) + j;
@@ -786,16 +853,7 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumVirtualFirstLayerEq
             vf_accumulate_two_round_quad_shuffle(s, e_hi, sub, valid, accA, accB);
 
             if (t + 1u < tileEnd) {
-                tx++;
-                if (tx == desc.tiles_x) {
-                    tx = 0u;
-                    j++;
-                    if (j == desc.num_interactions) {
-                        j = 0u;
-                        c++;
-                        desc = descs[c];
-                    }
-                }
+                vf_step_grouped_tile(descs, chunk, c, desc, j, tx, txBase, txEnd);
             }
         }
     }
@@ -936,8 +994,8 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
             desc = descs[c];
         }
         const uint32_t localTile = tileStart - desc.first_tile;
-        uint32_t j = localTile / desc.tiles_x;
-        uint32_t tx = localTile - j * desc.tiles_x;
+        uint32_t j, tx, txBase, txEnd;
+        vf_decode_grouped_tile(desc, localTile, chunk, j, tx, txBase, txEnd);
 
         for (uint32_t t = tileStart; t < tileEnd; t++) {
             const uint32_t colIdx = static_cast<uint32_t>(desc.interaction_offset) + j;
@@ -1057,16 +1115,7 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
             vf_accumulate_two_round_quad_shuffle(s, e_hi, sub, valid, accA, accB);
 
             if (t + 1u < tileEnd) {
-                tx++;
-                if (tx == desc.tiles_x) {
-                    tx = 0u;
-                    j++;
-                    if (j == desc.num_interactions) {
-                        j = 0u;
-                        c++;
-                        desc = descs[c];
-                    }
-                }
+                vf_step_grouped_tile(descs, chunk, c, desc, j, tx, txBase, txEnd);
             }
         }
     }
@@ -1198,8 +1247,8 @@ logupGkrTwoRoundFixAndSumVirtualFirstLayerDevAlphaEqSmem(
             desc = descs[c];
         }
         const uint32_t localTile = tileStart - desc.first_tile;
-        uint32_t j = localTile / desc.tiles_x;
-        uint32_t tx = localTile - j * desc.tiles_x;
+        uint32_t j, tx, txBase, txEnd;
+        vf_decode_grouped_tile(desc, localTile, chunk, j, tx, txBase, txEnd);
 
         for (uint32_t t = tileStart; t < tileEnd; t++) {
             const uint32_t colIdx = static_cast<uint32_t>(desc.interaction_offset) + j;
@@ -1318,16 +1367,7 @@ logupGkrTwoRoundFixAndSumVirtualFirstLayerDevAlphaEqSmem(
             }
 
             if (t + 1u < tileEnd) {
-                tx++;
-                if (tx == desc.tiles_x) {
-                    tx = 0u;
-                    j++;
-                    if (j == desc.num_interactions) {
-                        j = 0u;
-                        c++;
-                        desc = descs[c];
-                    }
-                }
+                vf_step_grouped_tile(descs, chunk, c, desc, j, tx, txBase, txEnd);
             }
         }
     }

@@ -92,60 +92,35 @@ twoRoundFoldFeltPlane(const felt_t* plane, size_t baseIdx, ext_t alpha1, ext_t a
     return alpha2.interpolateLinear(hi, lo);
 }
 
-static __device__ __forceinline__ ext_t shflExtHelper(const ext_t& v, int srcLane) {
-    ext_t out;
-#pragma unroll
-    for (int c = 0; c < 4; c++) {
-        out.value[c].val = __shfl_sync(0xffffffffu, v.value[c].val, srcLane);
-    }
-    return out;
-}
-
-static __device__ __forceinline__ ext_t shflXorExtHelper(const ext_t& v, int mask) {
-    ext_t out;
-#pragma unroll
-    for (int c = 0; c < 4; c++) {
-        out.value[c].val = __shfl_xor_sync(0xffffffffu, v.value[c].val, mask);
-    }
-    return out;
-}
-
 // Warp-coalesced 100%-lane-utilization two-round fold for 32 contiguous quads
-// (128 contiguous `ext_t` starting at `warpInBase`): replaces stride-64B scatter loads
-// with four 100%-coalesced 512B warp loads + branchless warp shuffles.
-static __device__ __forceinline__ ext_t twoRoundFoldExtPlaneCoalesced(
+// (128 contiguous `ext_t` starting at `warpInBase`): 4 coalesced 512B LDG.128 loads ->
+// 0-bank-conflict XOR-swizzled SMEM transpose -> 0 SHFLs, low register pressure.
+static __device__ __forceinline__ ext_t twoRoundFoldExtPlaneSmem(
     const ext_t* __restrict__ plane,
     uint32_t warpInBase,
     uint32_t lane,
     ext_t alpha1,
-    ext_t alpha2) {
-    ext_t r0, r1;
-    {
-        const ext_t a = ext_t::load(plane, warpInBase + lane);
-        const ext_t c = ext_t::load(plane, warpInBase + 64u + lane);
-        const ext_t a_peer = shflXorExtHelper(a, 1);
-        const ext_t c_peer = shflXorExtHelper(c, 1);
-        const ext_t one0 = (lane & 1u) ? c : a_peer;
-        const ext_t zero0 = (lane & 1u) ? c_peer : a;
-        r0 = alpha1.interpolateLinear(one0, zero0);
-    }
-    {
-        const ext_t b = ext_t::load(plane, warpInBase + 32u + lane);
-        const ext_t d = ext_t::load(plane, warpInBase + 96u + lane);
-        const ext_t b_peer = shflXorExtHelper(b, 1);
-        const ext_t d_peer = shflXorExtHelper(d, 1);
-        const ext_t one1 = (lane & 1u) ? d : b_peer;
-        const ext_t zero1 = (lane & 1u) ? d_peer : b;
-        r1 = alpha1.interpolateLinear(one1, zero1);
-    }
-    const ext_t r0_peer = shflXorExtHelper(r0, 2);
-    const ext_t r1_peer = shflXorExtHelper(r1, 2);
-    const ext_t one2 = (lane & 2u) ? r1 : r0_peer;
-    const ext_t zero2 = (lane & 2u) ? r1_peer : r0;
-    const ext_t folded = alpha2.interpolateLinear(one2, zero2);
-    const int src =
-        static_cast<int>(((lane & 7u) << 2) | ((lane >> 4) & 1u) | (((lane >> 3) & 1u) << 1));
-    return shflExtHelper(folded, src);
+    ext_t alpha2,
+    ext_t* __restrict__ s_warp) {
+    auto swiz = [](uint32_t idx) -> uint32_t { return idx ^ ((idx >> 3) & 7u); };
+    const ext_t a = ext_t::load(plane, warpInBase + lane);
+    const ext_t b = ext_t::load(plane, warpInBase + 32u + lane);
+    const ext_t c = ext_t::load(plane, warpInBase + 64u + lane);
+    const ext_t d = ext_t::load(plane, warpInBase + 96u + lane);
+    ext_t::store(s_warp, swiz(lane), a);
+    ext_t::store(s_warp, swiz(32u + lane), b);
+    ext_t::store(s_warp, swiz(64u + lane), c);
+    ext_t::store(s_warp, swiz(96u + lane), d);
+    __syncwarp();
+    const uint32_t base = lane << 2;
+    const ext_t x0 = ext_t::load(s_warp, swiz(base));
+    const ext_t x1 = ext_t::load(s_warp, swiz(base + 1u));
+    const ext_t lo = alpha1.interpolateLinear(x1, x0);
+    const ext_t x2 = ext_t::load(s_warp, swiz(base + 2u));
+    const ext_t x3 = ext_t::load(s_warp, swiz(base + 3u));
+    const ext_t hi = alpha1.interpolateLinear(x3, x2);
+    __syncwarp();
+    return alpha2.interpolateLinear(hi, lo);
 }
 
 static __device__ __forceinline__ CircuitValues twoRoundFoldQuad(
@@ -188,17 +163,18 @@ static __device__ __forceinline__ CircuitValues twoRoundFoldQuadCoalesced(
     uint32_t lane,
     ext_t alpha1,
     ext_t alpha2,
-    const ext_t /*s_w*/[4]) {
+    const ext_t /*s_w*/[4],
+    ext_t* __restrict__ s_warp) {
     const size_t h2 = denseData.height << 1;
     CircuitValues out;
     out.numeratorZero =
-        twoRoundFoldExtPlaneCoalesced(denseData.layer, warpInBase, lane, alpha1, alpha2);
+        twoRoundFoldExtPlaneSmem(denseData.layer, warpInBase, lane, alpha1, alpha2, s_warp);
     out.numeratorOne =
-        twoRoundFoldExtPlaneCoalesced(denseData.layer + h2, warpInBase, lane, alpha1, alpha2);
-    out.denominatorZero =
-        twoRoundFoldExtPlaneCoalesced(denseData.layer + (h2 << 1), warpInBase, lane, alpha1, alpha2);
-    out.denominatorOne =
-        twoRoundFoldExtPlaneCoalesced(denseData.layer + h2 * 3u, warpInBase, lane, alpha1, alpha2);
+        twoRoundFoldExtPlaneSmem(denseData.layer + h2, warpInBase, lane, alpha1, alpha2, s_warp);
+    out.denominatorZero = twoRoundFoldExtPlaneSmem(
+        denseData.layer + (h2 << 1), warpInBase, lane, alpha1, alpha2, s_warp);
+    out.denominatorOne = twoRoundFoldExtPlaneSmem(
+        denseData.layer + h2 * 3u, warpInBase, lane, alpha1, alpha2, s_warp);
     return out;
 }
 
@@ -208,16 +184,17 @@ static __device__ __forceinline__ CircuitValues twoRoundFoldQuadCoalesced(
     uint32_t lane,
     ext_t alpha1,
     ext_t alpha2,
-    const ext_t s_w[4]) {
+    const ext_t s_w[4],
+    ext_t* __restrict__ s_warp) {
     const size_t h2 = denseData.height << 1;
     const size_t myBase = static_cast<size_t>(warpInBase) + (lane << 2);
     CircuitValues out;
     out.numeratorZero = twoRoundFoldFeltPlaneW(denseData.numeratorValues, myBase, s_w);
     out.numeratorOne = twoRoundFoldFeltPlaneW(denseData.numeratorValues + h2, myBase, s_w);
-    out.denominatorZero =
-        twoRoundFoldExtPlaneCoalesced(denseData.denominatorValues, warpInBase, lane, alpha1, alpha2);
-    out.denominatorOne = twoRoundFoldExtPlaneCoalesced(
-        denseData.denominatorValues + h2, warpInBase, lane, alpha1, alpha2);
+    out.denominatorZero = twoRoundFoldExtPlaneSmem(
+        denseData.denominatorValues, warpInBase, lane, alpha1, alpha2, s_warp);
+    out.denominatorOne = twoRoundFoldExtPlaneSmem(
+        denseData.denominatorValues + h2, warpInBase, lane, alpha1, alpha2, s_warp);
     return out;
 }
 
@@ -655,31 +632,33 @@ static __device__ __forceinline__ ScaledGkrVal foldStoreAndScaleCoalesced(
     ext_t alpha1,
     ext_t alpha2,
     const ext_t /*s_w*/[4],
-    ext_t lambda) {
+    ext_t lambda,
+    ext_t* __restrict__ s_warp) {
     const size_t inH2 = inData.height << 1;
     const size_t outH2 = outData.height << 1;
     ScaledGkrVal s;
     {
-        const ext_t n0 = twoRoundFoldExtPlaneCoalesced(inData.layer, warpInBase, lane, alpha1, alpha2);
+        const ext_t n0 =
+            twoRoundFoldExtPlaneSmem(inData.layer, warpInBase, lane, alpha1, alpha2, s_warp);
         ext_t::store(outData.layer, elemOut, n0);
         s.n0_d0 = lambda * n0;
     }
     {
-        const ext_t n1 =
-            twoRoundFoldExtPlaneCoalesced(inData.layer + inH2, warpInBase, lane, alpha1, alpha2);
+        const ext_t n1 = twoRoundFoldExtPlaneSmem(
+            inData.layer + inH2, warpInBase, lane, alpha1, alpha2, s_warp);
         ext_t::store(outData.layer, outH2 + elemOut, n1);
         s.n1_l = lambda * n1;
     }
     {
-        const ext_t d0 = twoRoundFoldExtPlaneCoalesced(
-            inData.layer + (inH2 << 1), warpInBase, lane, alpha1, alpha2);
+        const ext_t d0 = twoRoundFoldExtPlaneSmem(
+            inData.layer + (inH2 << 1), warpInBase, lane, alpha1, alpha2, s_warp);
         ext_t::store(outData.layer, (outH2 << 1) + elemOut, d0);
         s.n0_d0 += d0;
         s.d0 = d0;
     }
     {
-        const ext_t d1 = twoRoundFoldExtPlaneCoalesced(
-            inData.layer + inH2 * 3u, warpInBase, lane, alpha1, alpha2);
+        const ext_t d1 = twoRoundFoldExtPlaneSmem(
+            inData.layer + inH2 * 3u, warpInBase, lane, alpha1, alpha2, s_warp);
         ext_t::store(outData.layer, outH2 * 3u + elemOut, d1);
         s.d1 = d1;
     }
@@ -695,7 +674,8 @@ static __device__ __forceinline__ ScaledGkrVal foldStoreAndScaleCoalesced(
     ext_t alpha1,
     ext_t alpha2,
     const ext_t s_w[4],
-    ext_t lambda) {
+    ext_t lambda,
+    ext_t* __restrict__ s_warp) {
     const size_t inH2 = inData.height << 1;
     const size_t outH2 = outData.height << 1;
     const size_t myBase = static_cast<size_t>(warpInBase) + (lane << 2);
@@ -711,15 +691,15 @@ static __device__ __forceinline__ ScaledGkrVal foldStoreAndScaleCoalesced(
         s.n1_l = lambda * n1;
     }
     {
-        const ext_t d0 = twoRoundFoldExtPlaneCoalesced(
-            inData.denominatorValues, warpInBase, lane, alpha1, alpha2);
+        const ext_t d0 = twoRoundFoldExtPlaneSmem(
+            inData.denominatorValues, warpInBase, lane, alpha1, alpha2, s_warp);
         ext_t::store(outData.layer, (outH2 << 1) + elemOut, d0);
         s.n0_d0 += d0;
         s.d0 = d0;
     }
     {
-        const ext_t d1 = twoRoundFoldExtPlaneCoalesced(
-            inData.denominatorValues + inH2, warpInBase, lane, alpha1, alpha2);
+        const ext_t d1 = twoRoundFoldExtPlaneSmem(
+            inData.denominatorValues + inH2, warpInBase, lane, alpha1, alpha2, s_warp);
         ext_t::store(outData.layer, outH2 * 3u + elemOut, d1);
         s.d1 = d1;
     }
@@ -746,6 +726,7 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundFixAndTwoRoundSumLayer
     constexpr uint32_t EMPTY_COL = ~0u;
     constexpr uint32_t MIXED_COL = EMPTY_COL - 1u;
 
+    __shared__ alignas(16) ext_t s_fold[8][128];
     __shared__ ext_t s_eq_lo[256];
     __shared__ ext_t s_eq_mid[256];
     __shared__ ext_t s_eq_hi[64];
@@ -865,7 +846,8 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundFixAndTwoRoundSumLayer
                 s_alpha[0],
                 s_alpha[1],
                 s_w,
-                lambda);
+                lambda,
+                s_fold[warp]);
 
             if (sub == 0u) {
                 const uint32_t r = outRow >> 2;
@@ -937,7 +919,8 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
     const ext_t* __restrict__ s_eq_hi,
     uint32_t eq_m,
     const ext_t* __restrict__ eqInteraction,
-    const ext_t lambda) {
+    const ext_t lambda,
+    ext_t (*s_fold)[128]) {
 
     constexpr uint32_t EMPTY_COL = ~0u;
     constexpr uint32_t MIXED_COL = EMPTY_COL - 1u;
@@ -1047,7 +1030,8 @@ static __device__ __forceinline__ void twoRoundFixAndSumLayerBody(
                     lane,
                     alpha1,
                     alpha2,
-                    s_w);
+                    s_w,
+                    s_fold[warp]);
             } else if (valid) {
                 myVal = twoRoundFoldQuad(inputJaggedMle.denseData, q << 2, alpha1, alpha2, s_w);
             }
@@ -1198,6 +1182,7 @@ __global__ void logupGkrTwoRoundFixAndSumLayer(
     const ext_t* __restrict__ eqRow,
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
+    __shared__ alignas(16) ext_t s_fold[8][128];
     twoRoundFixAndSumLayerBody<DenseData, false>(
         univariate_result,
         inputJaggedMle,
@@ -1210,7 +1195,8 @@ __global__ void logupGkrTwoRoundFixAndSumLayer(
         nullptr,
         0u,
         eqInteraction,
-        lambda);
+        lambda,
+        s_fold);
 }
 
 template <typename DenseData>
@@ -1223,6 +1209,7 @@ __global__ void logupGkrTwoRoundFixAndSumLayerDevAlpha(
     const ext_t* __restrict__ eqRow,
     const ext_t* __restrict__ eqInteraction,
     const ext_t lambda) {
+    __shared__ alignas(16) ext_t s_fold[8][128];
     const ext_t alpha1 = ext_t::load(alpha1_ptr, 0);
     const ext_t alpha2 = ext_t::load(alpha2_ptr, 0);
     twoRoundFixAndSumLayerBody<DenseData, false>(
@@ -1237,7 +1224,8 @@ __global__ void logupGkrTwoRoundFixAndSumLayerDevAlpha(
         nullptr,
         0u,
         eqInteraction,
-        lambda);
+        lambda,
+        s_fold);
 }
 
 template <typename DenseData>
@@ -1254,6 +1242,7 @@ __global__ void logupGkrTwoRoundFixAndSumLayerDevAlphaEqSmem(
     __shared__ ext_t s_eq_lo[256];
     __shared__ ext_t s_eq_mid[256];
     __shared__ ext_t s_eq_hi[64];
+    __shared__ alignas(16) ext_t s_fold[8][128];
     build_eq_smem_tables(row_pt_ptr, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, threadIdx.x);
 
     const ext_t alpha1 = ext_t::load(alpha1_ptr, 0);
@@ -1271,7 +1260,8 @@ __global__ void logupGkrTwoRoundFixAndSumLayerDevAlphaEqSmem(
         s_eq_hi,
         eq_m,
         eqInteraction,
-        lambda);
+        lambda,
+        s_fold);
 }
 
 extern "C" void* logup_gkr_two_round_sum_circuit_layer() {
