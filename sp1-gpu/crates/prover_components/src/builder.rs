@@ -117,7 +117,7 @@ pub async fn cuda_worker_builder_with_machine(
     // A permit is a small part of a recursion proof: with coarser ones, what rounding gives each
     // proof adds up to a proof less that runs next to a core shard.
     const DEVICE_PERMITS: u32 = 96;
-    let prover_permits = if cuda_memory_info().unwrap().0 >= 16usize << 30 {
+    let prover_permits = if cuda_pool_available_memory().unwrap_or(0) >= 16usize << 30 {
         // Gnark keeps its key on the device between requests, and cached recursion keys live in
         // the pool: count the pool's reusable pages and what is still free on the device. What a
         // proof takes is an estimate, so an eighth of that stays out of the budget.

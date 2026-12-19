@@ -282,9 +282,15 @@ impl JitStreamPoolGuard {
         Self { pool }
     }
 
-    /// Fan out `count` independent launches across worker streams with GPU-side event sync
-    /// (zero CPU synchronization). Calls `f(idx, stream)` for each `idx in 0..count`.
-    pub(crate) unsafe fn fan_out<F>(&self, main_stream: *mut c_void, count: usize, mut f: F)
+    /// Fan out `count` independent launches across `main_stream` and worker streams with
+    /// GPU-side event sync (zero CPU synchronization). Returns the number of auxiliary worker
+    /// streams that must be joined via `fan_out_join`.
+    pub(crate) unsafe fn fan_out_begin<F>(
+        &self,
+        main_stream: *mut c_void,
+        count: usize,
+        mut f: F,
+    ) -> usize
     where
         F: FnMut(usize, *mut c_void),
     {
@@ -292,30 +298,57 @@ impl JitStreamPoolGuard {
             for i in 0..count {
                 f(i, main_stream);
             }
-            return;
+            return 0;
         }
         let Some(pool) = self.pool.as_ref() else {
             for i in 0..count {
                 f(i, main_stream);
             }
+            return 0;
+        };
+        let api = jit_api().expect("CUDA JIT API must be initialized");
+        let record = api.cu_event_record.unwrap();
+        let wait = api.cu_stream_wait_event.unwrap();
+        // Use main_stream as lane 0 and up to JIT_WORKER_STREAMS auxiliary streams.
+        let n_lanes = count.min(JIT_WORKER_STREAMS + 1);
+        let n_aux = n_lanes - 1;
+
+        assert_eq!(record(pool.ev_start, main_stream), 0);
+        for w in 0..n_aux {
+            assert_eq!(wait(pool.streams[w], pool.ev_start, 0), 0);
+        }
+        for i in 0..count {
+            let lane = i % n_lanes;
+            let stream = if lane == 0 { main_stream } else { pool.streams[lane - 1] };
+            f(i, stream);
+        }
+        n_aux
+    }
+
+    /// Join `n_aux` auxiliary worker streams back onto `main_stream`.
+    pub(crate) unsafe fn fan_out_join(&self, main_stream: *mut c_void, n_aux: usize) {
+        if n_aux == 0 {
+            return;
+        }
+        let Some(pool) = self.pool.as_ref() else {
             return;
         };
         let api = jit_api().expect("CUDA JIT API must be initialized");
         let record = api.cu_event_record.unwrap();
         let wait = api.cu_stream_wait_event.unwrap();
-        let n_workers = count.min(JIT_WORKER_STREAMS);
-
-        assert_eq!(record(pool.ev_start, main_stream), 0);
-        for w in 0..n_workers {
-            assert_eq!(wait(pool.streams[w], pool.ev_start, 0), 0);
-        }
-        for i in 0..count {
-            f(i, pool.streams[i % n_workers]);
-        }
-        for w in 0..n_workers {
+        for w in 0..n_aux {
             assert_eq!(record(pool.ev_done[w], pool.streams[w]), 0);
             assert_eq!(wait(main_stream, pool.ev_done[w], 0), 0);
         }
+    }
+
+    /// Fan out `count` independent launches across `main_stream` and worker streams and join.
+    pub(crate) unsafe fn fan_out<F>(&self, main_stream: *mut c_void, count: usize, f: F)
+    where
+        F: FnMut(usize, *mut c_void),
+    {
+        let n_aux = self.fan_out_begin(main_stream, count, f);
+        self.fan_out_join(main_stream, n_aux);
     }
 }
 

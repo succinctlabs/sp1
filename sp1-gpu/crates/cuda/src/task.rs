@@ -22,13 +22,14 @@ use slop_alloc::{
 };
 use slop_futures::queue::{AcquireWorkerError, TryAcquireWorkerError, Worker, WorkerQueue};
 use sp1_gpu_sys::runtime::{
-    cuda_device_get_default_mem_pool, cuda_mem_pool_set_release_threshold, CudaDevice, CudaMemPool,
+    cuda_device_get_default_mem_pool, cuda_free_async, cuda_malloc_async,
+    cuda_mem_pool_set_release_threshold, cuda_stream_synchronize, CudaDevice, CudaMemPool,
     CudaStreamHandle, Dim3, KernelPtr,
 };
 use thiserror::Error;
 use tokio::{sync::oneshot, task::JoinHandle};
 
-use crate::{DeviceCopy, PinnedBuffer, ToDevice};
+use crate::{cuda_memory_info, DeviceCopy, PinnedBuffer, ToDevice};
 
 use super::{
     stream::{StreamRef, INTERVAL_MS},
@@ -216,6 +217,48 @@ impl TaskPoolBuilder {
                 Mutex::new(D2hStaging::new().map_err(TaskPoolBuildError::EventCreationFailed)?);
             tasks.push(Task { owner_id: id, id: i, stream, end_event, h2d_staging, d2h_staging });
         }
+
+        // Pre-warm the CUDA default mempool once at startup so subsequent `cudaMallocAsync` calls
+        // reuse already-mapped pool slabs instead of triggering synchronous driver `cuMemCreate` /
+        // `cuMemMap` stalls mid-proof. `cuda_pool_available_memory()` counts `reserved - used` as
+        // available, so pre-warming preserves permit accounting on both 24 GiB and 32 GiB GPUs.
+        if self.mem_release_threshold > 0 && !tasks.is_empty() {
+            if let Ok((free, total)) = cuda_memory_info() {
+                let default_prewarm_mib: usize = if total >= 28usize << 30 {
+                    25_600
+                } else if total >= 20usize << 30 {
+                    18_432
+                } else {
+                    0
+                };
+                let prewarm_mib = std::env::var("SP1_CUDA_PREWARM_MIB")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(default_prewarm_mib);
+                let reserve = if total >= 28usize << 30 { 3usize << 30 } else { 2usize << 30 };
+                let max_safe = free.saturating_sub(reserve);
+                let prewarm_bytes = (prewarm_mib << 20).min(max_safe) & !((256usize << 20) - 1);
+                if prewarm_bytes > 0 {
+                    unsafe {
+                        let stream_handle = tasks[0].stream.0;
+                        let mut ptr: *mut c_void = ptr::null_mut();
+                        if CudaError::result_from_ffi(cuda_malloc_async(
+                            &mut ptr as *mut *mut c_void,
+                            prewarm_bytes,
+                            stream_handle,
+                        ))
+                        .is_ok()
+                            && !ptr.is_null()
+                        {
+                            let _ = CudaError::result_from_ffi(cuda_free_async(ptr, stream_handle));
+                            let _ =
+                                CudaError::result_from_ffi(cuda_stream_synchronize(stream_handle));
+                        }
+                    }
+                }
+            }
+        }
+
         let inner = Arc::new(WorkerQueue::new(tasks));
 
         Ok(TaskPool { inner })

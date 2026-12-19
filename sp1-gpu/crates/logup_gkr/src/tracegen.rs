@@ -329,7 +329,18 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
             rh == 0 || (rh >= 8 && rh.is_multiple_of(8))
         });
 
-    let (num_row_variables, num_interaction_variables) = if can_fuse_first_transition {
+    let can_fuse_l2 = can_fuse_first_transition
+        && num_row_variables_first >= 3
+        && input_data
+            .all_interactions
+            .iter()
+            .filter(|(name, _)| input_data.chip_set.contains(*name))
+            .all(|(name, _)| {
+                let rh = input_data.main_poly_height(name).unwrap();
+                rh == 0 || rh == 8 || (rh >= 16 && rh.is_multiple_of(16))
+            });
+
+    let (num_row_variables, num_interaction_variables, fused_l2) = if can_fuse_first_transition {
         let mut first_bufs = if recompute_first_layer {
             None
         } else {
@@ -346,10 +357,22 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
         let mut col_index_1 = Buffer::<u32, _>::with_capacity_in(h1, backend.clone());
         let mut out_layer_1 = Tensor::<Ext, _>::with_sizes_in([4, 1, h1 * 2], backend.clone());
 
+        let mut l2_bufs = if can_fuse_l2 {
+            let (s2, sl2, c2, cl2, h2) = layer_specs[2];
+            let start_dev_2 = async_d2d_slice(&flat_dev, s2, sl2, &backend);
+            let counts_dev_2 = async_d2d_slice(&flat_dev, c2, cl2, &backend);
+            let col_index_2 = Buffer::<u32, _>::with_capacity_in(h2, backend.clone());
+            let out_layer_2 = Tensor::<Ext, _>::with_sizes_in([4, 1, h2 * 2], backend.clone());
+            Some((start_dev_2, counts_dev_2, col_index_2, out_layer_2, h2))
+        } else {
+            None
+        };
+
         let beta = DevicePoint::from_host(&input_data.beta_seed, &backend).unwrap().into_inner();
         let betas = DevicePoint::new(beta).partial_lagrange();
 
         const BLOCK_SIZE: usize = 256;
+        const TILES_PER_BLOCK: usize = 4;
         let mut interaction_offset = 0usize;
         let mut total_blocks = 0u32;
         let mut descs = Vec::new();
@@ -363,7 +386,11 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
             if num_interactions > 0 {
                 let is_padding = real_height == 0;
                 let num_pairs = if is_padding { 1 } else { real_height >> 1 };
-                let blocks_x = num_pairs.div_ceil(BLOCK_SIZE) as u32;
+                let blocks_x = if is_padding {
+                    1u32
+                } else {
+                    num_pairs.div_ceil(BLOCK_SIZE * TILES_PER_BLOCK) as u32
+                };
                 let chip_blocks = blocks_x * (num_interactions as u32);
                 let (preprocessed, main) =
                     unsafe { (input_data.preprocessed_ptr(name), input_data.main_ptr(name)) };
@@ -397,6 +424,12 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
                     std::ptr::null_mut(),
                 ),
             };
+            let (start2_ptr, col2_ptr, out2_ptr, h2) = match l2_bufs.as_mut() {
+                Some((s2_buf, _, c2_buf, o2_buf, h2_val)) => {
+                    (s2_buf.as_ptr(), c2_buf.as_mut_ptr(), o2_buf.as_mut_ptr(), *h2_val)
+                }
+                None => (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0usize),
+            };
             unsafe {
                 let args = args!(
                     descs_dev.as_ptr(),
@@ -408,10 +441,14 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
                     start_dev_1.as_ptr(),
                     col_index_1.as_mut_ptr(),
                     out_layer_1.as_mut_ptr(),
+                    start2_ptr,
+                    col2_ptr,
+                    out2_ptr,
                     input_data.alpha,
                     betas.guts().as_ptr(),
                     h0,
-                    h1
+                    h1,
+                    h2
                 );
                 backend
                     .launch_kernel(
@@ -471,7 +508,35 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
             num_interaction_variables,
         };
         materialized_layers.push(GkrCircuitLayer::Materialized(layer_1));
-        (num_row_variables_first, num_interaction_variables)
+
+        let fused_l2 = if let Some((
+            start_dev_2,
+            counts_dev_2,
+            mut col_index_2,
+            mut out_layer_2,
+            h2,
+        )) = l2_bufs
+        {
+            unsafe {
+                col_index_2.assume_init();
+                out_layer_2.assume_init();
+            }
+            let layer_2 = GkrLayer {
+                jagged_mle: JaggedMle::new(
+                    JaggedGkrLayer::new(out_layer_2, h2),
+                    col_index_2,
+                    start_dev_2,
+                    counts_dev_2,
+                ),
+                num_row_variables: num_row_variables_first - 2,
+                num_interaction_variables,
+            };
+            materialized_layers.push(GkrCircuitLayer::Materialized(layer_2));
+            true
+        } else {
+            false
+        };
+        (num_row_variables_first, num_interaction_variables, fused_l2)
     } else {
         let (first_layer, _) = generate_first_layer_with_counts(
             &input_data,
@@ -505,10 +570,10 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
         }
 
         materialized_layers.push(layer);
-        (num_row_variables, num_interaction_variables)
+        (num_row_variables, num_interaction_variables, false)
     };
     let num_transitions = (num_row_variables - 2) as usize;
-    let mut i = 0usize;
+    let mut i = if fused_l2 { 1usize } else { 0usize };
     while i + 1 < num_transitions {
         let (s1, sl1, c1, cl1, h1) = layer_specs[i + 2];
         let (s2, sl2, c2, cl2, h2) = layer_specs[i + 3];

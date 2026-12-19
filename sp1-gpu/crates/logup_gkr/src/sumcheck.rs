@@ -105,7 +105,7 @@ fn fused_handoff_max_pairs() -> usize {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(1, LOGUP_FUSED_MAX_PAIRS))
-            .unwrap_or(LOGUP_FUSED_MAX_PAIRS)
+            .unwrap_or(512)
     })
 }
 

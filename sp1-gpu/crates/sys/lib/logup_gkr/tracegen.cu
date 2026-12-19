@@ -89,6 +89,15 @@ __device__ __forceinline__ ext_t tg_shfl_idx_ext(ext_t v, int srcLane) {
     }
     return r;
 }
+
+__device__ __forceinline__ ext_t tg_shfl_xor_ext(ext_t v, int laneMask) {
+    ext_t r;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        r.value[k].val = __shfl_xor_sync(0xffffffffu, v.value[k].val, laneMask);
+    }
+    return r;
+}
 } // namespace
 
 __global__ __launch_bounds__(256, 3) void populateLastCircuitLayer(
@@ -1084,10 +1093,16 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
     const uint32_t* __restrict__ startIndices1,
     uint32_t* __restrict__ colIndex1,
     ext_t* __restrict__ outLayer1,
+    const uint32_t* __restrict__ startIndices2,
+    uint32_t* __restrict__ colIndex2,
+    ext_t* __restrict__ outLayer2,
     ext_t alpha,
     const ext_t* const __restrict__ beta,
     size_t outputHeight0,
-    size_t outputHeight1) {
+    size_t outputHeight1,
+    size_t outputHeight2) {
+
+    constexpr size_t TILES_PER_BLOCK = 4u;
 
     const uint32_t bid = blockIdx.x;
     const uint32_t c = find_chip_for_block(descs, numChips, bid);
@@ -1095,9 +1110,9 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
     const uint32_t localBid = bid - desc.first_block;
     const size_t j = localBid / desc.blocks_x;
     const size_t bx = localBid - j * desc.blocks_x;
-    const size_t i = bx * 256u + threadIdx.x;
 
     const bool writeFirst = (numeratorValues0 != nullptr);
+    const bool writeL2 = (outLayer2 != nullptr);
     const Interactions<felt_t> interactions = desc.interactions;
     const felt_t* const preprocessed = desc.preprocessed;
     const felt_t* const main = desc.main;
@@ -1105,9 +1120,11 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
     const size_t colIdx = j + desc.interaction_offset;
     const size_t startPair1 = static_cast<size_t>(startIndices1[colIdx]);
     const size_t startIdx1 = startPair1 << 1;
+    const size_t startPair2 = writeL2 ? static_cast<size_t>(startIndices2[colIdx]) : 0u;
+    const size_t startIdx2 = startPair2 << 1;
 
     if (desc.is_padding != 0u) {
-        if (i == 0u) {
+        if (bx == 0u && threadIdx.x == 0u) {
             if (writeFirst) {
                 const size_t startPair0 = static_cast<size_t>(startIndices0[colIdx]);
                 const size_t startIdx0 = startPair0 << 1;
@@ -1126,6 +1143,14 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
             p1.store(outLayer1, startIdx1 + 3, outputHeight1);
             colIndex1[startPair1 + 0] = colIdx;
             colIndex1[startPair1 + 1] = colIdx;
+            if (writeL2) {
+                p1.store(outLayer2, startIdx2 + 0, outputHeight2);
+                p1.store(outLayer2, startIdx2 + 1, outputHeight2);
+                p1.store(outLayer2, startIdx2 + 2, outputHeight2);
+                p1.store(outLayer2, startIdx2 + 3, outputHeight2);
+                colIndex2[startPair2 + 0] = colIdx;
+                colIndex2[startPair2 + 1] = colIdx;
+            }
         }
         return;
     }
@@ -1138,6 +1163,7 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
 
     const size_t halfTraceHeight = traceHeight >> 1;
     const size_t numQuads = halfTraceHeight >> 1;
+    const size_t numOcts = numQuads >> 1;
     const size_t valStart = interactions.values_ptr[j];
     const size_t valEnd = interactions.values_ptr[j + 1];
     const size_t multStart = interactions.multiplicities_ptr[j];
@@ -1155,9 +1181,6 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
     const size_t numMultTerms = multEnd - multStart;
     const bool useFast =
         (totalValTerms <= MAX_SMEM_VAL_TERMS) && (numMultTerms <= MAX_SMEM_MULT_TERMS);
-
-    ext_t my_num = ext_t::zero();
-    ext_t my_den = ext_t::zero();
 
     if (useFast) {
         if (threadIdx.x == 0u) {
@@ -1188,98 +1211,191 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
             }
         }
         __syncthreads();
+    }
 
-        if (i < halfTraceHeight) {
-            const ext_t baseDenom = s_base_denom;
-            const felt_t multConstSigned = isSend ? multConst : (felt_t::zero() - multConst);
-            const uint32_t nVal = static_cast<uint32_t>(totalValTerms);
-            const uint32_t nMult = static_cast<uint32_t>(numMultTerms);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t half_lane = lane & 15u;
+    const uint32_t is_hi = lane >> 4;
+    const int src_lane = static_cast<int>((half_lane << 1) | is_hi);
+    const uint32_t oct_lane = lane & 7u;
+    const uint32_t oct_hi = (lane >> 3) & 1u;
+    const int oct_src = static_cast<int>((oct_lane << 1) | oct_hi);
 
-            ext_t denom0 = baseDenom;
-            ext_t denom1 = baseDenom;
+    const ext_t baseDenomFast = useFast ? s_base_denom : ext_t::zero();
+    const felt_t multConstSigned = isSend ? multConst : (felt_t::zero() - multConst);
+    const uint32_t nVal = static_cast<uint32_t>(totalValTerms);
+    const uint32_t nMult = static_cast<uint32_t>(numMultTerms);
 
-            uint32_t t = 0u;
-            for (; t + 3u < nVal; t += 4u) {
-                uint64_t a0[4] = {0, 0, 0, 0};
-                uint64_t a1[4] = {0, 0, 0, 0};
-#pragma unroll
-                for (uint32_t u = 0u; u < 4u; u++) {
-                    const uint2 pair = __ldg(reinterpret_cast<const uint2*>(s_val_col[t + u]) + i);
-                    const ext_t cCoeff = s_val_coeff[t + u];
-#pragma unroll
-                    for (int k = 0; k < 4; k++) {
-                        const uint64_t ck = cCoeff.value[k].val;
-                        a0[k] += static_cast<uint64_t>(pair.x) * ck;
-                        a1[k] += static_cast<uint64_t>(pair.y) * ck;
-                    }
-                }
-#pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    felt_t r0, r1;
-                    r0.val = tg_monty_reduce_4p2(a0[k]);
-                    r1.val = tg_monty_reduce_4p2(a1[k]);
-                    denom0.value[k] += r0;
-                    denom1.value[k] += r1;
-                }
-            }
-            if (t < nVal) {
-                uint64_t a0[4] = {0, 0, 0, 0};
-                uint64_t a1[4] = {0, 0, 0, 0};
-                for (; t < nVal; t++) {
-                    const uint2 pair = __ldg(reinterpret_cast<const uint2*>(s_val_col[t]) + i);
-                    const ext_t cCoeff = s_val_coeff[t];
-#pragma unroll
-                    for (int k = 0; k < 4; k++) {
-                        const uint64_t ck = cCoeff.value[k].val;
-                        a0[k] += static_cast<uint64_t>(pair.x) * ck;
-                        a1[k] += static_cast<uint64_t>(pair.y) * ck;
-                    }
-                }
-#pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    felt_t r0, r1;
-                    r0.val = tg_monty_reduce_4p2(a0[k]);
-                    r1.val = tg_monty_reduce_4p2(a1[k]);
-                    denom0.value[k] += r0;
-                    denom1.value[k] += r1;
-                }
-            }
+    const size_t totalTilesX = (halfTraceHeight + 255u) >> 8;
+    const size_t tileStart = bx * TILES_PER_BLOCK;
+    const size_t tileEnd =
+        (tileStart + TILES_PER_BLOCK < totalTilesX) ? (tileStart + TILES_PER_BLOCK) : totalTilesX;
 
-            felt_t mult0 = multConstSigned;
-            felt_t mult1 = multConstSigned;
-            if (nMult > 0u) {
-                uint32_t m = 0u;
-                for (; m + 3u < nMult; m += 4u) {
-                    uint64_t s0 = 0, s1 = 0;
+    for (size_t cur_bx = tileStart; cur_bx < tileEnd; cur_bx++) {
+        const size_t i = cur_bx * 256u + threadIdx.x;
+        ext_t my_num = ext_t::zero();
+        ext_t my_den = ext_t::zero();
+
+        if (useFast) {
+            if (i < halfTraceHeight) {
+                ext_t denom0 = baseDenomFast;
+                ext_t denom1 = baseDenomFast;
+
+                uint32_t t = 0u;
+                for (; t + 3u < nVal; t += 4u) {
+                    uint64_t a0[4] = {0, 0, 0, 0};
+                    uint64_t a1[4] = {0, 0, 0, 0};
 #pragma unroll
                     for (uint32_t u = 0u; u < 4u; u++) {
                         const uint2 pair =
-                            __ldg(reinterpret_cast<const uint2*>(s_mult_col[m + u]) + i);
-                        const uint64_t w = s_mult_weight[m + u].val;
-                        s0 += static_cast<uint64_t>(pair.x) * w;
-                        s1 += static_cast<uint64_t>(pair.y) * w;
+                            __ldg(reinterpret_cast<const uint2*>(s_val_col[t + u]) + i);
+                        const ext_t cCoeff = s_val_coeff[t + u];
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            const uint64_t ck = cCoeff.value[k].val;
+                            a0[k] += static_cast<uint64_t>(pair.x) * ck;
+                            a1[k] += static_cast<uint64_t>(pair.y) * ck;
+                        }
                     }
-                    felt_t r0, r1;
-                    r0.val = tg_monty_reduce_4p2(s0);
-                    r1.val = tg_monty_reduce_4p2(s1);
-                    mult0 += r0;
-                    mult1 += r1;
-                }
-                if (m < nMult) {
-                    uint64_t s0 = 0, s1 = 0;
-                    for (; m < nMult; m++) {
-                        const uint2 pair =
-                            __ldg(reinterpret_cast<const uint2*>(s_mult_col[m]) + i);
-                        const uint64_t w = s_mult_weight[m].val;
-                        s0 += static_cast<uint64_t>(pair.x) * w;
-                        s1 += static_cast<uint64_t>(pair.y) * w;
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        felt_t r0, r1;
+                        r0.val = tg_monty_reduce_4p2(a0[k]);
+                        r1.val = tg_monty_reduce_4p2(a1[k]);
+                        denom0.value[k] += r0;
+                        denom1.value[k] += r1;
                     }
-                    felt_t r0, r1;
-                    r0.val = tg_monty_reduce_4p2(s0);
-                    r1.val = tg_monty_reduce_4p2(s1);
-                    mult0 += r0;
-                    mult1 += r1;
                 }
+                if (t < nVal) {
+                    uint64_t a0[4] = {0, 0, 0, 0};
+                    uint64_t a1[4] = {0, 0, 0, 0};
+                    for (; t < nVal; t++) {
+                        const uint2 pair = __ldg(reinterpret_cast<const uint2*>(s_val_col[t]) + i);
+                        const ext_t cCoeff = s_val_coeff[t];
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            const uint64_t ck = cCoeff.value[k].val;
+                            a0[k] += static_cast<uint64_t>(pair.x) * ck;
+                            a1[k] += static_cast<uint64_t>(pair.y) * ck;
+                        }
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        felt_t r0, r1;
+                        r0.val = tg_monty_reduce_4p2(a0[k]);
+                        r1.val = tg_monty_reduce_4p2(a1[k]);
+                        denom0.value[k] += r0;
+                        denom1.value[k] += r1;
+                    }
+                }
+
+                felt_t mult0 = multConstSigned;
+                felt_t mult1 = multConstSigned;
+                if (nMult > 0u) {
+                    uint32_t m = 0u;
+                    for (; m + 3u < nMult; m += 4u) {
+                        uint64_t s0 = 0, s1 = 0;
+#pragma unroll
+                        for (uint32_t u = 0u; u < 4u; u++) {
+                            const uint2 pair =
+                                __ldg(reinterpret_cast<const uint2*>(s_mult_col[m + u]) + i);
+                            const uint64_t w = s_mult_weight[m + u].val;
+                            s0 += static_cast<uint64_t>(pair.x) * w;
+                            s1 += static_cast<uint64_t>(pair.y) * w;
+                        }
+                        felt_t r0, r1;
+                        r0.val = tg_monty_reduce_4p2(s0);
+                        r1.val = tg_monty_reduce_4p2(s1);
+                        mult0 += r0;
+                        mult1 += r1;
+                    }
+                    if (m < nMult) {
+                        uint64_t s0 = 0, s1 = 0;
+                        for (; m < nMult; m++) {
+                            const uint2 pair =
+                                __ldg(reinterpret_cast<const uint2*>(s_mult_col[m]) + i);
+                            const uint64_t w = s_mult_weight[m].val;
+                            s0 += static_cast<uint64_t>(pair.x) * w;
+                            s1 += static_cast<uint64_t>(pair.y) * w;
+                        }
+                        felt_t r0, r1;
+                        r0.val = tg_monty_reduce_4p2(s0);
+                        r1.val = tg_monty_reduce_4p2(s1);
+                        mult0 += r0;
+                        mult1 += r1;
+                    }
+                }
+
+                if (writeFirst) {
+                    const size_t idx0 = startIdx0 + i;
+                    FirstLayerCircuitValues f0{mult0, mult1, denom0, denom1};
+                    f0.store(numeratorValues0, denominatorValues0, idx0, outputHeight0);
+                    if ((i & 1u) == 0u) {
+                        colIndex0[startPair0 + (i >> 1)] = colIdx;
+                    }
+                }
+
+                my_num = denom1 * mult0 + denom0 * mult1;
+                my_den = denom0 * denom1;
+            }
+        } else if (i < halfTraceHeight) {
+            ext_t baseDenom = alpha + beta[0] * interactions.arg_indices[j];
+            for (size_t k = valStart; k < valEnd; k++) {
+                const felt_t vc = interactions.values_constants[k];
+                if (vc.val != 0u) {
+                    baseDenom += beta[k - valStart + 1] * vc;
+                }
+            }
+
+            ext_t denom0 = baseDenom;
+            ext_t denom1 = baseDenom;
+            for (size_t k = valStart; k < valEnd; k++) {
+                const size_t cwStart = interactions.values_col_weights_ptr[k];
+                const size_t cwEnd = interactions.values_col_weights_ptr[k + 1];
+                if (cwStart < cwEnd) {
+                    felt_t acc0 = felt_t::zero();
+                    felt_t acc1 = felt_t::zero();
+                    for (size_t l = cwStart; l < cwEnd; l++) {
+                        const PairCol<felt_t> pc = interactions.values_col_weights[l];
+                        const felt_t* colBase =
+                            (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
+                        const uint2 pair = __ldg(reinterpret_cast<const uint2*>(colBase) + i);
+                        felt_t v0, v1;
+                        v0.val = pair.x;
+                        v1.val = pair.y;
+                        if (pc.weight != kb31_t::one()) {
+                            v0 *= pc.weight;
+                            v1 *= pc.weight;
+                        }
+                        acc0 += v0;
+                        acc1 += v1;
+                    }
+                    const ext_t bk = beta[k - valStart + 1];
+                    denom0 += bk * acc0;
+                    denom1 += bk * acc1;
+                }
+            }
+
+            felt_t mult0 = multConst;
+            felt_t mult1 = multConst;
+            for (size_t k = multStart; k < multEnd; k++) {
+                const PairCol<felt_t> pc = interactions.mult_col_weights[k];
+                const felt_t* colBase =
+                    (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
+                const uint2 pair = __ldg(reinterpret_cast<const uint2*>(colBase) + i);
+                felt_t v0, v1;
+                v0.val = pair.x;
+                v1.val = pair.y;
+                if (pc.weight != kb31_t::one()) {
+                    v0 *= pc.weight;
+                    v1 *= pc.weight;
+                }
+                mult0 += v0;
+                mult1 += v1;
+            }
+            if (!isSend) {
+                mult0 = felt_t::zero() - mult0;
+                mult1 = felt_t::zero() - mult1;
             }
 
             if (writeFirst) {
@@ -1294,105 +1410,73 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
             my_num = denom1 * mult0 + denom0 * mult1;
             my_den = denom0 * denom1;
         }
-    } else if (i < halfTraceHeight) {
-        ext_t baseDenom = alpha + beta[0] * interactions.arg_indices[j];
-        for (size_t k = valStart; k < valEnd; k++) {
-            const felt_t vc = interactions.values_constants[k];
-            if (vc.val != 0u) {
-                baseDenom += beta[k - valStart + 1] * vc;
-            }
-        }
 
-        ext_t denom0 = baseDenom;
-        ext_t denom1 = baseDenom;
-        for (size_t k = valStart; k < valEnd; k++) {
-            const size_t cwStart = interactions.values_col_weights_ptr[k];
-            const size_t cwEnd = interactions.values_col_weights_ptr[k + 1];
-            if (cwStart < cwEnd) {
-                felt_t acc0 = felt_t::zero();
-                felt_t acc1 = felt_t::zero();
-                for (size_t l = cwStart; l < cwEnd; l++) {
-                    const PairCol<felt_t> pc = interactions.values_col_weights[l];
-                    const felt_t* colBase =
-                        (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
-                    const uint2 pair = __ldg(reinterpret_cast<const uint2*>(colBase) + i);
-                    felt_t v0, v1;
-                    v0.val = pair.x;
-                    v1.val = pair.y;
-                    if (pc.weight != kb31_t::one()) {
-                        v0 *= pc.weight;
-                        v1 *= pc.weight;
-                    }
-                    acc0 += v0;
-                    acc1 += v1;
+        // Coalesced 32-lane store to outLayer1:
+        // Lanes 0..15 gather even lanes (0, 2, ..., 30) and store numZero / denZero,
+        // while lanes 16..31 gather odd lanes (1, 3, ..., 31) and store numOne / denOne.
+        const ext_t num_s = tg_shfl_idx_ext(my_num, src_lane);
+        const ext_t den_s = tg_shfl_idx_ext(my_den, src_lane);
+
+        const size_t q_warp = (cur_bx * 256u + (threadIdx.x & ~31u)) >> 1;
+        const size_t q_store = q_warp + half_lane;
+        if (q_store < numQuads) {
+            const size_t restricted1 = startIdx1 + q_store;
+            const size_t plane_off = is_hi ? (2u * outputHeight1) : 0u;
+            ext_t::store(outLayer1, plane_off + restricted1, num_s);
+            ext_t::store(outLayer1, 4u * outputHeight1 + plane_off + restricted1, den_s);
+            if (is_hi == 0u) {
+                if ((numQuads & 3u) && (q_store == numQuads - 1u)) {
+                    CircuitValues pad = CircuitValues::paddingValues();
+                    pad.store(outLayer1, restricted1 + 1u, outputHeight1);
+                    pad.store(outLayer1, restricted1 + 2u, outputHeight1);
+                    colIndex1[(restricted1 >> 1) + 1u] = colIdx;
                 }
-                const ext_t bk = beta[k - valStart + 1];
-                denom0 += bk * acc0;
-                denom1 += bk * acc1;
+                if (q_store & 1u) {
+                    colIndex1[restricted1 >> 1] = colIdx;
+                }
             }
         }
 
-        felt_t mult0 = multConst;
-        felt_t mult1 = multConst;
-        for (size_t k = multStart; k < multEnd; k++) {
-            const PairCol<felt_t> pc = interactions.mult_col_weights[k];
-            const felt_t* colBase =
-                (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
-            const uint2 pair = __ldg(reinterpret_cast<const uint2*>(colBase) + i);
-            felt_t v0, v1;
-            v0.val = pair.x;
-            v1.val = pair.y;
-            if (pc.weight != kb31_t::one()) {
-                v0 *= pc.weight;
-                v1 *= pc.weight;
+        // Fused L1 -> L2 transition in warp registers (eliminates L1 DRAM read in transition2).
+        if (writeL2) {
+            const ext_t partner_num = tg_shfl_xor_ext(num_s, 16);
+            const ext_t partner_den = tg_shfl_xor_ext(den_s, 16);
+            ext_t n2 = ext_t::zero();
+            ext_t d2 = ext_t::zero();
+            if (is_hi == 0u && q_store < numQuads) {
+                n2 = partner_den * num_s + den_s * partner_num;
+                d2 = partner_den * den_s;
             }
-            mult0 += v0;
-            mult1 += v1;
-        }
-        if (!isSend) {
-            mult0 = felt_t::zero() - mult0;
-            mult1 = felt_t::zero() - mult1;
-        }
-
-        if (writeFirst) {
-            const size_t idx0 = startIdx0 + i;
-            FirstLayerCircuitValues f0{mult0, mult1, denom0, denom1};
-            f0.store(numeratorValues0, denominatorValues0, idx0, outputHeight0);
-            if ((i & 1u) == 0u) {
-                colIndex0[startPair0 + (i >> 1)] = colIdx;
-            }
-        }
-
-        my_num = denom1 * mult0 + denom0 * mult1;
-        my_den = denom0 * denom1;
-    }
-
-    // Coalesced 32-lane store to outLayer1:
-    // Lanes 0..15 gather even lanes (0, 2, ..., 30) and store numZero / denZero,
-    // while lanes 16..31 gather odd lanes (1, 3, ..., 31) and store numOne / denOne.
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t half_lane = lane & 15u;
-    const uint32_t is_hi = lane >> 4;
-    const int src_lane = static_cast<int>((half_lane << 1) | is_hi);
-    const ext_t num_s = tg_shfl_idx_ext(my_num, src_lane);
-    const ext_t den_s = tg_shfl_idx_ext(my_den, src_lane);
-
-    const size_t q_warp = (bx * 256u + (threadIdx.x & ~31u)) >> 1;
-    const size_t q_store = q_warp + half_lane;
-    if (q_store < numQuads) {
-        const size_t restricted1 = startIdx1 + q_store;
-        const size_t plane_off = is_hi ? (2u * outputHeight1) : 0u;
-        ext_t::store(outLayer1, plane_off + restricted1, num_s);
-        ext_t::store(outLayer1, 4u * outputHeight1 + plane_off + restricted1, den_s);
-        if (is_hi == 0u) {
-            if ((numQuads & 3u) && (q_store == numQuads - 1u)) {
-                CircuitValues pad = CircuitValues::paddingValues();
-                pad.store(outLayer1, restricted1 + 1u, outputHeight1);
-                pad.store(outLayer1, restricted1 + 2u, outputHeight1);
-                colIndex1[(restricted1 >> 1) + 1u] = colIdx;
-            }
-            if (q_store & 1u) {
-                colIndex1[restricted1 >> 1] = colIdx;
+            const ext_t n2_s = tg_shfl_idx_ext(n2, oct_src);
+            const ext_t d2_s = tg_shfl_idx_ext(d2, oct_src);
+            if (is_hi == 0u) {
+                const size_t o_store = (q_warp >> 1) + oct_lane;
+                if (o_store < numOcts) {
+                    const size_t restricted2 = startIdx2 + o_store;
+                    const size_t plane2 = oct_hi ? (2u * outputHeight2) : 0u;
+                    ext_t::store(outLayer2, plane2 + restricted2, n2_s);
+                    ext_t::store(outLayer2, 4u * outputHeight2 + plane2 + restricted2, d2_s);
+                    if (oct_hi == 0u) {
+                        if (numOcts == 1u) {
+                            CircuitValues pad = CircuitValues::paddingValues();
+                            pad.store(outLayer2, restricted2 + 1u, outputHeight2);
+                            pad.store(outLayer2, restricted2 + 2u, outputHeight2);
+                            pad.store(outLayer2, restricted2 + 3u, outputHeight2);
+                            colIndex2[startPair2 + 0u] = colIdx;
+                            colIndex2[startPair2 + 1u] = colIdx;
+                        } else {
+                            if ((numOcts & 3u) && (o_store == numOcts - 1u)) {
+                                CircuitValues pad = CircuitValues::paddingValues();
+                                pad.store(outLayer2, restricted2 + 1u, outputHeight2);
+                                pad.store(outLayer2, restricted2 + 2u, outputHeight2);
+                                colIndex2[(restricted2 >> 1) + 1u] = colIdx;
+                            }
+                            if (o_store & 1u) {
+                                colIndex2[restricted2 >> 1] = colIdx;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

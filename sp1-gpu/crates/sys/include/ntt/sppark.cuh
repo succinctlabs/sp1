@@ -1118,7 +1118,7 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
         state[12].val = v3.x; state[13].val = v3.y; state[14].val = v3.z; state[15].val = v3.w;
     }
 
-    const fr_t J = root4096_pos(1024u);
+    const fr_t J = fr_from_mont(W4096_1024_MONT);
 
 #pragma unroll 1
     for (uint32_t j = 0; j < chunk_polys; j += 8u) {
@@ -1540,6 +1540,8 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
     __shared__ uint16_t s_grp_k[128];
     __shared__ uint8_t s_grp_slot[128];
     __shared__ uint8_t s_sub_off[5];
+    __shared__ uint8_t s_cnt[4];
+    __shared__ uint8_t s_cur[4];
     extern __shared__ fr_t s_acc_dyn[]; // [num_slots * 32], bank-conflict-free on lane
 
     const uint32_t tid = threadIdx.x;
@@ -1567,20 +1569,22 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
     __syncthreads();
 
     if (tid == 0u) {
-        uint8_t cnt[4] = {0, 0, 0, 0};
+        s_cnt[0] = 0;
+        s_cnt[1] = 0;
+        s_cnt[2] = 0;
+        s_cnt[3] = 0;
         for (uint32_t slot = 0; slot < num_slots; slot++) {
-            cnt[s_slot_k[slot] & 3u]++;
+            s_cnt[s_slot_k[slot] & 3u]++;
         }
-        uint8_t cur[4];
         s_sub_off[0] = 0;
-        cur[0] = 0;
-        s_sub_off[1] = cur[1] = cnt[0];
-        s_sub_off[2] = cur[2] = cnt[0] + cnt[1];
-        s_sub_off[3] = cur[3] = cnt[0] + cnt[1] + cnt[2];
+        s_cur[0] = 0;
+        s_sub_off[1] = s_cur[1] = s_cnt[0];
+        s_sub_off[2] = s_cur[2] = s_cnt[0] + s_cnt[1];
+        s_sub_off[3] = s_cur[3] = s_cnt[0] + s_cnt[1] + s_cnt[2];
         s_sub_off[4] = static_cast<uint8_t>(num_slots);
         for (uint32_t slot = 0; slot < num_slots; slot++) {
             const uint16_t k_u = s_slot_k[slot];
-            const uint32_t pos = cur[k_u & 3u]++;
+            const uint32_t pos = s_cur[k_u & 3u]++;
             s_grp_k[pos] = k_u;
             s_grp_slot[pos] = static_cast<uint8_t>(slot);
         }
@@ -1592,7 +1596,7 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
     fr_t* out_poly = d_out + static_cast<size_t>(poly) * static_cast<size_t>(num_slots) * Q + q;
 
     const uint32_t r1_to_12 = 12u - R1;
-    const fr_t J = root4096_pos(1024u);
+    const fr_t J = fr_from_mont(W4096_1024_MONT);
     const fr_t w16_1 = root4096_pos(256u);
     const fr_t w16_2 = root4096_pos(512u);
     const fr_t w16_3 = root4096_pos(768u);

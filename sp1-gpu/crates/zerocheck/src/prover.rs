@@ -1911,8 +1911,9 @@ where
     } else {
         None
     };
+    let mut jit_n_aux: usize = 0;
+    let raw_stream = backend.raw_stream();
     if !jit_launches.is_empty() {
-        let raw_stream = backend.raw_stream();
         let launch_one = |i: usize, stream: *mut std::ffi::c_void| {
             let (chip_idx, func, n_groups, row_count, tile_rows, n_blocks) = jit_launches[i];
             let out_ptr = unsafe { shared_output_ptr.add(jit_slots[i]) };
@@ -1941,7 +1942,7 @@ where
         };
         if let Some(pool) = jit_pool_guard.as_ref() {
             unsafe {
-                pool.fan_out(raw_stream, jit_launches.len(), launch_one);
+                jit_n_aux = pool.fan_out_begin(raw_stream, jit_launches.len(), launch_one);
             }
         } else {
             launch_one(0, raw_stream);
@@ -2069,6 +2070,13 @@ where
                     0,
                 )
                 .unwrap();
+        }
+    }
+
+    // Join JIT worker streams before aggregating all partial sums in `shared_output`.
+    if let Some(pool) = jit_pool_guard.as_ref() {
+        unsafe {
+            pool.fan_out_join(raw_stream, jit_n_aux);
         }
     }
 
