@@ -1254,6 +1254,8 @@ mod tests {
                     main_padding: 0,
                     prep_padding_col_count: 0,
                     main_padding_col_count: 0,
+                    prep_padding_heights: Vec::new(),
+                    main_padding_heights: Vec::new(),
                     preprocessed_table_index: BTreeMap::new(),
                     main_table_index: BTreeMap::new(),
                 };

@@ -509,17 +509,11 @@ static __device__ __forceinline__ void accumulateTwoRoundQuadShuffle(
         }
         return ((sub == 3u) ? f_sy : f_s) + peer;
     };
-    ext_t b_prod;
-    {
-        const ext_t b_n0_d0 = combine_b_field(s.n0_d0, s_y.n0_d0);
-        const ext_t b_d1 = combine_b_field(s.d1, s_y.d1);
-        b_prod = b_n0_d0 * b_d1;
-    }
-    {
-        const ext_t b_n1_l = combine_b_field(s.n1_l, s_y.n1_l);
-        const ext_t b_d0 = combine_b_field(s.d0, s_y.d0);
-        b_prod += b_n1_l * b_d0;
-    }
+    const ext_t b_n0_d0 = combine_b_field(s.n0_d0, s_y.n0_d0);
+    const ext_t b_d1 = combine_b_field(s.d1, s_y.d1);
+    const ext_t b_n1_l = combine_b_field(s.n1_l, s_y.n1_l);
+    const ext_t b_d0 = combine_b_field(s.d0, s_y.d0);
+    const ext_t b_prod = ext_t::mul_add_pair(b_n0_d0, b_d1, b_n1_l, b_d0);
     if (valid) {
         accB += e_hi * b_prod;
     }
@@ -651,6 +645,86 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumLayerEqSmem(
     }
 }
 
+static __device__ __forceinline__ ScaledGkrVal foldStoreAndScaleCoalesced(
+    const JaggedGkrLayer& inData,
+    JaggedGkrLayer& outData,
+    uint32_t warpInBase,
+    uint32_t lane,
+    uint32_t elemOut,
+    ext_t alpha1,
+    ext_t alpha2,
+    const ext_t /*s_w*/[4],
+    ext_t lambda) {
+    const size_t inH2 = inData.height << 1;
+    const size_t outH2 = outData.height << 1;
+    ScaledGkrVal s;
+    {
+        const ext_t n0 = twoRoundFoldExtPlaneCoalesced(inData.layer, warpInBase, lane, alpha1, alpha2);
+        ext_t::store(outData.layer, elemOut, n0);
+        s.n0_d0 = lambda * n0;
+    }
+    {
+        const ext_t n1 =
+            twoRoundFoldExtPlaneCoalesced(inData.layer + inH2, warpInBase, lane, alpha1, alpha2);
+        ext_t::store(outData.layer, outH2 + elemOut, n1);
+        s.n1_l = lambda * n1;
+    }
+    {
+        const ext_t d0 = twoRoundFoldExtPlaneCoalesced(
+            inData.layer + (inH2 << 1), warpInBase, lane, alpha1, alpha2);
+        ext_t::store(outData.layer, (outH2 << 1) + elemOut, d0);
+        s.n0_d0 += d0;
+        s.d0 = d0;
+    }
+    {
+        const ext_t d1 = twoRoundFoldExtPlaneCoalesced(
+            inData.layer + inH2 * 3u, warpInBase, lane, alpha1, alpha2);
+        ext_t::store(outData.layer, outH2 * 3u + elemOut, d1);
+        s.d1 = d1;
+    }
+    return s;
+}
+
+static __device__ __forceinline__ ScaledGkrVal foldStoreAndScaleCoalesced(
+    const JaggedFirstGkrLayer& inData,
+    JaggedGkrLayer& outData,
+    uint32_t warpInBase,
+    uint32_t lane,
+    uint32_t elemOut,
+    ext_t alpha1,
+    ext_t alpha2,
+    const ext_t s_w[4],
+    ext_t lambda) {
+    const size_t inH2 = inData.height << 1;
+    const size_t outH2 = outData.height << 1;
+    const size_t myBase = static_cast<size_t>(warpInBase) + (lane << 2);
+    ScaledGkrVal s;
+    {
+        const ext_t n0 = twoRoundFoldFeltPlaneW(inData.numeratorValues, myBase, s_w);
+        ext_t::store(outData.layer, elemOut, n0);
+        s.n0_d0 = lambda * n0;
+    }
+    {
+        const ext_t n1 = twoRoundFoldFeltPlaneW(inData.numeratorValues + inH2, myBase, s_w);
+        ext_t::store(outData.layer, outH2 + elemOut, n1);
+        s.n1_l = lambda * n1;
+    }
+    {
+        const ext_t d0 = twoRoundFoldExtPlaneCoalesced(
+            inData.denominatorValues, warpInBase, lane, alpha1, alpha2);
+        ext_t::store(outData.layer, (outH2 << 1) + elemOut, d0);
+        s.n0_d0 += d0;
+        s.d0 = d0;
+    }
+    {
+        const ext_t d1 = twoRoundFoldExtPlaneCoalesced(
+            inData.denominatorValues + inH2, warpInBase, lane, alpha1, alpha2);
+        ext_t::store(outData.layer, outH2 * 3u + elemOut, d1);
+        s.d1 = d1;
+    }
+    return s;
+}
+
 // Fused two-round fold (`cur_d -> cur_d - 2`) + two-round lookahead on the output layer
 // (`cur_d - 2 -> cur_d - 4`). Iterates over output elements (4 lanes = 1 output quad):
 // each thread folds 1 input quad (or generates padding), stores coalesced to `outputJaggedMle`,
@@ -780,14 +854,16 @@ __global__ __launch_bounds__(256, 2) void logupGkrTwoRoundFixAndTwoRoundSumLayer
             const uint32_t elemOut = (q << 2) | sub;
             const uint32_t outRow = warpOutRow0 + lane;
             const uint32_t warpInBase = (uInStartPairs << 1) + (warpOutRow0 << 2);
-            const CircuitValues myVal = twoRoundFoldQuadCoalesced(
-                inputJaggedMle.denseData, warpInBase, lane, s_alpha[0], s_alpha[1], s_w);
-            myVal.store(
-                outputJaggedMle.denseData.layer,
+            s = foldStoreAndScaleCoalesced(
+                inputJaggedMle.denseData,
+                outputJaggedMle.denseData,
+                warpInBase,
+                lane,
                 elemOut,
-                outputJaggedMle.denseData.height);
-
-            s = scaleCircuitValues(myVal, lambda);
+                s_alpha[0],
+                s_alpha[1],
+                s_w,
+                lambda);
 
             if (sub == 0u) {
                 const uint32_t r = outRow >> 2;

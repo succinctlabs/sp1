@@ -621,6 +621,8 @@ async fn allocate_and_initialize_traces(
     )
     .await;
 
+    let prep_padding_heights =
+        column_heights[column_heights.len() - prep_padding_col_count..].to_vec();
     let trace_dense_data: TraceDenseData<Felt, TaskScope> = TraceDenseData {
         dense: dense_data,
         preprocessed_offset,
@@ -632,6 +634,8 @@ async fn allocate_and_initialize_traces(
         prep_padding_col_count,
         // Main phase hasn't run yet; updated in `copy_main_jagged_traces`.
         main_padding_col_count: 0,
+        prep_padding_heights,
+        main_padding_heights: Vec::new(),
     };
 
     // Upload column_heights once at the end of tracegen — the rest of the
@@ -675,6 +679,8 @@ pub fn copy_program_prefix(
             main_padding: 0,
             prep_padding_col_count: prefix.prep_padding_col_count,
             main_padding_col_count: 0,
+            prep_padding_heights: prefix.prep_padding_heights.clone(),
+            main_padding_heights: Vec::new(),
         },
         col_index: copy(&source.col_index[..cells >> 1], capacity >> 1, backend),
         start_indices: copy(&source.start_indices[..cols + 1], MAX_COLS_PER_TRACE, backend),
@@ -761,6 +767,7 @@ fn init_main_jagged_layout(
         main_table_index,
         main_padding,
         main_padding_col_count,
+        main_padding_heights,
         ..
     } = trace_dense_data;
 
@@ -931,6 +938,8 @@ fn init_main_jagged_layout(
     *main_table_index = table_index;
     *main_padding = final_main_padding;
     *main_padding_col_count = final_main_padding_col_count;
+    *main_padding_heights =
+        column_heights_host[column_heights_host.len() - final_main_padding_col_count..].to_vec();
 
     unsafe {
         dense_data.set_len(final_offset);
@@ -961,6 +970,7 @@ async fn copy_main_jagged_traces(
         main_table_index,
         main_padding,
         main_padding_col_count,
+        main_padding_heights,
         ..
     } = trace_dense_data;
 
@@ -1001,6 +1011,8 @@ async fn copy_main_jagged_traces(
     *main_table_index = new_main_table_index;
     *main_padding = final_main_padding;
     *main_padding_col_count = final_main_padding_col_count;
+    *main_padding_heights =
+        column_heights_host[column_heights_host.len() - final_main_padding_col_count..].to_vec();
 
     if main_table_index.contains_key("Global") && global_dependencies_opt {
         update_global_dependencies(dense_data, main_table_index);
@@ -2184,6 +2196,10 @@ mod tests {
                 main_padding: 0,
                 prep_padding_col_count,
                 main_padding_col_count: 0,
+                prep_padding_heights: column_heights
+                    [column_heights.len() - prep_padding_col_count..]
+                    .to_vec(),
+                main_padding_heights: Vec::new(),
             };
             let column_heights_dev =
                 DeviceBuffer::from_host_slice(&column_heights, &scope).unwrap().into_inner();
@@ -2290,6 +2306,10 @@ mod tests {
                 main_padding: 0,
                 prep_padding_col_count,
                 main_padding_col_count: 0,
+                prep_padding_heights: column_heights
+                    [column_heights.len() - prep_padding_col_count..]
+                    .to_vec(),
+                main_padding_heights: Vec::new(),
             };
             let column_heights_dev =
                 DeviceBuffer::from_host_slice(&column_heights, &scope).unwrap().into_inner();

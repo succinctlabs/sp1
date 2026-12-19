@@ -68,6 +68,13 @@ pub struct TraceDenseData<F: Field, B: Backend> {
     /// Number of *columns* of main padding at the tail of the jagged
     /// structure. Set after the main section is generated.
     pub main_padding_col_count: usize,
+    /// Half-element (`h / 2`) heights of each preprocessed padding column, matching the
+    /// corresponding entries in `column_heights`. Kept on host so zerocheck can build its
+    /// layout tracker and column height table without synchronous D2H copies.
+    pub prep_padding_heights: Vec<u32>,
+    /// Half-element (`h / 2`) heights of each main padding column, matching the
+    /// corresponding entries in `column_heights`.
+    pub main_padding_heights: Vec<u32>,
     /// A mapping from chip name to the range of dense data it occupies for preprocessed traces.
     pub preprocessed_table_index: BTreeMap<String, TraceOffset>,
     /// A mapping from chip name to the range of dense data it occupies for main traces.
@@ -258,6 +265,16 @@ impl<F: Field> TraceDenseData<F, CpuBackend> {
             // `JaggedTraceMle::from_chip_layout`).
             prep_padding_col_count: (preprocessed_padding > 0) as usize,
             main_padding_col_count: (main_padding > 0) as usize,
+            prep_padding_heights: if preprocessed_padding > 0 {
+                vec![(preprocessed_padding / 2) as u32]
+            } else {
+                Vec::new()
+            },
+            main_padding_heights: if main_padding > 0 {
+                vec![(main_padding / 2) as u32]
+            } else {
+                Vec::new()
+            },
             preprocessed_table_index,
             main_table_index,
         }
@@ -436,6 +453,8 @@ impl<F: Field> TraceDenseData<F, CpuBackend> {
             main_padding: self.main_padding,
             prep_padding_col_count: self.prep_padding_col_count,
             main_padding_col_count: self.main_padding_col_count,
+            prep_padding_heights: self.prep_padding_heights,
+            main_padding_heights: self.main_padding_heights,
         }
     }
 }
@@ -465,6 +484,8 @@ impl<F: Field> TraceDenseData<F, TaskScope> {
             main_padding: self.main_padding,
             prep_padding_col_count: self.prep_padding_col_count,
             main_padding_col_count: self.main_padding_col_count,
+            prep_padding_heights: self.prep_padding_heights,
+            main_padding_heights: self.main_padding_heights,
         }
     }
 }

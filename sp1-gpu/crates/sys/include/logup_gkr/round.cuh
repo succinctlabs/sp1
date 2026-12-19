@@ -97,9 +97,9 @@ struct CircuitValues {
 
     /// Compute the sumcheck sum values
     __device__ __forceinline__ ext_t sumAsPoly(ext_t lambda, ext_t eqValue) const {
-        ext_t numerator = numeratorZero * denominatorOne + numeratorOne * denominatorZero;
-        ext_t denominator = denominatorZero * denominatorOne;
-        return eqValue * (numerator * lambda + denominator);
+        const ext_t n0_d0 = lambda * numeratorZero + denominatorZero;
+        const ext_t n1_l = lambda * numeratorOne;
+        return eqValue * ext_t::mul_add_pair(n0_d0, denominatorOne, n1_l, denominatorZero);
     }
 };
 
@@ -139,16 +139,22 @@ struct JaggedGkrLayer {
         const {
         {
             CircuitValues valuesZero = CircuitValues::load(layer, zeroIdx, height);
-            ext_t n0 = valuesZero.denominatorOne * valuesZero.numeratorZero +
-                       valuesZero.denominatorZero * valuesZero.numeratorOne;
+            ext_t n0 = ext_t::mul_add_pair(
+                valuesZero.denominatorOne,
+                valuesZero.numeratorZero,
+                valuesZero.denominatorZero,
+                valuesZero.numeratorOne);
             ext_t d0 = valuesZero.denominatorOne * valuesZero.denominatorZero;
             ext_t::store(other.layer, restrictedIdx, n0);
             ext_t::store(other.layer, 4 * other.height + restrictedIdx, d0);
         }
         {
             CircuitValues valuesOne = CircuitValues::load(layer, oneIdx, height);
-            ext_t n1 = valuesOne.denominatorOne * valuesOne.numeratorZero +
-                       valuesOne.denominatorZero * valuesOne.numeratorOne;
+            ext_t n1 = ext_t::mul_add_pair(
+                valuesOne.denominatorOne,
+                valuesOne.numeratorZero,
+                valuesOne.denominatorZero,
+                valuesOne.numeratorOne);
             ext_t d1 = valuesOne.denominatorOne * valuesOne.denominatorZero;
             ext_t::store(other.layer, 2 * other.height + restrictedIdx, n1);
             ext_t::store(other.layer, 6 * other.height + restrictedIdx, d1);

@@ -201,6 +201,24 @@ store_inter_elem(ext_t* layer, uint32_t height, uint32_t idx, const CircuitValue
     ext_t::store(layer, 3u * height + idx, v.denominatorOne);
 }
 
+__device__ __forceinline__ void eval_pair_scaled(
+    const CircuitValues& v0,
+    const CircuitValues& v1,
+    const ext_t& lambda,
+    const ext_t& eq0,
+    const ext_t& eqH,
+    ext_t& evalZero,
+    ext_t& evalHalf) {
+    const ext_t n0_d0_0 = lambda * v0.numeratorZero + v0.denominatorZero;
+    const ext_t n1_l_0 = lambda * v0.numeratorOne;
+    evalZero += eq0 * ext_t::mul_add_pair(n0_d0_0, v0.denominatorOne, n1_l_0, v0.denominatorZero);
+    const ext_t n0_d0_h = n0_d0_0 + (lambda * v1.numeratorZero + v1.denominatorZero);
+    const ext_t n1_l_h = n1_l_0 + lambda * v1.numeratorOne;
+    const ext_t d0_h = v0.denominatorZero + v1.denominatorZero;
+    const ext_t d1_h = v0.denominatorOne + v1.denominatorOne;
+    evalHalf += eqH * ext_t::mul_add_pair(n0_d0_h, d1_h, n1_l_h, d0_h);
+}
+
 __device__ __forceinline__ ext_t
 eval_cubic_device(const ext_t& c0, const ext_t& c1, const ext_t& c2, const ext_t& c3, const ext_t& x) {
     return ((c3 * x + c2) * x + c1) * x + c0;
@@ -389,8 +407,7 @@ __device__ __forceinline__ void run_fused_tail_body(
                         ? ((s_eq_hi[rowIdx0 >> 7] * s_eq_lo[(rowIdx0 >> 1) & 63u]) * eqInt)
                         : eqInt;
                     eqSum += eqValH;
-                    evalZero += vf0.sumAsPoly(lambda, eqValH);
-                    evalHalf += add_circuit_values(vf0, vf1).sumAsPoly(lambda, eqValH);
+                    eval_pair_scaled(vf0, vf1, lambda, eqValH, eqValH, evalZero, evalHalf);
                 }
             }
 
@@ -433,8 +450,7 @@ __device__ __forceinline__ void run_fused_tail_body(
                 const ext_t eq1 = ext_t::load(cur_eq_int, outIdx1);
                 const ext_t eqH = eq0 + eq1;
                 eqSum += eqH;
-                evalZero += vf0.sumAsPoly(lambda, eq0);
-                evalHalf += add_circuit_values(vf0, vf1).sumAsPoly(lambda, eqH);
+                eval_pair_scaled(vf0, vf1, lambda, eq0, eqH, evalZero, evalHalf);
             }
 
             if (tid == 0u) {
@@ -492,8 +508,7 @@ __device__ __forceinline__ void run_fused_tail_body(
 
                 const ext_t eqH = eq0 + eq1;
                 eqSum += eqH;
-                evalZero += vf0.sumAsPoly(lambda, eq0);
-                evalHalf += add_circuit_values(vf0, vf1).sumAsPoly(lambda, eqH);
+                eval_pair_scaled(vf0, vf1, lambda, eq0, eqH, evalZero, evalHalf);
             }
             for (uint32_t idx = (half_out << 1) + tid; idx < next_eq_len; idx += blockDim.x) {
                 const uint32_t eq_base = idx << 1;
@@ -546,8 +561,7 @@ __device__ __forceinline__ void run_fused_tail_body(
                 const uint32_t zeroIdx = i << 1;
                 const CircuitValues v0 = CircuitValues::load(cur_layer, zeroIdx, cur_height);
                 const CircuitValues v1 = CircuitValues::load(cur_layer, zeroIdx + 1u, cur_height);
-                evalZero += v0.sumAsPoly(lambda, eqValH);
-                evalHalf += add_circuit_values(v0, v1).sumAsPoly(lambda, eqValH);
+                eval_pair_scaled(v0, v1, lambda, eqValH, eqValH, evalZero, evalHalf);
             }
         } else if (cur_row_vars == 1u) {
             const uint32_t num_int = cur_height >> 1;
@@ -562,8 +576,7 @@ __device__ __forceinline__ void run_fused_tail_body(
                 const uint32_t zeroIdx = i << 1;
                 const CircuitValues v0 = CircuitValues::load(cur_layer, zeroIdx, cur_height);
                 const CircuitValues v1 = CircuitValues::load(cur_layer, zeroIdx + 1u, cur_height);
-                evalZero += v0.sumAsPoly(lambda, eqInt);
-                evalHalf += add_circuit_values(v0, v1).sumAsPoly(lambda, eqInt);
+                eval_pair_scaled(v0, v1, lambda, eqInt, eqInt, evalZero, evalHalf);
             }
         } else {
             const uint32_t half_h = (cur_height + 1u) >> 1;

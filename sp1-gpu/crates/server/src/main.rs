@@ -46,6 +46,12 @@ fn main() {
         return;
     }
 
+    // Prevent Hyper-Q false stream serialization across concurrent TaskPool, zerocheck aux,
+    // and low-priority Pass2 streams (default is 8 hardware work queues).
+    if std::env::var_os("CUDA_DEVICE_MAX_CONNECTIONS").is_none() {
+        std::env::set_var("CUDA_DEVICE_MAX_CONNECTIONS", "32");
+    }
+
     let worker_threads = default_worker_threads();
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
         if let Some(n) = worker_threads {

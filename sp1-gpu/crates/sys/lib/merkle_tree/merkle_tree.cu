@@ -71,12 +71,18 @@ __global__ void leafHashPacked(
     }
 }
 
-// Fused leaf hashing + bottom-5 Merkle compression for KoalaBear16 (1 chunk = 256 leaves -> 8 stored
-// digests per block). Cuts sequential Poseidon2 depth 3x (6 perms vs 18), increases grid parallelism 4x,
-// uses 8 KiB SMEM for 100% SM occupancy, and specializes the common FRI width==8 case.
-// Must be launched with blockDim.x == 256 and gridDim.x == (1 << stored_height) / 8 (height >= 10).
+// Warp-independent fused leaf hashing + bottom-5 Merkle compression for KoalaBear16.
+// Each warp (32 threads) processes 512 consecutive leaves -> 16 stored digests in 4 KiB dynamic
+// SMEM using a binary-carry reduction stack + warp-shuffle right-half forwarding:
+//   - ZERO __syncthreads() (every warp is 100% independent)
+//   - 98.44% SIMD utilization (1008 perms across 32 warp-slots; 100% SIMD on leaves..L3, 50% on L4)
+//   - Half the SMEM traffic (only left halves touch SMEM; right halves stay in registers + shfl)
+//   - Multi-warp CTAs (blockDim.x = 64 = 2 warps -> 8 KiB + 1 KiB driver = 9 KiB -> 11 CTAs/SM
+//     = 22 warps/SM on SM89/SM120, 80 regs/thread budget, minimal power-of-2 wave-tail stragglers).
+// Must be launched with blockDim.x == 32 * warps_per_block, dynamic smem == 4096 * warps_per_block,
+// and gridDim.x == (1 << stored_height) / (16 * warps_per_block).
 template <typename Hasher_t, typename HashParams, bool WIDTH_IS_8>
-__global__ __launch_bounds__(256, 6) void leafHashAndCompressBottom5_256(
+__global__ __launch_bounds__(64, 11) void leafHashAndCompressBottom5_256(
     Hasher_t /*hasher*/,
     const typename HashParams::F_t* __restrict__ input,
     typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
@@ -87,115 +93,153 @@ __global__ __launch_bounds__(256, 6) void leafHashAndCompressBottom5_256(
     constexpr int RATE = HashParams::RATE;
     constexpr size_t BOTTOM = 5;
 
-    // 8 KiB 16-byte-aligned SMEM: 256 digests x 2 uint4s.
-    __shared__ uint4 s_dig4[512];
+    extern __shared__ uint4 s_mem[];
 
     const size_t matrixHeight = static_cast<size_t>(1) << tree_height;
     const size_t storedHeight = tree_height - BOTTOM;
     const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1;
 
-    const uint32_t tid = threadIdx.x;
-    const size_t leafIdx = static_cast<size_t>(blockIdx.x) * 256u + tid;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t warps_per_block = blockDim.x >> 5;
+    const size_t global_warp = static_cast<size_t>(blockIdx.x) * warps_per_block + warp_id;
+    const size_t warpLeafBase = global_warp * 512u;
 
-    F_t state[WIDTH];
-    if constexpr (WIDTH_IS_8) {
+    // 4 KiB per warp: 3 carry slots (s_l0, s_l1, s_l2) + 1 leaf-sub0 slot (s_leaf), 64 uint4 each.
+    uint4* const s_warp = s_mem + static_cast<size_t>(warp_id) * 256u;
+    uint4* const s_leaf = s_warp + 192u;
+
+    auto hash_leaf = [&](size_t leafIdx, F_t state[WIDTH]) {
         const F_t* column = input + leafIdx;
+        if constexpr (WIDTH_IS_8) {
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
-            state[k].val = __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
-        }
+            for (int k = 0; k < 8; k++) {
+                state[k].val = __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
+            }
 #pragma unroll
-        for (int i = 8; i < WIDTH; i++) {
-            state[i].set_to_zero();
-        }
-        Hasher_t::permute_inline_digest(state);
-    } else {
+            for (int i = 8; i < WIDTH; i++) {
+                state[i].set_to_zero();
+            }
+            Hasher_t::permute_inline_digest(state);
+        } else {
 #pragma unroll
-        for (int i = 0; i < WIDTH; i++) {
-            state[i].set_to_zero();
-        }
-        const F_t* column = input + leafIdx;
+            for (int i = 0; i < WIDTH; i++) {
+                state[i].set_to_zero();
+            }
 #pragma unroll 1
-        for (size_t j = 0; j < widths; j += RATE) {
-            const size_t n = (widths - j < static_cast<size_t>(RATE)) ? (widths - j)
-                                                                      : static_cast<size_t>(RATE);
-            if (n == static_cast<size_t>(RATE)) {
+            for (size_t j = 0; j < widths; j += RATE) {
+                const size_t n = (widths - j < static_cast<size_t>(RATE))
+                                     ? (widths - j)
+                                     : static_cast<size_t>(RATE);
+                if (n == static_cast<size_t>(RATE)) {
 #pragma unroll
-                for (int k = 0; k < RATE; k++) {
-                    state[k].val =
-                        __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
-                }
-            } else {
-#pragma unroll
-                for (int k = 0; k < RATE; k++) {
-                    if (static_cast<size_t>(k) < n) {
+                    for (int k = 0; k < RATE; k++) {
                         state[k].val =
                             __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
                     }
+                } else {
+#pragma unroll
+                    for (int k = 0; k < RATE; k++) {
+                        if (static_cast<size_t>(k) < n) {
+                            state[k].val =
+                                __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
+                        }
+                    }
                 }
+                column += RATE * matrixHeight;
+                const bool need_lo = (j + 2 * static_cast<size_t>(RATE) > widths);
+                const bool need_hi = (j + static_cast<size_t>(RATE) < widths);
+                Hasher_t::permute_inline_masked(state, need_lo, need_hi);
             }
-            column += RATE * matrixHeight;
-            const bool need_lo = (j + 2 * static_cast<size_t>(RATE) > widths);
-            const bool need_hi = (j + static_cast<size_t>(RATE) < widths);
-            Hasher_t::permute_inline_masked(state, need_lo, need_hi);
         }
-    }
+    };
 
-    s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
-    s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
-    __syncthreads();
+    auto store_digest = [&](uint4* dst, const F_t state[WIDTH]) {
+        dst[2u * lane + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        dst[2u * lane + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+    };
 
-    // Levels 0 and 1: 256 -> 128 (4 warps) -> 64 (2 warps).
-#pragma unroll 1
-    for (int lvl = 0; lvl < 2; lvl++) {
-        const uint32_t half = 128u >> lvl;
-        if (tid < half) {
-            const uint4 a0 = s_dig4[4u * tid + 0u];
-            const uint4 a1 = s_dig4[4u * tid + 1u];
-            const uint4 b0 = s_dig4[4u * tid + 2u];
-            const uint4 b1 = s_dig4[4u * tid + 3u];
+    // Compress 32 left digests in s_left (SMEM) + 32 right digests in state[0..7] (registers)
+    // -> 32 parent digests in state[0..7] across all 32 lanes (100% SIMD, zero divergence).
+    auto compress_smem_and_reg = [&](const uint4* s_left, F_t state[WIDTH]) {
+        const uint32_t src_l = (lane & 15u) << 1;
+        const uint32_t src_r = src_l | 1u;
+        uint32_t tmp_l[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t v = state[k].val;
+            tmp_l[k] = __shfl_sync(0xffffffffu, v, src_l);
+            state[8 + k].val = __shfl_sync(0xffffffffu, v, src_r);
+        }
+        __syncwarp();
+        if (lane < 16u) {
+            const uint4 a0 = s_left[4u * lane + 0u];
+            const uint4 a1 = s_left[4u * lane + 1u];
+            const uint4 b0 = s_left[4u * lane + 2u];
+            const uint4 b1 = s_left[4u * lane + 3u];
             state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
             state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
             state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
             state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline_digest(state);
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                state[k].val = tmp_l[k];
+            }
         }
-        __syncthreads();
-        if (tid < half) {
-            s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
-            s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+        Hasher_t::permute_inline_digest(state);
+    };
+
+    F_t state[WIDTH];
+
+    // Binary-carry reduction across 8 chunks of 64 leaves (= 512 leaves -> 32 L3 digests).
+#pragma unroll 1
+    for (uint32_t c = 0u; c < 8u; c++) {
+        const size_t eBase = warpLeafBase + static_cast<size_t>(c) * 64u;
+#pragma unroll 1
+        for (uint32_t sub = 0u; sub < 2u; sub++) {
+            hash_leaf(eBase + static_cast<size_t>(sub) * 32u + lane, state);
+            if (sub == 0u) {
+                store_digest(s_leaf, state);
+            }
         }
-        __syncthreads();
+        const uint32_t carries = static_cast<uint32_t>(__ffs(~c) - 1);
+#pragma unroll 1
+        for (uint32_t lvl = 0u; lvl <= carries; lvl++) {
+            const uint4* s_left = (lvl == 0u) ? s_leaf : (s_warp + (lvl - 1u) * 64u);
+            compress_smem_and_reg(s_left, state);
+        }
+        if (carries < 3u) {
+            store_digest(s_warp + carries * 64u, state);
+        }
     }
 
-    // Levels 2, 3, 4: 64 -> 32 -> 16 -> 8 entirely inside Warp 0 with __syncwarp().
-    if (tid < 32u) {
-#pragma unroll 1
-        for (int lvl = 0; lvl < 3; lvl++) {
-            const uint32_t half = 32u >> lvl;
-            if (tid < half) {
-                const uint4 a0 = s_dig4[4u * tid + 0u];
-                const uint4 a1 = s_dig4[4u * tid + 1u];
-                const uint4 b0 = s_dig4[4u * tid + 2u];
-                const uint4 b1 = s_dig4[4u * tid + 3u];
-                state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
-                state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
-                state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
-                state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-                Hasher_t::permute_inline_digest(state);
-            }
-            __syncwarp();
-            if (tid < half) {
-                s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
-                s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
-            }
-            __syncwarp();
+    // Level 4: 32 L3 digests in state[0..7] -> 16 stored L4 digests (coalesced 512 B write).
+    {
+        const uint32_t src_l = (lane & 15u) << 1;
+        const uint32_t src_r = src_l | 1u;
+        uint32_t tmp_l[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t v = state[k].val;
+            tmp_l[k] = __shfl_sync(0xffffffffu, v, src_l);
+            state[8 + k].val = __shfl_sync(0xffffffffu, v, src_r);
         }
-        if (tid < 16u) {
-            uint4* out_dst4 = reinterpret_cast<uint4*>(
-                digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 8u]);
-            out_dst4[tid] = s_dig4[tid];
+        if (lane < 16u) {
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                state[k].val = tmp_l[k];
+            }
+            Hasher_t::permute_inline_digest(state);
+            s_warp[2u * lane + 0u] =
+                make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+            s_warp[2u * lane + 1u] =
+                make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
         }
+        __syncwarp();
+        uint4* out_dst4 = reinterpret_cast<uint4*>(
+            digests[storedLeafBase + global_warp * 16u]);
+        out_dst4[lane] = s_warp[lane];
     }
 }
 

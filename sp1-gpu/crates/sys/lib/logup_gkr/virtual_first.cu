@@ -272,17 +272,11 @@ static __device__ __forceinline__ void vf_accumulate_two_round_quad_shuffle(
         }
         return ((sub == 3u) ? f_sy : f_s) + peer;
     };
-    ext_t b_prod;
-    {
-        const ext_t b_n0_d0 = combine_b_field(s.n0_d0, s_y.n0_d0);
-        const ext_t b_d1 = combine_b_field(s.d1, s_y.d1);
-        b_prod = b_n0_d0 * b_d1;
-    }
-    {
-        const ext_t b_n1_l = combine_b_field(s.n1_l, s_y.n1_l);
-        const ext_t b_d0 = combine_b_field(s.d0, s_y.d0);
-        b_prod += b_n1_l * b_d0;
-    }
+    const ext_t b_n0_d0 = combine_b_field(s.n0_d0, s_y.n0_d0);
+    const ext_t b_d1 = combine_b_field(s.d1, s_y.d1);
+    const ext_t b_n1_l = combine_b_field(s.n1_l, s_y.n1_l);
+    const ext_t b_d0 = combine_b_field(s.d0, s_y.d0);
+    const ext_t b_prod = ext_t::mul_add_pair(b_n0_d0, b_d1, b_n1_l, b_d0);
     if (valid) {
         accB += e_hi * b_prod;
     }

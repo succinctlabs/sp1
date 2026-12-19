@@ -114,6 +114,11 @@ pub trait CudaTcsProver<GC: IopCtx>: Send + Sync + 'static {
     where
         Self: Sized;
 
+    fn enqueue_commit_tensors(
+        &self,
+        tensor: &Tensor<GC::F, TaskScope>,
+    ) -> Result<MerkleTree<GC::Digest, TaskScope>, ProverError>;
+
     fn commit_tensors(
         &self,
         tensor: &Tensor<GC::F, TaskScope>,
@@ -206,10 +211,10 @@ where
         Self { hasher_device, _marker: PhantomData }
     }
 
-    fn commit_tensors(
+    fn enqueue_commit_tensors(
         &self,
         tensor: &Tensor<GC::F, TaskScope>,
-    ) -> Result<(GC::Digest, MerkleTreeProverData<GC::Digest>), ProverError> {
+    ) -> Result<MerkleTree<GC::Digest, TaskScope>, ProverError> {
         let scope = tensor.backend();
         let hasher_device = &self.hasher_device;
 
@@ -230,28 +235,36 @@ where
                 MerkleTree::<GC::Digest, _>::uninit_truncated(height, stored_height, scope.clone());
             unsafe {
                 tree.assume_init();
-                let (kernel, block_dim, grid_dim) = if width == 8
+                let (kernel, block_dim, grid_dim, smem_bytes) = if width == 8
                     && height <= 16
                     && K::leaf_hash_compress_bottom5_w8_64_kernel().is_some()
                 {
-                    // 64 leaves -> 2 stored digests per block: 16x more blocks to saturate all SMs.
+                    // 64 leaves -> 2 stored digests per block: high parallelism for small trees.
                     (
                         K::leaf_hash_compress_bottom5_w8_64_kernel().unwrap(),
                         64usize,
                         (1usize << stored_height) / 2,
-                    )
-                } else if width == 8 && K::leaf_hash_compress_bottom5_w8_256_kernel().is_some() {
-                    // 256 leaves -> 8 stored digests per block: specialized width == 8, 8 KiB SMEM.
-                    (
-                        K::leaf_hash_compress_bottom5_w8_256_kernel().unwrap(),
-                        256usize,
-                        (1usize << stored_height) / 8,
+                        0usize,
                     )
                 } else {
+                    let kernel = if width == 8
+                        && K::leaf_hash_compress_bottom5_w8_256_kernel().is_some()
+                    {
+                        K::leaf_hash_compress_bottom5_w8_256_kernel().unwrap()
+                    } else {
+                        K::leaf_hash_compress_bottom5_kernel().unwrap()
+                    };
+                    // 512 leaves -> 16 stored digests per warp, 4 KiB dynamic SMEM per warp.
+                    // 2 warps/CTA (64 threads, 8 KiB + 1 KiB driver = 9 KiB -> 11 CTAs/SM = 22
+                    // warps/SM on SM89/SM120) maximizes occupancy while minimizing power-of-2
+                    // wave-tail stragglers across 170 SMs.
+                    let warps_per_block = 2usize;
+                    let stored_per_block = 16usize * warps_per_block;
                     (
-                        K::leaf_hash_compress_bottom5_kernel().unwrap(),
-                        256usize,
-                        (1usize << stored_height) / 8,
+                        kernel,
+                        32usize * warps_per_block,
+                        (1usize << stored_height) / stored_per_block,
+                        4096usize * warps_per_block,
                     )
                 };
                 let args = args!(
@@ -261,7 +274,7 @@ where
                     width,
                     height
                 );
-                scope.launch_kernel(kernel, grid_dim, block_dim, &args, 0)?;
+                scope.launch_kernel(kernel, grid_dim, block_dim, &args, smem_bytes)?;
             }
 
             // Compress remaining stored levels: multi-level fused down to layer 10, then top <= 10.
@@ -398,6 +411,17 @@ where
             }
             tree
         };
+
+        Ok(tree)
+    }
+
+    fn commit_tensors(
+        &self,
+        tensor: &Tensor<GC::F, TaskScope>,
+    ) -> Result<(GC::Digest, MerkleTreeProverData<GC::Digest>), ProverError> {
+        let scope = tensor.backend();
+        let height = tensor.sizes()[1].ilog2() as usize;
+        let tree = self.enqueue_commit_tensors(tensor)?;
 
         let (hasher, compressor) = GC::default_hasher_and_compressor();
 

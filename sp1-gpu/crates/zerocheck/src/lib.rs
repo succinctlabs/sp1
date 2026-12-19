@@ -1338,6 +1338,8 @@ pub mod tests {
                 // as u32)` line above); no main-padding columns.
                 prep_padding_col_count: 1,
                 main_padding_col_count: 0,
+                prep_padding_heights: vec![heights[total_preprocessed_cols as usize - 1]],
+                main_padding_heights: Vec::new(),
             },
             Buffer::from(cols),
             Buffer::from(start_idx),

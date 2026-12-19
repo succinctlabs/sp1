@@ -56,7 +56,7 @@ const MAX_BATCH_MODULE_LIVE_NODES: usize = 2000;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v21";
+const CACHE_VERSION: &str = "zc_jit_v23";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -832,9 +832,10 @@ impl MachineJit {
                     biv_min_blocks: u32,
                 }
 
-                // 6 buckets keyed by `(uni_min_blocks, biv_min_blocks)`.
-                const TIER_KEYS: [(u32, u32); 6] = [(5, 2), (5, 1), (4, 2), (4, 1), (2, 2), (2, 1)];
-                let mut buckets: [Vec<PendingGroupSpec>; 6] = std::array::from_fn(|_| Vec::new());
+                // 8 buckets keyed by `(uni_min_blocks, biv_min_blocks)`.
+                const TIER_KEYS: [(u32, u32); 8] =
+                    [(5, 2), (5, 1), (4, 2), (4, 1), (3, 2), (3, 1), (2, 2), (2, 1)];
+                let mut buckets: [Vec<PendingGroupSpec>; 8] = std::array::from_fn(|_| Vec::new());
 
                 for &m_idx in &pending_m_indices {
                     let slot = std::mem::replace(&mut state.chips[m_idx], ChipJitSlot::Empty);
@@ -890,14 +891,19 @@ impl MachineJit {
                             5
                         } else if max_uni_regs <= 96 {
                             4
+                        } else if max_uni_regs <= 148 {
+                            3
                         } else {
                             2
                         };
-                        let biv_min_blocks = if max_biv_regs <= 48 { 2 } else { 1 };
+                        // At 384 threads/block, min_blocks=2 caps registers at 80/thread while
+                        // fixed kernel state + call ABI uses ~46 regs; only use min_blocks=2
+                        // when live SSA values fit cleanly without L1-thrashing stack spills.
+                        let biv_min_blocks = if max_biv_regs <= 30 { 2 } else { 1 };
                         let b_idx = TIER_KEYS
                             .iter()
                             .position(|&k| k == (uni_min_blocks, biv_min_blocks))
-                            .unwrap_or(5);
+                            .unwrap_or(7);
                         buckets[b_idx].push(PendingGroupSpec {
                             m_idx,
                             chip_name: chip_name.clone(),
@@ -2128,9 +2134,9 @@ fn plan_ssa_chunk(ssa: &SsaChunk, ext_mode: bool) -> (Vec<EmitStep>, i32) {
                         return ValRef::Leaf(op, ver);
                     }
                     let leaf_cap: usize = if ext_mode {
-                        ((40 - live_compute_regs).max(8) / 4) as usize
+                        ((28 - live_compute_regs).max(8) / 4) as usize
                     } else {
-                        (48 - live_compute_regs).max(4) as usize
+                        (26 - live_compute_regs).max(4) as usize
                     };
                     while cached_leaves.len() >= leaf_cap {
                         let evict_idx = cached_leaves

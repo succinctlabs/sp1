@@ -190,6 +190,18 @@ where
         preprocessed_padding: 0,
         prep_padding_col_count: jagged_mle.dense_data.prep_padding_col_count,
         main_padding_col_count: jagged_mle.dense_data.main_padding_col_count,
+        prep_padding_heights: jagged_mle
+            .dense_data
+            .prep_padding_heights
+            .iter()
+            .map(|&h| h.div_ceil(4) * 2)
+            .collect(),
+        main_padding_heights: jagged_mle
+            .dense_data
+            .main_padding_heights
+            .iter()
+            .map(|&h| h.div_ceil(4) * 2)
+            .collect(),
     };
 
     let mut next_jagged_mle =
@@ -307,6 +319,18 @@ pub(crate) fn evaluate_jagged_fix_last_two_variables(
         preprocessed_padding: 0,
         prep_padding_col_count: jagged_mle.dense_data.prep_padding_col_count,
         main_padding_col_count: jagged_mle.dense_data.main_padding_col_count,
+        prep_padding_heights: jagged_mle
+            .dense_data
+            .prep_padding_heights
+            .iter()
+            .map(|&h| (h.div_ceil(4) * 2).div_ceil(4) * 2)
+            .collect(),
+        main_padding_heights: jagged_mle
+            .dense_data
+            .main_padding_heights
+            .iter()
+            .map(|&h| (h.div_ceil(4) * 2).div_ceil(4) * 2)
+            .collect(),
     };
 
     let mut next_jagged_mle =
@@ -779,6 +803,8 @@ mod tests {
                     preprocessed_padding: 0,
                     prep_padding_col_count: 0,
                     main_padding_col_count: 0,
+                    prep_padding_heights: Vec::new(),
+                    main_padding_heights: Vec::new(),
                 },
                 DeviceBuffer::from_host(&cols, &t).unwrap().into_inner(),
                 DeviceBuffer::from_host(&start_idx, &t).unwrap().into_inner(),
@@ -814,6 +840,8 @@ mod tests {
                     preprocessed_padding: 0,
                     prep_padding_col_count: 0,
                     main_padding_col_count: 0,
+                    prep_padding_heights: Vec::new(),
+                    main_padding_heights: Vec::new(),
                 },
                 DeviceBuffer::from_host(&cols, &t).unwrap().into_inner(),
                 DeviceBuffer::from_host(&start_idx, &t).unwrap().into_inner(),
@@ -909,6 +937,8 @@ mod tests {
                     preprocessed_padding: 0,
                     prep_padding_col_count: 0,
                     main_padding_col_count: 0,
+                    prep_padding_heights: Vec::new(),
+                    main_padding_heights: Vec::new(),
                 },
                 DeviceBuffer::from_host(&cols, &t).unwrap().into_inner(),
                 DeviceBuffer::from_host(&start_idx, &t).unwrap().into_inner(),

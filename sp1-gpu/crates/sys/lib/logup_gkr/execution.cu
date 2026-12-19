@@ -122,35 +122,39 @@ __global__ __launch_bounds__(256, 3) void logUpCircuitTransition2(
         if (i >= limit) {
             continue;
         }
+
+        const size_t zeroIdx = i << 1;
+        ext_t n0, d0, n1, d1;
+        {
+            const CircuitValues v0 = CircuitValues::load(inLayer, zeroIdx, height);
+            n0 = ext_t::mul_add_pair(
+                v0.denominatorOne, v0.numeratorZero, v0.denominatorZero, v0.numeratorOne);
+            d0 = v0.denominatorOne * v0.denominatorZero;
+        }
+        {
+            const CircuitValues v1 = CircuitValues::load(inLayer, zeroIdx + 1u, height);
+            n1 = ext_t::mul_add_pair(
+                v1.denominatorOne, v1.numeratorZero, v1.denominatorZero, v1.numeratorOne);
+            d1 = v1.denominatorOne * v1.denominatorZero;
+        }
+
         const size_t col = (colFirst == colLast) ? colFirst : inputJaggedMle.colIndex[i];
         const size_t start0 = inputJaggedMle.startIndices[col];
         const size_t h0 = inputJaggedMle.startIndices[col + 1u] - start0;
         const size_t rowIdx = i - start0;
-        const size_t zeroIdx = i << 1;
 
         const size_t r1 = (static_cast<size_t>(midJaggedMle.startIndices[col]) << 1) + rowIdx;
         const size_t r2 =
             (static_cast<size_t>(outJaggedMle.startIndices[col]) << 1) + (rowIdx >> 1);
 
-        ext_t n0, d0, n1, d1;
-        {
-            const CircuitValues v0 = CircuitValues::load(inLayer, zeroIdx, height);
-            n0 = v0.denominatorOne * v0.numeratorZero + v0.denominatorZero * v0.numeratorOne;
-            d0 = v0.denominatorOne * v0.denominatorZero;
-            ext_t::store(midLayer, r1, n0);
-            ext_t::store(midLayer, 4 * midHeight + r1, d0);
-        }
-        {
-            const CircuitValues v1 = CircuitValues::load(inLayer, zeroIdx + 1u, height);
-            n1 = v1.denominatorOne * v1.numeratorZero + v1.denominatorZero * v1.numeratorOne;
-            d1 = v1.denominatorOne * v1.denominatorZero;
-            ext_t::store(midLayer, 2 * midHeight + r1, n1);
-            ext_t::store(midLayer, 6 * midHeight + r1, d1);
-        }
+        ext_t::store(midLayer, r1, n0);
+        ext_t::store(midLayer, 4 * midHeight + r1, d0);
+        ext_t::store(midLayer, 2 * midHeight + r1, n1);
+        ext_t::store(midLayer, 6 * midHeight + r1, d1);
 
         // Immediately fuse L1 -> L2 in registers (zero shuffles, zero SMEM):
         // even rowIdx writes L2 channels (0, 4); odd rowIdx writes L2 channels (2, 6).
-        const ext_t n2 = d1 * n0 + d0 * n1;
+        const ext_t n2 = ext_t::mul_add_pair(d1, n0, d0, n1);
         const ext_t d2 = d1 * d0;
         if ((rowIdx & 1u) == 0u) {
             ext_t::store(outLayer, r2, n2);

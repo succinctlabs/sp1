@@ -1588,21 +1588,31 @@ where
     let total_prep_w: usize = chip_prep_w.iter().sum::<u32>() as usize;
     let total_main_w: usize = chip_main_w.iter().sum::<u32>() as usize;
 
-    // One setup-time download to seed the padding sections. Per-fold work
-    // is the tiny `h.div_ceil(4)*2` recurrence in `ShardLayoutTracker::fold`
-    // — no further round-trips.
-    let column_heights: Vec<u32> = unsafe { data.0.column_heights.copy_into_host_vec() };
-    debug_assert_eq!(
-        column_heights.len(),
-        total_prep_w + n_prep_padding + total_main_w + n_main_padding,
-        "TraceDenseData padding col counts disagree with column_heights structure",
-    );
-    let prep_padding_start = total_prep_w;
-    let prep_padding_end = prep_padding_start + n_prep_padding;
-    let main_padding_start = prep_padding_end + total_main_w;
-    let prep_padding_h_pair: Vec<u32> =
-        column_heights[prep_padding_start..prep_padding_end].to_vec();
-    let main_padding_h_pair: Vec<u32> = column_heights[main_padding_start..].to_vec();
+    // Use host-tracked padding heights directly (zero GPU sync). Fall back to
+    // a one-time D2H copy only for synthetic callers that did not populate them.
+    let (prep_padding_h_pair, main_padding_h_pair) = if data.dense_data.prep_padding_heights.len()
+        == n_prep_padding
+        && data.dense_data.main_padding_heights.len() == n_main_padding
+    {
+        (
+            data.dense_data.prep_padding_heights.clone(),
+            data.dense_data.main_padding_heights.clone(),
+        )
+    } else {
+        let column_heights: Vec<u32> = unsafe { data.0.column_heights.copy_into_host_vec() };
+        debug_assert_eq!(
+            column_heights.len(),
+            total_prep_w + n_prep_padding + total_main_w + n_main_padding,
+            "TraceDenseData padding col counts disagree with column_heights structure",
+        );
+        let prep_padding_start = total_prep_w;
+        let prep_padding_end = prep_padding_start + n_prep_padding;
+        let main_padding_start = prep_padding_end + total_main_w;
+        (
+            column_heights[prep_padding_start..prep_padding_end].to_vec(),
+            column_heights[main_padding_start..].to_vec(),
+        )
+    };
 
     ShardLayoutTracker {
         chip_prep_h_pair,
@@ -3508,10 +3518,44 @@ where
     A: ZerocheckAir<Felt, Ext>,
     C: FieldChallenger<Felt>,
 {
-    // Download `trace_mle.column_heights` once for the per-column demux at
-    // the bottom of this function. This is the shard's input height vector
-    // — set at trace construction and not mutated through the rounds.
-    let data_input_heights: Vec<u32> = unsafe { trace_mle.column_heights.copy_into_host_vec() };
+    // Reconstruct `trace_mle.column_heights` on host for the per-column demux at
+    // the bottom of this function — avoids a synchronous GPU stall at zerocheck entry.
+    let data_input_heights: Vec<u32> = {
+        let dense = &trace_mle.dense_data;
+        let n_prep_pad = dense.prep_padding_col_count;
+        let n_main_pad = dense.main_padding_col_count;
+        let total_prep_w: usize = chips.iter().map(|c| c.preprocessed_width()).sum();
+        let total_main_w: usize = chips.iter().map(|c| c.width()).sum();
+        let expected_len = total_prep_w + n_prep_pad + total_main_w + n_main_pad;
+        if dense.prep_padding_heights.len() == n_prep_pad
+            && dense.main_padding_heights.len() == n_main_pad
+            && expected_len == trace_mle.column_heights.len()
+        {
+            let mut heights = Vec::with_capacity(expected_len);
+            for chip in chips.iter() {
+                let w = chip.preprocessed_width();
+                if w > 0 {
+                    let h = (dense.preprocessed_table_index.get(chip.name()).unwrap().poly_size
+                        as u32)
+                        / 2;
+                    heights.resize(heights.len() + w, h);
+                }
+            }
+            heights.extend_from_slice(&dense.prep_padding_heights);
+            for chip in chips.iter() {
+                let w = chip.width();
+                if w > 0 {
+                    let h =
+                        (dense.main_table_index.get(chip.name()).unwrap().poly_size as u32) / 2;
+                    heights.resize(heights.len() + w, h);
+                }
+            }
+            heights.extend_from_slice(&dense.main_padding_heights);
+            heights
+        } else {
+            unsafe { trace_mle.column_heights.copy_into_host_vec() }
+        }
+    };
     let initial_heights = trace_mle
         .dense_data
         .main_table_index

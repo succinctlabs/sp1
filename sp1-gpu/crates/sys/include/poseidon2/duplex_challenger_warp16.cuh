@@ -67,6 +67,42 @@ ext_linear_halfwarp16_canon(uint32_t sv, uint32_t lane32, unsigned mask) {
     return min(r, r - kb31_t::MOD);
 }
 
+// L1-cacheable copy of EXTERNAL_ROUND_CONSTANTS to avoid 16-way __constant__ cache serialization
+// when indexed by divergent `lane` across a half-warp.
+static __device__ const kb31_t EXT_RC_DEV[8 * 16] = {
+    kb31_t(2128964168), kb31_t(288780357),  kb31_t(316938561),  kb31_t(2126233899),
+    kb31_t(426817493),  kb31_t(1714118888), kb31_t(1045008582), kb31_t(1738510837),
+    kb31_t(889721787),  kb31_t(8866516),    kb31_t(681576474),  kb31_t(419059826),
+    kb31_t(1596305521), kb31_t(1583176088), kb31_t(1584387047), kb31_t(1529751136),
+    kb31_t(1863858111), kb31_t(1072044075), kb31_t(517831365),  kb31_t(1464274176),
+    kb31_t(1138001621), kb31_t(428001039),  kb31_t(245709561),  kb31_t(1641420379),
+    kb31_t(1365482496), kb31_t(770454828),  kb31_t(693167409),  kb31_t(757905735),
+    kb31_t(136670447),  kb31_t(436275702),  kb31_t(525466355),  kb31_t(1559174242),
+    kb31_t(1030087950), kb31_t(869864998),  kb31_t(322787870),  kb31_t(267688717),
+    kb31_t(948964561),  kb31_t(740478015),  kb31_t(679816114),  kb31_t(113662466),
+    kb31_t(2066544572), kb31_t(1744924186), kb31_t(367094720),  kb31_t(1380455578),
+    kb31_t(1842483872), kb31_t(416711434),  kb31_t(1342291586), kb31_t(1692058446),
+    kb31_t(1493348999), kb31_t(1113949088), kb31_t(210900530),  kb31_t(1071655077),
+    kb31_t(610242121),  kb31_t(1136339326), kb31_t(2020858841), kb31_t(1019840479),
+    kb31_t(678147278),  kb31_t(1678413261), kb31_t(1361743414), kb31_t(61132629),
+    kb31_t(1209546658), kb31_t(64412292),   kb31_t(1936878279), kb31_t(1980661727),
+    kb31_t(1139268644), kb31_t(630873441),  kb31_t(669538875),  kb31_t(462500858),
+    kb31_t(876500520),  kb31_t(1214043330), kb31_t(383937013),  kb31_t(375087302),
+    kb31_t(636912601),  kb31_t(307200505),  kb31_t(390279673),  kb31_t(1999916485),
+    kb31_t(1518476730), kb31_t(1606686591), kb31_t(1410677749), kb31_t(1581191572),
+    kb31_t(1004269969), kb31_t(143426723),  kb31_t(1747283099), kb31_t(1016118214),
+    kb31_t(1749423722), kb31_t(66331533),   kb31_t(1177761275), kb31_t(1581069649),
+    kb31_t(1851371119), kb31_t(852520128),  kb31_t(1499632627), kb31_t(1820847538),
+    kb31_t(150757557),  kb31_t(884787840),  kb31_t(619710451),  kb31_t(1651711087),
+    kb31_t(505263814),  kb31_t(212076987),  kb31_t(1482432120), kb31_t(1458130652),
+    kb31_t(382871348),  kb31_t(417404007),  kb31_t(2066495280), kb31_t(1996518884),
+    kb31_t(902934924),  kb31_t(582892981),  kb31_t(1337064375), kb31_t(1199354861),
+    kb31_t(2102596038), kb31_t(1533193853), kb31_t(1436311464), kb31_t(2012303432),
+    kb31_t(839997195),  kb31_t(1225781098), kb31_t(2011967775), kb31_t(575084315),
+    kb31_t(1309329169), kb31_t(786393545),  kb31_t(995788880),  kb31_t(1702925345),
+    kb31_t(1444525226), kb31_t(908073383),  kb31_t(1811535085), kb31_t(1531002367),
+    kb31_t(1635653662), kb31_t(1585100155), kb31_t(867006515),  kb31_t(879151050)};
+
 // 16-lane half-warp-parallel KoalaBear16 Poseidon2 permutation supporting BOTH
 // lower (lanes 0..15) and upper (lanes 16..31) half-warps simultaneously.
 __device__ __noinline__ inline kb31_t poseidon2_permute_halfwarp16(kb31_t s, uint32_t lane32) {
@@ -76,10 +112,15 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_halfwarp16(kb31_t s, uin
     const uint32_t lane = lane32 & 15u;
     const unsigned mask = (lane32 < 16u) ? 0x0000ffffu : 0xffff0000u;
 
+    uint32_t rc[8];
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+        rc[r] = __ldg(&EXT_RC_DEV[r * 16 + lane].val);
+    }
+
 #pragma unroll
     for (int r = 0; r < 4; r++) {
-        const uint32_t v =
-            ext_linear_halfwarp16_lazy(s.val, lane32, mask, EXTERNAL_ROUND_CONSTANTS[r * 16 + lane].val);
+        const uint32_t v = ext_linear_halfwarp16_lazy(s.val, lane32, mask, rc[r]);
         s = KB::sbox3_u32(v);
     }
     s.val = ext_linear_halfwarp16_canon(s.val, lane32, mask);
@@ -93,23 +134,22 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_halfwarp16(kb31_t s, uin
         const uint32_t other_v = is_lane0 ? 0u : s.val;
         const uint32_t lo27 = other_v & 0x07ffffffu;
         const uint32_t hi4 = other_v >> 27;
-        const uint32_t x0 = KB::kb_add32(s.val, INTERNAL_ROUND_CONSTANTS[r].val);
-        const uint32_t v0_local = KB::sbox3_u32(x0).val;
+        const uint32_t x0 = s.val + INTERNAL_ROUND_CONSTANTS[r].val;
+        const uint32_t v0_local = KB::sbox3_u32(min(x0, x0 - kb31_t::MOD)).val;
         const uint32_t sum_lo27 = __reduce_add_sync(mask, lo27);
         const uint32_t sum_hi4 = __reduce_add_sync(mask, hi4);
-        const uint64_t sum15 =
-            (static_cast<uint64_t>(sum_hi4) << 27) + static_cast<uint64_t>(sum_lo27);
         const uint32_t v0 = __shfl_sync(mask, v0_local, base_lane);
-        if (is_lane0) {
-            const uint64_t s0 = KB::add_u32_to_64(sum15, kb31_t::MOD - v0);
-            s.val = KB::monty_reduce_32(s0);
-        } else {
-            const uint64_t sum16 = KB::add_u32_to_64(sum15, v0);
-            uint64_t si;
-            asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(si) : "r"(s.val), "r"(mul_sh), "l"(sum16));
-            s.val = KB::monty_reduce_unreduced(si);
-        }
+        const uint32_t v0_term = is_lane0 ? (kb31_t::MOD - v0) : v0;
+        const uint32_t lo_sum = sum_lo27 + v0_term;
+        uint64_t sum16;
+        asm("mad.wide.u32 %0, %1, 134217728, %2;"
+            : "=l"(sum16)
+            : "r"(sum_hi4), "l"(static_cast<uint64_t>(lo_sum)));
+        uint64_t si;
+        asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(si) : "r"(s.val), "r"(mul_sh), "l"(sum16));
+        s.val = KB::monty_reduce_unreduced(si);
     }
+    s.val = min(s.val, s.val - kb31_t::MOD);
 #else
 #pragma unroll 1
     for (int r = 0; r < ROUNDS_P; r++) {
@@ -133,12 +173,11 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_halfwarp16(kb31_t s, uin
     }
 #endif
 
-    const uint32_t u = s.val + EXTERNAL_ROUND_CONSTANTS[4 * 16 + lane].val;
+    const uint32_t u = s.val + rc[4];
     s = KB::sbox3_u32(min(u, u - kb31_t::MOD));
 #pragma unroll
     for (int r = 5; r < 8; r++) {
-        const uint32_t v =
-            ext_linear_halfwarp16_lazy(s.val, lane32, mask, EXTERNAL_ROUND_CONSTANTS[r * 16 + lane].val);
+        const uint32_t v = ext_linear_halfwarp16_lazy(s.val, lane32, mask, rc[r]);
         s = KB::sbox3_u32(v);
     }
     s.val = ext_linear_halfwarp16_canon(s.val, lane32, mask);
@@ -155,15 +194,21 @@ __device__ __forceinline__ uint32_t ext_linear_warp16_canon(uint32_t sv, uint32_
 }
 
 // 16-lane warp-parallel KoalaBear16 Poseidon2 permutation (lanes 0..15 of warp 0).
-// On SM 80+, overlaps hardware REDUX.SYNC.ADD.U32 across lanes 1..15 with lane-0's sbox3
-// for ~1.9x lower single-block latency with zero shared memory and low register pressure.
+// On SM 80+, overlaps hardware REDUX.SYNC.ADD.U32 across lanes 1..15 with lane-0's sbox3,
+// uses branchless lazy internal reduction and L1-loaded external RCs (~1.81 us/perm on SM120).
 __device__ __noinline__ inline kb31_t poseidon2_permute_warp16(kb31_t s, uint32_t lane) {
     using KB = poseidon2_kb31_16::KoalaBear;
     using namespace poseidon2_kb31_16::constants;
 
+    uint32_t rc[8];
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+        rc[r] = __ldg(&EXT_RC_DEV[r * 16 + lane].val);
+    }
+
 #pragma unroll
     for (int r = 0; r < 4; r++) {
-        const uint32_t v = ext_linear_warp16_lazy(s.val, lane, EXTERNAL_ROUND_CONSTANTS[r * 16 + lane].val);
+        const uint32_t v = ext_linear_warp16_lazy(s.val, lane, rc[r]);
         s = KB::sbox3_u32(v);
     }
     s.val = ext_linear_warp16_canon(s.val, lane);
@@ -176,23 +221,22 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_warp16(kb31_t s, uint32_
         const uint32_t other_v = is_lane0 ? 0u : s.val;
         const uint32_t lo27 = other_v & 0x07ffffffu;
         const uint32_t hi4 = other_v >> 27;
-        const uint32_t x0 = KB::kb_add32(s.val, INTERNAL_ROUND_CONSTANTS[r].val);
-        const uint32_t v0_local = KB::sbox3_u32(x0).val;
+        const uint32_t x0 = s.val + INTERNAL_ROUND_CONSTANTS[r].val;
+        const uint32_t v0_local = KB::sbox3_u32(min(x0, x0 - kb31_t::MOD)).val;
         const uint32_t sum_lo27 = __reduce_add_sync(0xffffu, lo27);
         const uint32_t sum_hi4 = __reduce_add_sync(0xffffu, hi4);
-        const uint64_t sum15 =
-            (static_cast<uint64_t>(sum_hi4) << 27) + static_cast<uint64_t>(sum_lo27);
         const uint32_t v0 = __shfl_sync(0xffffu, v0_local, 0);
-        if (is_lane0) {
-            const uint64_t s0 = KB::add_u32_to_64(sum15, kb31_t::MOD - v0);
-            s.val = KB::monty_reduce_32(s0);
-        } else {
-            const uint64_t sum16 = KB::add_u32_to_64(sum15, v0);
-            uint64_t si;
-            asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(si) : "r"(s.val), "r"(mul_sh), "l"(sum16));
-            s.val = KB::monty_reduce_unreduced(si);
-        }
+        const uint32_t v0_term = is_lane0 ? (kb31_t::MOD - v0) : v0;
+        const uint32_t lo_sum = sum_lo27 + v0_term;
+        uint64_t sum16;
+        asm("mad.wide.u32 %0, %1, 134217728, %2;"
+            : "=l"(sum16)
+            : "r"(sum_hi4), "l"(static_cast<uint64_t>(lo_sum)));
+        uint64_t si;
+        asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(si) : "r"(s.val), "r"(mul_sh), "l"(sum16));
+        s.val = KB::monty_reduce_unreduced(si);
     }
+    s.val = min(s.val, s.val - kb31_t::MOD);
 #else
     __shared__ kb31_t s_p2_internal[16];
     s_p2_internal[lane] = s;
@@ -217,11 +261,11 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_warp16(kb31_t s, uint32_
     s = s_p2_internal[lane];
 #endif
 
-    const uint32_t u = s.val + EXTERNAL_ROUND_CONSTANTS[4 * 16 + lane].val;
+    const uint32_t u = s.val + rc[4];
     s = KB::sbox3_u32(min(u, u - kb31_t::MOD));
 #pragma unroll
     for (int r = 5; r < 8; r++) {
-        const uint32_t v = ext_linear_warp16_lazy(s.val, lane, EXTERNAL_ROUND_CONSTANTS[r * 16 + lane].val);
+        const uint32_t v = ext_linear_warp16_lazy(s.val, lane, rc[r]);
         s = KB::sbox3_u32(v);
     }
     s.val = ext_linear_warp16_canon(s.val, lane);

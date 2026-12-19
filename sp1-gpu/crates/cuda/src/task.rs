@@ -225,7 +225,7 @@ impl TaskPoolBuilder {
         if self.mem_release_threshold > 0 && !tasks.is_empty() {
             if let Ok((free, total)) = cuda_memory_info() {
                 let default_prewarm_mib: usize = if total >= 28usize << 30 {
-                    25_600
+                    29_184
                 } else if total >= 20usize << 30 {
                     18_432
                 } else {
@@ -235,7 +235,7 @@ impl TaskPoolBuilder {
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(default_prewarm_mib);
-                let reserve = if total >= 28usize << 30 { 3usize << 30 } else { 2usize << 30 };
+                let reserve = if total >= 28usize << 30 { 2560usize << 20 } else { 2usize << 30 };
                 let max_safe = free.saturating_sub(reserve);
                 let prewarm_bytes = (prewarm_mib << 20).min(max_safe) & !((256usize << 20) - 1);
                 if prewarm_bytes > 0 {
@@ -843,12 +843,7 @@ impl LargeD2hStagingRing {
             let chunk = (size - off).min(LARGE_D2H_STAGING_HALF_BYTES);
             let h = cur_half;
             let staged = self.buf.as_mut_ptr().add(h * LARGE_D2H_STAGING_HALF_BYTES);
-            stream.copy_nonoverlapping(
-                src.add(off),
-                staged,
-                chunk,
-                CopyDirection::DeviceToHost,
-            )?;
+            stream.copy_nonoverlapping(src.add(off), staged, chunk, CopyDirection::DeviceToHost)?;
             stream.record_unchecked(&self.half_events[h]).map_err(|_| CopyError)?;
             if let Some((prev_h, prev_off, prev_chunk)) = prev {
                 self.half_events[prev_h].synchronize().map_err(|_| CopyError)?;
