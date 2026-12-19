@@ -383,7 +383,13 @@ where
         );
 
         const BLOCK_X: u32 = 256;
-        let desired_blocks = (num_columns.div_ceil(BLOCK_X as usize)).clamp(1, 64) as u32;
+        // Single-block non-cooperative launch for <= 4096 columns avoids ~100 grid-wide
+        // cooperative barriers and lets other shard streams run concurrently on the remaining SMs.
+        let desired_blocks = if num_columns <= 4096 {
+            1
+        } else {
+            (num_columns.div_ceil(BLOCK_X as usize)).clamp(1, 64) as u32
+        };
         sp1_gpu_cudart::CudaError::result_from_ffi(
             sp1_gpu_cudart::sys::jagged::launch_fused_jagged_eval_sumcheck_coop(
                 <TaskScope as BranchingProgramKernel<F, EF, DeviceChallenger>>::fused_jagged_eval_sumcheck_kernel(),

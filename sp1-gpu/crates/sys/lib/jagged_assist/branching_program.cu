@@ -1158,13 +1158,20 @@ extern "C" rustCudaError_t launch_fused_jagged_eval_sumcheck_coop(
     unsigned int block_x,
     void** kernel_args,
     cudaStream_t stream) {
+    // For single-block launches (desired_blocks <= 1), skip cooperative launch overhead and
+    // host occupancy/attribute queries; single-block non-cooperative launch runs concurrently
+    // alongside other shard streams with zero grid-wide barriers.
+    if (desired_blocks <= 1u && block_x <= 256u) {
+        dim3 grid(1, 1, 1);
+        dim3 block(block_x, 1, 1);
+        CUDA_OK(cudaLaunchKernel(kernel_ptr, grid, block, kernel_args, 0, stream));
+        return CUDA_SUCCESS_CSL;
+    }
     cudaFuncAttributes attr{};
     CUDA_OK(cudaFuncGetAttributes(&attr, kernel_ptr));
     if (attr.maxThreadsPerBlock > 0 && block_x > static_cast<unsigned int>(attr.maxThreadsPerBlock)) {
         block_x = static_cast<unsigned int>(attr.maxThreadsPerBlock);
     }
-    // For single-block launches (desired_blocks <= 1), skip cooperative launch overhead and
-    // host occupancy queries; multi-block shards (2..14 blocks) benefit from cooperative parallelism.
     if (desired_blocks <= 1u) {
         dim3 grid(1, 1, 1);
         dim3 block(block_x, 1, 1);

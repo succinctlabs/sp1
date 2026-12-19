@@ -1130,20 +1130,20 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
         const uint32_t n = (chunk_polys - j < 8u) ? (chunk_polys - j) : 8u;
 
         // Step 1: Coalesced uint4 load of up to 8 polynomials + split top DIF stage(s) into 512-pt.
+        if constexpr (R2_VAL == 10u) {
 #pragma unroll
-        for (uint32_t pass = 0; pass < 2u; pass++) {
-            const uint32_t g = (pass << 2) + grp4;
-            if (g < n) {
-                const uint4* src4 = reinterpret_cast<const uint4*>(
-                    row_base + static_cast<size_t>(j + g) * Q);
-                uint4* dst4 = reinterpret_cast<uint4*>(s_ntt[g]);
-                const uint32_t idx0 = ltid << 2;
-                __align__(16) fr_t out[4];
-                if constexpr (R2_VAL == 10u) {
+            for (uint32_t pass = 0; pass < 2u; pass++) {
+                const uint32_t g = (pass << 2) + grp4;
+                if (g < n) {
+                    const uint4* src4 = reinterpret_cast<const uint4*>(
+                        row_base + static_cast<size_t>(j + g) * Q);
+                    uint4* dst4 = reinterpret_cast<uint4*>(s_ntt[g]);
+                    const uint32_t idx0 = ltid << 2;
                     const uint4 a4 = __ldg(src4 + ltid);
                     const uint4 b4 = __ldg(src4 + 128u + ltid);
                     const fr_t* a = reinterpret_cast<const fr_t*>(&a4);
                     const fr_t* b = reinterpret_cast<const fr_t*>(&b4);
+                    __align__(16) fr_t out[4];
                     if (sub == 0u) {
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
@@ -1155,41 +1155,61 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
                             out[c] = (a[c] - b[c]) * root4096_pos((idx0 + c) << 2);
                         }
                     }
-                } else {
-                    const uint4 x0_4 = __ldg(src4 + ltid);
-                    const uint4 x1_4 = __ldg(src4 + 128u + ltid);
+                    dst4[ltid] = *reinterpret_cast<const uint4*>(out);
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (uint32_t pass = 0; pass < 2u; pass++) {
+                const uint32_t g = (pass << 2) + grp4;
+                if (g < n) {
+                    const uint4* src4 = reinterpret_cast<const uint4*>(
+                        row_base + static_cast<size_t>(j + g) * Q);
+                    uint4* dst4 = reinterpret_cast<uint4*>(s_ntt[g]);
+                    const uint32_t idx0 = ltid << 2;
+                    // Fold (x0, x2) into a4 before loading (x1, x3) to minimize peak live regs.
+                    uint4 a4 = __ldg(src4 + ltid);
                     const uint4 x2_4 = __ldg(src4 + 256u + ltid);
-                    const uint4 x3_4 = __ldg(src4 + 384u + ltid);
-                    const fr_t* x0 = reinterpret_cast<const fr_t*>(&x0_4);
-                    const fr_t* x1 = reinterpret_cast<const fr_t*>(&x1_4);
+                    fr_t* a = reinterpret_cast<fr_t*>(&a4);
                     const fr_t* x2 = reinterpret_cast<const fr_t*>(&x2_4);
-                    const fr_t* x3 = reinterpret_cast<const fr_t*>(&x3_4);
-                    if (sub == 0u) {
+                    if (sub < 2u) {
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            out[c] = (x0[c] + x2[c]) + (x1[c] + x3[c]);
-                        }
-                    } else if (sub == 1u) {
-#pragma unroll
-                        for (int c = 0; c < 4; c++) {
-                            out[c] = ((x0[c] + x2[c]) - (x1[c] + x3[c])) *
-                                     root4096_pos((idx0 + c) << 2);
-                        }
-                    } else if (sub == 2u) {
-#pragma unroll
-                        for (int c = 0; c < 4; c++) {
-                            out[c] = ((x0[c] - x2[c]) + (x1[c] - x3[c]) * J) *
-                                     root4096_pos((idx0 + c) << 1);
+                            a[c] = a[c] + x2[c];
                         }
                     } else {
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            out[c] = ((x0[c] - x2[c]) - (x1[c] - x3[c]) * J) *
-                                     root4096_pos((idx0 + c) * 6u);
+                            a[c] = a[c] - x2[c];
                         }
                     }
+                    uint4 b4 = __ldg(src4 + 128u + ltid);
+                    const uint4 x3_4 = __ldg(src4 + 384u + ltid);
+                    fr_t* b = reinterpret_cast<fr_t*>(&b4);
+                    const fr_t* x3 = reinterpret_cast<const fr_t*>(&x3_4);
+                    if (sub == 0u) {
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            a[c] = a[c] + (b[c] + x3[c]);
+                        }
+                    } else if (sub == 1u) {
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            a[c] = (a[c] - (b[c] + x3[c])) * root4096_pos((idx0 + c) << 2);
+                        }
+                    } else if (sub == 2u) {
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            a[c] = (a[c] + (b[c] - x3[c]) * J) * root4096_pos((idx0 + c) << 1);
+                        }
+                    } else {
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            a[c] = (a[c] - (b[c] - x3[c]) * J) * root4096_pos((idx0 + c) * 6u);
+                        }
+                    }
+                    dst4[ltid] = a4;
                 }
-                dst4[ltid] = *reinterpret_cast<const uint4*>(out);
             }
         }
         __syncthreads();
