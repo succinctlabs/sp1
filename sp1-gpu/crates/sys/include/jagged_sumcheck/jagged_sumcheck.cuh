@@ -5,6 +5,8 @@
 
 extern "C" void* jagged_two_round_sum_as_poly();
 extern "C" void* jagged_two_round_sum_as_poly_factored();
+extern "C" void* jagged_four_round_sum_as_poly_factored();
+extern "C" void* jagged_short_blocks_after_two();
 extern "C" void* jagged_two_round_fix_and_sum();
 extern "C" void* jagged_two_round_sum_after_two();
 extern "C" void* jagged_two_round_sum_after_two_factored();

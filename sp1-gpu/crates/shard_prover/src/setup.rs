@@ -90,11 +90,27 @@ where
         untrusted_config: UntrustedConfig<GC::F>,
     ) -> (CudaShardProverData<GC, PC::Air>, MachineVerifyingKey<GC>) {
         // Commit to the preprocessed traces, if there are any.
+        // On high-VRAM GPUs (>= 28 GiB, e.g. RTX 5090 32 GiB), keep the shared preprocessed
+        // codeword when it is small (<= 256 MiB) so every core/recursion shard skips per-shard
+        // query-subtree NTT recomputation on round 0.
+        let preprocessed_polys = preprocessed_traces
+            .preprocessed_virtual_tensor(self.basefold_prover.log_height)
+            .sizes()[0];
+        let lg_ext =
+            self.basefold_prover.log_height + self.basefold_prover.config.log_blowup() as u32;
+        let preprocessed_codeword_bytes = preprocessed_polys
+            .saturating_mul(1usize << (lg_ext as usize))
+            .saturating_mul(std::mem::size_of::<Felt>());
+        let keep_preprocessed_codeword = self.drop_ldes
+            && preprocessed_codeword_bytes > 0
+            && preprocessed_codeword_bytes <= (256usize << 20)
+            && sp1_gpu_cudart::cuda_memory_info().is_ok_and(|(_, total)| total >= 28usize << 30);
+        let drop_preprocessed_ldes = self.drop_ldes && !keep_preprocessed_codeword;
         let (preprocessed_commit, preprocessed_data) = sp1_gpu_commit::commit_multilinears(
             &preprocessed_traces,
             self.max_log_row_count,
             true,
-            self.drop_ldes,
+            drop_preprocessed_ldes,
             &self.basefold_prover,
         )
         .unwrap();

@@ -94,6 +94,362 @@ __device__ __forceinline__ ext_t load_eq_hi_factored(const ext_t* __restrict__ e
 
 } // namespace
 
+// Single-pass factored 4-round sumcheck kernel (`eqMid64 != nullptr && numCols > 0`, height % 16 == 0):
+// For every 16-aligned same-column block `b`, `q(b, m) = C(b) * eqNext2[m >> 2] * eq2[m & 3]`
+// where `C(b) = eqCol(c) * eqHi(r16 >> 6) * eqMid64[r16 & 63]` is independent of `m in 0..15`.
+// Accumulating the 16 scalar sums `M[m] = sum_b C(b) * p(b, m)` in ONE pass over the base trace
+// determines BOTH Pass 1 (`grid_12` for rounds 1-2) AND Pass 2 (`grid_34` for rounds 3-4) on CPU,
+// completely eliminating the second full-trace DRAM pass (`jaggedTwoRoundSumAfterTwoFactored`).
+// Any unaligned/boundary/short-column 8-block chunks accumulate their Pass-1 grid directly into
+// `evaluations[16..23]` and record `(base << 3) | (count - 1)` into `shortBlocks[]` for a tiny
+// sparse Pass-2 evaluation (`jaggedShortBlocksAfterTwo`).
+// Must be launched with blockDim.x == 256.
+__global__ __launch_bounds__(256, 4) void jaggedFourRoundSumAsPolyFactored(
+    ext_t* evaluations,
+    const JaggedMle<JaggedSumcheckData> inputJaggedMle,
+    uint32_t numCols,
+    const ext_t* __restrict__ eqMid64,
+    const ext_t* __restrict__ eqHi,
+    uint32_t* __restrict__ shortBlocks,
+    uint32_t* __restrict__ shortCount,
+    uint32_t shortCap) {
+
+    constexpr uint32_t NO_COL = 0xffffffffu;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    __shared__ ext_t s_M[8][16];
+    __shared__ ext_t s_short_p1[8][8];
+    __shared__ ext_t s_eq_mid[64];
+    __shared__ uint32_t s_short_cnt[8];
+    if (threadIdx.x < 128) {
+        s_M[threadIdx.x >> 4][threadIdx.x & 15] = ext_t::zero();
+    }
+    if (threadIdx.x < 64) {
+        s_short_p1[threadIdx.x >> 3][threadIdx.x & 7] = ext_t::zero();
+        s_eq_mid[threadIdx.x] = ext_t::load(eqMid64, threadIdx.x);
+    }
+    if (threadIdx.x < 8) {
+        s_short_cnt[threadIdx.x] = 0u;
+    }
+    __syncthreads();
+
+    const size_t numBlocks16 = inputJaggedMle.denseData.height >> 3; // height / 8 (16 felts each)
+    const size_t totalWarps = static_cast<size_t>(gridDim.x) * 8;
+    const size_t globalWarp = static_cast<size_t>(blockIdx.x) * 8 + warp;
+    constexpr size_t TILE_BLOCKS = 32; // 512 felts = 2 KiB per warp tile (16 KiB/block)
+
+    const uint32_t* __restrict__ base1 =
+        reinterpret_cast<const uint32_t*>(inputJaggedMle.denseData.base);
+
+    ext_t colS = ext_t::zero();
+    ext_t hiSum = ext_t::zero();
+    uint32_t curCol = NO_COL;
+    size_t curStartIdx = 0;
+    size_t curColEnd = 0;
+    ext_t curEqZCol = ext_t::zero();
+    uint32_t curHi = NO_COL;
+    ext_t curEqHi = ext_t::zero();
+    bool hiDirty = false;
+
+    auto flushHi = [&]() {
+        if (hiDirty) {
+            colS += curEqHi * hiSum;
+            hiSum = ext_t::zero();
+            hiDirty = false;
+        }
+    };
+
+    auto flushCol = [&]() {
+        flushHi();
+        if (curCol != NO_COL) {
+            ext_t v = colS;
+            colS = ext_t::zero();
+            v += shflDownExtJs(v, 16);
+            if (lane < 16) {
+                s_M[warp][lane] += curEqZCol * v;
+            }
+        }
+    };
+
+    const uint32_t laneGrp16 = static_cast<uint32_t>(lane >> 4); // 0..1
+    const uint32_t laneGrp4 = static_cast<uint32_t>(lane >> 2);  // 0..7
+    const uint32_t kLane4 = static_cast<uint32_t>(lane & 3);     // 0..3
+    for (size_t tileBase = globalWarp * TILE_BLOCKS; tileBase < numBlocks16;
+         tileBase += totalWarps * TILE_BLOCKS) {
+        const size_t tileEnd = min(numBlocks16, tileBase + TILE_BLOCKS);
+        for (size_t base = tileBase; base < tileEnd; base += 8) {
+            const size_t last_i = min(base + 7, tileEnd - 1);
+            const uint32_t pairFirst = static_cast<uint32_t>(base << 3);
+            const uint32_t pairLast = static_cast<uint32_t>((last_i << 3) + 7);
+
+            if (curCol == NO_COL || pairFirst >= curColEnd) {
+                flushCol();
+                const uint32_t u =
+                    upper_bound_u32(inputJaggedMle.startIndices, numCols + 1u, pairFirst);
+                curCol = (u > 0u) ? (u - 1u) : 0u;
+                curStartIdx = inputJaggedMle.startIndices[curCol];
+                curColEnd = inputJaggedMle.startIndices[curCol + 1u];
+                curEqZCol = ext_t::load(inputJaggedMle.denseData.eqZCol, curCol);
+                curHi = NO_COL;
+            }
+
+            const bool warpSameCol = (pairLast < curColEnd);
+
+            if (warpSameCol && ((curStartIdx & 7u) == 0u)) {
+                const size_t r16First = base - (curStartIdx >> 3);
+                const size_t r16Last = last_i - (curStartIdx >> 3);
+                const uint32_t hiFirst = static_cast<uint32_t>(r16First >> 6);
+                const uint32_t hiLast = static_cast<uint32_t>(r16Last >> 6);
+
+                if (hiFirst == hiLast) {
+                    if (hiFirst != curHi) {
+                        flushHi();
+                        curHi = hiFirst;
+                        curEqHi = load_eq_hi_factored(eqHi, hiFirst);
+                    }
+                    uint64_t acc[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+                    if (base + 8 <= tileEnd) {
+                        const uint32_t f0 = base1[(base << 4) + lane];
+                        const uint32_t f1 = base1[((base + 2) << 4) + lane];
+                        const uint32_t f2 = base1[((base + 4) << 4) + lane];
+                        const uint32_t f3 = base1[((base + 6) << 4) + lane];
+                        const uint32_t m0 = static_cast<uint32_t>((r16First + laneGrp16) & 63u);
+                        acc64_add_felt_ext(acc, f0, s_eq_mid[m0]);
+                        acc64_add_felt_ext(acc, f1, s_eq_mid[(m0 + 2u) & 63u]);
+                        acc64_add_felt_ext(acc, f2, s_eq_mid[(m0 + 4u) & 63u]);
+                        acc64_add_felt_ext(acc, f3, s_eq_mid[(m0 + 6u) & 63u]);
+                    } else {
+#pragma unroll 1
+                        for (uint32_t s = 0; s < 4u; s++) {
+                            const size_t blkBase = base + (s << 1);
+                            if (blkBase + laneGrp16 < tileEnd) {
+                                const uint32_t f = base1[(blkBase << 4) + lane];
+                                const uint32_t mid = static_cast<uint32_t>(
+                                    (r16First + (s << 1) + laneGrp16) & 63u);
+                                acc64_add_felt_ext(acc, f, s_eq_mid[mid]);
+                            }
+                        }
+                    }
+                    hiSum += acc64_reduce(acc);
+                    hiDirty = true;
+                } else {
+                    uint64_t a0[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+                    uint64_t a1[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+#pragma unroll 1
+                    for (uint32_t s = 0; s < 4u; s++) {
+                        const size_t blkBase = base + (s << 1);
+                        if (blkBase + laneGrp16 < tileEnd) {
+                            const uint32_t f = base1[(blkBase << 4) + lane];
+                            const size_t r16 = r16First + (s << 1) + laneGrp16;
+                            const uint32_t mid = static_cast<uint32_t>(r16 & 63u);
+                            if (static_cast<uint32_t>(r16 >> 6) == hiFirst) {
+                                acc64_add_felt_ext(a0, f, s_eq_mid[mid]);
+                            } else {
+                                acc64_add_felt_ext(a1, f, s_eq_mid[mid]);
+                            }
+                        }
+                    }
+                    if (hiFirst == curHi) {
+                        hiSum += acc64_reduce(a0);
+                        hiDirty = true;
+                        flushHi();
+                    } else {
+                        flushHi();
+                        colS += load_eq_hi_factored(eqHi, hiFirst) * acc64_reduce(a0);
+                    }
+                    curHi = hiLast;
+                    curEqHi = load_eq_hi_factored(eqHi, hiLast);
+                    hiSum = acc64_reduce(a1);
+                    hiDirty = true;
+                }
+            } else {
+                // Record fallback chunk for sparse Pass-2 evaluation and accumulate Pass-1 grid.
+                if (lane == 0) {
+                    const uint32_t slot = atomicAdd(shortCount, 1u);
+                    if (slot < shortCap) {
+                        shortBlocks[slot] = (static_cast<uint32_t>(base) << 3) |
+                                            static_cast<uint32_t>(last_i - base);
+                    }
+                    s_short_cnt[warp] += 1u;
+                }
+                const size_t quadBase = base << 2;
+                const size_t quadEnd = (last_i + 1) << 2;
+                ext_t acc0 = ext_t::zero();
+                ext_t acc1 = ext_t::zero();
+#pragma unroll 1
+                for (uint32_t s = 0; s < 4u; s++) {
+                    const size_t blkBase = quadBase + (s << 3);
+                    const size_t idx = blkBase + laneGrp4;
+                    felt_t my_f = felt_t::zero();
+                    ext_t my_q = ext_t::zero();
+                    if (idx < quadEnd) {
+                        my_f.val = base1[(blkBase << 2) + lane];
+                        const size_t pairIdx = (idx << 1) + (kLane4 >> 1);
+                        const uint32_t col = inputJaggedMle.colIndex[pairIdx];
+                        const size_t row =
+                            ((pairIdx - inputJaggedMle.startIndices[col]) << 1) + (kLane4 & 1u);
+                        my_q = ext_t::load(inputJaggedMle.denseData.eqZCol, col) *
+                               ext_t::load(inputJaggedMle.denseData.eqZRow, row);
+                    }
+                    felt_t f_x1;
+                    f_x1.val = __shfl_xor_sync(0xffffffffu, my_f.val, 1);
+                    f_x1 += my_f;
+                    felt_t f_all;
+                    f_all.val = __shfl_xor_sync(0xffffffffu, f_x1.val, 2);
+                    f_all += f_x1;
+                    const ext_t q_x1 = my_q + shflXorExtJs(my_q, 1);
+                    const ext_t q_all = q_x1 + shflXorExtJs(q_x1, 2);
+                    acc0 += (kLane4 == 3u) ? (f_all * q_all) : (my_f * my_q);
+
+                    felt_t f_x2;
+                    f_x2.val = __shfl_xor_sync(0xffffffffu, my_f.val, 2);
+                    f_x2 += my_f;
+                    const ext_t q_x2 = my_q + shflXorExtJs(my_q, 2);
+                    const bool use_x1 = (kLane4 == 0u || kLane4 == 3u);
+                    acc1 += use_x1 ? (f_x1 * q_x1) : (f_x2 * q_x2);
+                }
+                acc0 += shflDownExtJs(acc0, 16);
+                acc0 += shflDownExtJs(acc0, 8);
+                acc0 += shflDownExtJs(acc0, 4);
+                acc1 += shflDownExtJs(acc1, 16);
+                acc1 += shflDownExtJs(acc1, 8);
+                acc1 += shflDownExtJs(acc1, 4);
+                if (lane < 4) {
+                    constexpr uint8_t kMap0[4] = {0u, 1u, 3u, 7u};
+                    constexpr uint8_t kMap1[4] = {2u, 6u, 5u, 4u};
+                    s_short_p1[warp][kMap0[lane]] += acc0;
+                    s_short_p1[warp][kMap1[lane]] += acc1;
+                }
+            }
+        }
+    }
+    flushCol();
+    __syncthreads();
+
+    if (threadIdx.x < 16) {
+        const int m = threadIdx.x;
+        ext_t total = s_M[0][m];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            total += s_M[w][m];
+        }
+        ext_t::store(evaluations, m * gridDim.x + blockIdx.x, total);
+    } else if (threadIdx.x < 24) {
+        const int k = threadIdx.x - 16;
+        ext_t total = s_short_p1[0][k];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            total += s_short_p1[w][k];
+        }
+        ext_t::store(evaluations, (16 + k) * gridDim.x + blockIdx.x, total);
+    } else if (threadIdx.x == 24) {
+        uint32_t totalCnt = s_short_cnt[0];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            totalCnt += s_short_cnt[w];
+        }
+        ext_t cntExt = ext_t::zero();
+        cntExt.value[0] = kb31_t::from_canonical_u32(totalCnt);
+        ext_t::store(evaluations, 24 * gridDim.x + blockIdx.x, cntExt);
+    }
+}
+
+// Sparse Pass-2 evaluator for the unaligned/boundary 8-block chunks recorded by
+// `jaggedFourRoundSumAsPolyFactored`. Must be launched with blockDim.x == 256.
+__global__ __launch_bounds__(256, 4) void jaggedShortBlocksAfterTwo(
+    ext_t* evaluations,
+    const JaggedMle<JaggedSumcheckData> inputJaggedMle,
+    ext_t alpha1,
+    ext_t alpha2,
+    const uint32_t* __restrict__ shortBlocks,
+    uint32_t numShortChunks) {
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    __shared__ ext_t s_total[8][8];
+    __shared__ ext_t s_w[4];
+    if (threadIdx.x < 64) {
+        s_total[threadIdx.x >> 3][threadIdx.x & 7] = ext_t::zero();
+    }
+    if (threadIdx.x < 4) {
+        const uint32_t m = threadIdx.x;
+        const ext_t f1 = (m & 1u) ? alpha1 : (ext_t::one() - alpha1);
+        const ext_t f2 = (m & 2u) ? alpha2 : (ext_t::one() - alpha2);
+        s_w[m] = f2 * f1;
+    }
+    __syncthreads();
+
+    const uint4* __restrict__ base4 = reinterpret_cast<const uint4*>(inputJaggedMle.denseData.base);
+    const size_t totalWarps = static_cast<size_t>(gridDim.x) * 8;
+    const size_t globalWarp = static_cast<size_t>(blockIdx.x) * 8 + warp;
+    const uint32_t laneGrp = static_cast<uint32_t>(lane >> 2); // 0..7
+    const uint32_t kLane = static_cast<uint32_t>(lane & 3);
+
+    for (size_t c = globalWarp; c < numShortChunks; c += totalWarps) {
+        const uint32_t packed = shortBlocks[c];
+        const size_t base = static_cast<size_t>(packed >> 3);
+        const size_t chunkEnd = base + static_cast<size_t>((packed & 7u) + 1u);
+        const size_t idx = base + laneGrp;
+
+        ext_t my_p = ext_t::zero();
+        ext_t my_q = ext_t::zero();
+        if (idx < chunkEnd) {
+            my_p = dot4_ext_felt(s_w[0], s_w[1], s_w[2], s_w[3], base4[(base << 2) + lane]);
+            const size_t j0 = (idx << 3) + (kLane << 1);
+            const uint32_t col0 = inputJaggedMle.colIndex[j0];
+            const size_t rb0 = (j0 - inputJaggedMle.startIndices[col0]) << 1;
+            const ext_t r00 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb0);
+            const ext_t r01 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb0 + 1);
+            const ext_t q0 =
+                ext_t::load(inputJaggedMle.denseData.eqZCol, col0) * (r00 + alpha1 * (r01 - r00));
+
+            const uint32_t col1 = inputJaggedMle.colIndex[j0 + 1];
+            const size_t rb1 = (j0 + 1 - inputJaggedMle.startIndices[col1]) << 1;
+            const ext_t r10 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb1);
+            const ext_t r11 = ext_t::load(inputJaggedMle.denseData.eqZRow, rb1 + 1);
+            const ext_t q1 =
+                ext_t::load(inputJaggedMle.denseData.eqZCol, col1) * (r10 + alpha1 * (r11 - r10));
+            my_q = q0 + alpha2 * (q1 - q0);
+        }
+        const ext_t p_x1 = my_p + shflXorExtJs(my_p, 1);
+        const ext_t q_x1 = my_q + shflXorExtJs(my_q, 1);
+        const ext_t p_all = p_x1 + shflXorExtJs(p_x1, 2);
+        const ext_t q_all = q_x1 + shflXorExtJs(q_x1, 2);
+        ext_t acc0 = (kLane == 3u) ? (p_all * q_all) : (my_p * my_q);
+
+        const ext_t p_x2 = my_p + shflXorExtJs(my_p, 2);
+        const ext_t q_x2 = my_q + shflXorExtJs(my_q, 2);
+        const bool use_x1 = (kLane == 0u || kLane == 3u);
+        ext_t acc1 = use_x1 ? (p_x1 * q_x1) : (p_x2 * q_x2);
+
+        acc0 += shflDownExtJs(acc0, 16);
+        acc0 += shflDownExtJs(acc0, 8);
+        acc0 += shflDownExtJs(acc0, 4);
+        acc1 += shflDownExtJs(acc1, 16);
+        acc1 += shflDownExtJs(acc1, 8);
+        acc1 += shflDownExtJs(acc1, 4);
+        if (lane < 4) {
+            constexpr uint8_t kMap0[4] = {0u, 1u, 3u, 7u};
+            constexpr uint8_t kMap1[4] = {2u, 6u, 5u, 4u};
+            s_total[warp][kMap0[lane]] += acc0;
+            s_total[warp][kMap1[lane]] += acc1;
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 8) {
+        const int k = threadIdx.x;
+        ext_t total = s_total[0][k];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            total += s_total[w][k];
+        }
+        ext_t::store(evaluations, k * gridDim.x + blockIdx.x, total);
+    }
+}
+
 // Dedicated factored Pass-1 kernel (`eqMid128 != nullptr && numCols > 0`):
 // Lane `k = lane & 3` accumulates exclusively for element `k` of each 4-felt block via coalesced
 // `LDG.32` with 4-FMA `uint64_t[4]` accumulation and 1 `ext_mul` per 512-element hi-block.
@@ -1514,6 +1870,12 @@ extern "C" void* jagged_two_round_sum_as_poly() { return (void*)jaggedTwoRoundSu
 extern "C" void* jagged_two_round_sum_as_poly_factored() {
     return (void*)jaggedTwoRoundSumAsPolyFactored;
 }
+
+extern "C" void* jagged_four_round_sum_as_poly_factored() {
+    return (void*)jaggedFourRoundSumAsPolyFactored;
+}
+
+extern "C" void* jagged_short_blocks_after_two() { return (void*)jaggedShortBlocksAfterTwo; }
 
 extern "C" void* jagged_two_round_fix_and_sum() { return (void*)jaggedTwoRoundFixAndSum; }
 

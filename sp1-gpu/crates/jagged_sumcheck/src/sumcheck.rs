@@ -4,10 +4,11 @@ use sp1_gpu_challenger::KoalaBearDuplexChallenger;
 use sp1_gpu_cudart::{
     args, cuda_sm_count,
     sys::kernels::{
-        jagged_fold_eq_z_row_2, jagged_four_round_fix_and_sum, jagged_sumcheck_fused_tail_duplex,
-        jagged_two_round_fix_and_sum, jagged_two_round_sum_after_two,
-        jagged_two_round_sum_after_two_factored, jagged_two_round_sum_as_poly,
-        jagged_two_round_sum_as_poly_factored,
+        jagged_fold_eq_z_row_2, jagged_four_round_fix_and_sum,
+        jagged_four_round_sum_as_poly_factored, jagged_short_blocks_after_two,
+        jagged_sumcheck_fused_tail_duplex, jagged_two_round_fix_and_sum,
+        jagged_two_round_sum_after_two, jagged_two_round_sum_after_two_factored,
+        jagged_two_round_sum_as_poly, jagged_two_round_sum_as_poly_factored,
         mle_fix_last_variable_koala_bear_ext_ext_zero_padding, padded_hadamard_fix_and_sum,
     },
     DeviceBuffer, DeviceMle, DeviceTensor, TaskScope,
@@ -20,7 +21,7 @@ fn sm_wave_grid_cap(blocks_per_sm: usize) -> usize {
 
 use itertools::Itertools;
 use slop_algebra::{
-    interpolate_univariate_polynomial, AbstractExtensionField, AbstractField, Field,
+    interpolate_univariate_polynomial, AbstractExtensionField, AbstractField, Field, PrimeField32,
     UnivariatePolynomial,
 };
 use slop_alloc::{Backend, Buffer, HasBackend};
@@ -312,6 +313,144 @@ fn two_round_sum_as_poly<'a>(
 
     // Copy the <= 512 per-block partial sums per grid point directly to host and reduce on CPU,
     // avoiding a second reduction kernel launch.
+    let host_evals = unsafe { evaluations.storage.copy_into_host_vec() };
+    let mut result = [Ext::zero(); 8];
+    for (k, out) in result.iter_mut().enumerate() {
+        let row = &host_evals[k * grid_size_x..(k + 1) * grid_size_x];
+        *out = row.iter().copied().sum();
+    }
+    result
+}
+
+const GRID_MASKS: [u8; 8] = [1, 2, 3, 4, 12, 5, 10, 15];
+
+#[inline]
+fn grid_from_quad_sums(s: &[Ext; 4], eq2: &[Ext; 4]) -> [Ext; 8] {
+    let mut grid = [Ext::zero(); 8];
+    for (k, &mask) in GRID_MASKS.iter().enumerate() {
+        let mut cs = Ext::zero();
+        let mut es = Ext::zero();
+        if (mask & 1) != 0 {
+            cs += s[0];
+            es += eq2[0];
+        }
+        if (mask & 2) != 0 {
+            cs += s[1];
+            es += eq2[1];
+        }
+        if (mask & 4) != 0 {
+            cs += s[2];
+            es += eq2[2];
+        }
+        if (mask & 8) != 0 {
+            cs += s[3];
+            es += eq2[3];
+        }
+        grid[k] = cs * es;
+    }
+    grid
+}
+
+struct FourRoundSinglePassState {
+    m16: [Ext; 16],
+    short_p1: [Ext; 8],
+    short_blocks: Buffer<u32, TaskScope>,
+    short_count: usize,
+    short_cap: usize,
+}
+
+fn four_round_sum_as_poly_factored<'a>(
+    poly: &JaggedFirstRoundPoly<'a>,
+    factored: &FactoredEqRow,
+) -> FourRoundSinglePassState {
+    let backend = poly.base.backend();
+    let height = poly.height;
+    assert_eq!(height % 16, 0, "the jagged poly height must be a multiple of 16");
+
+    const BLOCK_SIZE: usize = 256;
+    let num_blocks_16 = height >> 3;
+    let grid_size_x = num_blocks_16.div_ceil(BLOCK_SIZE).clamp(1, sm_wave_grid_cap(4));
+    let mut evaluations =
+        Tensor::<Ext, TaskScope>::with_sizes_in([25, grid_size_x], backend.clone());
+
+    let short_cap = num_blocks_16.div_ceil(8).clamp(1, 65_536);
+    let mut short_blocks = Buffer::<u32, TaskScope>::with_capacity_in(short_cap, backend.clone());
+    let mut short_count_dev = DeviceBuffer::from_host_slice(&[0u32], backend).unwrap().into_inner();
+    let num_cols: u32 = poly.base.start_indices.len().saturating_sub(1) as u32;
+
+    unsafe {
+        evaluations.assume_init();
+        short_blocks.assume_init();
+        let eq_mid64 = factored.mid64_ptr();
+        let eq_hi = factored.hi_p2_ptr();
+        let short_cap_u32 = short_cap as u32;
+        let args = args!(
+            evaluations.as_mut_ptr(),
+            poly.as_ptr(),
+            num_cols,
+            eq_mid64,
+            eq_hi,
+            short_blocks.as_mut_ptr(),
+            short_count_dev.as_mut_ptr(),
+            short_cap_u32
+        );
+        backend
+            .launch_kernel(
+                jagged_four_round_sum_as_poly_factored(),
+                grid_size_x,
+                BLOCK_SIZE,
+                &args,
+                0,
+            )
+            .unwrap();
+    }
+
+    let host_evals = unsafe { evaluations.storage.copy_into_host_vec() };
+    let mut m16 = [Ext::zero(); 16];
+    for (m, out) in m16.iter_mut().enumerate() {
+        let row = &host_evals[m * grid_size_x..(m + 1) * grid_size_x];
+        *out = row.iter().copied().sum();
+    }
+    let mut short_p1 = [Ext::zero(); 8];
+    for (k, out) in short_p1.iter_mut().enumerate() {
+        let row = &host_evals[(16 + k) * grid_size_x..(17 + k) * grid_size_x];
+        *out = row.iter().copied().sum();
+    }
+    let short_count: usize = host_evals[24 * grid_size_x..25 * grid_size_x]
+        .iter()
+        .map(|e| AbstractExtensionField::<Felt>::as_base_slice(e)[0].as_canonical_u32() as usize)
+        .sum();
+
+    FourRoundSinglePassState { m16, short_p1, short_blocks, short_count, short_cap }
+}
+
+fn short_blocks_after_two<'a>(
+    poly: &JaggedFirstRoundPoly<'a>,
+    alpha_1: Ext,
+    alpha_2: Ext,
+    short_blocks: &Buffer<u32, TaskScope>,
+    num_short_chunks: usize,
+) -> [Ext; 8] {
+    let backend = poly.base.backend();
+    const BLOCK_SIZE: usize = 256;
+    let grid_size_x = num_short_chunks.div_ceil(8).clamp(1, sm_wave_grid_cap(4));
+    let mut evaluations =
+        Tensor::<Ext, TaskScope>::with_sizes_in([8, grid_size_x], backend.clone());
+    let num_short_u32 = num_short_chunks as u32;
+    unsafe {
+        evaluations.assume_init();
+        let args = args!(
+            evaluations.as_mut_ptr(),
+            poly.as_ptr(),
+            alpha_1,
+            alpha_2,
+            short_blocks.as_ptr(),
+            num_short_u32
+        );
+        backend
+            .launch_kernel(jagged_short_blocks_after_two(), grid_size_x, BLOCK_SIZE, &args, 0)
+            .unwrap();
+    }
     let host_evals = unsafe { evaluations.storage.copy_into_host_vec() };
     let mut result = [Ext::zero(); 8];
     for (k, out) in result.iter_mut().enumerate() {
@@ -768,18 +907,107 @@ where
     let eq_row_len = poly.eq_z_row.guts().sizes()[1];
     let factored = poly.z_row.as_deref().and_then(|z| FactoredEqRow::build(z, eq_row_len, &task));
 
-    // Pass 1: rounds 1 & 2 from base trace.
-    let grid_12 = two_round_sum_as_poly(&poly, factored.as_ref());
-    let (alpha_1, alpha_2, claim_after_2) = derive_two_rounds_from_grid(
-        grid_12,
-        claim,
-        challenger,
-        &mut univariate_poly_msgs,
-        &mut point,
-    );
+    let can_four_round =
+        num_variables >= 5 && log_stacking_height >= 5 && poly.height.is_multiple_of(16);
+    let num_cols = poly.base.start_indices.len().saturating_sub(1);
 
-    let (start_round, mut p, mut q, mut alpha) =
-        if num_variables >= 5 && log_stacking_height >= 5 && poly.height.is_multiple_of(16) {
+    let (start_round, mut p, mut q, mut alpha) = if let Some(f) = factored
+        .as_ref()
+        .filter(|_| can_four_round && num_cols > 0 && (poly.height >> 3) < (1usize << 29))
+    {
+        // Single-pass 4-round factored path: computes M[0..15] for all 16-aligned blocks in ONE
+        // pass over the base trace, deriving BOTH rounds 1-2 (`grid_12`) and rounds 3-4 (`grid_34`)
+        // on CPU (plus a tiny sparse kernel on any unaligned/boundary short chunks).
+        let state = four_round_sum_as_poly_factored(&poly, f);
+
+        let mut s1 = [Ext::zero(); 4];
+        for q2 in 0..4 {
+            let eq_q2 = f.eq_next2_host[q2];
+            for m2 in 0..4 {
+                s1[m2] += eq_q2 * state.m16[q2 * 4 + m2];
+            }
+        }
+        let mut grid_12 = grid_from_quad_sums(&s1, &f.eq2_host);
+        for k in 0..8 {
+            grid_12[k] += state.short_p1[k];
+        }
+        let (alpha_1, alpha_2, claim_after_2) = derive_two_rounds_from_grid(
+            grid_12,
+            claim,
+            challenger,
+            &mut univariate_poly_msgs,
+            &mut point,
+        );
+
+        let grid_34 = if state.short_count > state.short_cap {
+            // Overflow fallback if an adversarial trace had > short_cap unaligned chunks.
+            two_round_sum_after_two(&poly, alpha_1, alpha_2, None, Some(f))
+        } else {
+            let one_a1 = Ext::one() - alpha_1;
+            let one_a2 = Ext::one() - alpha_2;
+            let w = [one_a2 * one_a1, one_a2 * alpha_1, alpha_2 * one_a1, alpha_2 * alpha_1];
+            let scale12 = f.scale12(alpha_1, alpha_2);
+            let mut s2 = [Ext::zero(); 4];
+            for q2 in 0..4 {
+                let mut acc = Ext::zero();
+                for m2 in 0..4 {
+                    acc += w[m2] * state.m16[q2 * 4 + m2];
+                }
+                s2[q2] = scale12 * acc;
+            }
+            let mut grid = grid_from_quad_sums(&s2, &f.eq_next2_host);
+            if state.short_count > 0 {
+                let short_p2 = short_blocks_after_two(
+                    &poly,
+                    alpha_1,
+                    alpha_2,
+                    &state.short_blocks,
+                    state.short_count,
+                );
+                for k in 0..8 {
+                    grid[k] += short_p2[k];
+                }
+            }
+            grid
+        };
+        drop(state);
+
+        let (alpha_3, alpha_4, claim_after_4) = derive_two_rounds_from_grid(
+            grid_34,
+            claim_after_2,
+            challenger,
+            &mut univariate_poly_msgs,
+            &mut point,
+        );
+
+        // Pass 2 (only second pass over base trace!): fold all 4 challenges directly into (p, q)
+        // at 1/16th of dense size and produce round 5's univariate polynomial in registers.
+        let (uni_poly, p, q) = fix_four_and_sum_fifth_round(
+            poly,
+            [alpha_1, alpha_2, alpha_3, alpha_4],
+            None,
+            Some(f),
+            claim_after_4,
+        );
+        let alpha_5 = process_univariate_polynomial(
+            uni_poly,
+            challenger,
+            &mut univariate_poly_msgs,
+            &mut point,
+        );
+        (5usize, p, q, alpha_5)
+    } else {
+        // Pass 1: rounds 1 & 2 from base trace.
+        let grid_12 = two_round_sum_as_poly(&poly, factored.as_ref());
+        let (alpha_1, alpha_2, claim_after_2) = derive_two_rounds_from_grid(
+            grid_12,
+            claim,
+            challenger,
+            &mut univariate_poly_msgs,
+            &mut point,
+        );
+
+        if can_four_round {
             // Only pre-fold `eq_z_row` when factored tables aren't available.
             let eq_z_row_2 = if factored.is_none() {
                 fold_eq_z_row_2(poly.eq_z_row.guts().as_ptr(), eq_row_len, alpha_1, alpha_2, &task)
@@ -833,7 +1061,8 @@ where
                 &mut point,
             );
             (3usize, p, q, alpha_3)
-        };
+        }
+    };
 
     let mut stacked_evals = DeviceBuffer::with_capacity_in(
         1 << (num_variables as usize - log_stacking_height),
@@ -981,6 +1210,8 @@ mod tests {
             let cases: &[(usize, usize, &[usize])] = &[
                 // d = 12 (n_hi <= 6): aligned large cols, zero-height, odd-start, 4-pair-aligned.
                 (12, 10, &[2048, 0, 1024, 50, 78, 3072, 1920]),
+                // d = 12: 100% 16-aligned columns (short_count == 0, pure single-pass CPU Pass 2).
+                (12, 10, &[4096, 2048, 2048]),
                 // d = 17 (n_hi > 6): column of 98304 rows so r16 >> 6 reaches 95 (>= 64),
                 // exercising the 2-level eq_hi factorization (idx >> 6 != 0).
                 (17, 14, &[98304, 0, 16384, 50, 78, 16256]),

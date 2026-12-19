@@ -231,6 +231,8 @@ extern "C" {
     // ******** Jagged sumcheck kernels ********
     pub fn jagged_two_round_sum_as_poly() -> KernelPtr;
     pub fn jagged_two_round_sum_as_poly_factored() -> KernelPtr;
+    pub fn jagged_four_round_sum_as_poly_factored() -> KernelPtr;
+    pub fn jagged_short_blocks_after_two() -> KernelPtr;
     pub fn jagged_two_round_fix_and_sum() -> KernelPtr;
     pub fn jagged_two_round_sum_after_two() -> KernelPtr;
     pub fn jagged_two_round_sum_after_two_factored() -> KernelPtr;
