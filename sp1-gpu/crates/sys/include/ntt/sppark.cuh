@@ -1268,7 +1268,9 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
                 }
             }
         }
-        Hasher_t::permute_inline(state);
+        const bool need_lo = (j + 16u > chunk_polys);
+        const bool need_hi = !(is_last_chunk && (j + 8u >= chunk_polys));
+        Hasher_t::permute_inline_masked(state, need_lo, need_hi);
     }
 
     if (!is_last_chunk) {
@@ -1297,7 +1299,7 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
             state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
             state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
             state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline(state);
+            Hasher_t::permute_inline_digest(state);
         }
         __syncthreads();
         if (tid < 256u) {
@@ -1316,7 +1318,7 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
             state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
             state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
             state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline(state);
+            Hasher_t::permute_inline_digest(state);
             uint4* mid_out4 = d_sponge4 + static_cast<size_t>(blockIdx.x) * mid_stride_u4;
             mid_out4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
             mid_out4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
@@ -1341,7 +1343,7 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
                 state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
                 state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
                 state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-                Hasher_t::permute_inline(state);
+                Hasher_t::permute_inline_digest(state);
             }
             __syncthreads();
             if (tid < half) {
@@ -1399,7 +1401,7 @@ __global__ __launch_bounds__(256, 6) void compress3LvlBottom5Kernel(
         st[4].val = a1.x;  st[5].val = a1.y;  st[6].val = a1.z;  st[7].val = a1.w;
         st[8].val = b0.x;  st[9].val = b0.y;  st[10].val = b0.z; st[11].val = b0.w;
         st[12].val = b1.x; st[13].val = b1.y; st[14].val = b1.z; st[15].val = b1.w;
-        Hasher_t::permute_inline(st);
+        Hasher_t::permute_inline_digest(st);
         s_tmp[4u * tid + 0u] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
         s_tmp[4u * tid + 1u] = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
 
@@ -1411,7 +1413,7 @@ __global__ __launch_bounds__(256, 6) void compress3LvlBottom5Kernel(
         st[4].val = c1.x;  st[5].val = c1.y;  st[6].val = c1.z;  st[7].val = c1.w;
         st[8].val = d0.x;  st[9].val = d0.y;  st[10].val = d0.z; st[11].val = d0.w;
         st[12].val = d1.x; st[13].val = d1.y; st[14].val = d1.z; st[15].val = d1.w;
-        Hasher_t::permute_inline(st);
+        Hasher_t::permute_inline_digest(st);
 
         const uint4 l0 = s_tmp[4u * tid + 0u];
         const uint4 l1 = s_tmp[4u * tid + 1u];
@@ -1419,7 +1421,7 @@ __global__ __launch_bounds__(256, 6) void compress3LvlBottom5Kernel(
         st[12] = st[4]; st[13] = st[5]; st[14] = st[6]; st[15] = st[7];
         st[0].val = l0.x; st[1].val = l0.y; st[2].val = l0.z; st[3].val = l0.w;
         st[4].val = l1.x; st[5].val = l1.y; st[6].val = l1.z; st[7].val = l1.w;
-        Hasher_t::permute_inline(st);
+        Hasher_t::permute_inline_digest(st);
 
         if (half == 0u) {
             s_tmp[4u * tid + 2u] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
@@ -1434,7 +1436,7 @@ __global__ __launch_bounds__(256, 6) void compress3LvlBottom5Kernel(
     st[12] = st[4]; st[13] = st[5]; st[14] = st[6]; st[15] = st[7];
     st[0].val = l0.x; st[1].val = l0.y; st[2].val = l0.z; st[3].val = l0.w;
     st[4].val = l1.x; st[5].val = l1.y; st[6].val = l1.z; st[7].val = l1.w;
-    Hasher_t::permute_inline(st);
+    Hasher_t::permute_inline_digest(st);
 
     const size_t storedLeafBase = static_cast<size_t>(num_stored) - 1u;
     uint4* out4 = reinterpret_cast<uint4*>(digests[storedLeafBase + idx]);

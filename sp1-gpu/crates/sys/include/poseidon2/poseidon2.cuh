@@ -214,7 +214,8 @@ class StaticHasher : public Hasher<Params> {
         Params::MAT_INTERNAL_DIAG_M1,
         Params::MONTY_INVERSE};
 
-    __device__ __forceinline__ static void permute_inline(F_t state[Params::WIDTH]) {
+    __device__ __forceinline__ static void
+    permute_inline_masked(F_t state[Params::WIDTH], bool need_lo, bool need_hi) {
         if constexpr (Params::WIDTH == 16 && Params::ROUNDS_F == 8 && Params::D == 3) {
             using KB = poseidon2_kb31_16::KoalaBear;
             using namespace poseidon2_kb31_16::constants;
@@ -241,10 +242,18 @@ class StaticHasher : public Hasher<Params> {
             for (int i = 5; i < 8; i++) {
                 KB::externalLinearLayerAddRcSbox(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
             }
-            KB::externalLinearLayer(state);
+            KB::externalLinearLayerMasked(state, need_lo, need_hi);
         } else {
             Hasher_t::permute(state, state, roundConstants);
         }
+    }
+
+    __device__ __forceinline__ static void permute_inline(F_t state[Params::WIDTH]) {
+        permute_inline_masked(state, true, true);
+    }
+
+    __device__ __forceinline__ static void permute_inline_digest(F_t state[Params::WIDTH]) {
+        permute_inline_masked(state, true, false);
     }
 
     __device__ static void permute(F_t in[Params::WIDTH], F_t out[Params::WIDTH]) {
@@ -275,7 +284,7 @@ class StaticHasher : public Hasher<Params> {
                 state[i] = left[i];
                 state[8 + i] = right[i];
             }
-            permute_inline(state);
+            permute_inline_digest(state);
 #pragma unroll
             for (int i = 0; i < 8; i++) {
                 out[i] = state[i];

@@ -432,34 +432,49 @@ class KoalaBear {
         finalizeLazyState(state);
     }
 
+    __device__ __forceinline__ static void
+    externalLinearLayerBlock(F_t state[WIDTH], int i, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
+        const uint32_t x0 = state[i + 0].val + s0; // < 2*MOD < 2^32
+        const uint32_t x1 = state[i + 1].val + s1;
+        const uint32_t x2 = state[i + 2].val + s2;
+        const uint32_t x3 = state[i + 3].val + s3;
+        const uint64_t t01 = add_u32_to_u64(x0, x1);
+        const uint64_t t23 = add_u32_to_u64(x2, x3);
+        const uint64_t t0123 = t01 + t23;
+        {
+            const uint64_t t01123 = add_u32_to_64(t0123, x1);
+            state[i + 0].val = reduce_lt_36mod(t01123 + t01);
+            state[i + 1].val = reduce_lt_36mod(shl1_add64(t01123, x2));
+        }
+        {
+            const uint64_t t01233 = add_u32_to_64(t0123, x3);
+            state[i + 2].val = reduce_lt_36mod(t01233 + t23);
+            state[i + 3].val = reduce_lt_36mod(shl1_add64(t01233, x0));
+        }
+    }
+
     // Exploits linearity of the 4x4 MDS block M4:
     //   M4(x_c) + sum_j M4(x_j) == M4(x_c + sum_j x_j)
-    // Staged 64-bit accumulation avoids IMAD.WIDE and keeps register pressure at ~40 regs/thread.
-    __device__ __forceinline__ static void externalLinearLayer(F_t state[WIDTH]) {
+    // Optional masks skip unused halves of the final permutation output (rate state[0..7] when
+    // overwritten by the next sponge absorb, or capacity state[8..15] on Merkle digests).
+    __device__ __forceinline__ static void
+    externalLinearLayerMasked(F_t state[WIDTH], bool need_lo, bool need_hi) {
         const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
         const uint32_t s1 = sum4_mod(state[1].val, state[5].val, state[9].val, state[13].val);
         const uint32_t s2 = sum4_mod(state[2].val, state[6].val, state[10].val, state[14].val);
         const uint32_t s3 = sum4_mod(state[3].val, state[7].val, state[11].val, state[15].val);
-#pragma unroll
-        for (int i = 0; i < WIDTH; i += 4) {
-            const uint32_t x0 = state[i + 0].val + s0; // < 2*MOD < 2^32
-            const uint32_t x1 = state[i + 1].val + s1;
-            const uint32_t x2 = state[i + 2].val + s2;
-            const uint32_t x3 = state[i + 3].val + s3;
-            const uint64_t t01 = add_u32_to_u64(x0, x1);
-            const uint64_t t23 = add_u32_to_u64(x2, x3);
-            const uint64_t t0123 = t01 + t23;
-            {
-                const uint64_t t01123 = add_u32_to_64(t0123, x1);
-                state[i + 0].val = reduce_lt_36mod(t01123 + t01);
-                state[i + 1].val = reduce_lt_36mod(shl1_add64(t01123, x2));
-            }
-            {
-                const uint64_t t01233 = add_u32_to_64(t0123, x3);
-                state[i + 2].val = reduce_lt_36mod(t01233 + t23);
-                state[i + 3].val = reduce_lt_36mod(shl1_add64(t01233, x0));
-            }
+        if (need_lo) {
+            externalLinearLayerBlock(state, 0, s0, s1, s2, s3);
+            externalLinearLayerBlock(state, 4, s0, s1, s2, s3);
         }
+        if (need_hi) {
+            externalLinearLayerBlock(state, 8, s0, s1, s2, s3);
+            externalLinearLayerBlock(state, 12, s0, s1, s2, s3);
+        }
+    }
+
+    __device__ __forceinline__ static void externalLinearLayer(F_t state[WIDTH]) {
+        externalLinearLayerMasked(state, true, true);
     }
 
     __device__ __forceinline__ static void externalLinearLayerAddRc(F_t state[WIDTH], pF_t rc[WIDTH]) {

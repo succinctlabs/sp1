@@ -108,7 +108,7 @@ __global__ __launch_bounds__(256, 6) void leafHashAndCompressBottom5_256(
         for (int i = 8; i < WIDTH; i++) {
             state[i].set_to_zero();
         }
-        Hasher_t::permute_inline(state);
+        Hasher_t::permute_inline_digest(state);
     } else {
 #pragma unroll
         for (int i = 0; i < WIDTH; i++) {
@@ -135,7 +135,9 @@ __global__ __launch_bounds__(256, 6) void leafHashAndCompressBottom5_256(
                 }
             }
             column += RATE * matrixHeight;
-            Hasher_t::permute_inline(state);
+            const bool need_lo = (j + 2 * static_cast<size_t>(RATE) > widths);
+            const bool need_hi = (j + static_cast<size_t>(RATE) < widths);
+            Hasher_t::permute_inline_masked(state, need_lo, need_hi);
         }
     }
 
@@ -156,7 +158,7 @@ __global__ __launch_bounds__(256, 6) void leafHashAndCompressBottom5_256(
             state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
             state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
             state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline(state);
+            Hasher_t::permute_inline_digest(state);
         }
         __syncthreads();
         if (tid < half) {
@@ -180,7 +182,7 @@ __global__ __launch_bounds__(256, 6) void leafHashAndCompressBottom5_256(
                 state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
                 state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
                 state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-                Hasher_t::permute_inline(state);
+                Hasher_t::permute_inline_digest(state);
             }
             __syncwarp();
             if (tid < half) {
@@ -231,7 +233,7 @@ __global__ __launch_bounds__(64, 16) void leafHashAndCompressBottom5_64_w8(
     for (int i = 8; i < WIDTH; i++) {
         state[i].set_to_zero();
     }
-    Hasher_t::permute_inline(state);
+    Hasher_t::permute_inline_digest(state);
 
     s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
     s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
@@ -250,7 +252,7 @@ __global__ __launch_bounds__(64, 16) void leafHashAndCompressBottom5_64_w8(
                 state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
                 state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
                 state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-                Hasher_t::permute_inline(state);
+                Hasher_t::permute_inline_digest(state);
             }
             __syncwarp();
             if (tid < half) {
@@ -373,7 +375,7 @@ __global__ __launch_bounds__(512, 1) void compressTopLevelsKb16(
             state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
             state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
             state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline(state);
+            Hasher_t::permute_inline_digest(state);
             const uint4 o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
             const uint4 o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
             uint4* dst = reinterpret_cast<uint4*>(digests[nodeIdx]);
@@ -403,7 +405,7 @@ __global__ __launch_bounds__(512, 1) void compressTopLevelsKb16(
             state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
             state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
             state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline(state);
+            Hasher_t::permute_inline_digest(state);
             const uint4 o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
             const uint4 o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
             const size_t nodeIdx = tid + (static_cast<size_t>(layerLen) - 1);
@@ -454,7 +456,7 @@ __global__ __launch_bounds__(256, 4) void compressMultiLevelsKb16(
         state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
         state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
         state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-        Hasher_t::permute_inline(state);
+        Hasher_t::permute_inline_digest(state);
         const uint4 o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
         const uint4 o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
         uint4* dst = reinterpret_cast<uint4*>(digests[nodeIdx]);
@@ -481,7 +483,7 @@ __global__ __launch_bounds__(256, 4) void compressMultiLevelsKb16(
             state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
             state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
             state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline(state);
+            Hasher_t::permute_inline_digest(state);
             const uint4 o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
             const uint4 o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
             const size_t layerLen = static_cast<size_t>(1) << (top_layer - lvl);
@@ -582,7 +584,7 @@ __global__ __launch_bounds__(256, 4) void compressKb16(
         state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
         state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
         state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-        Hasher_t::permute_inline(state);
+        Hasher_t::permute_inline_digest(state);
         uint4* dst = reinterpret_cast<uint4*>(digests[idx]);
         dst[0] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
         dst[1] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
