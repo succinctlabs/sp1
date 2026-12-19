@@ -1,5 +1,7 @@
 
 #include <atomic>
+#include <cstdlib>
+#include <mutex>
 #include <cuda.h>
 
 #if defined(FEATURE_BLS12_381)
@@ -2433,24 +2435,93 @@ extern "C" rustCudaError_t batch_dft_and_merkle_bottom5(
         }
         CUDA_OK(cudaGetLastError());
 
+        struct Pass2LowPrioPool {
+            std::mutex mu;
+            std::atomic<bool> init{false};
+            uint32_t num_low_streams = 0u;
+            uint32_t ring_idx = 0u;
+            cudaStream_t low_streams[16] = {};
+            cudaEvent_t ev_in[128] = {};
+            cudaEvent_t ev_out[128] = {};
+        };
+        static Pass2LowPrioPool g_p2;
+        if (!g_p2.init.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(g_p2.mu);
+            if (!g_p2.init.load(std::memory_order_relaxed)) {
+                int least_prio = 0;
+                int greatest_prio = 0;
+                cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+                int n = (least_prio != greatest_prio) ? 16 : 0;
+                if (const char* env_lp = std::getenv("SP1_GPU_PASS2_LOW_PRIO")) {
+                    n = std::atoi(env_lp);
+                }
+                if (n > 16) {
+                    n = 16;
+                }
+                if (n > 0) {
+                    g_p2.num_low_streams = static_cast<uint32_t>(n);
+                    for (uint32_t i = 0u; i < g_p2.num_low_streams; ++i) {
+                        cudaStreamCreateWithPriority(
+                            &g_p2.low_streams[i], cudaStreamNonBlocking, least_prio);
+                    }
+                    for (uint32_t i = 0u; i < 128u; ++i) {
+                        cudaEventCreateWithFlags(&g_p2.ev_in[i], cudaEventDisableTiming);
+                        cudaEventCreateWithFlags(&g_p2.ev_out[i], cudaEventDisableTiming);
+                    }
+                }
+                g_p2.init.store(true, std::memory_order_release);
+            }
+        }
+
         dim3 grid2(num_blocks2, 1u, 1u);
         dim3 block2(512u, 1u, 1u);
-        if (R2 == 10u) {
-            kb31_fast_ntt::fusedNttPass2LeafHashBottom5<10u><<<grid2, block2, 0, stream>>>(
-                d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last, mid_stride_u4);
+        if (g_p2.num_low_streams > 0u) {
+            std::lock_guard<std::mutex> lk(g_p2.mu);
+            const uint32_t slot = g_p2.ring_idx++ & 127u;
+            const uint32_t s_hash = static_cast<uint32_t>(
+                (reinterpret_cast<uintptr_t>(stream) >> 4) ^
+                (reinterpret_cast<uintptr_t>(stream) >> 12));
+            cudaStream_t low_s = g_p2.low_streams[s_hash % g_p2.num_low_streams];
+            cudaEvent_t ev_in = g_p2.ev_in[slot];
+            cudaEvent_t ev_out = g_p2.ev_out[slot];
+            CUDA_OK(cudaEventRecord(ev_in, stream));
+            CUDA_OK(cudaStreamWaitEvent(low_s, ev_in, 0u));
+            if (R2 == 10u) {
+                kb31_fast_ntt::fusedNttPass2LeafHashBottom5<10u><<<grid2, block2, 0, low_s>>>(
+                    d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last, mid_stride_u4);
+            } else {
+                kb31_fast_ntt::fusedNttPass2LeafHashBottom5<11u><<<grid2, block2, 0, low_s>>>(
+                    d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last, mid_stride_u4);
+            }
+            CUDA_OK(cudaGetLastError());
+            if (is_last && mid_stride_u4 != 0u) {
+                const uint32_t num_stored = 1u << (lg_ext - 5u);
+                dim3 grid3((num_stored + 255u) / 256u, 1u, 1u);
+                dim3 block3(256u, 1u, 1u);
+                kb31_fast_ntt::compress3LvlBottom5Kernel<<<grid3, block3, 0, low_s>>>(
+                    d_sponge4, digests, lg_ext, mid_stride_u4);
+                CUDA_OK(cudaGetLastError());
+            }
+            CUDA_OK(cudaEventRecord(ev_out, low_s));
+            CUDA_OK(cudaStreamWaitEvent(stream, ev_out, 0u));
         } else {
-            kb31_fast_ntt::fusedNttPass2LeafHashBottom5<11u><<<grid2, block2, 0, stream>>>(
-                d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last, mid_stride_u4);
+            if (R2 == 10u) {
+                kb31_fast_ntt::fusedNttPass2LeafHashBottom5<10u><<<grid2, block2, 0, stream>>>(
+                    d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last, mid_stride_u4);
+            } else {
+                kb31_fast_ntt::fusedNttPass2LeafHashBottom5<11u><<<grid2, block2, 0, stream>>>(
+                    d_chunk, d_sponge4, digests, chunk_polys, lg_ext, is_first, is_last, mid_stride_u4);
+            }
+            CUDA_OK(cudaGetLastError());
+            if (is_last && mid_stride_u4 != 0u) {
+                const uint32_t num_stored = 1u << (lg_ext - 5u);
+                dim3 grid3((num_stored + 255u) / 256u, 1u, 1u);
+                dim3 block3(256u, 1u, 1u);
+                kb31_fast_ntt::compress3LvlBottom5Kernel<<<grid3, block3, 0, stream>>>(
+                    d_sponge4, digests, lg_ext, mid_stride_u4);
+                CUDA_OK(cudaGetLastError());
+            }
         }
-        CUDA_OK(cudaGetLastError());
-    }
-    if (mid_stride_u4 != 0u) {
-        const uint32_t num_stored = 1u << (lg_ext - 5u);
-        dim3 grid3((num_stored + 255u) / 256u, 1u, 1u);
-        dim3 block3(256u, 1u, 1u);
-        kb31_fast_ntt::compress3LvlBottom5Kernel<<<grid3, block3, 0, stream>>>(
-            d_sponge4, digests, lg_ext, mid_stride_u4);
-        CUDA_OK(cudaGetLastError());
     }
     return CUDA_SUCCESS_CSL;
 #else
