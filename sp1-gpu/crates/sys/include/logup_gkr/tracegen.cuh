@@ -46,3 +46,17 @@ struct BatchedTracegenChipDesc {
     uint32_t num_interactions;
     uint32_t is_padding;
 };
+
+template <typename F>
+struct VirtualFirstChipDesc {
+    Interactions<F> interactions;
+    const F* preprocessed;
+    const F* main;
+    size_t interaction_offset;
+    size_t trace_height;
+    uint32_t first_tile;
+    uint32_t tiles_x;
+    uint32_t out_total_elems;
+    uint32_t num_interactions;
+    uint32_t is_padding;
+};

@@ -165,6 +165,92 @@ class kb31_extension_t {
         return *this;
     }
 
+    // Fused Montgomery reduction of the sum of two < 4*MOD^2 accumulators (`acc1 + acc2`):
+    // halves Montgomery reductions vs reducing separately (saves 12 IMADs + 4 modular adds per ext_t).
+    static __device__ __forceinline__ uint32_t
+    monty_reduce_sum2_lt_4mod2(uint64_t acc1, uint64_t acc2) {
+        uint32_t l1, h1, l2, h2;
+        unpack(l1, h1, acc1);
+        unpack(l2, h2, acc2);
+        h1 = min(h1, h1 - MOD);
+        h2 = min(h2, h2 - MOD);
+        uint32_t l, h;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, %5;\n\t"
+            : "=r"(l), "=r"(h)
+            : "r"(l1), "r"(l2), "r"(h1), "r"(h2));
+        h = min(h, h - MOD);
+        uint32_t q, r;
+        mul_lo(q, l, M);
+        mad_lo_cc(l, q, MOD, l);
+        madc_hi(r, q, MOD, h);
+        return min(r, r - MOD);
+    }
+
+    // Computes a * b + c * d with 1 Montgomery reduction per limb instead of 2.
+    static __device__ __forceinline__ kb31_extension_t mul_add_pair(
+        const kb31_extension_t& a,
+        const kb31_extension_t& b,
+        const kb31_extension_t& c,
+        const kb31_extension_t& d) {
+        const uint32_t a0 = a.value[0].val, a1 = a.value[1].val, a2 = a.value[2].val,
+                       a3 = a.value[3].val;
+        const uint32_t b0 = b.value[0].val, b1 = b.value[1].val, b2 = b.value[2].val,
+                       b3 = b.value[3].val;
+        const uint32_t c0 = c.value[0].val, c1 = c.value[1].val, c2 = c.value[2].val,
+                       c3 = c.value[3].val;
+        const uint32_t d0 = d.value[0].val, d1 = d.value[1].val, d2 = d.value[2].val,
+                       d3 = d.value[3].val;
+
+        const uint32_t wa1 = mul3_mod(a1), wa2 = mul3_mod(a2), wa3 = mul3_mod(a3);
+        const uint32_t wc1 = mul3_mod(c1), wc2 = mul3_mod(c2), wc3 = mul3_mod(c3);
+
+        kb31_extension_t out;
+        uint64_t acc1, acc2;
+
+        mul_wide(acc1, a0, b0);
+        mad_wide(acc1, wa1, b3, acc1);
+        mad_wide(acc1, wa2, b2, acc1);
+        mad_wide(acc1, wa3, b1, acc1);
+        mul_wide(acc2, c0, d0);
+        mad_wide(acc2, wc1, d3, acc2);
+        mad_wide(acc2, wc2, d2, acc2);
+        mad_wide(acc2, wc3, d1, acc2);
+        out.value[0].val = monty_reduce_sum2_lt_4mod2(acc1, acc2);
+
+        mul_wide(acc1, a0, b1);
+        mad_wide(acc1, a1, b0, acc1);
+        mad_wide(acc1, wa2, b3, acc1);
+        mad_wide(acc1, wa3, b2, acc1);
+        mul_wide(acc2, c0, d1);
+        mad_wide(acc2, c1, d0, acc2);
+        mad_wide(acc2, wc2, d3, acc2);
+        mad_wide(acc2, wc3, d2, acc2);
+        out.value[1].val = monty_reduce_sum2_lt_4mod2(acc1, acc2);
+
+        mul_wide(acc1, a0, b2);
+        mad_wide(acc1, a1, b1, acc1);
+        mad_wide(acc1, a2, b0, acc1);
+        mad_wide(acc1, wa3, b3, acc1);
+        mul_wide(acc2, c0, d2);
+        mad_wide(acc2, c1, d1, acc2);
+        mad_wide(acc2, c2, d0, acc2);
+        mad_wide(acc2, wc3, d3, acc2);
+        out.value[2].val = monty_reduce_sum2_lt_4mod2(acc1, acc2);
+
+        mul_wide(acc1, a0, b3);
+        mad_wide(acc1, a1, b2, acc1);
+        mad_wide(acc1, a2, b1, acc1);
+        mad_wide(acc1, a3, b0, acc1);
+        mul_wide(acc2, c0, d3);
+        mad_wide(acc2, c1, d2, acc2);
+        mad_wide(acc2, c2, d1, acc2);
+        mad_wide(acc2, c3, d0, acc2);
+        out.value[3].val = monty_reduce_sum2_lt_4mod2(acc1, acc2);
+
+        return out;
+    }
+
     __device__ __forceinline__ kb31_extension_t& operator*=(const kb31_t b) {
 #pragma unroll
         for (size_t i = 0; i < D; i++) {

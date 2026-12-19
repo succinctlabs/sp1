@@ -470,17 +470,15 @@ where
     }
 }
 
-// Per four interaction rows, the first layer stores four base-field numerators,
-// four extension-field denominators and one column index (21 bytes per row).
-// The shrinking materialized layers add about 33 bytes per row. Round up for
-// padding and leave room for kernel scratch before deciding to re-encode the trace.
-const LOGUP_BYTES_PER_ROW: usize = 56;
+// With virtual FirstLayer, the first GKR layer is never materialized in DRAM (0 bytes instead of
+// 21 bytes/row). The shrinking materialized layers (L1..L_top + ping_a/ping_b) take about 35 bytes
+// per interaction row. Round up to 36 bytes/row plus scratch.
+const LOGUP_BYTES_PER_ROW: usize = 36;
 const SCRATCH_BYTES: usize = 256 << 20;
 
 /// On high-VRAM GPUs (>= 28 GiB, e.g. RTX 5090 32 GiB) with `drop_ldes` enabled,
-/// reserve the first LogUp GKR layer's permits upfront at shard admission rather than
-/// relying on opportunistic `try_grow` later (which otherwise fails under 3-way admission
-/// and forces expensive `populateLastCircuitLayerBatched` recomputation).
+/// reserve the LogUp GKR workspace permits upfront at shard admission rather than
+/// relying on opportunistic `try_grow` later.
 /// On 24 GiB GPUs (e.g. RTX 4090), preserve the existing minimal-admission + `try_grow`
 /// fallback so peak VRAM stays strictly within 24 GiB.
 fn reserve_logup_first_layer_upfront(drop_ldes: bool) -> bool {
@@ -495,9 +493,9 @@ fn reserve_logup_first_layer_upfront(drop_ldes: bool) -> bool {
 struct ShardWorkspace {
     /// The codeword of the main traces.
     codeword: usize,
-    /// LogUp GKR with its first layer.
+    /// LogUp GKR workspace (virtual FirstLayer uses 0 bytes).
     logup: usize,
-    /// The first layer of LogUp GKR.
+    /// The first layer of LogUp GKR (0 when computed virtually).
     first_layer: usize,
     /// The openings of a proof that has its codeword.
     openings: usize,
@@ -513,7 +511,7 @@ impl ShardWorkspace {
         Self {
             codeword,
             logup: interaction_rows * LOGUP_BYTES_PER_ROW + SCRATCH_BYTES,
-            first_layer: interaction_rows * 21,
+            first_layer: 0,
             // Measured on core and recursion shards: 12 bytes a trace cell at the most.
             openings: cells * 13 + SCRATCH_BYTES,
             // Measured the same way: 5 bytes a trace cell at the most.

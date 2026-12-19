@@ -218,6 +218,10 @@ extern "C" {
     pub fn logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha_eq_smem() -> KernelPtr;
     pub fn logup_gkr_two_round_fix_and_two_round_sum_circuit_layer_dev_alpha_eq_smem() -> KernelPtr;
     pub fn logup_gkr_two_round_fix_and_two_round_sum_first_layer_dev_alpha_eq_smem() -> KernelPtr;
+    pub fn logup_gkr_two_round_sum_virtual_first_layer_eq_smem() -> KernelPtr;
+    pub fn logup_gkr_two_round_fix_and_two_round_sum_virtual_first_layer_dev_alpha_eq_smem(
+    ) -> KernelPtr;
+    pub fn logup_gkr_two_round_fix_and_sum_virtual_first_layer_dev_alpha_eq_smem() -> KernelPtr;
 
     // Logup GKR kernels - Single-block fused tail & async zero-sync duplex steppers
     pub fn logup_gkr_fused_tail_sumcheck_duplex() -> KernelPtr;

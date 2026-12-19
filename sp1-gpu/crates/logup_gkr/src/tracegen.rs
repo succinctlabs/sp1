@@ -51,6 +51,84 @@ struct BatchedTracegenChipDesc {
 unsafe impl Send for BatchedTracegenChipDesc {}
 unsafe impl Sync for BatchedTracegenChipDesc {}
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct VirtualFirstChipDesc {
+    pub interactions: InteractionsRaw<Felt>,
+    pub preprocessed: *const Felt,
+    pub main: *const Felt,
+    pub interaction_offset: usize,
+    pub trace_height: usize,
+    pub first_tile: u32,
+    pub tiles_x: u32,
+    pub out_total_elems: u32,
+    pub num_interactions: u32,
+    pub is_padding: u32,
+}
+
+unsafe impl Send for VirtualFirstChipDesc {}
+unsafe impl Sync for VirtualFirstChipDesc {}
+
+pub(crate) fn can_use_virtual_first_layer(input_data: &GkrInputData<'_>) -> bool {
+    if input_data.num_row_variables < 4 {
+        return false;
+    }
+    input_data.all_interactions.iter().filter(|(name, _)| input_data.chip_set.contains(*name)).all(
+        |(name, _)| {
+            let rh = input_data.main_poly_height(name).unwrap();
+            rh == 0 || (rh >= 8 && rh.is_multiple_of(8))
+        },
+    )
+}
+
+pub(crate) fn build_virtual_first_descs(
+    input_data: &GkrInputData<'_>,
+    is_fix: bool,
+) -> (Vec<VirtualFirstChipDesc>, u32, usize) {
+    const TILE_ELEMS: usize = 256;
+    let mut interaction_offset = 0usize;
+    let mut total_tiles = 0u32;
+    let mut descs = Vec::new();
+    for (name, interactions) in
+        input_data.all_interactions.iter().filter(|(name, _)| input_data.chip_set.contains(*name))
+    {
+        let num_interactions = interactions.num_interactions;
+        let real_height = input_data.main_poly_height(name).unwrap();
+        if num_interactions > 0 {
+            let is_padding = real_height == 0;
+            let out_total_elems = if is_fix {
+                let h0 = std::cmp::max(real_height, 8).div_ceil(4);
+                let h1 = h0.div_ceil(4) * 2;
+                let h2 = h1.div_ceil(4) * 2;
+                h2 * 2
+            } else if is_padding {
+                4
+            } else {
+                real_height >> 1
+            };
+            let tiles_x = out_total_elems.div_ceil(TILE_ELEMS) as u32;
+            let chip_tiles = tiles_x * (num_interactions as u32);
+            let (preprocessed, main) =
+                unsafe { (input_data.preprocessed_ptr(name), input_data.main_ptr(name)) };
+            descs.push(VirtualFirstChipDesc {
+                interactions: interactions.as_raw(),
+                preprocessed,
+                main,
+                interaction_offset,
+                trace_height: real_height,
+                first_tile: total_tiles,
+                tiles_x,
+                out_total_elems: out_total_elems as u32,
+                num_interactions: num_interactions as u32,
+                is_padding: u32::from(is_padding),
+            });
+            total_tiles += chip_tiles;
+        }
+        interaction_offset += num_interactions;
+    }
+    (descs, total_tiles, interaction_offset)
+}
+
 pub struct CudaLogUpGkrOptions {
     pub recompute_first_layer: bool,
     pub num_row_variables: u32,
@@ -236,22 +314,18 @@ fn compute_first_layer_counts(input_data: &GkrInputData<'_>) -> Vec<u32> {
 }
 
 impl<'a> LogUpCudaCircuit<'a, TaskScope> {
-    pub fn next(&'_ mut self, recompute_first_layer: bool) -> Option<GkrCircuitLayer<'_>> {
-        if recompute_first_layer {
-            if let Some(layer) = self.materialized_layers.pop() {
-                Some(layer)
-            } else {
-                if self.num_virtual_layers == 0 {
-                    return None;
-                }
-                assert!(self.num_virtual_layers == 1);
-                // We need to generate the virtual layers and store them in the circuit.
-                let layer = generate_first_layer(&self.input_data, self.backend());
-                self.num_virtual_layers = 0;
-                Some(GkrCircuitLayer::FirstLayer(layer))
-            }
+    pub fn next(&'_ mut self, _recompute_first_layer: bool) -> Option<GkrCircuitLayer<'_>> {
+        if let Some(layer) = self.materialized_layers.pop() {
+            Some(layer)
         } else {
-            self.materialized_layers.pop()
+            if self.num_virtual_layers == 0 {
+                return None;
+            }
+            assert!(self.num_virtual_layers == 1);
+            // Fallback materialization when caller iterates layers directly instead of fused proving.
+            let layer = generate_first_layer(&self.input_data, self.backend());
+            self.num_virtual_layers = 0;
+            Some(GkrCircuitLayer::FirstLayer(layer))
         }
     }
 }
@@ -340,8 +414,10 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
                 rh == 0 || rh == 8 || (rh >= 16 && rh.is_multiple_of(16))
             });
 
+    let use_virtual_first = can_use_virtual_first_layer(&input_data);
+
     let (num_row_variables, num_interaction_variables, fused_l2) = if can_fuse_first_transition {
-        let mut first_bufs = if recompute_first_layer {
+        let mut first_bufs = if recompute_first_layer || use_virtual_first {
             None
         } else {
             let start_dev_0 = async_d2d_slice(&flat_dev, s0, sl0, &backend);
@@ -623,7 +699,13 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
 
     // Extract the outputs from the last layer.
     let output = extract_outputs(last_layer, num_interaction_variables);
-    let circuit = LogUpCudaCircuit { materialized_layers, input_data, num_virtual_layers: 1 };
+    let num_virtual_layers =
+        if matches!(materialized_layers.first(), Some(GkrCircuitLayer::FirstLayer(_))) {
+            0
+        } else {
+            1
+        };
+    let circuit = LogUpCudaCircuit { materialized_layers, input_data, num_virtual_layers };
 
     (output, circuit)
 }

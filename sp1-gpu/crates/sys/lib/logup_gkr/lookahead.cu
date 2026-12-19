@@ -277,7 +277,7 @@ struct ScaledGkrVal {
     }
 
     __device__ __forceinline__ ext_t eval(ext_t eqValue) const {
-        return eqValue * (n0_d0 * d1 + n1_l * d0);
+        return eqValue * ext_t::mul_add_pair(n0_d0, d1, n1_l, d0);
     }
 };
 

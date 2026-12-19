@@ -44,8 +44,8 @@ pub use execution::{extract_outputs, gkr_transition};
 use crate::sumcheck::{
     active_round_sumcheck_with_context, first_round_sumcheck_with_context,
     try_prove_async_circuit_layer_duplex, try_prove_async_first_layer_duplex,
-    try_prove_fused_fresh_layer, ActiveCircuitLayer, ActiveRoundPoly, CachedDepthMeta,
-    FusedTailWorkspace,
+    try_prove_async_virtual_first_layer_duplex, try_prove_fused_fresh_layer, ActiveCircuitLayer,
+    ActiveRoundPoly, CachedDepthMeta, FusedTailWorkspace,
 };
 
 /// Single-threaded evaluation of two equal-length multilinear polynomials at `point`
@@ -307,7 +307,34 @@ pub fn prove_gkr_circuit<'a, C: FieldChallenger<Felt> + 'static>(
     let mut numerator_eval = numerator_value;
     let mut denominator_eval = denominator_value;
     let mut eval_point = eval_point;
-    while let Some(layer) = circuit.next(recompute_first_layer) {
+    let _ = recompute_first_layer;
+
+    fn finish_gkr_round<C: FieldChallenger<Felt>>(
+        round_proof: LogupGkrRoundProof<Ext>,
+        challenger: &mut C,
+        eval_point: &mut Point<Ext>,
+        numerator_eval: &mut Ext,
+        denominator_eval: &mut Ext,
+        round_proofs: &mut Vec<LogupGkrRoundProof<Ext>>,
+    ) {
+        challenger.observe_ext_element::<Ext>(round_proof.numerator_0);
+        challenger.observe_ext_element::<Ext>(round_proof.numerator_1);
+        challenger.observe_ext_element::<Ext>(round_proof.denominator_0);
+        challenger.observe_ext_element::<Ext>(round_proof.denominator_1);
+
+        *eval_point = round_proof.sumcheck_proof.point_and_eval.0.clone();
+        let last_coordinate = challenger.sample_ext_element::<Ext>();
+
+        *numerator_eval = round_proof.numerator_0
+            + (round_proof.numerator_1 - round_proof.numerator_0) * last_coordinate;
+        *denominator_eval = round_proof.denominator_0
+            + (round_proof.denominator_1 - round_proof.denominator_0) * last_coordinate;
+        eval_point.add_dimension_back(last_coordinate);
+
+        round_proofs.push(round_proof);
+    }
+
+    while let Some(layer) = circuit.materialized_layers.pop() {
         let round_proof = match layer {
             GkrCircuitLayer::Materialized(layer) => {
                 let depth = layer.num_row_variables as usize;
@@ -354,29 +381,61 @@ pub fn prove_gkr_circuit<'a, C: FieldChallenger<Felt> + 'static>(
             ),
             GkrCircuitLayer::FirstLayerVirtual(_) => unreachable!(),
         };
-
-        // Observe the prover message.
-        challenger.observe_ext_element::<Ext>(round_proof.numerator_0);
-        challenger.observe_ext_element::<Ext>(round_proof.numerator_1);
-        challenger.observe_ext_element::<Ext>(round_proof.denominator_0);
-        challenger.observe_ext_element::<Ext>(round_proof.denominator_1);
-
-        // Get the evaluation point for the claims of the next round.
-        eval_point = round_proof.sumcheck_proof.point_and_eval.0.clone();
-
-        // Sample the last coordinate.
-        let last_coordinate = challenger.sample_ext_element::<Ext>();
-
-        // Compute the evaluation of the numerator and denominator at the last coordinate.
-        numerator_eval = round_proof.numerator_0
-            + (round_proof.numerator_1 - round_proof.numerator_0) * last_coordinate;
-        denominator_eval = round_proof.denominator_0
-            + (round_proof.denominator_1 - round_proof.denominator_0) * last_coordinate;
-        eval_point.add_dimension_back(last_coordinate);
-
-        // Add the round proof to the total
-        round_proofs.push(round_proof);
+        finish_gkr_round(
+            round_proof,
+            challenger,
+            &mut eval_point,
+            &mut numerator_eval,
+            &mut denominator_eval,
+            &mut round_proofs,
+        );
     }
+
+    if circuit.num_virtual_layers > 0 {
+        assert_eq!(circuit.num_virtual_layers, 1);
+        circuit.num_virtual_layers = 0;
+        let round_proof = if let Some((sumcheck_proof, openings)) =
+            try_prove_async_virtual_first_layer_duplex(
+                &circuit.input_data,
+                &eval_point,
+                numerator_eval,
+                denominator_eval,
+                &cached_meta,
+                challenger,
+                &mut fused_ws,
+            ) {
+            let [numerator_0, numerator_1, denominator_0, denominator_1] =
+                openings.try_into().unwrap();
+            LogupGkrRoundProof {
+                numerator_0,
+                numerator_1,
+                denominator_0,
+                denominator_1,
+                sumcheck_proof,
+            }
+        } else {
+            let layer = tracegen::generate_first_layer(&circuit.input_data, &backend);
+            prove_first_round(
+                layer,
+                &eval_point,
+                numerator_eval,
+                denominator_eval,
+                challenger,
+                &heights,
+                &cached_meta,
+                Some(&mut fused_ws),
+            )
+        };
+        finish_gkr_round(
+            round_proof,
+            challenger,
+            &mut eval_point,
+            &mut numerator_eval,
+            &mut denominator_eval,
+            &mut round_proofs,
+        );
+    }
+
     (eval_point, round_proofs)
 }
 
