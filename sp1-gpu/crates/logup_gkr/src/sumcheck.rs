@@ -76,6 +76,28 @@ const MAX_GKR_REDUCE_BLOCKS_10: usize = 510;
 const MAX_GKR_REDUCE_BLOCKS_3: usize = 510;
 const ASYNC_PARTIALS_EXTS: usize = 10 * MAX_GKR_REDUCE_BLOCKS_10;
 
+/// Exact 1-wave block cap for `__launch_bounds__(256, 2)` fused two-round fix+sum kernels
+/// (124-128 regs/thread -> max 2 blocks/SM). Avoids the 50%-idle wave-2 tail from launching
+/// `510` blocks (`3 * 170`) on a 2-block/SM kernel while cutting downstream partial reduction work.
+#[inline]
+fn max_gkr_blocks_2_per_sm() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let sm = sp1_gpu_cudart::cuda_sm_count().unwrap_or(170);
+        (sm * 2).clamp(1, MAX_GKR_REDUCE_BLOCKS_10)
+    })
+}
+
+/// Exact 1-wave block cap for `__launch_bounds__(256, 3)` sumcheck kernels (~79 regs/thread).
+#[inline]
+fn max_gkr_blocks_3_per_sm() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let sm = sp1_gpu_cudart::cuda_sm_count().unwrap_or(170);
+        (sm * 3).clamp(1, MAX_GKR_REDUCE_BLOCKS_10)
+    })
+}
+
 fn fused_handoff_max_pairs() -> usize {
     static MAX_PAIRS: OnceLock<usize> = OnceLock::new();
     *MAX_PAIRS.get_or_init(|| {
@@ -324,7 +346,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
 
     // 1. Two-round lookahead on input layer (rounds 0 & 1) with SMEM-factored eq_row.
     let num_quads = in_height >> 1;
-    let grid_dim_10 = num_quads.div_ceil(64).clamp(1, MAX_GKR_REDUCE_BLOCKS_10);
+    let grid_dim_10 = num_quads.div_ceil(64).clamp(1, max_gkr_blocks_3_per_sm());
     let z_y = eval_point[total_vars - 1];
     let z_x = eval_point[total_vars - 2];
     unsafe {
@@ -363,7 +385,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                 },
             };
             let out_num_quads = cur_height >> 1;
-            let grid_dim = out_num_quads.div_ceil(64).clamp(1, MAX_GKR_REDUCE_BLOCKS_10);
+            let grid_dim = out_num_quads.div_ceil(64).clamp(1, max_gkr_blocks_2_per_sm());
             let z_y2 = eval_point[cur_d + k - 1];
             let z_x2 = eval_point[cur_d + k - 2];
             let fix_args = args!(
@@ -400,7 +422,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                 .unwrap();
             rounds_processed = 4;
         } else {
-            let grid_dim_3 = num_quads.div_ceil(BLOCK_SIZE).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
+            let grid_dim_3 = num_quads.div_ceil(BLOCK_SIZE).clamp(1, max_gkr_blocks_3_per_sm());
             let z_2 = eval_point[total_vars - 3];
             let output_raw = JaggedMleMutRaw::<JaggedGkrLayer, TaskScope> {
                 col_index: std::ptr::null_mut(),
@@ -485,7 +507,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                     dense_data: JaggedGkrLayerMutRaw { layer: nxt_layer_ptr, height: next_height },
                 };
                 let out_num_quads = next_height >> 1;
-                let grid_dim = out_num_quads.div_ceil(64).clamp(1, MAX_GKR_REDUCE_BLOCKS_10);
+                let grid_dim = out_num_quads.div_ceil(64).clamp(1, max_gkr_blocks_2_per_sm());
                 let z_yn = eval_point[next_d + k - 1];
                 let z_xn = eval_point[next_d + k - 2];
                 let fix_args = args!(
@@ -534,7 +556,8 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
                     dense_data: JaggedGkrLayerMutRaw { layer: nxt_layer_ptr, height: next_height },
                 };
                 let in_num_quads = cur_height >> 1;
-                let grid_dim = in_num_quads.div_ceil(BLOCK_SIZE).clamp(1, MAX_GKR_REDUCE_BLOCKS_3);
+                let grid_dim =
+                    in_num_quads.div_ceil(BLOCK_SIZE).clamp(1, max_gkr_blocks_3_per_sm());
                 let z_cur = eval_point[next_d + k - 1];
                 let fix_args = args!(
                     ws.partials.as_mut_ptr(),

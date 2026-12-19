@@ -37,6 +37,7 @@ sp1-primitives = { workspace = true }
 # misc
 itertools = { workspace = true }
 rand = { workspace = true }
+rayon = { workspace = true }
 tokio = { workspace = true }
 thiserror = "1.0"
 tracing = { workspace = true }

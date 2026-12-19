@@ -15,7 +15,9 @@ use sp1_gpu_basefold::{
 };
 use sp1_gpu_challenger::FromHostChallengerSync;
 use sp1_gpu_cudart::PinnedBuffer;
-use sp1_gpu_cudart::{cuda_pool_available_memory, DeviceMle, DevicePoint, TaskScope};
+use sp1_gpu_cudart::{
+    cuda_memory_info, cuda_pool_available_memory, DeviceMle, DevicePoint, TaskScope,
+};
 use sp1_gpu_jagged_assist::prove_jagged_evaluation_sync;
 use sp1_gpu_jagged_sumcheck::{generate_jagged_sumcheck_poly, jagged_sumcheck};
 use sp1_gpu_jagged_tracegen::{
@@ -475,6 +477,20 @@ where
 const LOGUP_BYTES_PER_ROW: usize = 56;
 const SCRATCH_BYTES: usize = 256 << 20;
 
+/// On high-VRAM GPUs (>= 28 GiB, e.g. RTX 5090 32 GiB) with `drop_ldes` enabled,
+/// reserve the first LogUp GKR layer's permits upfront at shard admission rather than
+/// relying on opportunistic `try_grow` later (which otherwise fails under 3-way admission
+/// and forces expensive `populateLastCircuitLayerBatched` recomputation).
+/// On 24 GiB GPUs (e.g. RTX 4090), preserve the existing minimal-admission + `try_grow`
+/// fallback so peak VRAM stays strictly within 24 GiB.
+fn reserve_logup_first_layer_upfront(drop_ldes: bool) -> bool {
+    if !drop_ldes {
+        return false;
+    }
+    static HIGH_VRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HIGH_VRAM.get_or_init(|| cuda_memory_info().is_ok_and(|(_free, total)| total >= 28usize << 30))
+}
+
 /// The most device memory that the phases of a shard's proof take beside its traces, in bytes.
 struct ShardWorkspace {
     /// The codeword of the main traces.
@@ -608,10 +624,15 @@ where
                     };
                     let parts =
                         ShardWorkspace::new(main_commit_bytes, cells, shape.interaction_rows);
-                    // A large shard decides at LogUp what it keeps, and takes permits then.
+                    // A large shard decides at LogUp what it keeps, and takes permits then —
+                    // except on >= 28 GiB GPUs (e.g. RTX 5090 32 GiB) with `drop_ldes`, where
+                    // reserving the first LogUp layer upfront avoids failing `try_grow` under
+                    // 3-way admission and eliminates `populateLastCircuitLayerBatched` recompute.
                     let small = shape.interaction_rows < ShardWorkspace::LARGE;
+                    let keep_first_layer =
+                        small || reserve_logup_first_layer_upfront(self.inner.drop_ldes);
                     if self.inner.drop_ldes {
-                        6 * cells + setup_commit_bytes.max(parts.peak(false, small))
+                        6 * cells + setup_commit_bytes.max(parts.peak(false, keep_first_layer))
                     } else {
                         6 * cells + setup_commit_bytes + parts.peak(small, small)
                     }
@@ -1074,7 +1095,9 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
                     );
                     let least = parts.peak(false, false);
                     let own = if self.drop_ldes {
-                        if permit.try_grow(parts.peak(false, true) - least) {
+                        if reserve_logup_first_layer_upfront(true)
+                            || permit.try_grow(parts.peak(false, true) - least)
+                        {
                             workspace
                         } else {
                             0

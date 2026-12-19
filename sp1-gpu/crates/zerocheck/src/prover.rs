@@ -2984,106 +2984,210 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
         let mut totals = [Ext::zero(); 3];
 
         // 1. Evaluate all chips' Sequential chunks across rows for e ∈ {0, 2, 4} in one pass.
-        for chip in &compiled {
-            let chip_idx = chip.chip_idx as usize;
-            let lay = chip_layouts[chip_idx];
-            let row_count = (lay.height / 2).min(row_limit) as usize;
-            if row_count == 0 {
-                continue;
-            }
+        // Parallelize across `(chip, chunk, row_tile)` with rayon when there is enough work
+        // (early tail rounds with `row_count >= 64`) so CPU tail finishes in <1ms overlapped
+        // with other shards on GPU while keeping tiny rounds overhead-free on the current thread.
+        const PAR_ROW_TILE: usize = 32;
+        let total_instr_work: usize = compiled
+            .iter()
+            .map(|chip| {
+                let lay = chip_layouts[chip.chip_idx as usize];
+                let row_count = (lay.height / 2).min(row_limit) as usize;
+                if row_count == 0 {
+                    0
+                } else {
+                    chip.chunks
+                        .iter()
+                        .filter(|ch| matches!(ch.kind, ChunkKind::Sequential))
+                        .map(|ch| ch.n_instrs as usize * row_count)
+                        .sum::<usize>()
+                }
+            })
+            .sum();
+
+        #[derive(Clone, Copy)]
+        struct CpuTailChunkSpec {
+            chip_idx: usize,
+            instrs_off: u32,
+            n_instrs: u32,
+            leaves_off: u32,
+            consts_off: u32,
+            publics_off: u32,
+            asserts_off: u32,
+            n_asserts: u32,
+        }
+
+        let eval_chunk_rows = |spec: CpuTailChunkSpec,
+                               row_start: usize,
+                               row_end: usize,
+                               local_regs: &mut [[Ext; 3]]|
+         -> [Ext; 3] {
+            let lay = chip_layouts[spec.chip_idx];
             let h = lay.height as usize;
             let main_ptr = lay.main_ptr as usize;
             let prep_ptr = lay.preprocessed_ptr as usize;
-            let alpha_off = chip_alpha_offset[chip_idx] as usize;
-            let mut chip_sum = [Ext::zero(); 3];
+            let alpha_off = chip_alpha_offset[spec.chip_idx] as usize;
+            let instrs = &flat_instrs
+                [spec.instrs_off as usize..spec.instrs_off as usize + spec.n_instrs as usize];
+            let leaves = &flat_leaves[spec.leaves_off as usize..];
+            let consts = &flat_consts[spec.consts_off as usize..];
+            let publics = &flat_publics[spec.publics_off as usize..];
+            let assert_regs = &flat_assert_regs
+                [spec.asserts_off as usize..spec.asserts_off as usize + spec.n_asserts as usize];
+            let assert_alphas = &flat_assert_alphas
+                [spec.asserts_off as usize..spec.asserts_off as usize + spec.n_asserts as usize];
+            let mut sum = [Ext::zero(); 3];
 
-            for chunk in &chip.chunks {
-                if !matches!(chunk.kind, ChunkKind::Sequential) {
+            for row_idx in row_start..row_end {
+                let row2 = row_idx << 1;
+                for instr in instrs {
+                    let op = instr.opcode;
+                    let out = instr.out as usize;
+                    if op == op_load_leaf {
+                        let leaf = leaves[instr.a as usize];
+                        let base = if leaf.source == LEAF_SOURCE_MAIN_LOCAL {
+                            main_ptr
+                        } else {
+                            debug_assert_eq!(leaf.source, LEAF_SOURCE_PREPROCESSED_LOCAL);
+                            prep_ptr
+                        };
+                        let idx = base + (leaf.col as usize) * h + row2;
+                        let z = dense[idx];
+                        let o = dense[idx + 1];
+                        let diff = o - z;
+                        let d2 = diff + diff;
+                        let e2 = z + d2;
+                        let e4 = e2 + d2;
+                        local_regs[out] = [z, e2, e4];
+                    } else if op == op_add {
+                        let a = local_regs[instr.a as usize];
+                        let b = local_regs[instr.b as usize];
+                        local_regs[out] = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+                    } else if op == op_sub {
+                        let a = local_regs[instr.a as usize];
+                        let b = local_regs[instr.b as usize];
+                        local_regs[out] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                    } else if op == op_mul {
+                        let a = local_regs[instr.a as usize];
+                        let b = local_regs[instr.b as usize];
+                        local_regs[out] = [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
+                    } else if op == op_mul_const {
+                        let a = local_regs[instr.a as usize];
+                        let c = consts[instr.b as usize];
+                        local_regs[out] = [a[0] * c, a[1] * c, a[2] * c];
+                    } else if op == op_load_const {
+                        let c = Ext::from_base(consts[instr.a as usize]);
+                        local_regs[out] = [c, c, c];
+                    } else if op == op_neg {
+                        let a = local_regs[instr.a as usize];
+                        local_regs[out] = [-a[0], -a[1], -a[2]];
+                    } else if op == op_load_public {
+                        let p = Ext::from_base(public_values[publics[instr.a as usize] as usize]);
+                        local_regs[out] = [p, p, p];
+                    } else {
+                        unreachable!("unsupported BcOp {op}");
+                    }
+                }
+
+                let mut acc0 = Ext::zero();
+                let mut acc1 = Ext::zero();
+                let mut acc2 = Ext::zero();
+                for k in 0..assert_regs.len() {
+                    let alpha = powers_of_alpha[alpha_off + assert_alphas[k] as usize];
+                    let r = local_regs[assert_regs[k] as usize];
+                    acc0 += alpha * r[0];
+                    acc1 += alpha * r[1];
+                    acc2 += alpha * r[2];
+                }
+                let eq = pl[row_idx];
+                sum[0] += acc0 * eq;
+                sum[1] += acc1 * eq;
+                sum[2] += acc2 * eq;
+            }
+            sum
+        };
+
+        if total_instr_work >= 16_384 {
+            use rayon::prelude::*;
+            let mut tasks: Vec<(CpuTailChunkSpec, usize, usize)> = Vec::new();
+            for chip in &compiled {
+                let chip_idx = chip.chip_idx as usize;
+                let row_count = (chip_layouts[chip_idx].height / 2).min(row_limit) as usize;
+                if row_count == 0 {
                     continue;
                 }
-                let instrs = &flat_instrs[chunk.instrs_off as usize
-                    ..chunk.instrs_off as usize + chunk.n_instrs as usize];
-                let leaves = &flat_leaves[chunk.leaves_off as usize..];
-                let consts = &flat_consts[chunk.consts_off as usize..];
-                let publics = &flat_publics[chunk.publics_off as usize..];
-                let assert_regs = &flat_assert_regs[chunk.asserts_off as usize
-                    ..chunk.asserts_off as usize + chunk.n_asserts as usize];
-                let assert_alphas = &flat_assert_alphas[chunk.asserts_off as usize
-                    ..chunk.asserts_off as usize + chunk.n_asserts as usize];
-
-                for row_idx in 0..row_count {
-                    let row2 = row_idx << 1;
-                    for instr in instrs {
-                        let op = instr.opcode;
-                        let out = instr.out as usize;
-                        if op == op_load_leaf {
-                            let leaf = leaves[instr.a as usize];
-                            let base = if leaf.source == LEAF_SOURCE_MAIN_LOCAL {
-                                main_ptr
-                            } else {
-                                debug_assert_eq!(leaf.source, LEAF_SOURCE_PREPROCESSED_LOCAL);
-                                prep_ptr
-                            };
-                            let idx = base + (leaf.col as usize) * h + row2;
-                            let z = dense[idx];
-                            let o = dense[idx + 1];
-                            let diff = o - z;
-                            let d2 = diff + diff;
-                            let e2 = z + d2;
-                            let e4 = e2 + d2;
-                            regs[out] = [z, e2, e4];
-                        } else if op == op_add {
-                            let a = regs[instr.a as usize];
-                            let b = regs[instr.b as usize];
-                            regs[out] = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-                        } else if op == op_sub {
-                            let a = regs[instr.a as usize];
-                            let b = regs[instr.b as usize];
-                            regs[out] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-                        } else if op == op_mul {
-                            let a = regs[instr.a as usize];
-                            let b = regs[instr.b as usize];
-                            regs[out] = [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
-                        } else if op == op_mul_const {
-                            let a = regs[instr.a as usize];
-                            let c = consts[instr.b as usize];
-                            regs[out] = [a[0] * c, a[1] * c, a[2] * c];
-                        } else if op == op_load_const {
-                            let c = Ext::from_base(consts[instr.a as usize]);
-                            regs[out] = [c, c, c];
-                        } else if op == op_neg {
-                            let a = regs[instr.a as usize];
-                            regs[out] = [-a[0], -a[1], -a[2]];
-                        } else if op == op_load_public {
-                            let p =
-                                Ext::from_base(public_values[publics[instr.a as usize] as usize]);
-                            regs[out] = [p, p, p];
-                        } else {
-                            unreachable!("unsupported BcOp {op}");
-                        }
+                for chunk in &chip.chunks {
+                    if !matches!(chunk.kind, ChunkKind::Sequential) {
+                        continue;
                     }
-
-                    let mut acc0 = Ext::zero();
-                    let mut acc1 = Ext::zero();
-                    let mut acc2 = Ext::zero();
-                    for k in 0..assert_regs.len() {
-                        let alpha = powers_of_alpha[alpha_off + assert_alphas[k] as usize];
-                        let r = regs[assert_regs[k] as usize];
-                        acc0 += alpha * r[0];
-                        acc1 += alpha * r[1];
-                        acc2 += alpha * r[2];
+                    let spec = CpuTailChunkSpec {
+                        chip_idx,
+                        instrs_off: chunk.instrs_off,
+                        n_instrs: chunk.n_instrs,
+                        leaves_off: chunk.leaves_off,
+                        consts_off: chunk.consts_off,
+                        publics_off: chunk.publics_off,
+                        asserts_off: chunk.asserts_off,
+                        n_asserts: chunk.n_asserts,
+                    };
+                    let mut r0 = 0usize;
+                    while r0 < row_count {
+                        let r1 = (r0 + PAR_ROW_TILE).min(row_count);
+                        tasks.push((spec, r0, r1));
+                        r0 = r1;
                     }
-                    let eq = pl[row_idx];
-                    chip_sum[0] += acc0 * eq;
-                    chip_sum[1] += acc1 * eq;
-                    chip_sum[2] += acc2 * eq;
                 }
             }
-
-            let lambda = powers_of_lambda[chip_idx];
-            totals[0] += chip_sum[0] * lambda;
-            totals[1] += chip_sum[1] * lambda;
-            totals[2] += chip_sum[2] * lambda;
+            let par_totals = tasks
+                .into_par_iter()
+                .fold(
+                    || (vec![[Ext::zero(); 3]; max_reg], [Ext::zero(); 3]),
+                    |(mut local_regs, mut acc), (spec, r0, r1)| {
+                        let s = eval_chunk_rows(spec, r0, r1, &mut local_regs);
+                        let lambda = powers_of_lambda[spec.chip_idx];
+                        acc[0] += s[0] * lambda;
+                        acc[1] += s[1] * lambda;
+                        acc[2] += s[2] * lambda;
+                        (local_regs, acc)
+                    },
+                )
+                .map(|(_, acc)| acc)
+                .reduce(|| [Ext::zero(); 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
+            totals[0] += par_totals[0];
+            totals[1] += par_totals[1];
+            totals[2] += par_totals[2];
+        } else {
+            for chip in &compiled {
+                let chip_idx = chip.chip_idx as usize;
+                let row_count = (chip_layouts[chip_idx].height / 2).min(row_limit) as usize;
+                if row_count == 0 {
+                    continue;
+                }
+                let mut chip_sum = [Ext::zero(); 3];
+                for chunk in &chip.chunks {
+                    if !matches!(chunk.kind, ChunkKind::Sequential) {
+                        continue;
+                    }
+                    let spec = CpuTailChunkSpec {
+                        chip_idx,
+                        instrs_off: chunk.instrs_off,
+                        n_instrs: chunk.n_instrs,
+                        leaves_off: chunk.leaves_off,
+                        consts_off: chunk.consts_off,
+                        publics_off: chunk.publics_off,
+                        asserts_off: chunk.asserts_off,
+                        n_asserts: chunk.n_asserts,
+                    };
+                    let s = eval_chunk_rows(spec, 0, row_count, &mut regs);
+                    chip_sum[0] += s[0];
+                    chip_sum[1] += s[1];
+                    chip_sum[2] += s[2];
+                }
+                let lambda = powers_of_lambda[chip_idx];
+                totals[0] += chip_sum[0] * lambda;
+                totals[1] += chip_sum[1] * lambda;
+                totals[2] += chip_sum[2] * lambda;
+            }
         }
 
         // 2. Per-chip geq corrections (mirrors `zerocheck_geq_corrections`).
@@ -3503,7 +3607,7 @@ where
             std::env::var("SP1_GPU_ZC_CPU_TAIL_ROUNDS")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(7)
+                .unwrap_or(9)
         })
     };
 
