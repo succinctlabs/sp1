@@ -315,8 +315,6 @@ eval_cubic_device(const ext_t& c0, const ext_t& c1, const ext_t& c2, const ext_t
 
 template <
     bool AlwaysPendingAlpha,
-    uint32_t SmemLayerExts = 1024u,
-    uint32_t SmemEqIntExts = 256u,
     uint32_t NumWarps = 8u>
 __device__ __forceinline__ void run_fused_tail_body(
     const ext_t* __restrict__ init_layer,
@@ -346,8 +344,12 @@ __device__ __forceinline__ void run_fused_tail_body(
     ext_t s_eq_hi[64],
     ext_t* s_eq_int_a,
     ext_t* s_eq_int_b,
+    uint32_t smem_layer_a_exts,
+    uint32_t smem_layer_b_exts,
+    uint32_t smem_eq_int_exts,
     ext_t* s_evals_out = nullptr,
-    const ext_t* __restrict__ pre_inv_za = nullptr) {
+    const ext_t* __restrict__ pre_inv_za = nullptr,
+    const ext_t* s_prev_alpha_ptr = nullptr) {
 
     const uint32_t tid = threadIdx.x;
     auto block = cg::this_thread_block();
@@ -356,8 +358,6 @@ __device__ __forceinline__ void run_fused_tail_body(
 
     constexpr size_t LAYER_STRIDE = static_cast<size_t>(LOGUP_FUSED_MAX_PAIRS) * 8u;
     constexpr size_t EQ_INT_STRIDE = static_cast<size_t>(1u) << LOGUP_FUSED_MAX_INT_VARS;
-    constexpr uint32_t SMEM_LAYER_EXTS = SmemLayerExts;
-    constexpr uint32_t SMEM_EQ_INT_EXTS = SmemEqIntExts;
 
     ext_t* ws_layer_a = workspace;
     ext_t* ws_layer_b = ws_layer_a + LAYER_STRIDE;
@@ -365,23 +365,29 @@ __device__ __forceinline__ void run_fused_tail_body(
     ext_t* ws_eq_int_b = ws_eq_int_a + EQ_INT_STRIDE;
 
     auto pick_nxt_layer = [&](const ext_t* cur, uint32_t needed_exts) -> ext_t* {
-        if (needed_exts <= SMEM_LAYER_EXTS) {
-            return (cur == s_layer_a) ? s_layer_b : s_layer_a;
+        if (cur == s_layer_a) {
+            if (needed_exts <= smem_layer_b_exts) {
+                return s_layer_b;
+            }
+            return ws_layer_a;
+        }
+        if (needed_exts <= smem_layer_a_exts) {
+            return s_layer_a;
         }
         return (cur == ws_layer_a) ? ws_layer_b : ws_layer_a;
     };
     auto pick_nxt_eq_int = [&](const ext_t* cur, uint32_t needed_exts) -> ext_t* {
-        if (needed_exts <= SMEM_EQ_INT_EXTS) {
+        if (needed_exts <= smem_eq_int_exts) {
             return (cur == s_eq_int_a) ? s_eq_int_b : s_eq_int_a;
         }
         return (cur == ws_eq_int_a) ? ws_eq_int_b : ws_eq_int_a;
     };
 
-    // Initialize eq_interaction (in SMEM whenever <= SMEM_EQ_INT_EXTS ext_t).
+    // Initialize eq_interaction (in SMEM whenever <= smem_eq_int_exts ext_t).
     const ext_t* cur_eq_int = init_eq_int;
     if (cur_eq_int == nullptr) {
-        ext_t* ba = ((1u << init_num_int_vars) <= SMEM_EQ_INT_EXTS) ? s_eq_int_a : ws_eq_int_a;
-        ext_t* bb = ((1u << init_num_int_vars) <= SMEM_EQ_INT_EXTS) ? s_eq_int_b : ws_eq_int_b;
+        ext_t* ba = ((1u << init_num_int_vars) <= smem_eq_int_exts) ? s_eq_int_a : ws_eq_int_a;
+        ext_t* bb = ((1u << init_num_int_vars) <= smem_eq_int_exts) ? s_eq_int_b : ws_eq_int_b;
         cur_eq_int = build_partial_lagrange_block(s_point.coords, init_num_int_vars, ba, bb);
     }
 
@@ -399,7 +405,8 @@ __device__ __forceinline__ void run_fused_tail_body(
         return x2 + x2;
     };
     const ext_t one = ext_t::one();
-    const bool pending = AlwaysPendingAlpha || (has_pending_alpha != 0u);
+    const bool pending1 = AlwaysPendingAlpha || (has_pending_alpha == 1u);
+    const bool pending2 = (!AlwaysPendingAlpha) && (has_pending_alpha == 2u);
 
     // Final fold (cur_point_len == 1): folds the last remaining variable and writes out_evals.
     auto fold_final = [&](const ext_t& alpha) {
@@ -435,7 +442,7 @@ __device__ __forceinline__ void run_fused_tail_body(
     };
 
     // Handle edge case where pending_alpha folds the very last variable (total_rounds == 0).
-    if (pending && cur_point_len == 1u) {
+    if (pending1 && cur_point_len == 1u) {
         fold_final(s_alpha);
         return;
     }
@@ -637,8 +644,77 @@ __device__ __forceinline__ void run_fused_tail_body(
     ext_t eqSum = ext_t::zero();
     uint32_t work = 0u;
 
-    const uint32_t total_rounds = pending ? (cur_point_len - 1u) : cur_point_len;
-    if (pending) {
+    if (pending2) {
+        if constexpr (!AlwaysPendingAlpha) {
+            const uint32_t next_depth = cur_row_vars - 2u;
+            const uint32_t next_height = s_meta.heights[next_depth];
+            const uint32_t* cur_start = s_meta.start_idx[cur_row_vars];
+            const uint32_t* nxt_col_idx = s_meta.col_idx[next_depth];
+            const uint32_t* nxt_start = s_meta.start_idx[next_depth];
+            const ext_t a1 = *s_prev_alpha_ptr;
+            const ext_t a2 = s_alpha;
+            if (next_depth >= 2u) {
+                build_eq_row_tables_warps12(
+                    s_point.coords + cur_int_vars, next_depth, s_eq_lo, s_eq_hi, tid);
+                __syncthreads();
+            }
+            ext_t* nxt_layer = pick_nxt_layer(cur_layer, next_height * 8u);
+            work = next_height;
+            const uint32_t in_h2 = cur_height << 1;
+
+            auto fold2_plane = [&](const ext_t* plane, uint32_t base_elem) -> ext_t {
+                const ext_t lo = a1.interpolateLinear(
+                    ext_t::load(plane, base_elem + 1u), ext_t::load(plane, base_elem));
+                const ext_t hi = a1.interpolateLinear(
+                    ext_t::load(plane, base_elem + 3u), ext_t::load(plane, base_elem + 2u));
+                return a2.interpolateLinear(hi, lo);
+            };
+            auto fold2_circuit = [&](uint32_t base_elem) -> CircuitValues {
+                CircuitValues out;
+                out.numeratorZero = fold2_plane(cur_layer, base_elem);
+                out.numeratorOne = fold2_plane(cur_layer + in_h2, base_elem);
+                out.denominatorZero = fold2_plane(cur_layer + (in_h2 << 1), base_elem);
+                out.denominatorOne = fold2_plane(cur_layer + in_h2 * 3u, base_elem);
+                return out;
+            };
+
+            for (uint32_t p = tid; p < next_height; p += blockDim.x) {
+                const uint32_t colIdx = nxt_col_idx[p];
+                const uint32_t outStartPairs = nxt_start[colIdx];
+                const uint32_t inStartPairs = cur_start[colIdx];
+                const uint32_t realOutElems = (cur_start[colIdx + 1u] - inStartPairs) >> 1;
+                const uint32_t pairRow = p - outStartPairs;
+                const uint32_t outRow0 = pairRow << 1;
+                const uint32_t outRow1 = outRow0 + 1u;
+                const uint32_t inBasePairs = inStartPairs << 1;
+
+                const CircuitValues vf0 = (outRow0 < realOutElems)
+                    ? fold2_circuit(inBasePairs + (outRow0 << 2))
+                    : CircuitValues::paddingValues();
+                const CircuitValues vf1 = (outRow1 < realOutElems)
+                    ? fold2_circuit(inBasePairs + (outRow1 << 2))
+                    : CircuitValues::paddingValues();
+
+                const uint32_t elemOut0 = p << 1;
+                vf0.store(nxt_layer, elemOut0, next_height);
+                vf1.store(nxt_layer, elemOut0 + 1u, next_height);
+
+                if (next_depth >= 2u || pairRow == 0u) {
+                    const ext_t eqInt = ext_t::load(cur_eq_int, colIdx);
+                    const ext_t eqValH = (next_depth >= 2u)
+                        ? ((s_eq_hi[pairRow >> 6] * s_eq_lo[pairRow & 63u]) * eqInt)
+                        : eqInt;
+                    eqSum += eqValH;
+                    eval_pair_scaled(vf0, vf1, lambda, eqValH, eqValH, evalZero, evalHalf);
+                }
+            }
+
+            cur_layer = nxt_layer;
+            cur_height = next_height;
+            cur_row_vars = next_depth;
+            cur_point_len -= 2u;
+        }
+    } else if (pending1) {
         if (cur_row_vars >= 3u) {
             build_eq_row_tables_warps12(
                 s_point.coords + cur_int_vars, cur_row_vars - 1u, s_eq_lo, s_eq_hi, tid);
@@ -693,8 +769,10 @@ __device__ __forceinline__ void run_fused_tail_body(
         }
     }
 
+    const uint32_t total_rounds = pending1 ? (cur_point_len - 1u) : cur_point_len;
+
     for (uint32_t r = 0; r < total_rounds; r++) {
-        if (pending || r > 0u) {
+        if (pending1 || r > 0u) {
             fold_and_sum(s_alpha, evalZero, evalHalf, eqSum, work);
         }
 
@@ -855,7 +933,10 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailSumcheckDuplex(
         s_eq_lo,
         s_eq_hi,
         s_eq_int_a,
-        s_eq_int_b);
+        s_eq_int_b,
+        1024u,
+        1024u,
+        256u);
 }
 
 __global__ __launch_bounds__(256, 1) void logupGkrFusedTailFromState(
@@ -927,7 +1008,10 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailFromState(
         s_eq_lo,
         s_eq_hi,
         s_eq_int_a,
-        s_eq_int_b);
+        s_eq_int_b,
+        1024u,
+        1024u,
+        256u);
 }
 
 // 9-warp (288 threads: 1 warp per partial slot k = 0..8) device-side stepper for the 9-slot
@@ -1390,15 +1474,16 @@ __device__ __forceinline__ void step_two_round_chain_impl(
         }
         __syncwarp();
     } else {
-        if (warp < 9u) {
+        const uint32_t num_warps = blockDim.x >> 5;
+        for (uint32_t slot = warp; slot < 9u; slot += num_warps) {
             ext_t acc = ext_t::zero();
-            const ext_t* row = grid_partials + static_cast<size_t>(warp) * grid_dim;
+            const ext_t* row = grid_partials + static_cast<size_t>(slot) * grid_dim;
             for (uint32_t i = lane; i < grid_dim; i += 32u) {
                 acc += ext_t::load(row, i);
             }
             const ext_t slot_sum = cg::reduce(tile, acc, cg::plus<ext_t>());
             if (lane == 0u) {
-                s.u[warp] = slot_sum;
+                s.u[slot] = slot_sum;
             }
         }
         __syncthreads();
@@ -1668,7 +1753,7 @@ __global__ __launch_bounds__(96, 4) void logupGkrStepUnivarChain(
         z_prev_idx, s);
 }
 
-__global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
+__global__ __launch_bounds__(256, 2) void logupGkrFusedTailChain(
     const ext_t* __restrict__ init_layer,
     const ext_t* __restrict__ init_eq_int,
     uint32_t init_height,
@@ -1681,6 +1766,9 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
     uint32_t do_observe_evals,
     uint32_t has_next_layer,
     uint32_t next_needs_eq_int,
+    uint32_t smem_layer_a_exts,
+    uint32_t smem_layer_b_exts,
+    uint32_t smem_eq_int_exts,
     ext_t* __restrict__ workspace,
     AsyncGkrChainState* __restrict__ chain,
     AsyncGkrLayerOutput* __restrict__ layer_out,
@@ -1689,9 +1777,9 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
     const uint32_t tid = threadIdx.x;
     extern __shared__ ext_t s_dyn[];
     ext_t* s_layer_a = s_dyn;
-    ext_t* s_layer_b = s_layer_a + LOGUP_FUSED_SMEM_LAYER_EXTS;
-    ext_t* s_eq_int_a = s_layer_b + LOGUP_FUSED_SMEM_LAYER_EXTS;
-    ext_t* s_eq_int_b = s_eq_int_a + LOGUP_FUSED_SMEM_EQ_INT_EXTS;
+    ext_t* s_layer_b = s_layer_a + smem_layer_a_exts;
+    ext_t* s_eq_int_a = s_layer_b + smem_layer_b_exts;
+    ext_t* s_eq_int_b = s_eq_int_a + smem_eq_int_exts;
 
     __shared__ ext_t s_eq_lo[64];
     __shared__ ext_t s_eq_hi[64];
@@ -1699,6 +1787,7 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
     __shared__ FusedDepthMeta s_meta;
     __shared__ ext_t s_reduce[3][8];
     __shared__ ext_t s_alpha;
+    __shared__ ext_t s_prev_alpha;
     __shared__ ext_t s_claim;
     __shared__ ext_t s_eq_adj;
     __shared__ ext_t s_pad_adj;
@@ -1716,6 +1805,7 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
         s_eq_adj = chain->hdr.eq_adjustment;
         s_pad_adj = chain->hdr.padding_adjustment;
         s_alpha = chain->hdr.cur_alpha;
+        s_prev_alpha = chain->hdr.prev_alpha;
         s_lambda = chain->hdr.lambda;
         s_meta = meta;
     }
@@ -1724,7 +1814,7 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
     }
     __syncthreads();
 
-    run_fused_tail_body<false, LOGUP_FUSED_SMEM_LAYER_EXTS, LOGUP_FUSED_SMEM_EQ_INT_EXTS, 8u>(
+    run_fused_tail_body<false, 8u>(
         init_layer,
         init_eq_int,
         init_height,
@@ -1752,8 +1842,12 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
         s_eq_hi,
         s_eq_int_a,
         s_eq_int_b,
+        smem_layer_a_exts,
+        smem_layer_b_exts,
+        smem_eq_int_exts,
         s_evals,
-        chain->hdr.inv_za);
+        chain->hdr.inv_za,
+        &s_prev_alpha);
 
     if (do_observe_evals == 0u) {
         return;
@@ -1814,7 +1908,7 @@ __global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
             s_eq_int_a,
             s_eq_int_b,
             ws_eq_int_a,
-            LOGUP_FUSED_SMEM_EQ_INT_EXTS);
+            smem_eq_int_exts);
     }
 }
 
@@ -1861,17 +1955,5 @@ extern "C" void* logup_gkr_step_univar_chain() {
 }
 
 extern "C" void* logup_gkr_fused_tail_chain() {
-    static std::atomic<bool> configured{false};
-    if (!configured.load(std::memory_order_relaxed)) {
-        cudaFuncSetAttribute(
-            logupGkrFusedTailChain,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(LOGUP_FUSED_DYN_SMEM_BYTES));
-        cudaFuncSetAttribute(
-            logupGkrFusedTailChain,
-            cudaFuncAttributePreferredSharedMemoryCarveout,
-            cudaSharedmemCarveoutMaxShared);
-        configured.store(true, std::memory_order_relaxed);
-    }
     return (void*)logupGkrFusedTailChain;
 }

@@ -77,10 +77,6 @@ pub(crate) const LOGUP_FUSED_MAX_PAIRS: usize = 2560;
 pub(crate) const LOGUP_EQ_MAX_ROW_VARS: usize = 24;
 pub(crate) const LOGUP_ASYNC_MAX_TOTAL_VARS: usize = 36;
 pub(crate) const LOGUP_ASYNC_MAX_LAYERS: usize = 26;
-pub(crate) const LOGUP_FUSED_SMEM_LAYER_EXTS: usize = 2048;
-pub(crate) const LOGUP_FUSED_SMEM_EQ_INT_EXTS: usize = 512;
-pub(crate) const LOGUP_FUSED_DYN_SMEM_BYTES: usize =
-    (2 * LOGUP_FUSED_SMEM_LAYER_EXTS + 2 * LOGUP_FUSED_SMEM_EQ_INT_EXTS) * std::mem::size_of::<Ext>();
 pub(crate) const LOGUP_FUSED_WORKSPACE_EXTS: usize =
     2 * (LOGUP_FUSED_MAX_PAIRS * 8) + 2 * (1 << LOGUP_FUSED_MAX_INT_VARS);
 const MAX_GKR_REDUCE_BLOCKS_10: usize = 510;
@@ -334,6 +330,63 @@ fn build_fused_meta_c(cur_d: usize, cached_meta: &[Option<CachedDepthMeta>]) -> 
     meta_c
 }
 
+const LOGUP_FUSED_MAX_DYN_EXTS: usize = 2688; // 43,008 B (+ ~5,072 B static <= 48 KiB default carveout)
+const LOGUP_FUSED_TAIL_BLOCK_SIZE: usize = 256;
+const LOGUP_STEP_TWO_ROUND_BLOCK_SIZE: usize = 288;
+
+fn compute_fused_tail_smem(
+    cur_d: usize,
+    k: usize,
+    cur_height: usize,
+    has_pending_alpha: u32,
+    init_eq_int_is_null: bool,
+    next_needs_eq_int: bool,
+    cached_meta: &[Option<CachedDepthMeta>],
+) -> (u32, u32, u32, usize) {
+    let eq_need = if init_eq_int_is_null || next_needs_eq_int {
+        1usize << k
+    } else if k >= 1 {
+        1usize << (k - 1)
+    } else {
+        1
+    };
+    let smem_eq = eq_need.min(256);
+    let rem_exts = LOGUP_FUSED_MAX_DYN_EXTS.saturating_sub(2 * smem_eq);
+
+    let (d1, layer_need_a) = if has_pending_alpha == 2 {
+        let d_out = cur_d - 2;
+        (d_out, cached_meta[d_out].as_ref().unwrap().height * 8)
+    } else if cur_d >= 2 {
+        let d_out = cur_d - 1;
+        (d_out, cached_meta[d_out].as_ref().unwrap().height * 8)
+    } else if cur_d == 1 {
+        (0usize, (cur_height >> 1) * 4)
+    } else {
+        (0usize, cur_height.div_ceil(2) * 4)
+    };
+
+    let layer_need_b = if d1 >= 2 {
+        cached_meta[d1 - 1].as_ref().unwrap().height * 8
+    } else if d1 == 1 {
+        (cached_meta[1].as_ref().unwrap().height >> 1) * 4
+    } else {
+        (layer_need_a / 4).div_ceil(2) * 4
+    };
+
+    let (smem_a, smem_b) = if layer_need_a + layer_need_b <= rem_exts {
+        (layer_need_a, layer_need_b)
+    } else if layer_need_b + layer_need_b.div_ceil(2) <= rem_exts {
+        // First fold uses L2-cached workspace; second fold lands in s_layer_a, third in s_layer_b.
+        (layer_need_b, layer_need_b.div_ceil(2))
+    } else {
+        let a = (rem_exts * 2) / 3;
+        (a, rem_exts - a)
+    };
+
+    let dyn_bytes = (smem_a + smem_b + 2 * smem_eq) * std::mem::size_of::<Ext>();
+    (smem_a as u32, smem_b as u32, smem_eq as u32, dyn_bytes)
+}
+
 #[derive(Clone, Copy)]
 struct ChainTransitionFlags {
     do_observe_evals: bool,
@@ -381,11 +434,25 @@ fn finish_async_layer_chain(ctx: ChainFinishCtx<'_>, ws: &mut FusedTailWorkspace
 
     // 2b. Two-round folds on ping-pong `JaggedGkrLayer` buffers (`cur_d -> cur_d - 2`).
     let mut ping_is_a = true;
+    let mut pending_alpha_count = 1u32;
     while two_pending {
         let next_d = cur_d - 2;
         let cur_meta = cached_meta[cur_d].as_ref().unwrap();
         let nxt_meta = cached_meta[next_d].as_ref().unwrap();
         let next_height = nxt_meta.height;
+
+        let continue_two =
+            next_d >= 3 && !can_handoff_fused_tail_async(next_d, k, next_height, cached_meta);
+
+        if !continue_two
+            && cur_d <= LOGUP_FUSED_MAX_ROW_VARS
+            && cur_d + k <= LOGUP_FUSED_MAX_TOTAL_VARS
+            && cur_height <= LOGUP_FUSED_MAX_PAIRS
+            && can_handoff_fused_tail_async(next_d, k, next_height, cached_meta)
+        {
+            pending_alpha_count = 2u32;
+            break;
+        }
 
         if ping_is_a {
             ensure_ext_buf(&mut ws.ping_b, next_height * 8, backend);
@@ -398,9 +465,6 @@ fn finish_async_layer_chain(ctx: ChainFinishCtx<'_>, ws: &mut FusedTailWorkspace
         } else {
             (ws.ping_b.as_ptr(), ws.ping_a.as_mut_ptr())
         };
-
-        let continue_two =
-            next_d >= 3 && !can_handoff_fused_tail_async(next_d, k, next_height, cached_meta);
 
         let input_raw = JaggedMleRaw::<JaggedGkrLayer, TaskScope> {
             col_index: cur_meta.col_index.as_ptr(),
@@ -448,7 +512,13 @@ fn finish_async_layer_chain(ctx: ChainFinishCtx<'_>, ws: &mut FusedTailWorkspace
                     (next_d + k - 2) as u32
                 );
                 backend
-                    .launch_kernel(step_two_round_chain_kernel(), 1usize, 288usize, &step_args, 0)
+                    .launch_kernel(
+                        step_two_round_chain_kernel(),
+                        1usize,
+                        LOGUP_STEP_TWO_ROUND_BLOCK_SIZE,
+                        &step_args,
+                        0,
+                    )
                     .unwrap();
                 rounds_processed += 2;
             } else {
@@ -505,7 +575,10 @@ fn finish_async_layer_chain(ctx: ChainFinishCtx<'_>, ws: &mut FusedTailWorkspace
     }
 
     // 3. Single-round folds (only reachable if `cur_d == 2` and still too large for fused tail).
-    while cur_d >= 2 && !can_handoff_fused_tail_async(cur_d, k, cur_height, cached_meta) {
+    while pending_alpha_count != 2
+        && cur_d >= 2
+        && !can_handoff_fused_tail_async(cur_d, k, cur_height, cached_meta)
+    {
         let next_d = cur_d - 1;
         let next_height = cached_meta[next_d].as_ref().unwrap().height;
 
@@ -578,12 +651,20 @@ fn finish_async_layer_chain(ctx: ChainFinishCtx<'_>, ws: &mut FusedTailWorkspace
         rounds_processed += 1;
     }
 
-    // 4. Single-block fused tail (80 KiB dynamic SMEM) + optional inter-layer transition.
-    debug_assert!(can_handoff_fused_tail_async(cur_d, k, cur_height, cached_meta));
+    // 4. Single-block fused tail (128 threads, exact dynamic SMEM <= 43 KiB) + optional transition.
     debug_assert!(cur_d + k <= LOGUP_FUSED_MAX_TOTAL_VARS);
 
     let meta_c = build_fused_meta_c(cur_d, cached_meta);
     let cur_layer_ptr = if ping_is_a { ws.ping_a.as_ptr() } else { ws.ping_b.as_ptr() };
+    let (smem_a, smem_b, smem_eq, dyn_smem_bytes) = compute_fused_tail_smem(
+        cur_d,
+        k,
+        cur_height,
+        pending_alpha_count,
+        false,
+        flags.has_next_layer && flags.next_needs_eq_int,
+        cached_meta,
+    );
 
     unsafe {
         let tail_args = args!(
@@ -595,10 +676,13 @@ fn finish_async_layer_chain(ctx: ChainFinishCtx<'_>, ws: &mut FusedTailWorkspace
             meta_c,
             rounds_processed as u32,
             total_vars as u32,
-            1u32,
+            pending_alpha_count,
             u32::from(flags.do_observe_evals),
             u32::from(flags.has_next_layer),
             u32::from(flags.next_needs_eq_int),
+            smem_a,
+            smem_b,
+            smem_eq,
             ws.scratch.as_mut_ptr(),
             chain_ptr,
             layer_out_ptr,
@@ -608,9 +692,9 @@ fn finish_async_layer_chain(ctx: ChainFinishCtx<'_>, ws: &mut FusedTailWorkspace
             .launch_kernel(
                 fused_tail_chain_kernel(),
                 1usize,
-                BLOCK_SIZE,
+                LOGUP_FUSED_TAIL_BLOCK_SIZE,
                 &tail_args,
-                LOGUP_FUSED_DYN_SMEM_BYTES,
+                dyn_smem_bytes,
             )
             .unwrap();
     }
@@ -619,6 +703,7 @@ fn finish_async_layer_chain(ctx: ChainFinishCtx<'_>, ws: &mut FusedTailWorkspace
 struct EnqueueAsyncLayerCtx<'a, D: DenseData<TaskScope>> {
     backend: &'a TaskScope,
     raw_in: JaggedMleRaw<D, TaskScope>,
+    direct_gkr_layer_ptr: Option<*const Ext>,
     in_height: usize,
     d: usize,
     k: usize,
@@ -640,6 +725,7 @@ fn enqueue_async_layer_chain<D: DenseData<TaskScope>>(
     let EnqueueAsyncLayerCtx {
         backend,
         raw_in,
+        direct_gkr_layer_ptr,
         in_height,
         d,
         k,
@@ -686,19 +772,81 @@ fn enqueue_async_layer_chain<D: DenseData<TaskScope>>(
             (total_vars - 2) as u32
         );
         backend
-            .launch_kernel(step_two_round_chain_kernel(), 1usize, 288usize, &step_args, 0)
+            .launch_kernel(
+                step_two_round_chain_kernel(),
+                1usize,
+                LOGUP_STEP_TWO_ROUND_BLOCK_SIZE,
+                &step_args,
+                0,
+            )
             .unwrap();
     }
 
     // 2. Two-round fold from `raw_in` into `ping_a` (`d -> d - 2`), fused with either
-    //    2-round or 1-round lookahead on `d - 2`.
+    //    2-round or 1-round lookahead on `d - 2` (or direct fused tail when small enough).
     let cur_d = d - 2;
     let cur_meta_0 = cached_meta[cur_d].as_ref().unwrap();
     let cur_height = cur_meta_0.height;
-    ensure_ext_buf(&mut ws.ping_a, cur_height * 8, backend);
 
     let two_pending =
         cur_d >= 3 && !can_handoff_fused_tail_async(cur_d, k, cur_height, cached_meta);
+
+    if !two_pending {
+        if let Some(in_layer_ptr) = direct_gkr_layer_ptr {
+            if d <= LOGUP_FUSED_MAX_ROW_VARS
+                && total_vars <= LOGUP_FUSED_MAX_TOTAL_VARS
+                && in_height <= LOGUP_FUSED_MAX_PAIRS
+                && can_handoff_fused_tail_async(cur_d, k, cur_height, cached_meta)
+            {
+                let meta_c = build_fused_meta_c(d, cached_meta);
+                let (smem_a, smem_b, smem_eq, dyn_smem_bytes) = compute_fused_tail_smem(
+                    d,
+                    k,
+                    in_height,
+                    2u32,
+                    false,
+                    flags.has_next_layer && flags.next_needs_eq_int,
+                    cached_meta,
+                );
+                unsafe {
+                    let tail_args = args!(
+                        in_layer_ptr,
+                        eq_int_ptr,
+                        in_height as u32,
+                        d as u32,
+                        k as u32,
+                        meta_c,
+                        2u32,
+                        total_vars as u32,
+                        2u32,
+                        u32::from(flags.do_observe_evals),
+                        u32::from(flags.has_next_layer),
+                        u32::from(flags.next_needs_eq_int),
+                        smem_a,
+                        smem_b,
+                        smem_eq,
+                        ws.scratch.as_mut_ptr(),
+                        chain_ptr,
+                        layer_out_ptr,
+                        next_layer_out_ptr
+                    );
+                    backend
+                        .launch_kernel(
+                            fused_tail_chain_kernel(),
+                            1usize,
+                            LOGUP_FUSED_TAIL_BLOCK_SIZE,
+                            &tail_args,
+                            dyn_smem_bytes,
+                        )
+                        .unwrap();
+                }
+                return;
+            }
+        }
+    }
+
+    ensure_ext_buf(&mut ws.ping_a, cur_height * 8, backend);
+
     let rounds_processed: usize;
     unsafe {
         if two_pending {
@@ -743,7 +891,13 @@ fn enqueue_async_layer_chain<D: DenseData<TaskScope>>(
                 (cur_d + k - 2) as u32
             );
             backend
-                .launch_kernel(step_two_round_chain_kernel(), 1usize, 288usize, &step_args, 0)
+                .launch_kernel(
+                    step_two_round_chain_kernel(),
+                    1usize,
+                    LOGUP_STEP_TWO_ROUND_BLOCK_SIZE,
+                    &step_args,
+                    0,
+                )
                 .unwrap();
             rounds_processed = 4;
         } else {
@@ -932,7 +1086,13 @@ fn enqueue_virtual_first_layer_chain(
             (total_vars - 2) as u32
         );
         backend
-            .launch_kernel(step_two_round_chain_kernel(), 1usize, 288usize, &step_args, 0)
+            .launch_kernel(
+                step_two_round_chain_kernel(),
+                1usize,
+                LOGUP_STEP_TWO_ROUND_BLOCK_SIZE,
+                &step_args,
+                0,
+            )
             .unwrap();
     }
 
@@ -991,7 +1151,13 @@ fn enqueue_virtual_first_layer_chain(
                 (cur_d + k - 2) as u32
             );
             backend
-                .launch_kernel(step_two_round_chain_kernel(), 1usize, 288usize, &step_args, 0)
+                .launch_kernel(
+                    step_two_round_chain_kernel(),
+                    1usize,
+                    LOGUP_STEP_TWO_ROUND_BLOCK_SIZE,
+                    &step_args,
+                    0,
+                )
                 .unwrap();
             rounds_processed = 4;
         } else {
@@ -1217,6 +1383,7 @@ fn try_prove_async_layer_duplex<D: DenseData<TaskScope>, C: FieldChallenger<Felt
         EnqueueAsyncLayerCtx {
             backend,
             raw_in,
+            direct_gkr_layer_ptr: None,
             in_height,
             d,
             k,
@@ -1535,6 +1702,15 @@ pub(crate) fn try_prove_chained_gkr_circuit<C: FieldChallenger<Felt> + 'static>(
                     Some(CachedDepthMeta { col_index, start_indices, column_heights, height });
                 let meta_c = build_fused_meta_c(d, &cached_meta);
                 let init_layer_ptr = dense_data.layer.as_ptr();
+                let (smem_a, smem_b, smem_eq, dyn_smem_bytes) = compute_fused_tail_smem(
+                    d,
+                    first_k,
+                    height,
+                    0u32,
+                    true,
+                    flags.has_next_layer && flags.next_needs_eq_int,
+                    &cached_meta,
+                );
                 unsafe {
                     let tail_args = args!(
                         init_layer_ptr,
@@ -1549,6 +1725,9 @@ pub(crate) fn try_prove_chained_gkr_circuit<C: FieldChallenger<Felt> + 'static>(
                         1u32,
                         u32::from(flags.has_next_layer),
                         u32::from(flags.next_needs_eq_int),
+                        smem_a,
+                        smem_b,
+                        smem_eq,
                         ws.scratch.as_mut_ptr(),
                         chain_ptr,
                         layer_out_ptr,
@@ -1558,9 +1737,9 @@ pub(crate) fn try_prove_chained_gkr_circuit<C: FieldChallenger<Felt> + 'static>(
                         .launch_kernel(
                             fused_tail_chain_kernel(),
                             1usize,
-                            256usize,
+                            LOGUP_FUSED_TAIL_BLOCK_SIZE,
                             &tail_args,
-                            LOGUP_FUSED_DYN_SMEM_BYTES,
+                            dyn_smem_bytes,
                         )
                         .unwrap();
                 }
@@ -1587,10 +1766,13 @@ pub(crate) fn try_prove_chained_gkr_circuit<C: FieldChallenger<Felt> + 'static>(
                     layer.num_row_variables,
                     layer.num_interaction_variables,
                 );
+                let raw_in = active_layer.as_raw();
+                let direct_ptr = raw_in.dense_data.layer;
                 enqueue_async_layer_chain(
                     EnqueueAsyncLayerCtx {
                         backend: &backend,
-                        raw_in: active_layer.as_raw(),
+                        raw_in,
+                        direct_gkr_layer_ptr: Some(direct_ptr),
                         in_height: height,
                         d,
                         k: first_k,
@@ -1618,6 +1800,7 @@ pub(crate) fn try_prove_chained_gkr_circuit<C: FieldChallenger<Felt> + 'static>(
                     EnqueueAsyncLayerCtx {
                         backend: &backend,
                         raw_in: layer.jagged_mle.as_raw(),
+                        direct_gkr_layer_ptr: None,
                         in_height: layer.jagged_mle.dense_data.height,
                         d,
                         k: first_k,
