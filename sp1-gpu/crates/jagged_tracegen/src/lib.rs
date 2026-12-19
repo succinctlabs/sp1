@@ -282,7 +282,8 @@ async fn generate_jagged_traces(
                         trace_num_rows
                     );
                     const BLOCK_SIZE: usize = 256;
-                    let grid_dim = ((trace_num_cols * trace_num_rows) >> 1).div_ceil(BLOCK_SIZE);
+                    let total = (trace_num_cols * trace_num_rows) >> 1;
+                    let grid_dim = total.div_ceil(BLOCK_SIZE * 4).clamp(1, 2048);
                     backend
                         .launch_kernel(generate_col_index(), grid_dim, BLOCK_SIZE, &args, 0)
                         .unwrap();
@@ -815,7 +816,8 @@ fn init_main_jagged_layout(
                         height
                     );
                     const BLOCK_SIZE: usize = 256;
-                    let grid_dim = (trace_size >> 1).div_ceil(BLOCK_SIZE);
+                    let total = trace_size >> 1;
+                    let grid_dim = total.div_ceil(BLOCK_SIZE * 4).clamp(1, 2048);
                     backend
                         .launch_kernel(generate_col_index(), grid_dim, BLOCK_SIZE, &args, 0)
                         .unwrap();

@@ -2,23 +2,44 @@
 #include "config.cuh"
 
 __global__ void generateColIndex(
-    uint32_t* col_index,
+    uint32_t* __restrict__ col_index,
     uint32_t starting_cols,
     size_t trace_num_cols,
     size_t trace_num_rows) {
 
-    size_t total = (trace_num_cols * trace_num_rows) >> 1;
+    const size_t half_rows = trace_num_rows >> 1;
+    const size_t total = trace_num_cols * half_rows;
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += blockDim.x * gridDim.x) {
+    if (half_rows >= 4 && (half_rows & (half_rows - 1)) == 0 &&
+        (reinterpret_cast<uintptr_t>(col_index) & 15u) == 0u && (total & 3u) == 0u) {
+        const uint32_t shift_q = static_cast<uint32_t>(__ffsll(static_cast<long long>(half_rows)) - 3);
+        const size_t total_q = total >> 2;
+        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(col_index);
+        for (size_t q = tid; q < total_q; q += stride) {
+            const uint32_t v = static_cast<uint32_t>(q >> shift_q) + starting_cols;
+            dst4[q] = make_uint4(v, v, v, v);
+        }
+        return;
+    }
 
-        size_t col = i / (trace_num_rows >> 1);
+    if (half_rows > 0 && (half_rows & (half_rows - 1)) == 0) {
+        const uint32_t shift = static_cast<uint32_t>(__ffsll(static_cast<long long>(half_rows)) - 1);
+        for (size_t i = tid; i < total; i += stride) {
+            col_index[i] = static_cast<uint32_t>(i >> shift) + starting_cols;
+        }
+        return;
+    }
 
-        col_index[i] = col + starting_cols;
+    for (size_t i = tid; i < total; i += stride) {
+        size_t col = i / half_rows;
+        col_index[i] = static_cast<uint32_t>(col) + starting_cols;
     }
 }
 
 __global__ void generateStartIndices(
-    uint32_t* col_index,
+    uint32_t* __restrict__ col_index,
     size_t offset,
     size_t trace_num_cols,
     size_t trace_num_rows) {
@@ -28,10 +49,11 @@ __global__ void generateStartIndices(
     }
 }
 
-__global__ void fillBuffer(uint32_t* dst, uint32_t val, uint32_t max_log_row_count, size_t len) {
-
+__global__ void fillBuffer(
+    uint32_t* __restrict__ dst, uint32_t val, uint32_t max_log_row_count, size_t len) {
+    const uint32_t shift = max_log_row_count - 1u;
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < len; i += blockDim.x * gridDim.x) {
-        dst[i] = val + i/(1 << (max_log_row_count-1));
+        dst[i] = val + static_cast<uint32_t>(i >> shift);
     }
 }
 

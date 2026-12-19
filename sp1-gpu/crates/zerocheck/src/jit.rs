@@ -40,7 +40,7 @@ const KB_NEG_TWO: u32 = KB_MOD - KB_TWO;
 /// shared memory and zero `__syncthreads()`.
 pub(crate) const JIT_TILE_SIZE: u32 = 32;
 const JIT_UNI_BLOCK_SIZE: u32 = JIT_TILE_SIZE * 3;
-const JIT_BIV_BLOCK_SIZE: u32 = JIT_TILE_SIZE * 12;
+const JIT_BIV_BLOCK_SIZE: u32 = JIT_TILE_SIZE * 6;
 /// Maximum number of Sequential chunks fused into one kernel group.
 const MAX_CHUNKS_PER_GROUP: usize = 4;
 /// Maximum live SSA nodes fused into a single kernel group (keeps register usage bounded and
@@ -56,7 +56,7 @@ const MAX_BATCH_MODULE_LIVE_NODES: usize = 3000;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v25";
+const CACHE_VERSION: &str = "zc_jit_v26";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -527,7 +527,7 @@ pub(crate) unsafe fn launch_jit_biv_batch(
 
 /// Bounds concurrent NVRTC compilations across threads/machines so cold compile stays fast
 /// while keeping peak compiler host RAM strictly within the 16 GiB budget.
-const MAX_CONCURRENT_NVRTC: usize = 5;
+const MAX_CONCURRENT_NVRTC: usize = 2;
 
 struct NvrtcSemaphore {
     active: Mutex<usize>,
@@ -835,7 +835,7 @@ impl MachineJit {
                 // 4 buckets keyed by `(uni_min_blocks, biv_min_blocks)` — fewer buckets
                 // halve per-round `zc_uni_ext_batch` kernel launches while preventing
                 // local-memory stack spills at tight register caps (128 regs uni, 80 regs biv).
-                const TIER_KEYS: [(u32, u32); 4] = [(4, 2), (4, 1), (3, 2), (3, 1)];
+                const TIER_KEYS: [(u32, u32); 4] = [(4, 4), (4, 3), (3, 4), (3, 3)];
                 let mut buckets: [Vec<PendingGroupSpec>; 4] = std::array::from_fn(|_| Vec::new());
 
                 for &m_idx in &pending_m_indices {
@@ -893,10 +893,9 @@ impl MachineJit {
                         // wide chips (> 76 SSA regs) to min_blocks=3 (216-reg cap) to eliminate
                         // L1-thrashing 300-984B local-memory stack spills.
                         let uni_min_blocks = if max_uni_regs <= 76 { 4 } else { 3 };
-                        // At 384 threads/block, min_blocks=2 caps registers at 80/thread while
-                        // fixed kernel state + call ABI uses ~56 regs; only use min_blocks=2
-                        // when live SSA values fit cleanly without 300-400B stack spills.
-                        let biv_min_blocks = if max_biv_regs <= 18 { 2 } else { 1 };
+                        // At 192 threads/block (6 warps), min_blocks=4 caps at 80 regs (50% occ)
+                        // and min_blocks=3 caps at 96/112 regs (37.5% occ).
+                        let biv_min_blocks = if max_biv_regs <= 18 { 4 } else { 3 };
                         let b_idx = TIER_KEYS
                             .iter()
                             .position(|&k| k == (uni_min_blocks, biv_min_blocks))
@@ -1827,23 +1826,17 @@ __device__ __forceinline__ Ext4 interp_pair_ext_fast(
 // fast NVRTC compilation and optimal PTXAS scheduling.
 __device__ __forceinline__ uint32_t interp_quad_kb_fast(
     const uint32_t* __restrict__ p,
-    uint32_t hi_off,
-    int w00,
-    int w01,
-    int w10,
-    int w11,
-    int64_t w_bias
+    uint32_t biv_mode
 ) {
     U32x2 q0 = load_u32x2_nc(p);
-    U32x2 q1 = load_u32x2_nc(p + hi_off);
-    int64_t s = w_bias
-        + (int64_t)w00 * (int64_t)q0.x
-        + (int64_t)w01 * (int64_t)q0.y
-        + (int64_t)w10 * (int64_t)q1.x
-        + (int64_t)w11 * (int64_t)q1.y;
-    uint32_t q = (uint32_t)((uint64_t)s >> 31);
-    uint32_t u = (uint32_t)s + q * (0u - KB_MOD);
-    return min(u, u - KB_MOD);
+    U32x2 q1 = (biv_mode & 16u) ? load_u32x2_nc(p + 2u) : U32x2{0u, 0u};
+    const uint32_t ya = biv_mode & 1u;
+    const uint32_t yb = (biv_mode >> 1) & 1u;
+    const uint32_t xa = (biv_mode >> 2) & 1u;
+    const uint32_t xb = (biv_mode >> 3) & 1u;
+    uint32_t t0 = kb_sub(kb_double(ya ? q0.y : q0.x), yb ? q0.y : q0.x);
+    uint32_t t1 = kb_sub(kb_double(ya ? q1.y : q1.x), yb ? q1.y : q1.x);
+    return kb_sub(kb_double(xa ? t1 : t0), xb ? t1 : t0);
 }
 
 __device__ __forceinline__ Ext4 warp_reduce_ext(Ext4 val) {
@@ -2656,12 +2649,7 @@ __device__ {qual} Ext4 zc_biv_group_{group_idx}(
     const Ext4* __restrict__ powers_of_alpha,
     uint64_t h64,
     uint32_t chip_alpha_offset,
-    uint32_t hi_off,
-    int w00,
-    int w01,
-    int w10,
-    int w11,
-    int64_t w_bias
+    uint32_t biv_mode
 ) {{"#
     );
     emit_hoisted_publics_group(out, ssas, "    ");
@@ -2700,7 +2688,7 @@ __device__ {qual} Ext4 zc_biv_group_{group_idx}(
                     };
                     let _ = writeln!(
                         out,
-                        "{inner}uint32_t l{id}_{ver} = interp_quad_kb_fast({row_ptr} + {}ULL * h64, hi_off, w00, w01, w10, w11, w_bias);",
+                        "{inner}uint32_t l{id}_{ver} = interp_quad_kb_fast({row_ptr} + {}ULL * h64, biv_mode);",
                         leaf.col
                     );
                     if emit_asserts {
@@ -2778,13 +2766,14 @@ fn emit_biv_kb_module_kernel(
         emit_biv_kb_group_fn(out, local_g, &bcs, &ssas, noinline);
     }
 
-    // 384 threads = 12 warps per block: each warp evaluates one of the 12 bivariate nodes
-    // `e in 0..12` on the EXACT same 32-quad tile (`512 B/col`), keeping the entire tile hot
-    // in per-SM L1 cache in lockstep (~10-12x less L2 traffic) with zero SMEM and zero barriers.
+    // 192 threads = 6 warps per block: each warp evaluates 2 of the 12 bivariate nodes
+    // (`e = warp_id` and `e = warp_id + 6`) on the EXACT same 32-quad tile (`512 B/col`),
+    // keeping the entire tile hot in per-SM L1 cache while enabling 3-4 blocks/SM
+    // (37.5%-50% occupancy at 112/80 regs) with zero SMEM and zero barriers.
     let _ = writeln!(
         out,
         r#"
-extern "C" __global__ __launch_bounds__(384, {min_blocks_per_sm}) void zc_biv_kb_batch(
+extern "C" __global__ __launch_bounds__(192, {min_blocks_per_sm}) void zc_biv_kb_batch(
     const ChipLayout* __restrict__ chip_layouts,
     const uint32_t* __restrict__ trace_data,
     const uint32_t* __restrict__ public_values,
@@ -2808,69 +2797,54 @@ extern "C" __global__ __launch_bounds__(384, {min_blocks_per_sm}) void zc_biv_kb
     }}
     const BivBatchItem it = items[lo];
     const uint32_t local_tile = bid - it.tile_start;
-    const int e = (int)(threadIdx.x >> 5);
+    const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t quad_idx = local_tile * 32u + lane;
     const uint32_t row_limit = 1u << rest_point_dim;
     const bool active = (quad_idx < it.quad_count) && (quad_idx < row_limit);
-    Ext4 thread_acc = ext_zero();
-    if (active) {{
-        const ChipLayout lay = chip_layouts[it.chip_idx];
-        const uint64_t h64 = (uint64_t)it.chip_height;
-        const bool full_quad = ((quad_idx << 2) | 3u) < it.chip_height;
-        const uint32_t hi_off = full_quad ? 2u : 0u;
-        int ax0, ax1, ay0, ay1;
-        switch (e) {{
-            case 0:  ax0 =  1; ax1 = 0; ay0 = -1; ay1 = 2; break;
-            case 1:  ax0 =  1; ax1 = 0; ay0 = -3; ay1 = 4; break;
-            case 2:  ax0 =  0; ax1 = 1; ay0 = -1; ay1 = 2; break;
-            case 3:  ax0 =  0; ax1 = 1; ay0 = -3; ay1 = 4; break;
-            case 4:  ax0 = -1; ax1 = 2; ay0 =  1; ay1 = 0; break;
-            case 5:  ax0 = -1; ax1 = 2; ay0 =  0; ay1 = 1; break;
-            case 6:  ax0 = -1; ax1 = 2; ay0 = -1; ay1 = 2; break;
-            case 7:  ax0 = -1; ax1 = 2; ay0 = -3; ay1 = 4; break;
-            case 8:  ax0 = -3; ax1 = 4; ay0 =  1; ay1 = 0; break;
-            case 9:  ax0 = -3; ax1 = 4; ay0 =  0; ay1 = 1; break;
-            case 10: ax0 = -3; ax1 = 4; ay0 = -1; ay1 = 2; break;
-            default: ax0 = -3; ax1 = 4; ay0 = -3; ay1 = 4; break;
-        }}
-        const int w00 = ax0 * ay0;
-        const int w01 = ax0 * ay1;
-        const int w10 = full_quad ? (ax1 * ay0) : 0;
-        const int w11 = full_quad ? (ax1 * ay1) : 0;
-        const int neg_sum = (w00 < 0 ? -w00 : 0) + (w01 < 0 ? -w01 : 0)
-                          + (w10 < 0 ? -w10 : 0) + (w11 < 0 ? -w11 : 0);
-        const int64_t w_bias = (int64_t)neg_sum * (int64_t)KB_MOD;
-        const uint32_t* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)quad_idx << 2);
-        const uint32_t* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)quad_idx << 2);
-        Ext4 acc = ext_zero();"#
+    const ChipLayout lay = active ? chip_layouts[it.chip_idx] : ChipLayout{{0ULL, 0ULL, 0u, 0u}};
+    const uint64_t h64 = (uint64_t)it.chip_height;
+    const uint32_t fq_bit = (((quad_idx << 2) | 3u) < it.chip_height) ? 16u : 0u;
+    const uint32_t* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)quad_idx << 2);
+    const uint32_t* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)quad_idx << 2);
+
+    #pragma unroll 1
+    for (uint32_t rep = 0u; rep < 2u; ++rep) {{
+        const uint32_t e = warp_id + rep * 6u;
+        // 4-bit (ya | yb<<1 | xa<<2 | xb<<3) table for e=0..5 (LO) and e=6..11 (HI) on {{0,1,2,-1}}^2.
+        const uint32_t mode4 = ((rep == 0u ? 0x0074ED21u : 0x00A9B865u) >> (warp_id << 2)) & 0xFu;
+        const uint32_t biv_mode = mode4 | fq_bit;
+        Ext4 thread_acc = ext_zero();
+        if (active) {{
+            Ext4 acc = ext_zero();"#
     );
 
     if mod_groups.len() == 1 {
         let _ = writeln!(
             out,
-            "        acc = zc_biv_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, hi_off, w00, w01, w10, w11, w_bias);"
+            "            acc = zc_biv_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, biv_mode);"
         );
     } else {
-        let _ = writeln!(out, "        switch (it.group_id) {{");
+        let _ = writeln!(out, "            switch (it.group_id) {{");
         for local_g in 0..mod_groups.len() {
             let _ = writeln!(
                 out,
-                "        case {local_g}u: acc = zc_biv_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, hi_off, w00, w01, w10, w11, w_bias); break;"
+                "            case {local_g}u: acc = zc_biv_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, biv_mode); break;"
             );
         }
-        let _ = writeln!(out, "        default: break;\n        }}");
+        let _ = writeln!(out, "            default: break;\n            }}");
     }
 
     let _ = writeln!(
         out,
-        r#"        Ext4 eq = load_ext(partial_lagrange, quad_idx);
-        thread_acc = ext_mul(acc, eq);
-    }}
-    Ext4 warp_sum = warp_reduce_ext(thread_acc);
-    if (lane == 0u) {{
-        Ext4 lambda = load_ext(powers_of_lambda, it.chip_idx);
-        store_ext(partials, (uint64_t)bid * 12ULL + (uint64_t)e, ext_mul(warp_sum, lambda));
+        r#"            Ext4 eq = load_ext(partial_lagrange, quad_idx);
+            thread_acc = ext_mul(acc, eq);
+        }}
+        Ext4 warp_sum = warp_reduce_ext(thread_acc);
+        if (lane == 0u) {{
+            Ext4 lambda = load_ext(powers_of_lambda, it.chip_idx);
+            store_ext(partials, (uint64_t)bid * 12ULL + (uint64_t)e, ext_mul(warp_sum, lambda));
+        }}
     }}
 }}"#
     );

@@ -74,12 +74,20 @@ pub unsafe trait MerkleTreeSingleLayerKernels<GC: IopCtx>: 'static + Send + Sync
 
     fn compress_top_levels_kernel() -> KernelPtr;
 
+    fn compress_top_levels_block_dim(start_layer: usize) -> usize {
+        1usize << start_layer
+    }
+
     fn compute_paths_kernel() -> KernelPtr;
 
     fn recompute_bottom_paths_kernel() -> KernelPtr;
 
     fn recompute_bottom_paths_block_dim(bottom: usize) -> usize {
         (1usize << bottom).min(256)
+    }
+
+    fn recompute_bottom_paths_smem(bottom: usize, digest_size: usize) -> usize {
+        (2 * (1usize << bottom) - 2) * digest_size
     }
 
     fn recompute_bottom_paths_from_subtrees_kernel() -> KernelPtr;
@@ -266,25 +274,28 @@ where
                         (1usize << stored_height) / stored_per_block,
                         2048usize * warps_per_block,
                     )
-                } else {
-                    let kernel = if width == 8
-                        && K::leaf_hash_compress_bottom5_w8_256_kernel().is_some()
-                    {
-                        K::leaf_hash_compress_bottom5_w8_256_kernel().unwrap()
-                    } else {
-                        K::leaf_hash_compress_bottom5_kernel().unwrap()
-                    };
+                } else if width == 8
+                    && K::leaf_hash_compress_bottom5_w8_256_kernel().is_some()
+                {
                     // 256 leaves -> 8 stored digests per warp, 3 KiB dynamic SMEM per warp.
-                    // 2 warps/CTA (64 threads, 6 KiB SMEM -> 14 CTAs/SM = 28 warps/SM for w=8,
-                    // 12 CTAs/SM = 24 warps/SM general) doubles grid parallelism and boosts
-                    // occupancy across h=18..22 trees.
                     let warps_per_block = 2usize;
                     let stored_per_block = 8usize * warps_per_block;
                     (
-                        kernel,
+                        K::leaf_hash_compress_bottom5_w8_256_kernel().unwrap(),
                         32usize * warps_per_block,
                         (1usize << stored_height) / stored_per_block,
                         3072usize * warps_per_block,
+                    )
+                } else {
+                    // General-width CHUNKS=2: 128 leaves -> 4 stored digests per warp, 2 KiB SMEM/warp.
+                    // Doubles grid parallelism and allows up to 20 CTAs/SM (40 warps/SM = 83% occ).
+                    let warps_per_block = 2usize;
+                    let stored_per_block = 4usize * warps_per_block;
+                    (
+                        K::leaf_hash_compress_bottom5_kernel().unwrap(),
+                        32usize * warps_per_block,
+                        (1usize << stored_height) / stored_per_block,
+                        2048usize * warps_per_block,
                     )
                 };
                 let args = args!(
@@ -341,7 +352,8 @@ where
             }
             if fused_top > 0 {
                 let start_layer = fused_top - 1;
-                let block_dim: Dim3 = (1u32 << start_layer, 1, 1).into();
+                let block_dim: Dim3 =
+                    (K::compress_top_levels_block_dim(start_layer) as u32, 1, 1).into();
                 let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), start_layer);
                 unsafe {
                     scope.launch_kernel(
@@ -409,7 +421,8 @@ where
             }
             if fused_top > 0 {
                 let start_layer = fused_top - 1;
-                let block_dim: Dim3 = (1u32 << start_layer, 1, 1).into();
+                let block_dim: Dim3 =
+                    (K::compress_top_levels_block_dim(start_layer) as u32, 1, 1).into();
                 let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), start_layer);
                 unsafe {
                     scope.launch_kernel(
@@ -509,7 +522,8 @@ where
         }
         if fused_top > 0 {
             let start_layer = fused_top - 1;
-            let block_dim: Dim3 = (1u32 << start_layer, 1, 1).into();
+            let block_dim: Dim3 =
+                (K::compress_top_levels_block_dim(start_layer) as u32, 1, 1).into();
             let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), start_layer);
             unsafe {
                 scope.launch_kernel(
@@ -558,8 +572,8 @@ where
         unsafe {
             let out_ptr = out.as_mut_ptr().add(out_offset);
             if bottom > 0 {
-                let subtree = 1usize << bottom;
-                let shared_mem = (2 * subtree - 2) * std::mem::size_of::<GC::Digest>();
+                let shared_mem =
+                    K::recompute_bottom_paths_smem(bottom, std::mem::size_of::<GC::Digest>());
                 let width = leaf_tensor.sizes()[0];
                 let args = args!(
                     self.hasher_device.as_raw(),
@@ -715,8 +729,8 @@ where
         unsafe {
             let out_ptr = out.as_mut_ptr().add(out_offset);
             if bottom > 0 {
-                let subtree = 1usize << bottom;
-                let shared_mem = (2 * subtree - 2) * std::mem::size_of::<GC::Digest>();
+                let shared_mem =
+                    K::recompute_bottom_paths_smem(bottom, std::mem::size_of::<GC::Digest>());
                 let args = args!(
                     self.hasher_device.as_raw(),
                     subtrees.as_ptr(),
@@ -911,6 +925,11 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
     }
 
     #[inline]
+    fn compress_top_levels_block_dim(start_layer: usize) -> usize {
+        (1usize << start_layer).min(128)
+    }
+
+    #[inline]
     fn compute_paths_kernel() -> KernelPtr {
         unsafe { compute_paths_merkle_tree_koala_bear_16_kernel() }
     }
@@ -923,9 +942,18 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
     #[inline]
     fn recompute_bottom_paths_block_dim(bottom: usize) -> usize {
         if bottom == 5 {
-            512
+            32
         } else {
             (1usize << bottom).min(256)
+        }
+    }
+
+    #[inline]
+    fn recompute_bottom_paths_smem(bottom: usize, digest_size: usize) -> usize {
+        if bottom == 5 {
+            0
+        } else {
+            (2 * (1usize << bottom) - 2) * digest_size
         }
     }
 
@@ -937,7 +965,7 @@ unsafe impl MerkleTreeSingleLayerKernels<SP1GlobalContext> for Poseidon2SP1Field
     #[inline]
     fn recompute_bottom_paths_from_subtrees_block_dim(bottom: usize) -> usize {
         if bottom == 5 {
-            512
+            32
         } else {
             (1usize << bottom).min(256)
         }

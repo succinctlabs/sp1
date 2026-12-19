@@ -56,8 +56,8 @@ use sp1_hypercube::{
 
 use crate::challenger_update;
 use crate::grid::{
-    zerocheck_first_round_message_from_grid, zerocheck_second_round_message_from_grid,
-    ZEROCHECK_CONSTRAINT_NODES, ZEROCHECK_NODE_XS,
+    zerocheck_first_round_message_from_grid, zerocheck_node_field,
+    zerocheck_second_round_message_from_grid, ZEROCHECK_CONSTRAINT_NODES,
 };
 use crate::primitives::{
     evaluate_jagged_fix_last_two_variables, evaluate_jagged_fix_last_variable,
@@ -2691,8 +2691,8 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     grid[1][0] = gkr_10;
     grid[1][1] = gkr_11;
     for (e, &(ix, iy)) in ZEROCHECK_CONSTRAINT_NODES.iter().enumerate() {
-        let x = Ext::from_canonical_u32(ZEROCHECK_NODE_XS[ix]);
-        let y = Ext::from_canonical_u32(ZEROCHECK_NODE_XS[iy]);
+        let x = zerocheck_node_field::<Ext>(ix);
+        let y = zerocheck_node_field::<Ext>(iy);
         let gkr_eval = gkr_00 + gkr_x * x + gkr_y * y + gkr_xy * (x * y);
         grid[ix][iy] = totals[e] + gkr_eval;
     }

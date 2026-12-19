@@ -108,8 +108,7 @@ __global__ __launch_bounds__(64, MIN_BLOCKS) void leafHashAndCompressBottom5_256
     extern __shared__ uint4 s_mem[];
 
     const size_t matrixHeight = static_cast<size_t>(1) << tree_height;
-    const size_t storedHeight = tree_height - BOTTOM;
-    const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1;
+    const uint32_t w32 = static_cast<uint32_t>(widths);
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp_id = threadIdx.x >> 5;
@@ -139,11 +138,9 @@ __global__ __launch_bounds__(64, MIN_BLOCKS) void leafHashAndCompressBottom5_256
                 state[i].set_to_zero();
             }
 #pragma unroll 1
-            for (size_t j = 0; j < widths; j += RATE) {
-                const size_t n = (widths - j < static_cast<size_t>(RATE))
-                                     ? (widths - j)
-                                     : static_cast<size_t>(RATE);
-                if (n == static_cast<size_t>(RATE)) {
+            for (uint32_t j = 0u; j < w32; j += static_cast<uint32_t>(RATE)) {
+                const uint32_t rem = w32 - j;
+                if (rem >= static_cast<uint32_t>(RATE)) {
 #pragma unroll
                     for (int k = 0; k < RATE; k++) {
                         state[k].val =
@@ -152,15 +149,15 @@ __global__ __launch_bounds__(64, MIN_BLOCKS) void leafHashAndCompressBottom5_256
                 } else {
 #pragma unroll
                     for (int k = 0; k < RATE; k++) {
-                        if (static_cast<size_t>(k) < n) {
+                        if (static_cast<uint32_t>(k) < rem) {
                             state[k].val =
                                 __ldg(reinterpret_cast<const uint32_t*>(column + k * matrixHeight));
                         }
                     }
                 }
                 column += RATE * matrixHeight;
-                const bool need_lo = (j + 2 * static_cast<size_t>(RATE) > widths);
-                const bool need_hi = (j + static_cast<size_t>(RATE) < widths);
+                const bool need_lo = (rem <= 2u * static_cast<uint32_t>(RATE));
+                const bool need_hi = (rem > static_cast<uint32_t>(RATE));
                 Hasher_t::permute_inline_masked(state, need_lo, need_hi);
             }
         }
@@ -255,6 +252,8 @@ __global__ __launch_bounds__(64, MIN_BLOCKS) void leafHashAndCompressBottom5_256
     }
     __syncwarp();
     if (lane < OUT_PER_WARP * 2u) {
+        const size_t storedHeight = tree_height - BOTTOM;
+        const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1;
         uint4* out_dst4 = reinterpret_cast<uint4*>(
             digests[storedLeafBase + global_warp * OUT_PER_WARP]);
         out_dst4[lane] = s_warp[lane];
@@ -407,26 +406,26 @@ __global__ void compressTopLevels(
 }
 
 // SMEM-cached, uint4-vectorized top-levels compression for KoalaBear16 (start_layer <= 9).
-// Reads children from global memory only once at start_layer, caches intermediate levels in 24 KiB
-// ping-pong SMEM (zero global re-reads), and uses __syncwarp() once active threads <= 32.
+// Uses blockDim.x == min(1 << start_layer, 128) (max 4 warps, ~6K regs, 16 KiB single-buffer SMEM)
+// so this grid=1 kernel co-schedules immediately alongside full-SM NTT/Merkle kernels.
 template <typename Hasher_t, typename HashParams>
-__global__ __launch_bounds__(512, 1) void compressTopLevelsKb16(
+__global__ __launch_bounds__(128, 4) void compressTopLevelsKb16(
     Hasher_t /*hasher*/,
     typename HashParams::F_t (*digests)[HashParams::DIGEST_WIDTH],
     size_t start_layer) {
     using F_t = typename HashParams::F_t;
     constexpr int WIDTH = HashParams::WIDTH;
 
-    __shared__ uint4 s_a[1024]; // up to 512 digests
-    __shared__ uint4 s_b[512];  // up to 256 digests
+    __shared__ uint4 s_buf[1024]; // up to 512 digests (16 KiB)
 
     const uint32_t tid = threadIdx.x;
+    const uint32_t bdim = blockDim.x;
     const int k0 = static_cast<int>(start_layer);
 
     {
-        const size_t layerLen = static_cast<size_t>(1) << k0;
-        if (tid < layerLen) {
-            const size_t nodeIdx = tid + (layerLen - 1);
+        const uint32_t layerLen = 1u << k0;
+        for (uint32_t i = tid; i < layerLen; i += bdim) {
+            const size_t nodeIdx = static_cast<size_t>(i) + (layerLen - 1u);
             const uint4* src = reinterpret_cast<const uint4*>(digests[(nodeIdx << 1) + 1]);
             const uint4 a0 = __ldg(src + 0);
             const uint4 a1 = __ldg(src + 1);
@@ -443,46 +442,95 @@ __global__ __launch_bounds__(512, 1) void compressTopLevelsKb16(
             uint4* dst = reinterpret_cast<uint4*>(digests[nodeIdx]);
             dst[0] = o0;
             dst[1] = o1;
-            s_a[2u * tid + 0u] = o0;
-            s_a[2u * tid + 1u] = o1;
+            s_buf[2u * i + 0u] = o0;
+            s_buf[2u * i + 1u] = o1;
         }
         __syncthreads();
     }
 
-    int step = 0;
-    for (int k = k0 - 1; k >= 0; k--, step++) {
+    for (int k = k0 - 1; k >= 0; k--) {
         const uint32_t layerLen = 1u << k;
-        uint4* src = (step & 1) ? s_b : s_a;
-        uint4* dst_s = (step & 1) ? s_a : s_b;
         if (k <= 4 && tid >= 32u) {
             return;
         }
-        if (tid < layerLen) {
-            const uint4 a0 = src[4u * tid + 0u];
-            const uint4 a1 = src[4u * tid + 1u];
-            const uint4 b0 = src[4u * tid + 2u];
-            const uint4 b1 = src[4u * tid + 3u];
-            F_t state[WIDTH];
-            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
-            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
-            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
-            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline_digest(state);
-            const uint4 o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
-            const uint4 o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
-            const size_t nodeIdx = tid + (static_cast<size_t>(layerLen) - 1);
-            uint4* dst = reinterpret_cast<uint4*>(digests[nodeIdx]);
-            dst[0] = o0;
-            dst[1] = o1;
-            dst_s[2u * tid + 0u] = o0;
-            dst_s[2u * tid + 1u] = o1;
-        }
-        if (k > 5) {
+        if (layerLen > bdim) {
+            // k == 8 (256 nodes) with bdim == 128: compute both items into registers before
+            // overwriting s_buf in place.
+            uint4 o0_a, o1_a, o0_b, o1_b;
+            {
+                const uint4 a0 = s_buf[4u * tid + 0u];
+                const uint4 a1 = s_buf[4u * tid + 1u];
+                const uint4 b0 = s_buf[4u * tid + 2u];
+                const uint4 b1 = s_buf[4u * tid + 3u];
+                F_t state[WIDTH];
+                state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+                state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+                state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+                state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+                Hasher_t::permute_inline_digest(state);
+                o0_a = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                o1_a = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+                uint4* dst = reinterpret_cast<uint4*>(digests[tid + (layerLen - 1u)]);
+                dst[0] = o0_a;
+                dst[1] = o1_a;
+            }
+            {
+                const uint32_t i = tid + bdim;
+                const uint4 a0 = s_buf[4u * i + 0u];
+                const uint4 a1 = s_buf[4u * i + 1u];
+                const uint4 b0 = s_buf[4u * i + 2u];
+                const uint4 b1 = s_buf[4u * i + 3u];
+                F_t state[WIDTH];
+                state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+                state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+                state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+                state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+                Hasher_t::permute_inline_digest(state);
+                o0_b = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                o1_b = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+                uint4* dst = reinterpret_cast<uint4*>(digests[i + (layerLen - 1u)]);
+                dst[0] = o0_b;
+                dst[1] = o1_b;
+            }
             __syncthreads();
-        } else if (k == 5) {
+            s_buf[2u * tid + 0u] = o0_a;
+            s_buf[2u * tid + 1u] = o1_a;
+            s_buf[2u * (tid + bdim) + 0u] = o0_b;
+            s_buf[2u * (tid + bdim) + 1u] = o1_b;
             __syncthreads();
-        } else if (k > 0) {
-            __syncwarp();
+        } else {
+            uint4 o0, o1;
+            if (tid < layerLen) {
+                const uint4 a0 = s_buf[4u * tid + 0u];
+                const uint4 a1 = s_buf[4u * tid + 1u];
+                const uint4 b0 = s_buf[4u * tid + 2u];
+                const uint4 b1 = s_buf[4u * tid + 3u];
+                F_t state[WIDTH];
+                state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+                state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+                state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+                state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+                Hasher_t::permute_inline_digest(state);
+                o0 = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                o1 = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+                uint4* dst = reinterpret_cast<uint4*>(digests[tid + (layerLen - 1u)]);
+                dst[0] = o0;
+                dst[1] = o1;
+            }
+            if (k >= 5) {
+                __syncthreads();
+            } else if (k > 0) {
+                __syncwarp();
+            }
+            if (k > 0 && tid < layerLen) {
+                s_buf[2u * tid + 0u] = o0;
+                s_buf[2u * tid + 1u] = o1;
+            }
+            if (k >= 5) {
+                __syncthreads();
+            } else if (k > 0) {
+                __syncwarp();
+            }
         }
     }
 }
@@ -571,8 +619,8 @@ extern "C" void* leaf_hash_compress_bottom5_koala_bear_16_kernel() {
         poseidon2::KoalaBearHasher,
         poseidon2_kb31_16::KoalaBear,
         false,
-        4u,
-        12u>;
+        2u,
+        16u>;
 }
 
 extern "C" void* leaf_hash_compress_bottom5_w8_256_koala_bear_16_kernel() {
@@ -581,7 +629,7 @@ extern "C" void* leaf_hash_compress_bottom5_w8_256_koala_bear_16_kernel() {
         poseidon2_kb31_16::KoalaBear,
         true,
         4u,
-        14u>;
+        16u>;
 }
 
 extern "C" void* leaf_hash_compress_bottom5_w8_128_koala_bear_16_kernel() {
@@ -590,7 +638,7 @@ extern "C" void* leaf_hash_compress_bottom5_w8_128_koala_bear_16_kernel() {
         poseidon2_kb31_16::KoalaBear,
         true,
         2u,
-        16u>;
+        20u>;
 }
 
 extern "C" void* leaf_hash_compress_bottom5_w8_64_koala_bear_16_kernel() {
@@ -935,11 +983,12 @@ extern "C" void* compute_paths_merkle_tree_bn254_kernel() {
         computePaths<poseidon2::Bn254Hasher, poseidon2_bn254_3::Bn254, poseidon2::Bn254HasherState>;
 }
 
-// Half-warp-parallel bottom-5 path recomputation for KoalaBear16.
-// Launched with blockDim.x == 512 (32 half-warps = 1 half-warp per leaf of the 32-leaf subtree)
-// when bottom_levels == 5. Stages 32 columns x 32 leaves via 100% coalesced 128-byte loads into
-// shared memory, runs 32 half-warp-16 Poseidon2 permutations concurrently, and reduces the 5
-// bottom levels in half-warp-16 with zero single-thread bottlenecks.
+// 1-warp-per-query bottom-5 path recomputation for KoalaBear16.
+// Launched with blockDim.x == 32 (1 lane per leaf of the 32-leaf subtree) and 0 dynamic SMEM when
+// bottom_levels == 5. Every column load `input[j * matrixHeight + base + lane]` is a 100%-coalesced
+// 128-byte cache-line load; each lane runs full-width 32-lane SIMD Poseidon2 in registers, writes
+// its sibling digest directly via two uint4 stores when `lane == sib`, and reduces all 5 levels
+// with pure warp shuffles (0 SMEM, 0 __syncthreads()).
 __global__ void recomputeBottomPathsKoalaBear16Warp16(
     poseidon2::KoalaBearHasher hasher,
     const kb31_t* __restrict__ input,
@@ -951,94 +1000,96 @@ __global__ void recomputeBottomPathsKoalaBear16Warp16(
     size_t tree_height,
     size_t bottom_levels) {
     using FDW_t = poseidon2::FDW_t<poseidon2_kb31_16::KoalaBear>;
-    extern __shared__ unsigned char smemRaw[];
-    FDW_t* nodes = reinterpret_cast<FDW_t*>(smemRaw);
 
-    if (bottom_levels == 5 && blockDim.x == 512) {
-        // 32 columns x 33 padded leaves = 4224 bytes, bank-conflict free for both coalesced writes
-        // and per-leaf reads.
-        __shared__ kb31_t s_tile[32][33];
-
-        const size_t matrixHeight = (size_t)1 << tree_height;
-        const uint32_t tid = threadIdx.x;
-        const uint32_t lane32 = tid & 31u;
-        const uint32_t lane16 = tid & 15u;
-        const uint32_t hw = tid >> 4; // 0..31: one half-warp per leaf!
+    if (bottom_levels == 5 && blockDim.x == 32) {
+        const size_t matrixHeight = static_cast<size_t>(1) << tree_height;
+        const uint32_t lane = threadIdx.x;
+        const uint32_t w32 = static_cast<uint32_t>(widths);
 
         for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {
             const size_t leafIdx = indices[q] >> index_shift;
             const size_t base = (leafIdx >> 5) << 5;
-            const size_t local = leafIdx - base;
+            const uint32_t local = static_cast<uint32_t>(leafIdx - base);
 
-            kb31_t state_lane = kb31_t::zero();
-            const size_t fullCols = (widths / 8) * 8;
-            for (size_t j_blk = 0; j_blk < widths; j_blk += 32) {
-                const size_t blk_cols = (widths - j_blk < 32) ? (widths - j_blk) : 32;
-                // Coalesced load: 512 threads load 32 cols x 32 leaves (2 loads/thread, 100% coalesced).
-                const uint32_t leaf_l = tid & 31u;
-                const uint32_t col0 = tid >> 5; // 0..15
-                if (col0 < blk_cols) {
-                    s_tile[col0][leaf_l] = input[(j_blk + col0) * matrixHeight + (base + leaf_l)];
+            kb31_t state[16];
+            const kb31_t* col = input + (base + lane);
+            if (w32 == 8u) {
+#pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    state[k].val = __ldg(reinterpret_cast<const uint32_t*>(col + k * matrixHeight));
                 }
-                const uint32_t col1 = col0 + 16u;
-                if (col1 < blk_cols) {
-                    s_tile[col1][leaf_l] = input[(j_blk + col1) * matrixHeight + (base + leaf_l)];
+#pragma unroll
+                for (int i = 8; i < 16; i++) {
+                    state[i].set_to_zero();
                 }
-                __syncthreads();
-
-                for (size_t c = 0; c < blk_cols; c += 8) {
-                    const size_t rem = blk_cols - c;
-                    if (rem >= 8) {
-                        if (lane16 < 8u) {
-                            state_lane = s_tile[c + lane16][hw];
+                poseidon2::KoalaBearHasher::permute_inline_digest(state);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 16; i++) {
+                    state[i].set_to_zero();
+                }
+#pragma unroll 1
+                for (uint32_t j = 0u; j < w32; j += 8u) {
+                    const uint32_t rem = w32 - j;
+                    if (rem >= 8u) {
+#pragma unroll
+                        for (int k = 0; k < 8; k++) {
+                            state[k].val =
+                                __ldg(reinterpret_cast<const uint32_t*>(col + k * matrixHeight));
                         }
-                        state_lane = sp1_duplex::poseidon2_permute_halfwarp16(state_lane, lane32);
                     } else {
-                        if (lane16 < rem) {
-                            state_lane = s_tile[c + lane16][hw];
+#pragma unroll
+                        for (int k = 0; k < 8; k++) {
+                            if (static_cast<uint32_t>(k) < rem) {
+                                state[k].val = __ldg(
+                                    reinterpret_cast<const uint32_t*>(col + k * matrixHeight));
+                            }
                         }
-                        state_lane = sp1_duplex::poseidon2_permute_halfwarp16(state_lane, lane32);
                     }
+                    col += 8 * matrixHeight;
+                    const bool need_lo = (rem <= 16u);
+                    const bool need_hi = (rem > 8u);
+                    poseidon2::KoalaBearHasher::permute_inline_masked(state, need_lo, need_hi);
                 }
-                __syncthreads();
             }
-            (void)fullCols;
-            if (lane16 < 8u) {
-                nodes[hw].v[lane16] = state_lane;
-            }
-            __syncthreads();
 
-            size_t levelBase = 0;
-            size_t levelLen = 32;
-            for (size_t k = 0; k < 5; k++) {
-                if (tid < 8u) {
-                    const size_t sib = levelBase + ((local >> k) ^ 1);
-                    paths[q * tree_height + k][tid] = nodes[sib].v[tid];
+            const size_t pathBase = q * tree_height;
+#pragma unroll 1
+            for (uint32_t k = 0u; k < 5u; k++) {
+                const uint32_t sib = (local >> k) ^ 1u;
+                if (lane == sib) {
+                    uint4* dst = reinterpret_cast<uint4*>(paths[pathBase + k]);
+                    dst[0] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                    dst[1] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
                 }
-                if (k == 4) {
+                if (k == 4u) {
                     break;
                 }
-                const size_t nextBase = levelBase + levelLen;
-                const size_t pairs = levelLen >> 1;
-                if (hw < pairs) {
-                    const size_t child = levelBase + (hw << 1);
-                    kb31_t v = (lane16 < 8u) ? nodes[child].v[lane16]
-                                             : nodes[child + 1].v[lane16 - 8u];
-                    v = sp1_duplex::poseidon2_permute_halfwarp16(v, lane32);
-                    if (lane16 < 8u) {
-                        nodes[nextBase + hw].v[lane16] = v;
-                    }
+                const uint32_t half = 16u >> k;
+                const uint32_t src_l = (lane & (half - 1u)) << 1;
+                const uint32_t src_r = src_l | 1u;
+                uint32_t tmp_l[8];
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const uint32_t v = state[i].val;
+                    tmp_l[i] = __shfl_sync(0xffffffffu, v, src_l);
+                    state[8 + i].val = __shfl_sync(0xffffffffu, v, src_r);
                 }
-                __syncthreads();
-                levelBase = nextBase;
-                levelLen = pairs;
+                if (lane < half) {
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        state[i].val = tmp_l[i];
+                    }
+                    poseidon2::KoalaBearHasher::permute_inline_digest(state);
+                }
             }
-            __syncthreads();
         }
         return;
     }
 
     // Generic fallback for non-5 bottom_levels.
+    extern __shared__ unsigned char smemRaw[];
+    FDW_t* nodes = reinterpret_cast<FDW_t*>(smemRaw);
     const size_t matrixHeight = (size_t)1 << tree_height;
     const size_t subtreeLeaves = (size_t)1 << bottom_levels;
     for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {
@@ -1091,11 +1142,8 @@ __global__ void recomputeBottomPathsKoalaBear16Warp16(
     }
 }
 
-// Half-warp-parallel bottom-5 path recomputation from compact `[numIndices, widths, 32]` subtrees
-// for KoalaBear16. Launched with blockDim.x == 512 (32 half-warps = 1 half-warp per leaf) when
-// bottom_levels == 5. Stages 32 columns x 32 leaves via 100% coalesced contiguous 128B loads into
-// shared memory, runs 32 half-warp-16 Poseidon2 permutations concurrently, and reduces the 5 bottom
-// levels in half-warp-16.
+// 1-warp-per-query bottom-5 path recomputation from compact `[numIndices, widths, 32]` subtrees
+// for KoalaBear16. Launched with blockDim.x == 32 and 0 dynamic SMEM when bottom_levels == 5.
 __global__ void recomputeBottomPathsFromSubtreesKoalaBear16Warp16(
     poseidon2::KoalaBearHasher hasher,
     const kb31_t* __restrict__ subtrees,
@@ -1107,87 +1155,93 @@ __global__ void recomputeBottomPathsFromSubtreesKoalaBear16Warp16(
     size_t tree_height,
     size_t bottom_levels) {
     using FDW_t = poseidon2::FDW_t<poseidon2_kb31_16::KoalaBear>;
-    extern __shared__ unsigned char smemRaw[];
-    FDW_t* nodes = reinterpret_cast<FDW_t*>(smemRaw);
 
-    if (bottom_levels == 5 && blockDim.x == 512) {
-        __shared__ kb31_t s_tile[32][33];
-
-        const uint32_t tid = threadIdx.x;
-        const uint32_t lane32 = tid & 31u;
-        const uint32_t lane16 = tid & 15u;
-        const uint32_t hw = tid >> 4; // 0..31: one half-warp per leaf!
+    if (bottom_levels == 5 && blockDim.x == 32) {
+        const uint32_t lane = threadIdx.x;
+        const uint32_t w32 = static_cast<uint32_t>(widths);
 
         for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {
-            const size_t local = (indices[q] >> index_shift) & 31u;
-            const kb31_t* qSubtree = subtrees + ((q * widths) << 5);
+            const uint32_t local = static_cast<uint32_t>((indices[q] >> index_shift) & 31u);
+            const kb31_t* col = subtrees + ((q * widths) << 5) + lane;
 
-            kb31_t state_lane = kb31_t::zero();
-            for (size_t j_blk = 0; j_blk < widths; j_blk += 32) {
-                const size_t blk_cols = (widths - j_blk < 32) ? (widths - j_blk) : 32;
-                const uint32_t leaf_l = tid & 31u;
-                const uint32_t col0 = tid >> 5; // 0..15
-                if (col0 < blk_cols) {
-                    s_tile[col0][leaf_l] = qSubtree[((j_blk + col0) << 5) + leaf_l];
+            kb31_t state[16];
+            if (w32 == 8u) {
+#pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    state[k].val = __ldg(reinterpret_cast<const uint32_t*>(col + (k << 5)));
                 }
-                const uint32_t col1 = col0 + 16u;
-                if (col1 < blk_cols) {
-                    s_tile[col1][leaf_l] = qSubtree[((j_blk + col1) << 5) + leaf_l];
+#pragma unroll
+                for (int i = 8; i < 16; i++) {
+                    state[i].set_to_zero();
                 }
-                __syncthreads();
-
-                for (size_t c = 0; c < blk_cols; c += 8) {
-                    const size_t rem = blk_cols - c;
-                    if (rem >= 8) {
-                        if (lane16 < 8u) {
-                            state_lane = s_tile[c + lane16][hw];
+                poseidon2::KoalaBearHasher::permute_inline_digest(state);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 16; i++) {
+                    state[i].set_to_zero();
+                }
+#pragma unroll 1
+                for (uint32_t j = 0u; j < w32; j += 8u) {
+                    const uint32_t rem = w32 - j;
+                    if (rem >= 8u) {
+#pragma unroll
+                        for (int k = 0; k < 8; k++) {
+                            state[k].val =
+                                __ldg(reinterpret_cast<const uint32_t*>(col + (k << 5)));
                         }
-                        state_lane = sp1_duplex::poseidon2_permute_halfwarp16(state_lane, lane32);
                     } else {
-                        if (lane16 < rem) {
-                            state_lane = s_tile[c + lane16][hw];
+#pragma unroll
+                        for (int k = 0; k < 8; k++) {
+                            if (static_cast<uint32_t>(k) < rem) {
+                                state[k].val =
+                                    __ldg(reinterpret_cast<const uint32_t*>(col + (k << 5)));
+                            }
                         }
-                        state_lane = sp1_duplex::poseidon2_permute_halfwarp16(state_lane, lane32);
                     }
+                    col += 8u << 5;
+                    const bool need_lo = (rem <= 16u);
+                    const bool need_hi = (rem > 8u);
+                    poseidon2::KoalaBearHasher::permute_inline_masked(state, need_lo, need_hi);
                 }
-                __syncthreads();
             }
-            if (lane16 < 8u) {
-                nodes[hw].v[lane16] = state_lane;
-            }
-            __syncthreads();
 
-            size_t levelBase = 0;
-            size_t levelLen = 32;
-            for (size_t k = 0; k < 5; k++) {
-                if (tid < 8u) {
-                    const size_t sib = levelBase + ((local >> k) ^ 1);
-                    paths[q * tree_height + k][tid] = nodes[sib].v[tid];
+            const size_t pathBase = q * tree_height;
+#pragma unroll 1
+            for (uint32_t k = 0u; k < 5u; k++) {
+                const uint32_t sib = (local >> k) ^ 1u;
+                if (lane == sib) {
+                    uint4* dst = reinterpret_cast<uint4*>(paths[pathBase + k]);
+                    dst[0] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                    dst[1] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
                 }
-                if (k == 4) {
+                if (k == 4u) {
                     break;
                 }
-                const size_t nextBase = levelBase + levelLen;
-                const size_t pairs = levelLen >> 1;
-                if (hw < pairs) {
-                    const size_t child = levelBase + (hw << 1);
-                    kb31_t v = (lane16 < 8u) ? nodes[child].v[lane16]
-                                             : nodes[child + 1].v[lane16 - 8u];
-                    v = sp1_duplex::poseidon2_permute_halfwarp16(v, lane32);
-                    if (lane16 < 8u) {
-                        nodes[nextBase + hw].v[lane16] = v;
-                    }
+                const uint32_t half = 16u >> k;
+                const uint32_t src_l = (lane & (half - 1u)) << 1;
+                const uint32_t src_r = src_l | 1u;
+                uint32_t tmp_l[8];
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const uint32_t v = state[i].val;
+                    tmp_l[i] = __shfl_sync(0xffffffffu, v, src_l);
+                    state[8 + i].val = __shfl_sync(0xffffffffu, v, src_r);
                 }
-                __syncthreads();
-                levelBase = nextBase;
-                levelLen = pairs;
+                if (lane < half) {
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        state[i].val = tmp_l[i];
+                    }
+                    poseidon2::KoalaBearHasher::permute_inline_digest(state);
+                }
             }
-            __syncthreads();
         }
         return;
     }
 
     // Generic fallback for non-5 bottom_levels.
+    extern __shared__ unsigned char smemRaw[];
+    FDW_t* nodes = reinterpret_cast<FDW_t*>(smemRaw);
     const size_t subtreeLeaves = (size_t)1 << bottom_levels;
     const size_t mask = subtreeLeaves - 1;
     for (size_t q = blockIdx.x; q < numIndices; q += gridDim.x) {

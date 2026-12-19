@@ -20,10 +20,19 @@ use slop_algebra::{
     interpolate_univariate_polynomial, ExtensionField, Field, UnivariatePolynomial,
 };
 
-/// The interpolation nodes used in each of the last two variables. Together with the known root
-/// of the eq term, they determine the degree-4 round messages. The non-boolean nodes are chosen
-/// so that the row interpolations only require additions and doublings.
-pub const ZEROCHECK_NODE_XS: [u32; 4] = [0, 1, 2, 4];
+/// The interpolation nodes used in each of the last two variables (`[0, 1, 2, -1]`). Together with
+/// the known root of the eq term, they determine the degree-4 round messages. Choosing `-1` instead
+/// of `4` lets every bivariate leaf interpolation decompose into pure `2a - b` ALU steps (0 IMADs).
+pub const ZEROCHECK_NODE_XS: [i32; 4] = [0, 1, 2, -1];
+
+/// Convert one entry of [`ZEROCHECK_NODE_XS`] into any field `F`.
+#[inline]
+pub fn zerocheck_node_field<F: Field>(idx: usize) -> F {
+    match ZEROCHECK_NODE_XS[idx] {
+        v if v >= 0 => F::from_canonical_u32(v as u32),
+        v => -F::from_canonical_u32((-v) as u32),
+    }
+}
 
 /// The grid indices `(ix, iy)` into [`ZEROCHECK_NODE_XS`] of the nodes at which the constraint
 /// polynomial must be evaluated, i.e. all nodes outside the boolean square `{0, 1}^2`. The order
@@ -43,13 +52,13 @@ pub const ZEROCHECK_CONSTRAINT_NODES: [(usize, usize); 12] = [
     (3, 3),
 ];
 
-/// The evaluations of `eq(z, .)` at the grid nodes [`ZEROCHECK_NODE_XS`].
+/// The evaluations of `eq(z, .)` at the grid nodes [`ZEROCHECK_NODE_XS`] (`[0, 1, 2, -1]`).
 fn eq_at_nodes<F: Field, EF: ExtensionField<F>>(z: EF) -> [EF; 4] {
     [
         EF::one() - z,
         z,
         z * F::from_canonical_usize(3) - EF::one(),
-        z * F::from_canonical_usize(7) - F::from_canonical_usize(3),
+        EF::from_canonical_usize(2) - z * F::from_canonical_usize(3),
     ]
 }
 
@@ -74,7 +83,7 @@ where
 {
     let eq_y = eq_at_nodes::<F, EF>(z_b);
 
-    let mut xs = ZEROCHECK_NODE_XS.iter().map(|&v| EF::from_canonical_u32(v)).collect::<Vec<_>>();
+    let mut xs = (0..4).map(zerocheck_node_field::<EF>).collect::<Vec<_>>();
     let mut ys = (0..4)
         .map(|iy| {
             // Summing `X` over `{0, 1}` leaves the linear eq factor in `X` evaluated at `z_a`.
@@ -104,7 +113,7 @@ where
     EF: ExtensionField<F>,
 {
     // Lagrange interpolation weights for evaluating a cubic given at the grid nodes at `alpha`.
-    let node_points = ZEROCHECK_NODE_XS.map(EF::from_canonical_u32);
+    let node_points: [EF; 4] = std::array::from_fn(zerocheck_node_field::<EF>);
     let weights: [EF; 4] = std::array::from_fn(|k| {
         let (numerator, denominator) =
             (0..4).filter(|&j| j != k).fold((EF::one(), EF::one()), |(num, denom), j| {

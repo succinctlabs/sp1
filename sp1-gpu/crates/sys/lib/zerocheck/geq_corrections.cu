@@ -218,14 +218,10 @@ __global__ void zerocheck_geq_corrections_bivariate(
 
     if (threadIdx.x == 0) {
         const ext_t coeff = lambda * pad_adj;
-        const ext_t ax = a10 - a00;
-        const ext_t ay = a01 - a00;
-        const ext_t axy = (a11 - a10) - ay;
         const uint32_t base = out_idx * (uint32_t)BIVARIATE_NUM_NODES;
         for (int e = 0; e < BIVARIATE_NUM_NODES; e++) {
             const BivariateNode nd = bivariate_node(e);
-            ext_t S = a00 + mul_small_pow2(ax, nd.cx) + mul_small_pow2(ay, nd.cy)
-                + mul_small_pow2(axy, nd.cxy);
+            ext_t S = bivariate_interp(a00, a01, a10, a11, nd);
             ext_t::store(partials, base + (uint32_t)e, ext_t::zero() - coeff * S);
         }
     }
