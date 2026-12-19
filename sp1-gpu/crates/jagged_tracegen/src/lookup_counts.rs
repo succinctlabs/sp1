@@ -2,15 +2,18 @@
 use crate::Trace;
 use slop_air::{BaseAir, PairCol, VirtualPairCol};
 use slop_algebra::PrimeField32;
-use slop_alloc::Buffer;
 use slop_multilinear::Mle;
 use slop_tensor::Tensor;
 use sp1_gpu_cudart::sys::kernels::{trace_lookup_count, trace_lookup_finalize};
-use sp1_gpu_cudart::{args, DeviceBuffer, TaskScope};
+use sp1_gpu_cudart::sys::runtime::{cuda_malloc, cuda_mem_copy_host_to_device};
+use sp1_gpu_cudart::{args, CudaError, TaskScope};
 use sp1_gpu_tracegen::CudaTracegenAir;
 use sp1_gpu_utils::Felt;
 use sp1_hypercube::{air::MachineAir, InteractionKind, Machine};
-use std::collections::BTreeMap;
+use std::any::TypeId;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, OnceLock};
 
 // Six byte-operation columns and two 64K range-table segments, matching
 // traceLookupCount/traceLookupFinalize in tracegen.cu.
@@ -19,56 +22,118 @@ const NUM_BINS: usize = 8 * (1 << 16);
 // This costs 16 MiB per active shard, including both byte and range counts.
 const REPLICAS: u32 = 8;
 
-struct LookupExpressions {
-    words: Buffer<u32, TaskScope>,
-    offsets: Buffer<u32, TaskScope>,
+#[derive(Clone, Copy)]
+struct CachedLookupExpr {
+    words_ptr: usize,
+    offsets_ptr: usize,
     interactions: u32,
     width: usize,
 }
 
+struct CachedLookupTable {
+    expressions: HashMap<String, CachedLookupExpr>,
+}
+
+type LookupCacheKey = (TypeId, Vec<(String, usize, usize)>);
+
+static LOOKUP_EXPR_CACHE: OnceLock<Mutex<HashMap<LookupCacheKey, Arc<CachedLookupTable>>>> =
+    OnceLock::new();
+
+fn cached_lookup_table<A: CudaTracegenAir<Felt> + 'static>(
+    machine: &Machine<Felt, A>,
+) -> Arc<CachedLookupTable> {
+    let key: LookupCacheKey = (
+        TypeId::of::<A>(),
+        machine
+            .chips()
+            .iter()
+            .map(|chip| {
+                let byte_sends =
+                    chip.sends().iter().filter(|x| x.kind == InteractionKind::Byte).count();
+                (chip.name().to_string(), chip.width(), byte_sends)
+            })
+            .collect(),
+    );
+
+    let cache = LOOKUP_EXPR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(table) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Arc::clone(table);
+    }
+
+    let mut packed = Vec::<u32>::new();
+    let mut entries = Vec::<(String, usize, usize, u32, usize)>::new();
+    for chip in machine.chips() {
+        if matches!(chip.name(), "Byte" | "Range") {
+            continue;
+        }
+        let mut words = Vec::new();
+        let mut offsets = Vec::new();
+        for lookup in chip.sends().iter().filter(|x| x.kind == InteractionKind::Byte) {
+            assert_eq!(lookup.values.len(), 4);
+            for expr in lookup.values.iter().chain([&lookup.multiplicity]) {
+                encode(expr, chip.width(), &mut words, &mut offsets);
+            }
+        }
+        if offsets.is_empty() {
+            continue;
+        }
+        let count = offsets.len() as u32 / 5;
+        let words_off = packed.len();
+        packed.extend_from_slice(&words);
+        let offsets_off = packed.len();
+        packed.extend_from_slice(&offsets);
+        entries.push((chip.name().to_string(), words_off, offsets_off, count, chip.width()));
+    }
+
+    let mut expressions = HashMap::with_capacity(entries.len());
+    if !packed.is_empty() {
+        let bytes = packed.len() * std::mem::size_of::<u32>();
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            CudaError::result_from_ffi(cuda_malloc(&mut dev_ptr as *mut *mut c_void, bytes))
+                .expect("cuda_malloc failed for cached lookup expressions");
+            CudaError::result_from_ffi(cuda_mem_copy_host_to_device(
+                dev_ptr,
+                packed.as_ptr() as *const c_void,
+                bytes,
+            ))
+            .expect("cuda_mem_copy_host_to_device failed for cached lookup expressions");
+        }
+        let base = dev_ptr as *const u32;
+        for (name, words_off, offsets_off, interactions, width) in entries {
+            expressions.insert(
+                name,
+                CachedLookupExpr {
+                    words_ptr: unsafe { base.add(words_off) as usize },
+                    offsets_ptr: unsafe { base.add(offsets_off) as usize },
+                    interactions,
+                    width,
+                },
+            );
+        }
+    }
+
+    let table = Arc::new(CachedLookupTable { expressions });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key).or_insert(table))
+}
+
 pub(crate) struct LookupCounts {
-    // Keep metadata alive until all launches on the TaskScope have consumed it.
-    expressions: BTreeMap<String, LookupExpressions>,
+    table: Arc<CachedLookupTable>,
     counters: Tensor<u32, TaskScope>,
     replicas: u32,
     scope: TaskScope,
 }
 impl LookupCounts {
-    pub(crate) fn new<A: CudaTracegenAir<Felt>>(
+    pub(crate) fn new<A: CudaTracegenAir<Felt> + 'static>(
         machine: &Machine<Felt, A>,
-        record: &A::Record,
+        _record: &A::Record,
         scope: &TaskScope,
     ) -> Self {
         let replicas = REPLICAS;
-        let mut expressions = BTreeMap::new();
-        for chip in machine.chips() {
-            if !chip.included(record) || matches!(chip.name(), "Byte" | "Range") {
-                continue;
-            }
-            let mut words = Vec::new();
-            let mut offsets = Vec::new();
-            for lookup in chip.sends().iter().filter(|x| x.kind == InteractionKind::Byte) {
-                assert_eq!(lookup.values.len(), 4);
-                for expr in lookup.values.iter().chain([&lookup.multiplicity]) {
-                    encode(expr, chip.width(), &mut words, &mut offsets);
-                }
-            }
-            if offsets.is_empty() {
-                continue;
-            }
-            let count = offsets.len() as u32 / 5;
-            expressions.insert(
-                chip.name().to_string(),
-                LookupExpressions {
-                    words: DeviceBuffer::from_host_slice(&words, scope).unwrap().into_inner(),
-                    offsets: DeviceBuffer::from_host_slice(&offsets, scope).unwrap().into_inner(),
-                    interactions: count,
-                    width: chip.width(),
-                },
-            );
-        }
+        let table = cached_lookup_table(machine);
         Self {
-            expressions,
+            table,
             counters: Tensor::zeros_in([replicas as usize * NUM_BINS], scope.clone()),
             replicas,
             scope: scope.clone(),
@@ -92,7 +157,7 @@ impl LookupCounts {
         rows: usize,
         width: usize,
     ) {
-        let Some(expressions) = self.expressions.get(name) else {
+        let Some(expressions) = self.table.expressions.get(name) else {
             return;
         };
         assert_eq!(width, expressions.width);
@@ -105,8 +170,8 @@ impl LookupCounts {
         let args = args!(
             trace_ptr,
             rows,
-            expressions.words.as_ptr(),
-            expressions.offsets.as_ptr(),
+            expressions.words_ptr as *const u32,
+            expressions.offsets_ptr as *const u32,
             counters_ptr,
             self.replicas
         );

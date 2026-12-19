@@ -146,11 +146,10 @@ pub async fn cuda_worker_builder_with_machine(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(2)
         .max(1);
-    // With Global, KeccakPermute, and the top 8 RISC-V core chips (~80% of core cells) generated
-    // directly on GPU, each core shard only needs ~50M Felts of host trace buffer (with safe
-    // overflow fallback for atypical shards). Using 2 x ~360 MiB instead of 1 x 1,080 MiB saves
-    // 360 MiB RAM while removing single-buffer serialization between core shards.
-    let core_host_buffer_elems = core_trace_allocation(&opts) / 3;
+    // With Global, KeccakPermute, and the top 8 RISC-V core chips generated directly on GPU using
+    // compact 48B/56B packed events, sizing each pinned buffer to half of core_trace_allocation
+    // (~540 MiB x 2) prevents core shards from overflowing into chunked 2 MiB pageable H2D staging.
+    let core_host_buffer_elems = core_trace_allocation(&opts) / 2;
     let core_buffers = trace_buffers(core_host_buffer_elems, core_trace_buffers);
     let core_prover = Arc::new(new_cuda_prover_with_buffers(
         &core_verifier,

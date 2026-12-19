@@ -198,18 +198,46 @@ const _: () = {
 };
 
 #[inline(always)]
-fn pack_reg_ts(rec: RegisterAccessRecord) -> (u64, u64) {
-    let diff_low = rec.diff_minus_one & 0xFFFF;
-    (rec.prev_value, (rec.prev_low as u64) | ((diff_low as u64) << 32))
+fn pack_pc_flags(pc: u64, op_a: u8, op_b: u8, is_trusted: bool, extra5: u16) -> u64 {
+    debug_assert!(pc < (1u64 << 48), "pc exceeds 48 bits: {pc:#x}");
+    debug_assert!(op_a < 32 && op_b < 32);
+    debug_assert!(extra5 < 32);
+    let flags16: u64 = (op_a as u64)
+        | ((op_b as u64) << 5)
+        | (u64::from(is_trusted) << 10)
+        | ((extra5 as u64) << 11);
+    (pc & 0x0000_FFFF_FFFF_FFFF) | (flags16 << 48)
 }
 
 #[inline(always)]
-fn pack_u16_low_bytes(x: u64) -> u32 {
-    let b0 = (x & 0xFF) as u32;
-    let b1 = ((x >> 16) & 0xFF) as u32;
-    let b2 = ((x >> 32) & 0xFF) as u32;
-    let b3 = ((x >> 48) & 0xFF) as u32;
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+fn pack_clk_ab_ts(clk: u64, a: RegisterAccessRecord, b: RegisterAccessRecord) -> (u64, u64) {
+    debug_assert!(clk < (1u64 << 48), "clk exceeds 48 bits: {clk:#x}");
+    let a_diff = (a.diff_minus_one & 0xFFFF) as u64;
+    let a_prev_low = (a.prev_low & 0xFF_FFFF) as u64;
+    let b_prev_low = (b.prev_low & 0xFF_FFFF) as u64;
+    let b_diff = (b.diff_minus_one & 0xFFFF) as u64;
+    let ts0 = (clk & 0x0000_FFFF_FFFF_FFFF) | (a_diff << 48);
+    let ts1 = a_prev_low | (b_prev_low << 24) | (b_diff << 48);
+    (ts0, ts1)
+}
+
+#[inline(always)]
+fn pack_c_ts(c: RegisterAccessRecord, extra_u8: u8) -> u64 {
+    let c_prev_low = (c.prev_low & 0xFF_FFFF) as u64;
+    let c_diff = (c.diff_minus_one & 0xFFFF) as u64;
+    c_prev_low | (c_diff << 24) | ((extra_u8 as u64) << 40)
+}
+
+#[inline(always)]
+fn pack_mem_ts_imm16(mem_prev_ts: u64, imm: u64) -> u64 {
+    debug_assert!(mem_prev_ts < (1u64 << 48), "mem_prev_ts exceeds 48 bits: {mem_prev_ts:#x}");
+    let imm_i64 = imm as i64;
+    debug_assert!(
+        imm_i64 >= i16::MIN as i64 && imm_i64 <= i16::MAX as i64,
+        "load/store immediate out of i16 range: {imm_i64}"
+    );
+    let imm_u16 = (imm_i64 as i16) as u16;
+    (mem_prev_ts & 0x0000_FFFF_FFFF_FFFF) | ((imm_u16 as u64) << 48)
 }
 
 #[inline(always)]
@@ -379,37 +407,29 @@ macro_rules! impl_packed_core_chip {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RiscvAddiGpuEvent {
-    clk: u64,
-    pc: u64,
     a_prev_value: u64,
     b_prev_value: u64,
     c_imm: u64,
-    add_val: u64,
-    a_ts_packed: u64,
-    b_ts_packed: u64,
-    op_b: u32,
-    flags: u32,
+    pc_flags: u64,
+    ts0: u64,
+    ts1: u64,
 }
-const _: () = assert!(size_of::<RiscvAddiGpuEvent>() == 72);
+const _: () = assert!(size_of::<RiscvAddiGpuEvent>() == 48);
 
 #[inline(always)]
 fn pack_addi_event(
     (ev, rec): &(sp1_core_executor::events::AluEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvAddiGpuEvent {
-    let (a_prev_value, a_ts_packed) = pack_reg_ts(rec.a);
-    let (b_prev_value, b_ts_packed) = pack_reg_ts(rec.b);
-    let flags = (rec.op_a as u32) | (u32::from(!rec.is_untrusted) << 8);
+    debug_assert_eq!(rec.b.prev_value, ev.b);
+    debug_assert_eq!(rec.op_c, ev.c);
+    let (ts0, ts1) = pack_clk_ab_ts(ev.clk, rec.a, rec.b);
     RiscvAddiGpuEvent {
-        clk: ev.clk,
-        pc: ev.pc,
-        a_prev_value,
-        b_prev_value,
+        a_prev_value: rec.a.prev_value,
+        b_prev_value: rec.b.prev_value,
         c_imm: rec.op_c,
-        add_val: ev.b.wrapping_add(ev.c),
-        a_ts_packed,
-        b_ts_packed,
-        op_b: rec.op_b as u32,
-        flags,
+        pc_flags: pack_pc_flags(ev.pc, rec.op_a, rec.op_b, !rec.is_untrusted, 0),
+        ts0,
+        ts1,
     }
 }
 
@@ -428,44 +448,31 @@ impl_packed_core_chip!(
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RiscvAddGpuEvent {
-    clk: u64,
-    pc: u64,
     a_prev_value: u64,
     b_prev_value: u64,
     c_prev_value: u64,
-    add_val: u64,
-    a_ts_packed: u64,
-    b_ts_packed: u64,
-    c_ts_packed: u64,
-    op_b: u32,
-    op_c: u32,
-    flags: u32,
-    _pad: u32,
+    pc_flags: u64,
+    ts0: u64,
+    ts1: u64,
+    ts2: u64,
 }
-const _: () = assert!(size_of::<RiscvAddGpuEvent>() == 88);
+const _: () = assert!(size_of::<RiscvAddGpuEvent>() == 56);
 
 #[inline(always)]
 fn pack_add_event(
     (ev, rec): &(sp1_core_executor::events::AluEvent, sp1_core_executor::RTypeRecord),
 ) -> RiscvAddGpuEvent {
-    let (a_prev_value, a_ts_packed) = pack_reg_ts(rec.a);
-    let (b_prev_value, b_ts_packed) = pack_reg_ts(rec.b);
-    let (c_prev_value, c_ts_packed) = pack_reg_ts(rec.c);
-    let flags = (rec.op_a as u32) | (u32::from(!rec.is_untrusted) << 8);
+    debug_assert_eq!(rec.b.prev_value, ev.b);
+    debug_assert_eq!(rec.c.prev_value, ev.c);
+    let (ts0, ts1) = pack_clk_ab_ts(ev.clk, rec.a, rec.b);
     RiscvAddGpuEvent {
-        clk: ev.clk,
-        pc: ev.pc,
-        a_prev_value,
-        b_prev_value,
-        c_prev_value,
-        add_val: ev.b.wrapping_add(ev.c),
-        a_ts_packed,
-        b_ts_packed,
-        c_ts_packed,
-        op_b: rec.op_b as u32,
-        op_c: rec.op_c as u32,
-        flags,
-        _pad: 0,
+        a_prev_value: rec.a.prev_value,
+        b_prev_value: rec.b.prev_value,
+        c_prev_value: rec.c.prev_value,
+        pc_flags: pack_pc_flags(ev.pc, rec.op_a, rec.op_b, !rec.is_untrusted, rec.op_c as u16),
+        ts0,
+        ts1,
+        ts2: pack_c_ts(rec.c, 0),
     }
 }
 
@@ -484,58 +491,45 @@ impl_packed_core_chip!(
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RiscvBitwiseGpuEvent {
-    clk: u64,
-    pc: u64,
     a_prev_value: u64,
     b_prev_value: u64,
-    op_c_word: u64,
-    c_prev_value: u64,
-    res_a: u64,
-    a_ts_packed: u64,
-    b_ts_packed: u64,
-    c_ts_packed: u64,
-    b_low_bytes: u32,
-    c_low_bytes: u32,
-    op_b: u32,
-    flags: u32,
+    c_word: u64,
+    pc_flags: u64,
+    ts0: u64,
+    ts1: u64,
+    ts2: u64,
 }
-const _: () = assert!(size_of::<RiscvBitwiseGpuEvent>() == 96);
+const _: () = assert!(size_of::<RiscvBitwiseGpuEvent>() == 56);
 
 #[inline(always)]
 fn pack_bitwise_event(
     (ev, rec): &(sp1_core_executor::events::AluEvent, sp1_core_executor::ALUTypeRecord),
 ) -> RiscvBitwiseGpuEvent {
-    let (a_prev_value, a_ts_packed) = pack_reg_ts(rec.a);
-    let (b_prev_value, b_ts_packed) = pack_reg_ts(rec.b);
-    let (imm_c, c_prev_value, c_ts_packed) = if rec.is_imm {
-        (1u32, rec.op_c, 0u64)
+    debug_assert_eq!(rec.b.prev_value, ev.b);
+    let (c_word, ts2) = if rec.is_imm {
+        debug_assert_eq!(rec.op_c, ev.c);
+        (rec.op_c, 0u64)
     } else {
-        let (v, ts) = pack_reg_ts(rec.c);
-        (0u32, v, ts)
+        debug_assert_eq!(rec.c.prev_value, ev.c);
+        debug_assert!(rec.op_c < 32);
+        (rec.c.prev_value, pack_c_ts(rec.c, rec.op_c as u8))
     };
-    let op_tag: u32 = match ev.opcode {
+    let op_tag: u16 = match ev.opcode {
         Opcode::XOR => 0,
         Opcode::OR => 1,
         Opcode::AND => 2,
         _ => 3,
     };
-    let flags =
-        (rec.op_a as u32) | (u32::from(!rec.is_untrusted) << 8) | (imm_c << 9) | (op_tag << 10);
+    let extra5 = u16::from(rec.is_imm) | (op_tag << 1);
+    let (ts0, ts1) = pack_clk_ab_ts(ev.clk, rec.a, rec.b);
     RiscvBitwiseGpuEvent {
-        clk: ev.clk,
-        pc: ev.pc,
-        a_prev_value,
-        b_prev_value,
-        op_c_word: rec.op_c,
-        c_prev_value,
-        res_a: ev.a,
-        a_ts_packed,
-        b_ts_packed,
-        c_ts_packed,
-        b_low_bytes: pack_u16_low_bytes(ev.b),
-        c_low_bytes: pack_u16_low_bytes(ev.c),
-        op_b: rec.op_b as u32,
-        flags,
+        a_prev_value: rec.a.prev_value,
+        b_prev_value: rec.b.prev_value,
+        c_word,
+        pc_flags: pack_pc_flags(ev.pc, rec.op_a, rec.op_b, !rec.is_untrusted, extra5),
+        ts0,
+        ts1,
+        ts2,
     }
 }
 
@@ -554,28 +548,23 @@ impl_packed_core_chip!(
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RiscvBranchGpuEvent {
-    clk: u64,
-    pc: u64,
-    next_pc: u64,
     a_prev_value: u64,
     b_prev_value: u64,
     c_imm: u64,
-    ev_a: u64,
-    ev_b: u64,
-    a_ts_packed: u64,
-    b_ts_packed: u64,
-    op_b: u32,
-    flags: u32,
+    pc_flags: u64,
+    ts0: u64,
+    ts1: u64,
 }
-const _: () = assert!(size_of::<RiscvBranchGpuEvent>() == 88);
+const _: () = assert!(size_of::<RiscvBranchGpuEvent>() == 48);
 
 #[inline(always)]
 fn pack_branch_event(
     (ev, rec): &(sp1_core_executor::events::BranchEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvBranchGpuEvent {
-    let (a_prev_value, a_ts_packed) = pack_reg_ts(rec.a);
-    let (b_prev_value, b_ts_packed) = pack_reg_ts(rec.b);
-    let op_tag: u32 = match ev.opcode {
+    debug_assert_eq!(rec.a.prev_value, ev.a);
+    debug_assert_eq!(rec.b.prev_value, ev.b);
+    debug_assert_eq!(rec.op_c, ev.c);
+    let op_tag: u16 = match ev.opcode {
         Opcode::BEQ => 0,
         Opcode::BNE => 1,
         Opcode::BLT => 2,
@@ -584,20 +573,14 @@ fn pack_branch_event(
         Opcode::BGEU => 5,
         _ => unreachable!("unexpected branch opcode {:?}", ev.opcode),
     };
-    let flags = (rec.op_a as u32) | (u32::from(!rec.is_untrusted) << 8) | (op_tag << 9);
+    let (ts0, ts1) = pack_clk_ab_ts(ev.clk, rec.a, rec.b);
     RiscvBranchGpuEvent {
-        clk: ev.clk,
-        pc: ev.pc,
-        next_pc: ev.next_pc,
-        a_prev_value,
-        b_prev_value,
+        a_prev_value: rec.a.prev_value,
+        b_prev_value: rec.b.prev_value,
         c_imm: rec.op_c,
-        ev_a: ev.a,
-        ev_b: ev.b,
-        a_ts_packed,
-        b_ts_packed,
-        op_b: rec.op_b as u32,
-        flags,
+        pc_flags: pack_pc_flags(ev.pc, rec.op_a, rec.op_b, !rec.is_untrusted, op_tag),
+        ts0,
+        ts1,
     }
 }
 
@@ -616,45 +599,33 @@ impl_packed_core_chip!(
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RiscvLoadStoreDoubleGpuEvent {
-    clk: u64,
-    pc: u64,
     a_prev_value: u64,
     b_prev_value: u64,
-    c_imm: u64,
     mem_prev_value: u64,
-    mem_prev_ts: u64,
-    mem_cur_ts: u64,
-    addr: u64,
-    a_ts_packed: u64,
-    b_ts_packed: u64,
-    op_b: u32,
-    flags: u32,
+    pc_flags: u64,
+    ts0: u64,
+    ts1: u64,
+    mem_ts_imm: u64,
 }
-const _: () = assert!(size_of::<RiscvLoadStoreDoubleGpuEvent>() == 96);
+const _: () = assert!(size_of::<RiscvLoadStoreDoubleGpuEvent>() == 56);
 
 #[inline(always)]
 fn pack_load_store_double_event(
     (ev, rec): &(sp1_core_executor::events::MemInstrEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvLoadStoreDoubleGpuEvent {
-    let (a_prev_value, a_ts_packed) = pack_reg_ts(rec.a);
-    let (b_prev_value, b_ts_packed) = pack_reg_ts(rec.b);
+    debug_assert_eq!(rec.b.prev_value, ev.b);
+    debug_assert_eq!(rec.op_c, ev.c);
     let mem_prev = ev.mem_access.previous_record();
-    let mem_cur = ev.mem_access.current_record();
-    let flags = (rec.op_a as u32) | (u32::from(!rec.is_untrusted) << 8);
+    debug_assert_eq!(ev.mem_access.current_record().timestamp, ev.clk + 1);
+    let (ts0, ts1) = pack_clk_ab_ts(ev.clk, rec.a, rec.b);
     RiscvLoadStoreDoubleGpuEvent {
-        clk: ev.clk,
-        pc: ev.pc,
-        a_prev_value,
-        b_prev_value,
-        c_imm: rec.op_c,
+        a_prev_value: rec.a.prev_value,
+        b_prev_value: rec.b.prev_value,
         mem_prev_value: mem_prev.value,
-        mem_prev_ts: mem_prev.timestamp,
-        mem_cur_ts: mem_cur.timestamp,
-        addr: ev.b.wrapping_add(ev.c),
-        a_ts_packed,
-        b_ts_packed,
-        op_b: rec.op_b as u32,
-        flags,
+        pc_flags: pack_pc_flags(ev.pc, rec.op_a, rec.op_b, !rec.is_untrusted, 0),
+        ts0,
+        ts1,
+        mem_ts_imm: pack_mem_ts_imm16(mem_prev.timestamp, rec.op_c),
     }
 }
 
@@ -681,49 +652,35 @@ impl_packed_core_chip!(
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RiscvLoadByteGpuEvent {
-    clk: u64,
-    pc: u64,
     a_prev_value: u64,
     b_prev_value: u64,
-    c_imm: u64,
     mem_prev_value: u64,
-    mem_prev_ts: u64,
-    mem_cur_ts: u64,
-    addr: u64,
-    mem_val: u64,
-    a_ts_packed: u64,
-    b_ts_packed: u64,
-    op_b: u32,
-    flags: u32,
+    pc_flags: u64,
+    ts0: u64,
+    ts1: u64,
+    mem_ts_imm: u64,
 }
-const _: () = assert!(size_of::<RiscvLoadByteGpuEvent>() == 104);
+const _: () = assert!(size_of::<RiscvLoadByteGpuEvent>() == 56);
 
 #[inline(always)]
 fn pack_load_byte_event(
     (ev, rec): &(sp1_core_executor::events::MemInstrEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvLoadByteGpuEvent {
-    let (a_prev_value, a_ts_packed) = pack_reg_ts(rec.a);
-    let (b_prev_value, b_ts_packed) = pack_reg_ts(rec.b);
+    debug_assert_eq!(rec.b.prev_value, ev.b);
+    debug_assert_eq!(rec.op_c, ev.c);
     let mem_prev = ev.mem_access.previous_record();
-    let mem_cur = ev.mem_access.current_record();
-    let flags = (rec.op_a as u32)
-        | (u32::from(!rec.is_untrusted) << 8)
-        | (u32::from(ev.opcode == Opcode::LB) << 9);
+    debug_assert_eq!(ev.mem_access.value(), mem_prev.value);
+    debug_assert_eq!(ev.mem_access.current_record().timestamp, ev.clk + 1);
+    let (ts0, ts1) = pack_clk_ab_ts(ev.clk, rec.a, rec.b);
+    let is_lb = u16::from(ev.opcode == Opcode::LB);
     RiscvLoadByteGpuEvent {
-        clk: ev.clk,
-        pc: ev.pc,
-        a_prev_value,
-        b_prev_value,
-        c_imm: rec.op_c,
+        a_prev_value: rec.a.prev_value,
+        b_prev_value: rec.b.prev_value,
         mem_prev_value: mem_prev.value,
-        mem_prev_ts: mem_prev.timestamp,
-        mem_cur_ts: mem_cur.timestamp,
-        addr: ev.b.wrapping_add(ev.c),
-        mem_val: ev.mem_access.value(),
-        a_ts_packed,
-        b_ts_packed,
-        op_b: rec.op_b as u32,
-        flags,
+        pc_flags: pack_pc_flags(ev.pc, rec.op_a, rec.op_b, !rec.is_untrusted, is_lb),
+        ts0,
+        ts1,
+        mem_ts_imm: pack_mem_ts_imm16(mem_prev.timestamp, rec.op_c),
     }
 }
 
@@ -742,48 +699,34 @@ impl_packed_core_chip!(
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RiscvStoreByteGpuEvent {
-    clk: u64,
-    pc: u64,
     a_prev_value: u64,
     b_prev_value: u64,
-    c_imm: u64,
     mem_prev_value: u64,
-    mem_prev_ts: u64,
-    mem_cur_ts: u64,
-    addr: u64,
-    mem_val: u64,
-    a_ts_packed: u64,
-    b_ts_packed: u64,
-    op_b: u32,
-    flags: u32,
+    pc_flags: u64,
+    ts0: u64,
+    ts1: u64,
+    mem_ts_imm: u64,
 }
-const _: () = assert!(size_of::<RiscvStoreByteGpuEvent>() == 104);
+const _: () = assert!(size_of::<RiscvStoreByteGpuEvent>() == 56);
 
 #[inline(always)]
 fn pack_store_byte_event(
     (ev, rec): &(sp1_core_executor::events::MemInstrEvent, sp1_core_executor::ITypeRecord),
 ) -> RiscvStoreByteGpuEvent {
-    let (a_prev_value, a_ts_packed) = pack_reg_ts(rec.a);
-    let (b_prev_value, b_ts_packed) = pack_reg_ts(rec.b);
+    debug_assert_eq!(rec.a.prev_value, ev.a);
+    debug_assert_eq!(rec.b.prev_value, ev.b);
+    debug_assert_eq!(rec.op_c, ev.c);
     let mem_prev = ev.mem_access.previous_record();
-    let mem_cur = ev.mem_access.current_record();
-    let reg_low_byte = (ev.a & 0xFF) as u32;
-    let flags = (rec.op_a as u32) | (u32::from(!rec.is_untrusted) << 8) | (reg_low_byte << 16);
+    debug_assert_eq!(ev.mem_access.current_record().timestamp, ev.clk + 1);
+    let (ts0, ts1) = pack_clk_ab_ts(ev.clk, rec.a, rec.b);
     RiscvStoreByteGpuEvent {
-        clk: ev.clk,
-        pc: ev.pc,
-        a_prev_value,
-        b_prev_value,
-        c_imm: rec.op_c,
+        a_prev_value: rec.a.prev_value,
+        b_prev_value: rec.b.prev_value,
         mem_prev_value: mem_prev.value,
-        mem_prev_ts: mem_prev.timestamp,
-        mem_cur_ts: mem_cur.timestamp,
-        addr: ev.b.wrapping_add(ev.c),
-        mem_val: ev.mem_access.value(),
-        a_ts_packed,
-        b_ts_packed,
-        op_b: rec.op_b as u32,
-        flags,
+        pc_flags: pack_pc_flags(ev.pc, rec.op_a, rec.op_b, !rec.is_untrusted, 0),
+        ts0,
+        ts1,
+        mem_ts_imm: pack_mem_ts_imm16(mem_prev.timestamp, rec.op_c),
     }
 }
 
@@ -824,6 +767,7 @@ mod tests {
         clk: u64,
         pos: u64,
         cross_high: bool,
+        value: u64,
     ) -> sp1_core_executor::events::RegisterAccessRecord {
         let cur_ts = clk + pos;
         let prev_ts = if cross_high && (cur_ts >> 24) > 0 {
@@ -835,7 +779,7 @@ mod tests {
         };
         sp1_core_executor::events::RegisterAccessRecord::from_memory_record(MemoryRecordEnum::Read(
             MemoryReadRecord {
-                value: rng.gen(),
+                value,
                 timestamp: cur_ts,
                 prev_timestamp: prev_ts,
                 prev_page_prot_record: None,
@@ -873,8 +817,9 @@ mod tests {
         clk: u64,
         is_write: bool,
         cross_high: bool,
+        write_val: Option<u64>,
     ) -> MemoryRecordEnum {
-        let cur_ts = clk + 3;
+        let cur_ts = clk + 1;
         let prev_ts = if cross_high && (cur_ts >> 24) > 0 {
             let hi_delta = 1 + (rng.gen::<u64>() % (cur_ts >> 24).min(1000));
             (((cur_ts >> 24) - hi_delta) << 24) | (rng.gen::<u64>() & 0xFF_FFFF)
@@ -884,10 +829,11 @@ mod tests {
             cur_ts - delta
         };
         if is_write {
+            let prev_value: u64 = rng.gen();
             MemoryRecordEnum::Write(MemoryWriteRecord {
-                value: rng.gen(),
+                value: write_val.unwrap_or_else(|| rng.gen()),
                 timestamp: cur_ts,
-                prev_value: rng.gen(),
+                prev_value,
                 prev_timestamp: prev_ts,
                 prev_page_prot_record: None,
             })
@@ -908,14 +854,14 @@ mod tests {
     }
 
     fn rand_addr_pair(rng: &mut StdRng, align8: bool) -> (u64, u64) {
-        // Ensure b.wrapping_add(c) is in [2^16, 2^48)
+        // Ensure b.wrapping_add(c) is in [2^16, 2^48) with a 12-bit signed immediate.
         let mut target = (rng.gen::<u64>() & 0x0000_FFFF_FFFF_FFFF).max(1 << 17);
         if align8 {
             target &= !7u64;
         }
-        let c = rng.gen::<u64>() & 0xFFFF_FFFF;
-        let b = target.wrapping_sub(c);
-        (b, c)
+        let imm12 = (rng.gen_range(-2048i16..=2047i16)) as i64 as u64;
+        let b = target.wrapping_sub(imm12);
+        (b, imm12)
     }
 
     async fn assert_chip_matches_cpu<C>(
@@ -981,9 +927,9 @@ mod tests {
                 ),
                 ITypeRecord {
                     op_a,
-                    a: rand_reg_write(rng, clk, 1, cross),
+                    a: rand_reg_write(rng, clk, 4, cross),
                     op_b,
-                    b: rand_reg_read(rng, clk, 2, cross),
+                    b: rand_reg_read(rng, clk, 3, cross, b_val),
                     op_c: c_val,
                     is_untrusted,
                 },
@@ -1002,11 +948,11 @@ mod tests {
                 ),
                 RTypeRecord {
                     op_a,
-                    a: rand_reg_write(rng, clk, 1, cross),
+                    a: rand_reg_write(rng, clk, 4, cross),
                     op_b,
-                    b: rand_reg_read(rng, clk, 2, cross),
+                    b: rand_reg_read(rng, clk, 3, cross, b_val),
                     op_c: op_c_reg,
-                    c: rand_reg_read(rng, clk, 3, cross),
+                    c: rand_reg_read(rng, clk, 2, cross, c_val),
                     is_untrusted,
                 },
             ));
@@ -1024,14 +970,14 @@ mod tests {
                 AluEvent::new(clk, pc, bw_op, bw_a, b_val, c_val, op_a == 0),
                 ALUTypeRecord {
                     op_a,
-                    a: rand_reg_write(rng, clk, 1, cross),
+                    a: rand_reg_write(rng, clk, 4, cross),
                     op_b,
-                    b: rand_reg_read(rng, clk, 2, cross),
+                    b: rand_reg_read(rng, clk, 3, cross, b_val),
                     op_c: if is_imm { c_val } else { op_c_reg as u64 },
                     c: if is_imm {
                         sp1_core_executor::events::RegisterAccessRecord::default()
                     } else {
-                        rand_reg_read(rng, clk, 3, cross)
+                        rand_reg_read(rng, clk, 2, cross, c_val)
                     },
                     is_imm,
                     is_untrusted,
@@ -1051,7 +997,17 @@ mod tests {
                 5 => (0u64, u64::MAX),                              // extremes
                 _ => (rng.gen(), rng.gen()),
             };
-            let next_pc = (rng.gen::<u64>() & 0x0000_FFFF_FFFF_FFFC).max(4);
+            let br_imm = (rng.gen_range(-2048i16..=2047i16) * 2) as i64 as u64;
+            let branching = match br_op {
+                Opcode::BEQ => br_a == br_b,
+                Opcode::BNE => br_a != br_b,
+                Opcode::BLT => (br_a as i64) < (br_b as i64),
+                Opcode::BGE => (br_a as i64) >= (br_b as i64),
+                Opcode::BLTU => br_a < br_b,
+                Opcode::BGEU => br_a >= br_b,
+                _ => unreachable!(),
+            };
+            let next_pc = if branching { pc.wrapping_add(br_imm) } else { pc.wrapping_add(4) };
             record.branch_events.push((
                 BranchEvent {
                     clk,
@@ -1060,15 +1016,15 @@ mod tests {
                     opcode: br_op,
                     a: br_a,
                     b: br_b,
-                    c: c_val,
+                    c: br_imm,
                     op_a_0: op_a == 0,
                 },
                 ITypeRecord {
                     op_a,
-                    a: rand_reg_write(rng, clk, 1, cross),
+                    a: rand_reg_read(rng, clk, 4, cross, br_a),
                     op_b,
-                    b: rand_reg_read(rng, clk, 2, cross),
-                    op_c: c_val,
+                    b: rand_reg_read(rng, clk, 3, cross, br_b),
+                    op_c: br_imm,
                     is_untrusted,
                 },
             ));
@@ -1084,35 +1040,36 @@ mod tests {
                     ld_b,
                     ld_c,
                     op_a == 0,
-                    rand_mem_access(rng, clk, false, cross),
+                    rand_mem_access(rng, clk, false, cross, None),
                 ),
                 ITypeRecord {
                     op_a,
-                    a: rand_reg_write(rng, clk, 1, cross),
+                    a: rand_reg_write(rng, clk, 4, cross),
                     op_b,
-                    b: rand_reg_read(rng, clk, 2, cross),
+                    b: rand_reg_read(rng, clk, 3, cross, ld_b),
                     op_c: ld_c,
                     is_untrusted,
                 },
             ));
 
             let (sd_b, sd_c) = rand_addr_pair(rng, true);
+            let sd_a: u64 = rng.gen();
             record.memory_store_double_events.push((
                 MemInstrEvent::new(
                     clk,
                     pc,
                     Opcode::SD,
-                    rng.gen(),
+                    sd_a,
                     sd_b,
                     sd_c,
                     op_a == 0,
-                    rand_mem_access(rng, clk, true, cross),
+                    rand_mem_access(rng, clk, true, cross, Some(sd_a)),
                 ),
                 ITypeRecord {
                     op_a,
-                    a: rand_reg_write(rng, clk, 1, cross),
+                    a: rand_reg_read(rng, clk, 4, cross, sd_a),
                     op_b,
-                    b: rand_reg_read(rng, clk, 2, cross),
+                    b: rand_reg_read(rng, clk, 3, cross, sd_b),
                     op_c: sd_c,
                     is_untrusted,
                 },
@@ -1130,13 +1087,13 @@ mod tests {
                     lb_b,
                     lb_c,
                     op_a == 0,
-                    rand_mem_access(rng, clk, false, cross),
+                    rand_mem_access(rng, clk, false, cross, None),
                 ),
                 ITypeRecord {
                     op_a,
-                    a: rand_reg_write(rng, clk, 1, cross),
+                    a: rand_reg_write(rng, clk, 4, cross),
                     op_b,
-                    b: rand_reg_read(rng, clk, 2, cross),
+                    b: rand_reg_read(rng, clk, 3, cross, lb_b),
                     op_c: lb_c,
                     is_untrusted,
                 },
@@ -1144,22 +1101,20 @@ mod tests {
 
             // StoreByte (all 8 byte offsets, low/high byte negative/positive increment)
             let (sb_b, sb_c) = rand_addr_pair(rng, false);
+            let sb_a: u64 = rng.gen();
+            let sb_addr = sb_b.wrapping_add(sb_c);
+            let mut sb_mem = rand_mem_access(rng, clk, true, cross, None);
+            if let MemoryRecordEnum::Write(ref mut w) = sb_mem {
+                let shift = (sb_addr % 8) * 8;
+                w.value = ((sb_a & 0xFF) << shift) | (w.prev_value & !(0xFF << shift));
+            }
             record.memory_store_byte_events.push((
-                MemInstrEvent::new(
-                    clk,
-                    pc,
-                    Opcode::SB,
-                    rng.gen(),
-                    sb_b,
-                    sb_c,
-                    op_a == 0,
-                    rand_mem_access(rng, clk, true, cross),
-                ),
+                MemInstrEvent::new(clk, pc, Opcode::SB, sb_a, sb_b, sb_c, op_a == 0, sb_mem),
                 ITypeRecord {
                     op_a,
-                    a: rand_reg_write(rng, clk, 1, cross),
+                    a: rand_reg_read(rng, clk, 4, cross, sb_a),
                     op_b,
-                    b: rand_reg_read(rng, clk, 2, cross),
+                    b: rand_reg_read(rng, clk, 3, cross, sb_b),
                     op_c: sb_c,
                     is_untrusted,
                 },
