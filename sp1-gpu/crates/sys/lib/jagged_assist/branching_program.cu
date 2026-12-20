@@ -549,11 +549,89 @@ __device__ __forceinline__ void blockReduceSum2(
     }
 }
 
+// Helper: compute Phase-1 linear vectors `v_n0` and `v_half2` for fixed `(b, r, i, c_bit)`.
+// Note: all 6 backward intermediates are recoverable from `(v_n0, v_half2)` with 4 subtractions:
+//   db_i = v_half2.s[0] - v_n0.s[0],   dnext0 = v_n0.s[0] - db_i,
+//   dd_i = v_half2.s[1] - v_n0.s[1],   dnext1 = v_n0.s[1] - dd_i,
+//   de_1mi = v_n0.s[2],                dg_1mi = v_n0.s[3].
+template<typename EF>
+__device__ __forceinline__ void phase1LinearVecs(
+    const State4& b,
+    const EF& r,
+    const EF& i,
+    bool c_bit,
+    State4& v_n0,
+    State4& v_half2) {
+    const EF p0 = b.s[0] * r;
+    const EF p1 = b.s[1] * r;
+    const EF p2 = b.s[2] * r;
+    const EF p3 = b.s[3] * r;
+    const EF du0 = b.s[0] - p0;
+    const EF du1 = p0 + b.s[1] - p1;
+    const EF du2 = p1;
+    const EF dv0 = b.s[2] - p2;
+    const EF dv1 = p2 + b.s[3] - p3;
+    const EF dv2 = p3;
+
+    EF db_i, dd_i, de_1mi, dg_1mi, dnext0, dnext1;
+    if (!c_bit) {
+        db_i = du1 * i;
+        dd_i = EF::zero();
+        de_1mi = dv0 - dv0 * i;
+        dg_1mi = dv2 - dv2 * i;
+        dnext0 = du0 + (dv1 - du0) * i;
+        dnext1 = du2 - du2 * i;
+    } else {
+        db_i = du0 * i;
+        dd_i = du2 * i;
+        de_1mi = EF::zero();
+        dg_1mi = dv1 - dv1 * i;
+        dnext0 = dv0 * i;
+        dnext1 = du1 + (dv2 - du1) * i;
+    }
+
+    v_n0.s[0] = db_i + dnext0;
+    v_n0.s[1] = dd_i + dnext1;
+    v_n0.s[2] = de_1mi;
+    v_n0.s[3] = dg_1mi;
+
+    v_half2.s[0] = db_i + v_n0.s[0];
+    v_half2.s[1] = dd_i + v_n0.s[1];
+    v_half2.s[2] = (de_1mi + de_1mi) + dnext0;
+    v_half2.s[3] = (dg_1mi + dg_1mi) + dnext1;
+}
+
+template<typename EF>
+__device__ __forceinline__ State4 phase1AdvanceBotFromVecs(
+    const State4& v_n0,
+    const State4& v_half2,
+    const EF& alpha) {
+    const EF db_i = v_half2.s[0] - v_n0.s[0];
+    const EF dd_i = v_half2.s[1] - v_n0.s[1];
+    const EF dnext0 = v_n0.s[0] - db_i;
+    const EF dnext1 = v_n0.s[1] - dd_i;
+    const EF t0 = dnext0 * alpha;
+    const EF t1 = dnext1 * alpha;
+    State4 out;
+    out.s[0] = db_i + (dnext0 - t0);
+    out.s[1] = dd_i + (dnext1 - t1);
+    out.s[2] = v_n0.s[2] + t0;
+    out.s[3] = v_n0.s[3] + t1;
+    return out;
+}
+
+__device__ __forceinline__ kb31_extension_t dotState4(const State4& a, const State4& b) {
+    return a.s[0] * b.s[0] + a.s[1] * b.s[1] + a.s[2] * b.s[2] + a.s[3] * b.s[3];
+}
+
 // Fused O(L) jagged evaluation sumcheck kernel.
-// Runs all 2 * prefix_sum_length rounds on device with one top-down pass per phase and O(1)
-// factored dual bottom-vector updates per round. Launched with blockDim.x == 512 (single-block
-// non-cooperative launch for num_columns <= 2048 to eliminate grid-wide cooperative barriers
-// and allow concurrent execution alongside other shards; cooperative launch for larger grids).
+// Runs all 2 * prefix_sum_length rounds on device with one top-down pass per phase:
+// - Phase 1 exploits trailing zeros of `curr_bits` (single shared `bot` + 4-mul accumulation),
+//   followed by a 7-bit (128-entry) SMEM `bot` LUT (zero `bot_buf` traffic & zero per-column
+//   `applyLayerBackward`), then fused single-pass `bot`/`weight` updates for deeper rounds.
+// - Phase 2 exploits that `bot` is 100% column-independent (depends only on `z_row, z_index,
+//   next_rho, alpha`), computing dual vectors `v0, v1` once on thread 0 and accumulating
+//   `S0, S1` with only 4 EF muls/col and zero `bot_buf` traffic.
 template<typename F, typename EF, typename Challenger, int MAX_THREADS = 512>
 __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
     const uint64_t* __restrict__ curr_bits,
@@ -574,6 +652,8 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
 ) {
     constexpr int MAX_LAYERS = 64;
     constexpr int MAX_COOP_BLOCKS = 64;
+    constexpr int MAX_LUT_BITS = 7;              // up to 2^7 = 128 (bot, c_bit) entries
+    constexpr int MAX_LUT_ENTRIES = 1 << MAX_LUT_BITS; // 128
 
     const int num_layers = static_cast<int>(max(z_index_length, z_row_length)) + 1;
     const int P = static_cast<int>(prefix_sum_length);
@@ -582,7 +662,7 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
     const int nblocks = gridDim.x;
     const size_t gid = static_cast<size_t>(bid) * blockDim.x + tid;
     const size_t gstride = static_cast<size_t>(nblocks) * blockDim.x;
-    const bool single_col_per_thread = (num_columns <= gstride);
+    const bool single_col = (num_columns <= gstride);
 
     __shared__ EF s_z_row[MAX_LAYERS];
     __shared__ EF s_z_index[MAX_LAYERS];
@@ -591,6 +671,13 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
     __shared__ EF s_coeffs[3];
     __shared__ EF s_alpha;
     __shared__ sp1_duplex::PackedDuplexState s_ch;
+    __shared__ uint64_t s_or_warp[32];
+    __shared__ int s_tz_curr;
+
+    // 24 KiB SMEM LUT for Phase 1 (reused in Phase 2 for shared `cur_b`, `v0`, `v1`, `v01`).
+    __shared__ State4 s_bot[MAX_LUT_ENTRIES];
+    __shared__ State4 s_v0[MAX_LUT_ENTRIES];
+    __shared__ State4 s_vh[MAX_LUT_ENTRIES];
 
     kb31_t sponge_lane = kb31_t::zero();
     if constexpr (std::is_same_v<Challenger, DuplexChallenger>) {
@@ -612,7 +699,40 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
         s_z_index[l] = (l < (int)z_index_length) ? EF::load(z_index, (int)z_index_length - 1 - l) : EF::zero();
         s_next_rho[l] = EF::zero();
     }
+
+    // Compute `tz_curr` = trailing zero count of bitwise-OR of all `curr_bits` (for single-block).
+    uint64_t local_or = 0ULL;
+    if (nblocks == 1) {
+        for (size_t col = tid; col < num_columns; col += blockDim.x) {
+            local_or |= curr_bits[col];
+        }
+        uint32_t lo = static_cast<uint32_t>(local_or);
+        uint32_t hi = static_cast<uint32_t>(local_or >> 32);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            lo |= __shfl_xor_sync(0xffffffffu, lo, off);
+            hi |= __shfl_xor_sync(0xffffffffu, hi, off);
+        }
+        if ((tid & 31) == 0) {
+            s_or_warp[tid >> 5] = (static_cast<uint64_t>(hi) << 32) | lo;
+        }
+    }
     __syncthreads();
+    if (tid == 0) {
+        if (nblocks == 1) {
+            uint64_t all_or = 0ULL;
+            const int nwarps = blockDim.x >> 5;
+            for (int w = 0; w < nwarps; w++) {
+                all_or |= s_or_warp[w];
+            }
+            s_tz_curr = (all_or == 0ULL) ? P : (__ffsll(static_cast<long long>(all_or)) - 1);
+        } else {
+            s_tz_curr = 0;
+        }
+        s_bot[0] = {EF::one(), EF::zero(), EF::zero(), EF::zero()};
+    }
+    __syncthreads();
+    const int tz_curr = s_tz_curr;
 
     EF* top_buf = scratch;
     EF* bot_buf = top_buf + static_cast<size_t>(num_layers) * 4 * num_columns;
@@ -740,14 +860,14 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
         __syncthreads();
     };
 
-    // Register-resident column state when `num_columns <= gstride` (zero bot/weight global traffic).
+    // Register-resident column state when `single_col` is true (`num_columns <= gstride`).
     uint64_t reg_cb = 0ULL;
     uint64_t reg_nb = 0ULL;
-    State4 reg_b = {EF::one(), EF::zero(), EF::zero(), EF::zero()};
     EF reg_w = EF::zero();
+    State4 reg_b = {EF::one(), EF::zero(), EF::zero(), EF::zero()};
 
     // ==================== PHASE 1: rounds 0 .. P - 1 (varying next_prefix_sum) ====================
-    if (single_col_per_thread) {
+    if (single_col) {
         if (gid < num_columns) {
             reg_cb = curr_bits[gid];
             reg_nb = next_bits[gid];
@@ -755,8 +875,8 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
             for (int l = num_layers - 1; l >= 0; l--) {
                 storeTop(l, gid, st);
                 if (l > 0) {
-                    bool c_bit = (l < P) ? (((reg_cb >> l) & 1ULL) != 0) : false;
-                    bool n_bit = (l < P) ? (((reg_nb >> l) & 1ULL) != 0) : false;
+                    const bool c_bit = (l < P) ? (((reg_cb >> l) & 1ULL) != 0) : false;
+                    const bool n_bit = (l < P) ? (((reg_nb >> l) & 1ULL) != 0) : false;
                     st = applyLayerForward(st, s_z_row[l], s_z_index[l], c_bit, EF::zero(), true, n_bit);
                 }
             }
@@ -770,191 +890,284 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
             for (int l = num_layers - 1; l >= 0; l--) {
                 storeTop(l, col, st);
                 if (l > 0) {
-                    bool c_bit = (l < P) ? (((cb >> l) & 1ULL) != 0) : false;
-                    bool n_bit = (l < P) ? (((nb >> l) & 1ULL) != 0) : false;
+                    const bool c_bit = (l < P) ? (((cb >> l) & 1ULL) != 0) : false;
+                    const bool n_bit = (l < P) ? (((nb >> l) & 1ULL) != 0) : false;
                     st = applyLayerForward(st, s_z_row[l], s_z_index[l], c_bit, EF::zero(), true, n_bit);
                 }
             }
-            State4 init_bot = {EF::one(), EF::zero(), EF::zero(), EF::zero()};
-            storeBot(col, init_bot);
             EF::store(weight_buf, col, EF::load(z_col_eq_vals, col));
         }
     }
+    __syncthreads();
+
+    const int lut_end = tz_curr + MAX_LUT_BITS;
+    EF prev_alpha = EF::zero();
+    EF prev_1m_alpha = EF::one();
 
     for (int round = 0; round < P; round++) {
         EF sum0 = EF::zero();
         EF sumHalf = EF::zero();
-
-        // Cached backward intermediates for single-col-per-thread path (avoids recomputing
-        // du0..dv2 and i-weights in applyLayerBackward after reduce_and_sample).
-        EF c_db_i = EF::zero();
-        EF c_dd_i = EF::zero();
-        EF c_de_1mi = EF::zero();
-        EF c_dg_1mi = EF::zero();
-        EF c_dnext0 = EF::zero();
-        EF c_dnext1 = EF::zero();
+        State4 reg_v0, reg_vh;
 
         if (round < num_layers) {
             const EF r = s_z_row[round];
             const EF i = s_z_index[round];
 
-            if (single_col_per_thread) {
-                if (gid < num_columns) {
-                    const bool c_bit = ((reg_cb >> round) & 1ULL) != 0;
-                    const bool n_bit = ((reg_nb >> round) & 1ULL) != 0;
-                    const State4 s = loadTop(round, gid);
-
-                    const EF p0 = reg_b.s[0] * r;
-                    const EF p1 = reg_b.s[1] * r;
-                    const EF p2 = reg_b.s[2] * r;
-                    const EF p3 = reg_b.s[3] * r;
-                    const EF du0 = reg_b.s[0] - p0;
-                    const EF du1 = p0 + reg_b.s[1] - p1;
-                    const EF du2 = p1;
-                    const EF dv0 = reg_b.s[2] - p2;
-                    const EF dv1 = p2 + reg_b.s[3] - p3;
-                    const EF dv2 = p3;
-
-                    EF base_term;
-                    if (!c_bit) {
-                        c_db_i = du1 * i;
-                        c_dd_i = EF::zero();
-                        c_de_1mi = dv0 - dv0 * i;
-                        c_dg_1mi = dv2 - dv2 * i;
-                        c_dnext0 = du0 + (dv1 - du0) * i;
-                        c_dnext1 = du2 - du2 * i;
-                        base_term = c_db_i * s.s[0] + c_de_1mi * s.s[2] + c_dg_1mi * s.s[3];
-                    } else {
-                        c_db_i = du0 * i;
-                        c_dd_i = du2 * i;
-                        c_de_1mi = EF::zero();
-                        c_dg_1mi = dv1 - dv1 * i;
-                        c_dnext0 = dv0 * i;
-                        c_dnext1 = du1 + (dv2 - du1) * i;
-                        base_term = c_db_i * s.s[0] + c_dd_i * s.s[1] + c_dg_1mi * s.s[3];
-                    }
-
-                    if (!n_bit) {
-                        const EF bp0 = base_term + c_dnext0 * s.s[0] + c_dnext1 * s.s[1];
-                        sum0 += bp0 * reg_w;
-                    }
-                    // Accumulate 2 * bpHalf * reg_w and scale by half_base once outside.
-                    const EF two_bpHalf = (base_term + base_term) +
-                                          c_dnext0 * (s.s[0] + s.s[2]) +
-                                          c_dnext1 * (s.s[1] + s.s[3]);
-                    sumHalf += two_bpHalf * reg_w;
+            if (round < tz_curr) {
+                // All columns have c_bit == 0 -> single shared `s_bot[0]`, 4 EF muls/col!
+                if (tid == 0) {
+                    phase1LinearVecs(s_bot[0], r, i, false, s_v0[0], s_vh[0]);
                 }
+                __syncthreads();
+
+                State4 S0 = {EF::zero(), EF::zero(), EF::zero(), EF::zero()};
+                State4 S1 = {EF::zero(), EF::zero(), EF::zero(), EF::zero()};
+                if (single_col) {
+                    if (gid < num_columns) {
+                        if (round > 0) {
+                            const bool pn = ((reg_nb >> (round - 1)) & 1ULL) != 0;
+                            reg_w *= pn ? prev_alpha : prev_1m_alpha;
+                        }
+                        const State4 s = loadTop(round, gid);
+                        const bool n_bit = ((reg_nb >> round) & 1ULL) != 0;
+                        State4& dst = n_bit ? S1 : S0;
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            dst.s[c] = s.s[c] * reg_w;
+                        }
+                    }
+                } else {
+                    for (size_t col = gid; col < num_columns; col += gstride) {
+                        EF w = EF::load(weight_buf, col);
+                        const uint64_t nb = next_bits[col];
+                        if (round > 0) {
+                            const bool pn = ((nb >> (round - 1)) & 1ULL) != 0;
+                            w *= pn ? prev_alpha : prev_1m_alpha;
+                            EF::store(weight_buf, col, w);
+                        }
+                        const State4 s = loadTop(round, col);
+                        const bool n_bit = ((nb >> round) & 1ULL) != 0;
+                        if (!n_bit) {
+#pragma unroll
+                            for (int c = 0; c < 4; c++) S0.s[c] += s.s[c] * w;
+                        } else {
+#pragma unroll
+                            for (int c = 0; c < 4; c++) S1.s[c] += s.s[c] * w;
+                        }
+                    }
+                }
+                const State4 v0 = s_v0[0];
+                const State4 vh = s_vh[0];
+                State4 Stot;
+#pragma unroll
+                for (int c = 0; c < 4; c++) Stot.s[c] = S0.s[c] + S1.s[c];
+                sum0 = dotState4(v0, S0);
+                sumHalf = dotState4(vh, Stot) * half_base;
+
+                reduce_and_sample(round, sum0, sumHalf, true);
+                prev_alpha = s_alpha;
+                prev_1m_alpha = EF::one() - prev_alpha;
+                if (tid == 0) {
+                    s_bot[0] = phase1AdvanceBotFromVecs(s_v0[0], s_vh[0], prev_alpha);
+                }
+                __syncthreads();
+            } else if (round < lut_end) {
+                // Parallel SMEM LUT: 2^(d+1) <= 128 entries, zero `bot_buf` traffic & zero per-col backward!
+                const int d = round - tz_curr; // 0 .. MAX_LUT_BITS - 1
+                const int n_pairs = 1 << (d + 1); // 2 .. 128
+                const int idx_mask = (1 << d) - 1;
+                if (tid < n_pairs) {
+                    const int b_idx = tid & idx_mask;
+                    const bool c_bit = ((tid >> d) & 1) != 0;
+                    phase1LinearVecs(s_bot[b_idx], r, i, c_bit, s_v0[tid], s_vh[tid]);
+                }
+                __syncthreads();
+
+                const uint64_t pair_mask = static_cast<uint64_t>(n_pairs - 1);
+                if (single_col) {
+                    if (gid < num_columns) {
+                        if (round > 0) {
+                            const bool pn = ((reg_nb >> (round - 1)) & 1ULL) != 0;
+                            reg_w *= pn ? prev_alpha : prev_1m_alpha;
+                        }
+                        const int pidx = static_cast<int>((reg_cb >> tz_curr) & pair_mask);
+                        const bool n_bit = ((reg_nb >> round) & 1ULL) != 0;
+                        const State4 s = loadTop(round, gid);
+                        if (!n_bit) {
+                            sum0 = dotState4(s_v0[pidx], s) * reg_w;
+                        }
+                        sumHalf = dotState4(s_vh[pidx], s) * reg_w;
+                    }
+                } else {
+                    for (size_t col = gid; col < num_columns; col += gstride) {
+                        EF w = EF::load(weight_buf, col);
+                        const uint64_t nb = next_bits[col];
+                        if (round > 0) {
+                            const bool pn = ((nb >> (round - 1)) & 1ULL) != 0;
+                            w *= pn ? prev_alpha : prev_1m_alpha;
+                            EF::store(weight_buf, col, w);
+                        }
+                        const int pidx = static_cast<int>((curr_bits[col] >> tz_curr) & pair_mask);
+                        const bool n_bit = ((nb >> round) & 1ULL) != 0;
+                        const State4 s = loadTop(round, col);
+                        if (!n_bit) {
+                            sum0 += dotState4(s_v0[pidx], s) * w;
+                        }
+                        sumHalf += dotState4(s_vh[pidx], s) * w;
+                    }
+                }
+                sumHalf *= half_base;
+
+                reduce_and_sample(round, sum0, sumHalf, true);
+                prev_alpha = s_alpha;
+                prev_1m_alpha = EF::one() - prev_alpha;
+                if (tid < n_pairs) {
+                    s_bot[tid] = phase1AdvanceBotFromVecs(s_v0[tid], s_vh[tid], prev_alpha);
+                }
+                __syncthreads();
             } else {
-                for (size_t col = gid; col < num_columns; col += gstride) {
-                    const bool c_bit = ((curr_bits[col] >> round) & 1ULL) != 0;
-                    const bool n_bit = ((next_bits[col] >> round) & 1ULL) != 0;
-                    const State4 s = loadTop(round, col);
-                    const State4 b = loadBot(col);
-                    const EF w = EF::load(weight_buf, col);
-
-                    const EF p0 = b.s[0] * r;
-                    const EF p1 = b.s[1] * r;
-                    const EF p2 = b.s[2] * r;
-                    const EF p3 = b.s[3] * r;
-                    const EF du0 = b.s[0] - p0;
-                    const EF du1 = p0 + b.s[1] - p1;
-                    const EF du2 = p1;
-                    const EF dv0 = b.s[2] - p2;
-                    const EF dv1 = p2 + b.s[3] - p3;
-                    const EF dv2 = p3;
-
-                    EF base_term, coeff_n0, coeff_n1;
-                    if (!c_bit) {
-                        const EF db_i = du1 * i;
-                        const EF de_1mi = dv0 - dv0 * i;
-                        const EF dg_1mi = dv2 - dv2 * i;
-                        coeff_n0 = du0 + (dv1 - du0) * i;
-                        coeff_n1 = du2 - du2 * i;
-                        base_term = db_i * s.s[0] + de_1mi * s.s[2] + dg_1mi * s.s[3];
-                    } else {
-                        const EF db_i = du0 * i;
-                        const EF dd_i = du2 * i;
-                        const EF dg_1mi = dv1 - dv1 * i;
-                        coeff_n0 = dv0 * i;
-                        coeff_n1 = du1 + (dv2 - du1) * i;
-                        base_term = db_i * s.s[0] + dd_i * s.s[1] + dg_1mi * s.s[3];
+                // Deeper Phase 1 rounds (`round >= tz_curr + MAX_LUT_BITS`):
+                if (single_col) {
+                    if (gid < num_columns) {
+                        if (round > 0) {
+                            const bool pn = ((reg_nb >> (round - 1)) & 1ULL) != 0;
+                            reg_w *= pn ? prev_alpha : prev_1m_alpha;
+                        }
+                        if (round == lut_end) {
+                            reg_b = s_bot[(reg_cb >> tz_curr) & (MAX_LUT_ENTRIES - 1)];
+                        }
+                        const bool c_bit = ((reg_cb >> round) & 1ULL) != 0;
+                        const bool n_bit = ((reg_nb >> round) & 1ULL) != 0;
+                        const State4 s = loadTop(round, gid);
+                        phase1LinearVecs(reg_b, r, i, c_bit, reg_v0, reg_vh);
+                        if (!n_bit) {
+                            sum0 = dotState4(reg_v0, s) * reg_w;
+                        }
+                        sumHalf = dotState4(reg_vh, s) * reg_w;
                     }
-
-                    if (!n_bit) {
-                        const EF bp0 = base_term + coeff_n0 * s.s[0] + coeff_n1 * s.s[1];
-                        sum0 += bp0 * w;
+                } else {
+                    const EF prev_r = (round > lut_end) ? s_z_row[round - 1] : EF::zero();
+                    const EF prev_i = (round > lut_end) ? s_z_index[round - 1] : EF::zero();
+                    for (size_t col = gid; col < num_columns; col += gstride) {
+                        const uint64_t cb = curr_bits[col];
+                        const uint64_t nb = next_bits[col];
+                        EF w = EF::load(weight_buf, col);
+                        if (round > 0) {
+                            const bool pn = ((nb >> (round - 1)) & 1ULL) != 0;
+                            w *= pn ? prev_alpha : prev_1m_alpha;
+                            EF::store(weight_buf, col, w);
+                        }
+                        State4 b;
+                        if (round == lut_end) {
+                            b = s_bot[(cb >> tz_curr) & (MAX_LUT_ENTRIES - 1)];
+                        } else {
+                            b = (round == lut_end + 1)
+                                    ? s_bot[(cb >> tz_curr) & (MAX_LUT_ENTRIES - 1)]
+                                    : loadBot(col);
+                            const bool pc = ((cb >> (round - 1)) & 1ULL) != 0;
+                            b = applyLayerBackward(b, prev_r, prev_i, EF::zero(), true, pc, prev_alpha);
+                            storeBot(col, b);
+                        }
+                        const bool c_bit = ((cb >> round) & 1ULL) != 0;
+                        const bool n_bit = ((nb >> round) & 1ULL) != 0;
+                        const State4 s = loadTop(round, col);
+                        State4 v0, vh;
+                        phase1LinearVecs(b, r, i, c_bit, v0, vh);
+                        if (!n_bit) {
+                            sum0 += dotState4(v0, s) * w;
+                        }
+                        sumHalf += dotState4(vh, s) * w;
                     }
-                    const EF two_bpHalf = (base_term + base_term) +
-                                          coeff_n0 * (s.s[0] + s.s[2]) +
-                                          coeff_n1 * (s.s[1] + s.s[3]);
-                    sumHalf += two_bpHalf * w;
+                }
+                sumHalf *= half_base;
+
+                reduce_and_sample(round, sum0, sumHalf, true);
+                prev_alpha = s_alpha;
+                prev_1m_alpha = EF::one() - prev_alpha;
+                if (single_col && gid < num_columns) {
+                    reg_b = phase1AdvanceBotFromVecs(reg_v0, reg_vh, prev_alpha);
                 }
             }
-            sumHalf *= half_base;
         } else {
-            if (single_col_per_thread) {
+            // round >= num_layers: `bot` no longer updates; only `bot.s[2]` is needed.
+            if (single_col) {
                 if (gid < num_columns) {
+                    if (round > 0) {
+                        const bool pn = ((reg_nb >> (round - 1)) & 1ULL) != 0;
+                        reg_w *= pn ? prev_alpha : prev_1m_alpha;
+                    }
+                    EF bp;
+                    if (num_layers <= tz_curr) {
+                        bp = s_bot[0].s[2];
+                    } else if (num_layers <= lut_end) {
+                        const uint64_t mask = (1ULL << (num_layers - tz_curr)) - 1ULL;
+                        bp = s_bot[(reg_cb >> tz_curr) & mask].s[2];
+                    } else {
+                        bp = reg_b.s[2];
+                    }
                     const bool n_bit = ((reg_nb >> round) & 1ULL) != 0;
-                    const EF term = reg_b.s[2] * reg_w;
+                    const EF term = bp * reg_w;
+                    if (!n_bit) {
+                        sum0 = term;
+                    }
+                    sumHalf = term;
+                }
+            } else {
+                const bool need_final_bot_update = (round == num_layers && num_layers > lut_end);
+                const EF prev_r = need_final_bot_update ? s_z_row[num_layers - 1] : EF::zero();
+                const EF prev_i = need_final_bot_update ? s_z_index[num_layers - 1] : EF::zero();
+                for (size_t col = gid; col < num_columns; col += gstride) {
+                    const uint64_t nb = next_bits[col];
+                    EF w = EF::load(weight_buf, col);
+                    if (round > 0) {
+                        const bool pn = ((nb >> (round - 1)) & 1ULL) != 0;
+                        w *= pn ? prev_alpha : prev_1m_alpha;
+                        EF::store(weight_buf, col, w);
+                    }
+                    EF bp;
+                    if (num_layers <= tz_curr) {
+                        bp = s_bot[0].s[2];
+                    } else if (num_layers <= lut_end) {
+                        const uint64_t mask = (1ULL << (num_layers - tz_curr)) - 1ULL;
+                        bp = s_bot[(curr_bits[col] >> tz_curr) & mask].s[2];
+                    } else if (need_final_bot_update) {
+                        const uint64_t cb = curr_bits[col];
+                        State4 b = (num_layers - 1 == lut_end)
+                                       ? s_bot[(cb >> tz_curr) & (MAX_LUT_ENTRIES - 1)]
+                                       : loadBot(col);
+                        const bool pc = ((cb >> (num_layers - 1)) & 1ULL) != 0;
+                        b = applyLayerBackward(b, prev_r, prev_i, EF::zero(), true, pc, prev_alpha);
+                        bp = b.s[2];
+                        EF::store(bot_buf, 2 * num_columns + col, bp);
+                    } else {
+                        bp = EF::load(bot_buf, 2 * num_columns + col);
+                    }
+                    const bool n_bit = ((nb >> round) & 1ULL) != 0;
+                    const EF term = bp * w;
                     if (!n_bit) {
                         sum0 += term;
                     }
                     sumHalf += term;
                 }
-            } else {
-                for (size_t col = gid; col < num_columns; col += gstride) {
-                    const bool n_bit = ((next_bits[col] >> round) & 1ULL) != 0;
-                    const EF bp = EF::load(bot_buf, 2 * num_columns + col);
-                    const EF term = bp * EF::load(weight_buf, col);
-                    if (!n_bit) {
-                        sum0 += term;
-                    }
-                    sumHalf += term;
-                }
             }
-        }
 
-        reduce_and_sample(round, sum0, sumHalf, true);
-
-        const EF alpha = s_alpha;
-        const EF one_minus_alpha = EF::one() - alpha;
-        const bool update_bot = (round < num_layers);
-
-        if (single_col_per_thread) {
-            if (gid < num_columns) {
-                const bool n_bit = ((reg_nb >> round) & 1ULL) != 0;
-                reg_w *= n_bit ? alpha : one_minus_alpha;
-                if (update_bot) {
-                    const EF t0 = c_dnext0 * alpha;
-                    const EF t1 = c_dnext1 * alpha;
-                    reg_b.s[0] = c_db_i + (c_dnext0 - t0);
-                    reg_b.s[1] = c_dd_i + (c_dnext1 - t1);
-                    reg_b.s[2] = c_de_1mi + t0;
-                    reg_b.s[3] = c_dg_1mi + t1;
-                }
-            }
-        } else {
-            const EF r = update_bot ? s_z_row[round] : EF::zero();
-            const EF i = update_bot ? s_z_index[round] : EF::zero();
-            for (size_t col = gid; col < num_columns; col += gstride) {
-                const bool n_bit = ((next_bits[col] >> round) & 1ULL) != 0;
-                EF w = EF::load(weight_buf, col);
-                w *= n_bit ? alpha : one_minus_alpha;
-                EF::store(weight_buf, col, w);
-
-                if (update_bot) {
-                    const bool c_bit = ((curr_bits[col] >> round) & 1ULL) != 0;
-                    State4 b = loadBot(col);
-                    b = applyLayerBackward(b, r, i, EF::zero(), true, c_bit, alpha);
-                    storeBot(col, b);
-                }
-            }
+            reduce_and_sample(round, sum0, sumHalf, true);
+            prev_alpha = s_alpha;
+            prev_1m_alpha = EF::one() - prev_alpha;
         }
     }
 
     // ==================== PHASE 2: rounds P .. 2*P - 1 (varying curr_prefix_sum) ====================
-    if (single_col_per_thread) {
+    // In Phase 2, `next_prefix_sum` is fixed to `s_next_rho` (column-independent) and `curr_prefix_sum`
+    // is fixed to `alpha` (column-independent), so `bot` is 100% IDENTICAL across all columns!
+    // We store the single shared `cur_b` in `s_bot[0]`, dual vectors `v0, v1, v01` in `s_v0[0..2]`,
+    // and fuse the final Phase 1 `w` update into the forward pass!
+    if (single_col) {
         if (gid < num_columns) {
+            if (P > 0) {
+                const bool pn = ((reg_nb >> (P - 1)) & 1ULL) != 0;
+                reg_w *= pn ? prev_alpha : prev_1m_alpha;
+            }
             State4 st = {EF::zero(), EF::zero(), EF::one(), EF::zero()};
             for (int l = num_layers - 1; l >= 0; l--) {
                 storeTop(l, gid, st);
@@ -963,10 +1176,15 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
                     st = applyLayerForward(st, s_z_row[l], s_z_index[l], c_bit, s_next_rho[l], false, false);
                 }
             }
-            reg_b = {EF::one(), EF::zero(), EF::zero(), EF::zero()};
         }
     } else {
         for (size_t col = gid; col < num_columns; col += gstride) {
+            if (P > 0) {
+                const bool pn = ((next_bits[col] >> (P - 1)) & 1ULL) != 0;
+                EF w = EF::load(weight_buf, col);
+                w *= pn ? prev_alpha : prev_1m_alpha;
+                EF::store(weight_buf, col, w);
+            }
             const uint64_t cb = curr_bits[col];
             State4 st = {EF::zero(), EF::zero(), EF::one(), EF::zero()};
             for (int l = num_layers - 1; l >= 0; l--) {
@@ -976,164 +1194,146 @@ __global__ __launch_bounds__(MAX_THREADS, 1) void fusedJaggedEvalSumcheck(
                     st = applyLayerForward(st, s_z_row[l], s_z_index[l], c_bit, s_next_rho[l], false, false);
                 }
             }
-            State4 init_bot = {EF::one(), EF::zero(), EF::zero(), EF::zero()};
-            storeBot(col, init_bot);
         }
     }
+    if (tid == 0) {
+        s_bot[0] = {EF::one(), EF::zero(), EF::zero(), EF::zero()};
+    }
+    __syncthreads();
 
     for (int k = 0; k < P; k++) {
         const int round = P + k;
         EF sum0 = EF::zero();
         EF sumHalf = EF::zero();
 
-        EF c_du0 = EF::zero(), c_du1 = EF::zero(), c_du2 = EF::zero();
-        EF c_dv0 = EF::zero(), c_dv1 = EF::zero(), c_dv2 = EF::zero();
-
         if (k < num_layers) {
-            const EF r = s_z_row[k];
-            const EF i = s_z_index[k];
-            const EF n_val = s_next_rho[k];
+            if (tid == 0) {
+                const State4 b = s_bot[0];
+                const EF r = s_z_row[k];
+                const EF i = s_z_index[k];
+                const EF n_val = s_next_rho[k];
+                const EF p0 = b.s[0] * r;
+                const EF p1 = b.s[1] * r;
+                const EF p2 = b.s[2] * r;
+                const EF p3 = b.s[3] * r;
+                const EF du0 = b.s[0] - p0;
+                const EF du1 = p0 + b.s[1] - p1;
+                const EF du2 = p1;
+                const EF dv0 = b.s[2] - p2;
+                const EF dv1 = p2 + b.s[3] - p3;
+                const EF dv2 = p3;
+                const State4 v0 = applyLayerBackwardFromDuDv(
+                    du0, du1, du2, dv0, dv1, dv2, i, EF::zero(), true, false, n_val);
+                const State4 v1 = applyLayerBackwardFromDuDv(
+                    du0, du1, du2, dv0, dv1, dv2, i, EF::zero(), true, true, n_val);
+                State4 v01;
+#pragma unroll
+                for (int c = 0; c < 4; c++) v01.s[c] = v0.s[c] + v1.s[c];
+                s_v0[0] = v0;
+                s_v0[1] = v1;
+                s_v0[2] = v01;
+            }
+            __syncthreads();
 
-            if (single_col_per_thread) {
+            State4 S0 = {EF::zero(), EF::zero(), EF::zero(), EF::zero()};
+            State4 S1 = {EF::zero(), EF::zero(), EF::zero(), EF::zero()};
+
+            if (single_col) {
                 if (gid < num_columns) {
+                    if (k > 0) {
+                        const bool pc = ((reg_cb >> (k - 1)) & 1ULL) != 0;
+                        reg_w *= pc ? prev_alpha : prev_1m_alpha;
+                    }
                     const bool c_bit = ((reg_cb >> k) & 1ULL) != 0;
                     const State4 s = loadTop(k, gid);
-
-                    const EF next0 = s.s[0] + n_val * (s.s[2] - s.s[0]);
-                    const EF next1 = s.s[1] + n_val * (s.s[3] - s.s[1]);
-                    const EF next0_i = next0 * i;
-                    const EF next1_i = next1 * i;
-                    const EF a = next0 - next0_i;
-                    const EF bv = s.s[0] * i;
-                    const EF cc = next1 - next1_i;
-                    const EF d = s.s[1] * i;
-                    const EF e = s.s[2] - s.s[2] * i;
-                    const EF f = next0_i;
-                    const EF g = s.s[3] - s.s[3] * i;
-                    const EF h = next1_i;
-
-                    const EF p0 = reg_b.s[0] * r;
-                    const EF p1 = reg_b.s[1] * r;
-                    const EF p2 = reg_b.s[2] * r;
-                    const EF p3 = reg_b.s[3] * r;
-                    c_du0 = reg_b.s[0] - p0;
-                    c_du1 = p0 + reg_b.s[1] - p1;
-                    c_du2 = p1;
-                    c_dv0 = reg_b.s[2] - p2;
-                    c_dv1 = p2 + reg_b.s[3] - p3;
-                    c_dv2 = p3;
-
-                    if (!c_bit) {
-                        const EF bp0 = c_du0 * a + c_du1 * bv + c_du2 * cc + c_dv0 * e + c_dv1 * f + c_dv2 * g;
-                        const EF bp1 = c_du0 * bv + c_du1 * cc + c_du2 * d + c_dv0 * f + c_dv1 * g + c_dv2 * h;
-                        sum0 += bp0 * reg_w;
-                        sumHalf += (bp0 + bp1) * reg_w;
-                    } else {
-                        const EF two_bpHalf = c_du0 * (a + bv) + c_du1 * (bv + cc) + c_du2 * (cc + d) +
-                                              c_dv0 * (e + f) + c_dv1 * (f + g) + c_dv2 * (g + h);
-                        sumHalf += two_bpHalf * reg_w;
+                    State4& dst = c_bit ? S1 : S0;
+#pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        dst.s[c] = s.s[c] * reg_w;
                     }
                 }
             } else {
+                const bool store_w = (k + 1 < P);
                 for (size_t col = gid; col < num_columns; col += gstride) {
-                    const bool c_bit = ((curr_bits[col] >> k) & 1ULL) != 0;
+                    const uint64_t cb = curr_bits[col];
+                    EF w = EF::load(weight_buf, col);
+                    if (k > 0) {
+                        const bool pc = ((cb >> (k - 1)) & 1ULL) != 0;
+                        w *= pc ? prev_alpha : prev_1m_alpha;
+                        if (store_w) {
+                            EF::store(weight_buf, col, w);
+                        }
+                    }
+                    const bool c_bit = ((cb >> k) & 1ULL) != 0;
                     const State4 s = loadTop(k, col);
-                    const State4 b = loadBot(col);
-                    const EF w = EF::load(weight_buf, col);
-
-                    const EF next0 = s.s[0] + n_val * (s.s[2] - s.s[0]);
-                    const EF next1 = s.s[1] + n_val * (s.s[3] - s.s[1]);
-                    const EF next0_i = next0 * i;
-                    const EF next1_i = next1 * i;
-                    const EF a = next0 - next0_i;
-                    const EF bv = s.s[0] * i;
-                    const EF cc = next1 - next1_i;
-                    const EF d = s.s[1] * i;
-                    const EF e = s.s[2] - s.s[2] * i;
-                    const EF f = next0_i;
-                    const EF g = s.s[3] - s.s[3] * i;
-                    const EF h = next1_i;
-
-                    const EF p0 = b.s[0] * r;
-                    const EF p1 = b.s[1] * r;
-                    const EF p2 = b.s[2] * r;
-                    const EF p3 = b.s[3] * r;
-                    const EF du0 = b.s[0] - p0;
-                    const EF du1 = p0 + b.s[1] - p1;
-                    const EF du2 = p1;
-                    const EF dv0 = b.s[2] - p2;
-                    const EF dv1 = p2 + b.s[3] - p3;
-                    const EF dv2 = p3;
-
                     if (!c_bit) {
-                        const EF bp0 = du0 * a + du1 * bv + du2 * cc + dv0 * e + dv1 * f + dv2 * g;
-                        const EF bp1 = du0 * bv + du1 * cc + du2 * d + dv0 * f + dv1 * g + dv2 * h;
-                        sum0 += bp0 * w;
-                        sumHalf += (bp0 + bp1) * w;
+#pragma unroll
+                        for (int c = 0; c < 4; c++) S0.s[c] += s.s[c] * w;
                     } else {
-                        const EF two_bpHalf = du0 * (a + bv) + du1 * (bv + cc) + du2 * (cc + d) +
-                                              dv0 * (e + f) + dv1 * (f + g) + dv2 * (g + h);
-                        sumHalf += two_bpHalf * w;
+#pragma unroll
+                        for (int c = 0; c < 4; c++) S1.s[c] += s.s[c] * w;
                     }
                 }
             }
-            sumHalf *= half_base;
+
+            const State4 v0 = s_v0[0];
+            const State4 v01 = s_v0[2];
+            State4 Stot;
+#pragma unroll
+            for (int c = 0; c < 4; c++) Stot.s[c] = S0.s[c] + S1.s[c];
+            sum0 = dotState4(v0, S0);
+            sumHalf = dotState4(v01, Stot) * half_base;
         } else {
-            if (single_col_per_thread) {
+            EF w0 = EF::zero();
+            EF w1 = EF::zero();
+            if (single_col) {
                 if (gid < num_columns) {
-                    const bool c_bit = ((reg_cb >> k) & 1ULL) != 0;
-                    const EF term = reg_b.s[2] * reg_w;
-                    if (!c_bit) {
-                        sum0 += term;
+                    if (k > 0) {
+                        const bool pc = ((reg_cb >> (k - 1)) & 1ULL) != 0;
+                        reg_w *= pc ? prev_alpha : prev_1m_alpha;
                     }
-                    sumHalf += term;
+                    const bool c_bit = ((reg_cb >> k) & 1ULL) != 0;
+                    if (!c_bit) w0 = reg_w;
+                    else w1 = reg_w;
                 }
             } else {
+                const bool store_w = (k + 1 < P);
                 for (size_t col = gid; col < num_columns; col += gstride) {
-                    const bool c_bit = ((curr_bits[col] >> k) & 1ULL) != 0;
-                    const EF bp = EF::load(bot_buf, 2 * num_columns + col);
-                    const EF term = bp * EF::load(weight_buf, col);
-                    if (!c_bit) {
-                        sum0 += term;
+                    const uint64_t cb = curr_bits[col];
+                    EF w = EF::load(weight_buf, col);
+                    if (k > 0) {
+                        const bool pc = ((cb >> (k - 1)) & 1ULL) != 0;
+                        w *= pc ? prev_alpha : prev_1m_alpha;
+                        if (store_w) {
+                            EF::store(weight_buf, col, w);
+                        }
                     }
-                    sumHalf += term;
+                    const bool c_bit = ((cb >> k) & 1ULL) != 0;
+                    if (!c_bit) w0 += w;
+                    else w1 += w;
                 }
             }
+            const EF bp = s_bot[0].s[2];
+            sum0 = bp * w0;
+            sumHalf = bp * (w0 + w1);
         }
 
         reduce_and_sample(round, sum0, sumHalf, false);
+        prev_alpha = s_alpha;
+        prev_1m_alpha = EF::one() - prev_alpha;
 
-        if (k + 1 < P) {
-            const EF alpha = s_alpha;
-            const EF one_minus_alpha = EF::one() - alpha;
-            const bool update_bot = (k < num_layers);
-            const EF i = update_bot ? s_z_index[k] : EF::zero();
-            const EF n_val = update_bot ? s_next_rho[k] : EF::zero();
-
-            if (single_col_per_thread) {
-                if (gid < num_columns) {
-                    const bool c_bit = ((reg_cb >> k) & 1ULL) != 0;
-                    reg_w *= c_bit ? alpha : one_minus_alpha;
-                    if (update_bot) {
-                        reg_b = applyLayerBackwardFromDuDv(
-                            c_du0, c_du1, c_du2, c_dv0, c_dv1, c_dv2, i, alpha, false, false, n_val);
-                    }
+        if (k + 1 < P && k < num_layers) {
+            if (tid == 0) {
+                const State4 v0 = s_v0[0];
+                const State4 v1 = s_v0[1];
+                State4 nb;
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    nb.s[c] = v0.s[c] + prev_alpha * (v1.s[c] - v0.s[c]);
                 }
-            } else {
-                const EF r = update_bot ? s_z_row[k] : EF::zero();
-                for (size_t col = gid; col < num_columns; col += gstride) {
-                    const bool c_bit = ((curr_bits[col] >> k) & 1ULL) != 0;
-                    EF w = EF::load(weight_buf, col);
-                    w *= c_bit ? alpha : one_minus_alpha;
-                    EF::store(weight_buf, col, w);
-
-                    if (update_bot) {
-                        State4 b = loadBot(col);
-                        b = applyLayerBackward(b, r, i, alpha, false, false, n_val);
-                        storeBot(col, b);
-                    }
-                }
+                s_bot[0] = nb;
             }
+            __syncthreads();
         }
     }
 
