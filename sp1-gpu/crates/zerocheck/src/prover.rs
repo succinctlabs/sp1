@@ -3800,7 +3800,7 @@ where
             std::env::var("SP1_GPU_ZC_CPU_TAIL_ROUNDS")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(9)
+                .unwrap_or(6)
         })
     };
 

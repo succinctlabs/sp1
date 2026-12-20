@@ -432,24 +432,60 @@ class KoalaBear {
         finalizeLazyState(state);
     }
 
+    __device__ __forceinline__ static uint32_t reduce_lazy_lt_16mod_hl(uint32_t lo, uint32_t hi) {
+        const uint32_t q = __funnelshift_r(lo, hi, 31);
+        return lo + q * (0u - kb31_t::MOD);
+    }
+
+    __device__ __forceinline__ static uint32_t reduce_lt_36mod_hl(uint32_t lo, uint32_t hi) {
+        const uint32_t r = reduce_lazy_lt_16mod_hl(lo, hi);
+        return min(r, r - kb31_t::MOD);
+    }
+
     __device__ __forceinline__ static void
     externalLinearLayerBlock(F_t state[WIDTH], int i, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
         const uint32_t x0 = state[i + 0].val + s0; // < 2*MOD < 2^32
         const uint32_t x1 = state[i + 1].val + s1;
         const uint32_t x2 = state[i + 2].val + s2;
         const uint32_t x3 = state[i + 3].val + s3;
-        const uint64_t t01 = add_u32_to_u64(x0, x1);
-        const uint64_t t23 = add_u32_to_u64(x2, x3);
-        const uint64_t t0123 = t01 + t23;
+        uint32_t t01_lo, t01_hi, t23_lo, t23_hi, s_lo, s_hi;
+        asm("add.cc.u32 %0, %6, %7;\n\t"
+            "addc.u32   %1, 0, 0;\n\t"
+            "add.cc.u32 %2, %8, %9;\n\t"
+            "addc.u32   %3, 0, 0;\n\t"
+            "add.cc.u32 %4, %0, %2;\n\t"
+            "addc.u32   %5, %1, %3;\n\t"
+            : "=&r"(t01_lo), "=&r"(t01_hi), "=&r"(t23_lo), "=&r"(t23_hi), "=r"(s_lo), "=r"(s_hi)
+            : "r"(x0), "r"(x1), "r"(x2), "r"(x3));
         {
-            const uint64_t t01123 = add_u32_to_64(t0123, x1);
-            state[i + 0].val = reduce_lt_36mod(t01123 + t01);
-            state[i + 1].val = reduce_lt_36mod(shl1_add64(t01123, x2));
+            uint32_t lo1, hi1, y0_lo, y0_hi, y1_lo, y1_hi;
+            asm("add.cc.u32 %0, %6, %8;\n\t"
+                "addc.u32   %1, %7, 0;\n\t"
+                "add.cc.u32 %2, %0, %9;\n\t"
+                "addc.u32   %3, %1, %10;\n\t"
+                "add.cc.u32 %4, %0, %11;\n\t"
+                "addc.u32   %5, %1, 0;\n\t"
+                "add.cc.u32 %4, %4, %11;\n\t"
+                "addc.u32   %5, %5, 0;\n\t"
+                : "=&r"(lo1), "=&r"(hi1), "=&r"(y0_lo), "=&r"(y0_hi), "=&r"(y1_lo), "=&r"(y1_hi)
+                : "r"(s_lo), "r"(s_hi), "r"(x1), "r"(t01_lo), "r"(t01_hi), "r"(x2));
+            state[i + 0].val = reduce_lt_36mod_hl(y0_lo, y0_hi);
+            state[i + 1].val = reduce_lt_36mod_hl(y1_lo, y1_hi);
         }
         {
-            const uint64_t t01233 = add_u32_to_64(t0123, x3);
-            state[i + 2].val = reduce_lt_36mod(t01233 + t23);
-            state[i + 3].val = reduce_lt_36mod(shl1_add64(t01233, x0));
+            uint32_t lo3, hi3, y2_lo, y2_hi, y3_lo, y3_hi;
+            asm("add.cc.u32 %0, %6, %8;\n\t"
+                "addc.u32   %1, %7, 0;\n\t"
+                "add.cc.u32 %2, %0, %9;\n\t"
+                "addc.u32   %3, %1, %10;\n\t"
+                "add.cc.u32 %4, %0, %11;\n\t"
+                "addc.u32   %5, %1, 0;\n\t"
+                "add.cc.u32 %4, %4, %11;\n\t"
+                "addc.u32   %5, %5, 0;\n\t"
+                : "=&r"(lo3), "=&r"(hi3), "=&r"(y2_lo), "=&r"(y2_hi), "=&r"(y3_lo), "=&r"(y3_hi)
+                : "r"(s_lo), "r"(s_hi), "r"(x3), "r"(t23_lo), "r"(t23_hi), "r"(x0));
+            state[i + 2].val = reduce_lt_36mod_hl(y2_lo, y2_hi);
+            state[i + 3].val = reduce_lt_36mod_hl(y3_lo, y3_hi);
         }
     }
 
@@ -488,28 +524,60 @@ class KoalaBear {
             const uint32_t x1 = state[i + 1].val + s1;
             const uint32_t x2 = state[i + 2].val + s2;
             const uint32_t x3 = state[i + 3].val + s3;
-            const uint64_t t01 = add_u32_to_u64(x0, x1);
-            const uint64_t t23 = add_u32_to_u64(x2, x3);
-            const uint64_t t0123 = t01 + t23;
+            uint32_t t01_lo, t01_hi, t23_lo, t23_hi, s_lo, s_hi;
+            asm("add.cc.u32 %0, %6, %7;\n\t"
+                "addc.u32   %1, 0, 0;\n\t"
+                "add.cc.u32 %2, %8, %9;\n\t"
+                "addc.u32   %3, 0, 0;\n\t"
+                "add.cc.u32 %4, %0, %2;\n\t"
+                "addc.u32   %5, %1, %3;\n\t"
+                : "=&r"(t01_lo), "=&r"(t01_hi), "=&r"(t23_lo), "=&r"(t23_hi), "=r"(s_lo), "=r"(s_hi)
+                : "r"(x0), "r"(x1), "r"(x2), "r"(x3));
             {
-                const uint64_t t01123 = add_u32_to_64(t0123, x1);
-                state[i + 0].val = reduce_lt_36mod(add_u32_to_64(t01123 + t01, rc[i + 0].val));
-                state[i + 1].val =
-                    reduce_lt_36mod(add_u32_to_64(shl1_add64(t01123, x2), rc[i + 1].val));
+                uint32_t lo1, hi1, y0_lo, y0_hi, y1_lo, y1_hi;
+                asm("add.cc.u32 %0, %6, %8;\n\t"
+                    "addc.u32   %1, %7, 0;\n\t"
+                    "add.cc.u32 %2, %0, %9;\n\t"
+                    "addc.u32   %3, %1, %10;\n\t"
+                    "add.cc.u32 %2, %2, %12;\n\t"
+                    "addc.u32   %3, %3, 0;\n\t"
+                    "add.cc.u32 %4, %0, %11;\n\t"
+                    "addc.u32   %5, %1, 0;\n\t"
+                    "add.cc.u32 %4, %4, %11;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    "add.cc.u32 %4, %4, %13;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    : "=&r"(lo1), "=&r"(hi1), "=&r"(y0_lo), "=&r"(y0_hi), "=&r"(y1_lo), "=&r"(y1_hi)
+                    : "r"(s_lo), "r"(s_hi), "r"(x1), "r"(t01_lo), "r"(t01_hi), "r"(x2),
+                      "r"(rc[i + 0].val), "r"(rc[i + 1].val));
+                state[i + 0].val = reduce_lt_36mod_hl(y0_lo, y0_hi);
+                state[i + 1].val = reduce_lt_36mod_hl(y1_lo, y1_hi);
             }
             {
-                const uint64_t t01233 = add_u32_to_64(t0123, x3);
-                state[i + 2].val = reduce_lt_36mod(add_u32_to_64(t01233 + t23, rc[i + 2].val));
-                state[i + 3].val =
-                    reduce_lt_36mod(add_u32_to_64(shl1_add64(t01233, x0), rc[i + 3].val));
+                uint32_t lo3, hi3, y2_lo, y2_hi, y3_lo, y3_hi;
+                asm("add.cc.u32 %0, %6, %8;\n\t"
+                    "addc.u32   %1, %7, 0;\n\t"
+                    "add.cc.u32 %2, %0, %9;\n\t"
+                    "addc.u32   %3, %1, %10;\n\t"
+                    "add.cc.u32 %2, %2, %12;\n\t"
+                    "addc.u32   %3, %3, 0;\n\t"
+                    "add.cc.u32 %4, %0, %11;\n\t"
+                    "addc.u32   %5, %1, 0;\n\t"
+                    "add.cc.u32 %4, %4, %11;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    "add.cc.u32 %4, %4, %13;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    : "=&r"(lo3), "=&r"(hi3), "=&r"(y2_lo), "=&r"(y2_hi), "=&r"(y3_lo), "=&r"(y3_hi)
+                    : "r"(s_lo), "r"(s_hi), "r"(x3), "r"(t23_lo), "r"(t23_hi), "r"(x0),
+                      "r"(rc[i + 2].val), "r"(rc[i + 3].val));
+                state[i + 2].val = reduce_lt_36mod_hl(y2_lo, y2_hi);
+                state[i + 3].val = reduce_lt_36mod_hl(y3_lo, y3_hi);
             }
         }
     }
 
-    // Fused externalLinearLayer + addRc + sbox3 using staged 64-bit lazy reduction:
-    // Each M4 output + rc < 15*MOD => reduce_lazy_lt_16mod <= 2,382,364,657 (< 1.12*MOD),
-    // which feeds directly into sbox3_u32 for an exact canonical [0, MOD) output with zero
-    // intermediate VIMNMX instructions.
+    // Fused externalLinearLayer + addRc + sbox3 using explicit 32-bit carry-chain PTX (avoiding
+    // 64-bit IADD.64 / HFMA2 zeroing overhead) and lazy reduction to < 1.12*MOD into sbox3_u32.
     __device__ __forceinline__ static void
     externalLinearLayerAddRcSbox(F_t state[WIDTH], pF_t rc[WIDTH]) {
         const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
@@ -522,22 +590,54 @@ class KoalaBear {
             const uint32_t x1 = state[i + 1].val + s1;
             const uint32_t x2 = state[i + 2].val + s2;
             const uint32_t x3 = state[i + 3].val + s3;
-            const uint64_t t01 = add_u32_to_u64(x0, x1);
-            const uint64_t t23 = add_u32_to_u64(x2, x3);
-            const uint64_t t0123 = t01 + t23;
+            uint32_t t01_lo, t01_hi, t23_lo, t23_hi, s_lo, s_hi;
+            asm("add.cc.u32 %0, %6, %7;\n\t"
+                "addc.u32   %1, 0, 0;\n\t"
+                "add.cc.u32 %2, %8, %9;\n\t"
+                "addc.u32   %3, 0, 0;\n\t"
+                "add.cc.u32 %4, %0, %2;\n\t"
+                "addc.u32   %5, %1, %3;\n\t"
+                : "=&r"(t01_lo), "=&r"(t01_hi), "=&r"(t23_lo), "=&r"(t23_hi), "=r"(s_lo), "=r"(s_hi)
+                : "r"(x0), "r"(x1), "r"(x2), "r"(x3));
             {
-                const uint64_t t01123 = add_u32_to_64(t0123, x1);
-                state[i + 0] =
-                    sbox3_u32(reduce_lazy_lt_16mod(add_u32_to_64(t01123 + t01, rc[i + 0].val)));
-                state[i + 1] = sbox3_u32(
-                    reduce_lazy_lt_16mod(add_u32_to_64(shl1_add64(t01123, x2), rc[i + 1].val)));
+                uint32_t lo1, hi1, y0_lo, y0_hi, y1_lo, y1_hi;
+                asm("add.cc.u32 %0, %6, %8;\n\t"
+                    "addc.u32   %1, %7, 0;\n\t"
+                    "add.cc.u32 %2, %0, %9;\n\t"
+                    "addc.u32   %3, %1, %10;\n\t"
+                    "add.cc.u32 %2, %2, %12;\n\t"
+                    "addc.u32   %3, %3, 0;\n\t"
+                    "add.cc.u32 %4, %0, %11;\n\t"
+                    "addc.u32   %5, %1, 0;\n\t"
+                    "add.cc.u32 %4, %4, %11;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    "add.cc.u32 %4, %4, %13;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    : "=&r"(lo1), "=&r"(hi1), "=&r"(y0_lo), "=&r"(y0_hi), "=&r"(y1_lo), "=&r"(y1_hi)
+                    : "r"(s_lo), "r"(s_hi), "r"(x1), "r"(t01_lo), "r"(t01_hi), "r"(x2),
+                      "r"(rc[i + 0].val), "r"(rc[i + 1].val));
+                state[i + 0] = sbox3_u32(reduce_lazy_lt_16mod_hl(y0_lo, y0_hi));
+                state[i + 1] = sbox3_u32(reduce_lazy_lt_16mod_hl(y1_lo, y1_hi));
             }
             {
-                const uint64_t t01233 = add_u32_to_64(t0123, x3);
-                state[i + 2] =
-                    sbox3_u32(reduce_lazy_lt_16mod(add_u32_to_64(t01233 + t23, rc[i + 2].val)));
-                state[i + 3] = sbox3_u32(
-                    reduce_lazy_lt_16mod(add_u32_to_64(shl1_add64(t01233, x0), rc[i + 3].val)));
+                uint32_t lo3, hi3, y2_lo, y2_hi, y3_lo, y3_hi;
+                asm("add.cc.u32 %0, %6, %8;\n\t"
+                    "addc.u32   %1, %7, 0;\n\t"
+                    "add.cc.u32 %2, %0, %9;\n\t"
+                    "addc.u32   %3, %1, %10;\n\t"
+                    "add.cc.u32 %2, %2, %12;\n\t"
+                    "addc.u32   %3, %3, 0;\n\t"
+                    "add.cc.u32 %4, %0, %11;\n\t"
+                    "addc.u32   %5, %1, 0;\n\t"
+                    "add.cc.u32 %4, %4, %11;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    "add.cc.u32 %4, %4, %13;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    : "=&r"(lo3), "=&r"(hi3), "=&r"(y2_lo), "=&r"(y2_hi), "=&r"(y3_lo), "=&r"(y3_hi)
+                    : "r"(s_lo), "r"(s_hi), "r"(x3), "r"(t23_lo), "r"(t23_hi), "r"(x0),
+                      "r"(rc[i + 2].val), "r"(rc[i + 3].val));
+                state[i + 2] = sbox3_u32(reduce_lazy_lt_16mod_hl(y2_lo, y2_hi));
+                state[i + 3] = sbox3_u32(reduce_lazy_lt_16mod_hl(y3_lo, y3_hi));
             }
         }
     }

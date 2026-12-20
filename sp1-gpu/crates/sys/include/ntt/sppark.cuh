@@ -124,6 +124,78 @@ constexpr Root4096Table make_root4096() {
 __device__ const FwdTwiddleTable KB31_FWD_TWIDDLES = make_fwd_twiddles();
 __device__ const Root4096Table KB31_ROOT4096 = make_root4096();
 
+// 128B-aligned packed twiddle tables so every warp's radix-4 / warp-shuffle / top-stage
+// twiddle load is 100% coalesced (eliminating strided L2 sector waste and enabling uint4 loads
+// in fusedNttPass2LeafHashBottom5).
+struct alignas(128) PackedRootTable {
+    alignas(128) uint32_t r1024_w1[256];
+    alignas(128) uint32_t r1024_w2[256];
+    alignas(128) uint32_t r1024_w3[256];
+    alignas(128) uint32_t r512_w1[128];
+    alignas(128) uint32_t r512_w2[128];
+    alignas(128) uint32_t r512_w3[128];
+    alignas(128) uint32_t r64_w1[32];
+    alignas(128) uint32_t r64_w2[32];
+    alignas(128) uint32_t r64_w3[32];
+    alignas(128) uint32_t r64_w32[32];
+    alignas(128) uint32_t r128_w1[32];
+    alignas(128) uint32_t r128_w2[32];
+    alignas(128) uint32_t r128_w3[32];
+    alignas(128) uint32_t tw16[16];
+    alignas(128) uint32_t tw8[8];
+    alignas(128) uint32_t tw4[4];
+    alignas(128) uint32_t r2048_sub1[512];
+    alignas(128) uint32_t r2048_sub2[512];
+    alignas(128) uint32_t r2048_sub3[512];
+};
+
+constexpr PackedRootTable make_packed_roots() {
+    PackedRootTable t{};
+    Root4096Table r = make_root4096();
+    for (int i = 0; i < 256; i++) {
+        t.r1024_w1[i] = r.r[i << 2];
+        t.r1024_w2[i] = r.r[i << 3];
+        t.r1024_w3[i] = r.r[i * 12];
+    }
+    for (int i = 0; i < 128; i++) {
+        t.r512_w1[i] = r.r[i << 3];
+        t.r512_w2[i] = r.r[i << 4];
+        t.r512_w3[i] = r.r[i * 24];
+    }
+    for (int i = 0; i < 32; i++) {
+        t.r64_w1[i] = r.r[i << 4];
+        t.r64_w2[i] = r.r[i << 5];
+        t.r64_w3[i] = r.r[i * 48];
+        t.r64_w32[i] = r.r[i << 6];
+        t.r128_w1[i] = r.r[i << 5];
+        t.r128_w2[i] = r.r[i << 6];
+        t.r128_w3[i] = r.r[i * 96];
+    }
+    for (int i = 0; i < 16; i++) {
+        t.tw16[i] = r.r[i << 7];
+    }
+    for (int i = 0; i < 8; i++) {
+        t.tw8[i] = r.r[i << 8];
+    }
+    for (int i = 0; i < 4; i++) {
+        t.tw4[i] = r.r[i << 9];
+    }
+    for (int i = 0; i < 512; i++) {
+        t.r2048_sub1[i] = r.r[i << 2];
+        t.r2048_sub2[i] = r.r[i << 1];
+        t.r2048_sub3[i] = r.r[i * 6];
+    }
+    return t;
+}
+
+__device__ const PackedRootTable KB31_PACKED = make_packed_roots();
+
+__device__ __forceinline__ fr_t load_fr_ldg(const uint32_t* p) {
+    fr_t v;
+    v.val = __ldg(p);
+    return v;
+}
+
 __device__ __forceinline__ fr_t lookup_fwd_e24(uint32_t e24) {
     fr_t a, b, c;
     a.val = __ldg(&KB31_FWD_TWIDDLES.t0[e24 & 0xFFu]);
@@ -632,11 +704,11 @@ __global__ void zeroPaddedCosetNttPass2(
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t num_warps = blockDim.x >> 5;
     const uint32_t num_chunks64 = Q >> 6;
-    const fr_t tw16 = root4096_pos((lane & 15u) << 7);
-    const fr_t tw8 = root4096_pos((lane & 7u) << 8);
-    const fr_t tw4 = root4096_pos((lane & 3u) << 9);
+    const fr_t tw16 = load_fr_ldg(&KB31_PACKED.tw16[lane & 15u]);
+    const fr_t tw8 = load_fr_ldg(&KB31_PACKED.tw8[lane & 7u]);
+    const fr_t tw4 = load_fr_ldg(&KB31_PACKED.tw4[lane & 3u]);
     if ((smem_stages & 1u) != 0u) {
-        const fr_t w32 = root4096_pos(lane << 6);
+        const fr_t w32 = load_fr_ldg(&KB31_PACKED.r64_w32[lane]);
         for (uint32_t c64 = warp; c64 < num_chunks64; c64 += num_warps) {
             const uint32_t base = c64 << 6;
             const fr_t v0 = s_buf[base + lane];
@@ -875,9 +947,9 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
                 const fr_t t1 = x1 + x3;
                 const fr_t d0 = x0 - x2;
                 const fr_t d1 = (x1 - x3) * J;
-                const fr_t w1 = root4096_pos(j << 2);
-                const fr_t w2 = root4096_pos(j << 3);
-                const fr_t w3 = root4096_pos(j * 12u);
+                const fr_t w1 = load_fr_ldg(&KB31_PACKED.r1024_w1[j]);
+                const fr_t w2 = load_fr_ldg(&KB31_PACKED.r1024_w2[j]);
+                const fr_t w3 = load_fr_ldg(&KB31_PACKED.r1024_w3[j]);
                 s_work[swiz(j, w_q)] = t0 + t1;
                 s_work[swiz(j + 256u, w_q)] = (t0 - t1) * w2;
                 s_work[swiz(j + 512u, w_q)] = (d0 + d1) * w1;
@@ -887,10 +959,10 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
 
             // Stage 2+3 + Stage 4..9 fused completely in warp registers (zero intermediate
             // SMEM round-trip and zero __syncwarp()).
-            const fr_t w32 = root4096_pos(lane << 6);
-            const fr_t tw16 = root4096_pos((lane & 15u) << 7);
-            const fr_t tw8 = root4096_pos((lane & 7u) << 8);
-            const fr_t tw4 = root4096_pos((lane & 3u) << 9);
+            const fr_t w32 = load_fr_ldg(&KB31_PACKED.r64_w32[lane]);
+            const fr_t tw16 = load_fr_ldg(&KB31_PACKED.tw16[lane & 15u]);
+            const fr_t tw8 = load_fr_ldg(&KB31_PACKED.tw8[lane & 7u]);
+            const fr_t tw4 = load_fr_ldg(&KB31_PACKED.tw4[lane & 3u]);
             const fr_t W512 = fr_from_mont(W4096_512_MONT);
             const fr_t W1536 = fr_from_mont(W4096_1536_MONT);
 
@@ -944,15 +1016,15 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
                     finish_c64(c64_base + 0u, t0_a + t1_a, t0_b + t1_b);
                 }
                 if (MODE != 1 || (c64_mask & (1u << (c64_base + 1u))) != 0u) {
-                    const fr_t w2_a = root4096_pos(lane << 5);
+                    const fr_t w2_a = load_fr_ldg(&KB31_PACKED.r64_w2[lane]);
                     finish_c64(c64_base + 1u, (t0_a - t1_a) * w2_a, (t0_b - t1_b) * (w2_a * J));
                 }
                 if (MODE != 1 || (c64_mask & (1u << (c64_base + 2u))) != 0u) {
-                    const fr_t w1_a = root4096_pos(lane << 4);
+                    const fr_t w1_a = load_fr_ldg(&KB31_PACKED.r64_w1[lane]);
                     finish_c64(c64_base + 2u, (d0_a + d1_a) * w1_a, (d0_b + d1_b) * (w1_a * W512));
                 }
                 if (MODE != 1 || (c64_mask & (1u << (c64_base + 3u))) != 0u) {
-                    const fr_t w3_a = root4096_pos(lane * 48u);
+                    const fr_t w3_a = load_fr_ldg(&KB31_PACKED.r64_w3[lane]);
                     finish_c64(c64_base + 3u, (d0_a - d1_a) * w3_a, (d0_b - d1_b) * (w3_a * W1536));
                 }
             }
@@ -969,9 +1041,9 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
                 const fr_t t1 = x1 + x3;
                 const fr_t d0 = x0 - x2;
                 const fr_t d1 = (x1 - x3) * J;
-                const fr_t w1 = root4096_pos(j << 3);
-                const fr_t w2 = root4096_pos(j << 4);
-                const fr_t w3 = root4096_pos(j * 24u);
+                const fr_t w1 = load_fr_ldg(&KB31_PACKED.r512_w1[j]);
+                const fr_t w2 = load_fr_ldg(&KB31_PACKED.r512_w2[j]);
+                const fr_t w3 = load_fr_ldg(&KB31_PACKED.r512_w3[j]);
                 s_work[swiz(j, w_q)] = t0 + t1;
                 s_work[swiz(j + 128u, w_q)] = (t0 - t1) * w2;
                 s_work[swiz(j + 256u, w_q)] = (d0 + d1) * w1;
@@ -980,12 +1052,12 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
             __syncthreads();
 
             // Stage 2+3 (quarter = 32) + Stages 4..8 fused completely in warp registers.
-            const fr_t w1_s2 = root4096_pos(lane << 5);
-            const fr_t w2_s2 = root4096_pos(lane << 6);
-            const fr_t w3_s2 = root4096_pos(lane * 96u);
-            const fr_t tw16 = root4096_pos((lane & 15u) << 7);
-            const fr_t tw8 = root4096_pos((lane & 7u) << 8);
-            const fr_t tw4 = root4096_pos((lane & 3u) << 9);
+            const fr_t w1_s2 = load_fr_ldg(&KB31_PACKED.r128_w1[lane]);
+            const fr_t w2_s2 = load_fr_ldg(&KB31_PACKED.r128_w2[lane]);
+            const fr_t w3_s2 = load_fr_ldg(&KB31_PACKED.r128_w3[lane]);
+            const fr_t tw16 = load_fr_ldg(&KB31_PACKED.tw16[lane & 15u]);
+            const fr_t tw8 = load_fr_ldg(&KB31_PACKED.tw8[lane & 7u]);
+            const fr_t tw4 = load_fr_ldg(&KB31_PACKED.tw4[lane & 3u]);
 
             auto finish_c64_512 = [&](uint32_t c64, fr_t a, fr_t b) {
                 warp_dif_5_stages_pair_exch(a, b, lane, tw16, tw8, tw4);
@@ -1138,7 +1210,6 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
                     const uint4* src4 = reinterpret_cast<const uint4*>(
                         row_base + static_cast<size_t>(j + g) * Q);
                     uint4* dst4 = reinterpret_cast<uint4*>(s_ntt[g]);
-                    const uint32_t idx0 = ltid << 2;
                     const uint4 a4 = __ldg(src4 + ltid);
                     const uint4 b4 = __ldg(src4 + 128u + ltid);
                     const fr_t* a = reinterpret_cast<const fr_t*>(&a4);
@@ -1150,9 +1221,12 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
                             out[c] = a[c] + b[c];
                         }
                     } else {
+                        const uint4 w4 =
+                            __ldg(reinterpret_cast<const uint4*>(KB31_PACKED.r2048_sub1) + ltid);
+                        const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            out[c] = (a[c] - b[c]) * root4096_pos((idx0 + c) << 2);
+                            out[c] = (a[c] - b[c]) * wf[c];
                         }
                     }
                     dst4[ltid] = *reinterpret_cast<const uint4*>(out);
@@ -1166,7 +1240,6 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
                     const uint4* src4 = reinterpret_cast<const uint4*>(
                         row_base + static_cast<size_t>(j + g) * Q);
                     uint4* dst4 = reinterpret_cast<uint4*>(s_ntt[g]);
-                    const uint32_t idx0 = ltid << 2;
                     // Fold (x0, x2) into a4 before loading (x1, x3) to minimize peak live regs.
                     uint4 a4 = __ldg(src4 + ltid);
                     const uint4 x2_4 = __ldg(src4 + 256u + ltid);
@@ -1193,19 +1266,28 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
                             a[c] = a[c] + (b[c] + x3[c]);
                         }
                     } else if (sub == 1u) {
+                        const uint4 w4 =
+                            __ldg(reinterpret_cast<const uint4*>(KB31_PACKED.r2048_sub1) + ltid);
+                        const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            a[c] = (a[c] - (b[c] + x3[c])) * root4096_pos((idx0 + c) << 2);
+                            a[c] = (a[c] - (b[c] + x3[c])) * wf[c];
                         }
                     } else if (sub == 2u) {
+                        const uint4 w4 =
+                            __ldg(reinterpret_cast<const uint4*>(KB31_PACKED.r2048_sub2) + ltid);
+                        const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            a[c] = (a[c] + (b[c] - x3[c]) * J) * root4096_pos((idx0 + c) << 1);
+                            a[c] = (a[c] + (b[c] - x3[c]) * J) * wf[c];
                         }
                     } else {
+                        const uint4 w4 =
+                            __ldg(reinterpret_cast<const uint4*>(KB31_PACKED.r2048_sub3) + ltid);
+                        const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            a[c] = (a[c] - (b[c] - x3[c]) * J) * root4096_pos((idx0 + c) * 6u);
+                            a[c] = (a[c] - (b[c] - x3[c]) * J) * wf[c];
                         }
                     }
                     dst4[ltid] = a4;
@@ -1216,9 +1298,9 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
 
         // Step 2: 512-pt DIF NTT Stages 0+1 (Radix-4, quarter = 128).
         {
-            const fr_t w1 = root4096_pos(ltid << 3);
-            const fr_t w2 = root4096_pos(ltid << 4);
-            const fr_t w3 = root4096_pos(ltid * 24u);
+            const fr_t w1 = load_fr_ldg(&KB31_PACKED.r512_w1[ltid]);
+            const fr_t w2 = load_fr_ldg(&KB31_PACKED.r512_w2[ltid]);
+            const fr_t w3 = load_fr_ldg(&KB31_PACKED.r512_w3[ltid]);
 #pragma unroll
             for (uint32_t pass = 0; pass < 2u; pass++) {
                 const uint32_t g = (pass << 2) + grp4;
@@ -1244,9 +1326,12 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
         // Step 3: 512-pt DIF NTT Stages 2+3 (Radix-4, quarter = 32) + Stages 4..8 (warp-shuffle)
         // fused completely in warp registers with zero intermediate __syncthreads().
         {
-            const fr_t tw16 = root4096_pos((lane & 15u) << 7);
-            const fr_t tw8 = root4096_pos((lane & 7u) << 8);
-            const fr_t tw4 = root4096_pos((lane & 3u) << 9);
+            const fr_t tw16 = load_fr_ldg(&KB31_PACKED.tw16[lane & 15u]);
+            const fr_t tw8 = load_fr_ldg(&KB31_PACKED.tw8[lane & 7u]);
+            const fr_t tw4 = load_fr_ldg(&KB31_PACKED.tw4[lane & 3u]);
+            const fr_t w2_l = load_fr_ldg(&KB31_PACKED.r128_w2[lane]);
+            const fr_t w1_l = load_fr_ldg(&KB31_PACKED.r128_w1[lane]);
+            const fr_t w3_l = load_fr_ldg(&KB31_PACKED.r128_w3[lane]);
             for (uint32_t blk_idx = warp; blk_idx < (n << 2); blk_idx += 16u) {
                 const uint32_t g = blk_idx >> 2;
                 const uint32_t base = (blk_idx & 3u) << 7;
@@ -1262,13 +1347,13 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
                 uint2* s2 = reinterpret_cast<uint2*>(&s[base]);
                 {
                     fr_t y0 = t0 + t1;
-                    fr_t y1 = (t0 - t1) * root4096_pos(lane << 6);
+                    fr_t y1 = (t0 - t1) * w2_l;
                     warp_dif_5_stages_pair_exch(y0, y1, lane, tw16, tw8, tw4);
                     s2[lane] = make_uint2(y0.val, y1.val);
                 }
                 {
-                    fr_t y2 = (d0 + d1) * root4096_pos(lane << 5);
-                    fr_t y3 = (d0 - d1) * root4096_pos(lane * 96u);
+                    fr_t y2 = (d0 + d1) * w1_l;
+                    fr_t y3 = (d0 - d1) * w3_l;
                     warp_dif_5_stages_pair_exch(y2, y3, lane, tw16, tw8, tw4);
                     s2[32u + lane] = make_uint2(y2.val, y3.val);
                 }
