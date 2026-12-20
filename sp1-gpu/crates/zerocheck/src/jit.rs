@@ -57,7 +57,7 @@ const MAX_BATCH_MODULE_LIVE_NODES: usize = 3000;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v34";
+const CACHE_VERSION: &str = "zc_jit_v35";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -444,9 +444,9 @@ pub(crate) struct BivBatchLaunchArgs {
 /// while keeping enough blocks to saturate all SMs on smaller rounds.
 #[inline]
 pub(crate) fn adaptive_uni_tile_rows(row_count: u32) -> u32 {
-    if row_count >= 16384 {
+    if row_count >= 65536 {
         JIT_TILE_SIZE * 4
-    } else if row_count >= 4096 {
+    } else if row_count >= 16384 {
         JIT_TILE_SIZE * 2
     } else {
         JIT_TILE_SIZE
@@ -458,9 +458,9 @@ pub(crate) fn adaptive_uni_tile_rows(row_count: u32) -> u32 {
 /// amortizing binary search, warp reduces, lambda multiplies, and L2 atomics.
 #[inline]
 pub(crate) fn adaptive_biv_tile_quads(quad_count: u32) -> u32 {
-    if quad_count >= 4096 {
+    if quad_count >= 32768 {
         JIT_TILE_SIZE * 4
-    } else if quad_count >= 1024 {
+    } else if quad_count >= 8192 {
         JIT_TILE_SIZE * 2
     } else {
         JIT_TILE_SIZE
@@ -2624,10 +2624,13 @@ fn emit_uni_ext_module_kernel(
     mod_groups: &[&[(ChunkBytecode, SsaChunk, usize)]],
     min_blocks_per_sm: u32,
 ) {
-    let noinline = mod_groups.len() > 1;
     for (local_g, group) in mod_groups.iter().enumerate() {
         let bcs: Vec<&ChunkBytecode> = group.iter().map(|(bc, _, _)| bc).collect();
         let ssas: Vec<&SsaChunk> = group.iter().map(|(_, ssa, _)| ssa).collect();
+        let group_live_nodes: usize = group.iter().map(|(_, _, live)| *live).sum();
+        // Keep non-trivial single-group callees out-of-line so ptxas LICM cannot hoist
+        // `main_a + col * h32` pointers out of `for (step = 0..rows_per_tile)` and spill to stack.
+        let noinline = mod_groups.len() > 1 || group_live_nodes > 24;
         emit_uni_ext_group_fn(out, local_g, &bcs, &ssas, noinline);
     }
 

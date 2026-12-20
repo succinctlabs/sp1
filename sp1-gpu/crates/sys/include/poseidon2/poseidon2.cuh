@@ -219,7 +219,7 @@ class StaticHasher : public Hasher<Params> {
         if constexpr (Params::WIDTH == 16 && Params::ROUNDS_F == 8 && Params::D == 3) {
             using KB = poseidon2_kb31_16::KoalaBear;
             using namespace poseidon2_kb31_16::constants;
-#pragma unroll 1
+#pragma unroll
             for (int i = 0; i < 4; i++) {
                 KB::externalLinearLayerAddRcSbox(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
             }
@@ -238,7 +238,7 @@ class StaticHasher : public Hasher<Params> {
                 const uint32_t u = state[k].val + EXTERNAL_ROUND_CONSTANTS[4 * 16 + k].val;
                 state[k] = KB::sbox3_u32(min(u, u - kb31_t::MOD));
             }
-#pragma unroll 1
+#pragma unroll
             for (int i = 5; i < 8; i++) {
                 KB::externalLinearLayerAddRcSbox(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
             }

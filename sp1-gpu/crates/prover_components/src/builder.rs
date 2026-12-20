@@ -217,7 +217,7 @@ pub async fn cuda_worker_builder_with_machine(
                 core.num_record_slots = 6;
             }
             if std::env::var_os("SP1_WORKER_NORMALIZE_PROGRAM_CACHE_SIZE").is_none() {
-                core.normalize_program_cache_size = 16;
+                core.normalize_program_cache_size = 48;
             }
 
             let recursion = &mut config.prover_config.recursion_prover_config;

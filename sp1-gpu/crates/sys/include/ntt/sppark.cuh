@@ -1558,7 +1558,9 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
                         const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            a[c] = (a[c] + (b[c] - x3[c]) * J) * wf[c];
+                            const uint32_t d = shoup_mul_imm(
+                                b[c].val - x3[c].val + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                            a[c] = fr_t(kb_add_c(a[c].val, d)) * wf[c];
                         }
                     } else {
                         const uint4 w4 =
@@ -1566,7 +1568,9 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
                         const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            a[c] = (a[c] - (b[c] - x3[c]) * J) * wf[c];
+                            const uint32_t d = shoup_mul_imm(
+                                b[c].val - x3[c].val + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                            a[c] = fr_t(kb_sub_c(a[c].val, d)) * wf[c];
                         }
                     }
                     dst4[ltid] = a4;
