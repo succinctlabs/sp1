@@ -1542,10 +1542,11 @@ __device__ __forceinline__ uint32_t monty_reduce_4fma(uint64_t p) {
 // Each block processes TILE_Q = 32 consecutive columns (100% coalesced 128B DRAM loads/stores)
 // across 256 threads (8 warps): each warp loads one distinct p0 ONCE (zero redundant DRAM reads),
 // steps incrementally across the 4 cosets s_sub = 0..3, and accumulates 8 p0 terms per coset via
-// 4-FMA exact Montgomery reductions over coset-grouped query slots. Dynamic SMEM sizes s_acc to
-// num_slots * 32 elements so total SMEM <= ~30 KiB -> 3 active blocks/SM on SM89/SM120.
+// 4-FMA exact Montgomery reductions over coset-grouped query slots with static-register
+// accumulators (`acc[4][4]`), SMEM `s_w64` + epilogue `s_e24` tables, and zero dynamic SMEM
+// (17.1 KiB static SMEM, 64 regs -> 4 active blocks/SM = 67% occupancy on SM89/SM120).
 template <uint32_t P_NZ>
-__global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
+__global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
     fr_t* __restrict__ d_out,
     const fr_t* __restrict__ d_in,
     uint32_t lg_ext,
@@ -1559,6 +1560,7 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
     constexpr uint32_t TILE_Q = 32u;
 
     // 16 KiB bank-conflict-free SMEM: s_T[warp][r_hi][lane] (bank == lane for all 32 lanes).
+    // Reused at epilogue to cache KB31_FWD_TWIDDLES.t0/t1/t2 (3 KiB).
     __shared__ fr_t s_T[8][16][32];
     __shared__ uint16_t s_slot_k[128];
     __shared__ uint16_t s_grp_k[128];
@@ -1566,7 +1568,7 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
     __shared__ uint8_t s_sub_off[5];
     __shared__ uint8_t s_cnt[4];
     __shared__ uint8_t s_cur[4];
-    extern __shared__ fr_t s_acc_dyn[]; // [num_slots * 32], bank-conflict-free on lane
+    __shared__ fr_t s_w64[16];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;  // 0..7
@@ -1575,6 +1577,9 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
     const uint32_t Q = 1u << R2;
     const uint32_t q = blockIdx.x * TILE_Q + lane;
 
+    if (tid < 16u) {
+        s_w64[tid] = root4096_pos(tid << 6);
+    }
     const uint32_t* q_meta = reinterpret_cast<const uint32_t*>(d_u_to_slot + (1u << R1));
     if (tid < 128u) {
         const uint32_t s = tid >> 5; // 0..3 (B == 4)
@@ -1586,9 +1591,6 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
             const uint32_t slot = packed & 0xffffu;
             s_slot_k[slot] = static_cast<uint16_t>(__brev(u) >> (32u - R1));
         }
-    }
-    for (uint32_t slot = warp; slot < num_slots; slot += 8u) {
-        s_acc_dyn[(slot << 5) | lane].val = 0u;
     }
     __syncthreads();
 
@@ -1615,17 +1617,64 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
     }
     __syncthreads();
 
+    // Static compile-time register accumulators: 4 s_subs x 4 slots/warp = 32 slots/s_sub (16 regs).
+    fr_t acc[4][4];
+#pragma unroll
+    for (int s = 0; s < 4; s++) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            acc[s][j].val = 0u;
+        }
+    }
+
     const size_t N = static_cast<size_t>(P_NZ) << R2;
     const fr_t* in_poly = d_in + static_cast<size_t>(poly) * N + q;
     fr_t* out_poly = d_out + static_cast<size_t>(poly) * static_cast<size_t>(num_slots) * Q + q;
 
     const uint32_t r1_to_12 = 12u - R1;
     const fr_t J = fr_from_mont(W4096_1024_MONT);
-    const fr_t w16_1 = root4096_pos(256u);
-    const fr_t w16_2 = root4096_pos(512u);
-    const fr_t w16_3 = root4096_pos(768u);
+    const fr_t w16_1 = s_w64[4];
+    const fr_t w16_2 = s_w64[8];
+    const fr_t w16_3 = s_w64[12];
     const fr_t w16_6 = root4096_pos(1536u);
     const fr_t w16_9 = root4096_pos(2304u);
+
+    auto stage2_dot8 = [&](uint32_t k_u, uint32_t p0_base) -> fr_t {
+        const uint32_t r_hi = (k_u >> 2) & 15u;
+        const uint32_t step = (k_u << r1_to_12) & 4095u;
+        uint32_t ang = ((p0_base * k_u) << r1_to_12) & 4095u;
+        uint64_t pA, pB;
+        {
+            const fr_t v0 = s_T[0][r_hi][lane], w0 = root4096_pos(ang); ang = (ang + step) & 4095u;
+            const fr_t v1 = s_T[1][r_hi][lane], w1 = root4096_pos(ang); ang = (ang + step) & 4095u;
+            const fr_t v2 = s_T[2][r_hi][lane], w2 = root4096_pos(ang); ang = (ang + step) & 4095u;
+            const fr_t v3 = s_T[3][r_hi][lane], w3 = root4096_pos(ang); ang = (ang + step) & 4095u;
+            asm("mul.wide.u32 %0, %1, %2;\n\t"
+                "mad.wide.u32 %0, %3, %4, %0;\n\t"
+                "mad.wide.u32 %0, %5, %6, %0;\n\t"
+                "mad.wide.u32 %0, %7, %8, %0;\n\t"
+                : "=&l"(pA)
+                : "r"(v0.val), "r"(w0.val), "r"(v1.val), "r"(w1.val),
+                  "r"(v2.val), "r"(w2.val), "r"(v3.val), "r"(w3.val));
+        }
+        {
+            const fr_t v4 = s_T[4][r_hi][lane], w4 = root4096_pos(ang); ang = (ang + step) & 4095u;
+            const fr_t v5 = s_T[5][r_hi][lane], w5 = root4096_pos(ang); ang = (ang + step) & 4095u;
+            const fr_t v6 = s_T[6][r_hi][lane], w6 = root4096_pos(ang); ang = (ang + step) & 4095u;
+            const fr_t v7 = s_T[7][r_hi][lane], w7 = root4096_pos(ang);
+            asm("mul.wide.u32 %0, %1, %2;\n\t"
+                "mad.wide.u32 %0, %3, %4, %0;\n\t"
+                "mad.wide.u32 %0, %5, %6, %0;\n\t"
+                "mad.wide.u32 %0, %7, %8, %0;\n\t"
+                : "=&l"(pB)
+                : "r"(v4.val), "r"(w4.val), "r"(v5.val), "r"(w5.val),
+                  "r"(v6.val), "r"(w6.val), "r"(v7.val), "r"(w7.val));
+        }
+        fr_t tA, tB;
+        tA.val = monty_reduce_4fma(pA);
+        tB.val = monty_reduce_4fma(pB);
+        return tA + tB;
+    };
 
 #pragma unroll 1
     for (uint32_t p0_base = 0; p0_base < M0; p0_base += 8u) {
@@ -1637,12 +1686,12 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
                 in_poly + static_cast<size_t>(p1 * M0 + p0) * Q));
         }
 
-#pragma unroll 1
+#pragma unroll
         for (uint32_t s_sub = 0; s_sub < 4u; s_sub++) {
             if (s_sub > 0u) {
 #pragma unroll
                 for (uint32_t p1 = 1; p1 < 16u; p1++) {
-                    x_in[p1] *= root4096_pos(p1 << 6);
+                    x_in[p1] *= s_w64[p1];
                 }
             }
             const uint32_t g_beg = s_sub_off[s_sub];
@@ -1697,55 +1746,69 @@ __global__ __launch_bounds__(256, 3) void zeroPaddedCosetNttPass1Pruned64(
             }
             __syncthreads();
 
-            // Accumulate 8 p0 terms per matching query slot using 1 exact Montgomery reduction per 4 FMAs.
-            for (uint32_t idx = g_beg + warp; idx < g_end; idx += 8u) {
+            const uint32_t n_sub = g_end - g_beg;
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; j++) {
+                const uint32_t rel = j * 8u + warp;
+                if (rel < n_sub) {
+                    const uint32_t k_u = static_cast<uint32_t>(s_grp_k[g_beg + rel]);
+                    acc[s_sub][j] = acc[s_sub][j] + stage2_dot8(k_u, p0_base);
+                }
+            }
+            // Rare overflow (> 32 slots in one s_sub): accumulate directly in L2-cached out_poly.
+            for (uint32_t rel = 32u + warp; rel < n_sub; rel += 8u) {
+                const uint32_t idx = g_beg + rel;
                 const uint32_t k_u = static_cast<uint32_t>(s_grp_k[idx]);
                 const uint32_t slot = static_cast<uint32_t>(s_grp_slot[idx]);
-                const uint32_t r_hi = (k_u >> 2) & 15u;
-                const uint32_t step = (k_u << r1_to_12) & 4095u;
-                uint32_t ang = ((p0_base * k_u) << r1_to_12) & 4095u;
-                uint64_t pA, pB;
-                {
-                    const fr_t v0 = s_T[0][r_hi][lane], w0 = root4096_pos(ang); ang = (ang + step) & 4095u;
-                    const fr_t v1 = s_T[1][r_hi][lane], w1 = root4096_pos(ang); ang = (ang + step) & 4095u;
-                    const fr_t v2 = s_T[2][r_hi][lane], w2 = root4096_pos(ang); ang = (ang + step) & 4095u;
-                    const fr_t v3 = s_T[3][r_hi][lane], w3 = root4096_pos(ang); ang = (ang + step) & 4095u;
-                    asm("mul.wide.u32 %0, %1, %2;\n\t"
-                        "mad.wide.u32 %0, %3, %4, %0;\n\t"
-                        "mad.wide.u32 %0, %5, %6, %0;\n\t"
-                        "mad.wide.u32 %0, %7, %8, %0;\n\t"
-                        : "=&l"(pA)
-                        : "r"(v0.val), "r"(w0.val), "r"(v1.val), "r"(w1.val),
-                          "r"(v2.val), "r"(w2.val), "r"(v3.val), "r"(w3.val));
-                }
-                {
-                    const fr_t v4 = s_T[4][r_hi][lane], w4 = root4096_pos(ang); ang = (ang + step) & 4095u;
-                    const fr_t v5 = s_T[5][r_hi][lane], w5 = root4096_pos(ang); ang = (ang + step) & 4095u;
-                    const fr_t v6 = s_T[6][r_hi][lane], w6 = root4096_pos(ang); ang = (ang + step) & 4095u;
-                    const fr_t v7 = s_T[7][r_hi][lane], w7 = root4096_pos(ang);
-                    asm("mul.wide.u32 %0, %1, %2;\n\t"
-                        "mad.wide.u32 %0, %3, %4, %0;\n\t"
-                        "mad.wide.u32 %0, %5, %6, %0;\n\t"
-                        "mad.wide.u32 %0, %7, %8, %0;\n\t"
-                        : "=&l"(pB)
-                        : "r"(v4.val), "r"(w4.val), "r"(v5.val), "r"(w5.val),
-                          "r"(v6.val), "r"(w6.val), "r"(v7.val), "r"(w7.val));
-                }
-                fr_t tA, tB;
-                tA.val = monty_reduce_4fma(pA);
-                tB.val = monty_reduce_4fma(pB);
-                s_acc_dyn[(slot << 5) | lane] = s_acc_dyn[(slot << 5) | lane] + (tA + tB);
+                const fr_t contrib = stage2_dot8(k_u, p0_base);
+                const size_t off = static_cast<size_t>(slot) * Q;
+                out_poly[off] = (p0_base == 0u) ? contrib : (out_poly[off] + contrib);
             }
         }
     }
+
+    // Reuse s_T to cache KB31_FWD_TWIDDLES.t0/t1/t2 (768 fr_t = 3 KiB) in SMEM for epilogue.
+    __syncthreads();
+    fr_t* s_e24 = &s_T[0][0][0];
+    s_e24[tid] = fr_from_mont(__ldg(&KB31_FWD_TWIDDLES.t0[tid]));
+    s_e24[256u + tid] = fr_from_mont(__ldg(&KB31_FWD_TWIDDLES.t1[tid]));
+    s_e24[512u + tid] = fr_from_mont(__ldg(&KB31_FWD_TWIDDLES.t2[tid]));
     __syncthreads();
 
+    auto smem_e24 = [&](uint32_t e) -> fr_t {
+        fr_t r = s_e24[e & 0xFFu];
+        r = r * s_e24[256u + ((e >> 8) & 0xFFu)];
+        r = r * s_e24[512u + ((e >> 16) & 0xFFu)];
+        return r;
+    };
+
     const uint32_t ext_to_24 = 24u - lg_ext;
-    for (uint32_t slot = warp; slot < num_slots; slot += 8u) {
-        const uint32_t k_u = static_cast<uint32_t>(s_slot_k[slot]);
-        const uint32_t e =
-            static_cast<uint32_t>((static_cast<uint64_t>(q) * k_u) << ext_to_24) & 0xFFFFFFu;
-        out_poly[static_cast<size_t>(slot) * Q] = s_acc_dyn[(slot << 5) | lane] * lookup_fwd_e24(e);
+#pragma unroll
+    for (uint32_t s_sub = 0; s_sub < 4u; s_sub++) {
+        const uint32_t g_beg = s_sub_off[s_sub];
+        const uint32_t g_end = s_sub_off[s_sub + 1u];
+        const uint32_t n_sub = g_end - g_beg;
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; j++) {
+            const uint32_t rel = j * 8u + warp;
+            if (rel < n_sub) {
+                const uint32_t idx = g_beg + rel;
+                const uint32_t k_u = static_cast<uint32_t>(s_grp_k[idx]);
+                const uint32_t slot = static_cast<uint32_t>(s_grp_slot[idx]);
+                const uint32_t e =
+                    static_cast<uint32_t>((static_cast<uint64_t>(q) * k_u) << ext_to_24) & 0xFFFFFFu;
+                out_poly[static_cast<size_t>(slot) * Q] = acc[s_sub][j] * smem_e24(e);
+            }
+        }
+        for (uint32_t rel = 32u + warp; rel < n_sub; rel += 8u) {
+            const uint32_t idx = g_beg + rel;
+            const uint32_t k_u = static_cast<uint32_t>(s_grp_k[idx]);
+            const uint32_t slot = static_cast<uint32_t>(s_grp_slot[idx]);
+            const uint32_t e =
+                static_cast<uint32_t>((static_cast<uint64_t>(q) * k_u) << ext_to_24) & 0xFFFFFFu;
+            const size_t off = static_cast<size_t>(slot) * Q;
+            out_poly[off] = out_poly[off] * smem_e24(e);
+        }
     }
 }
 
@@ -1774,9 +1837,8 @@ static inline cudaError_t launch_pass1_pruned_64(
         carveout_set.store(true, std::memory_order_relaxed);
     }
     const uint32_t Q = 1u << R2;
-    const size_t dyn_smem = static_cast<size_t>(num_slots) * 32u * sizeof(fr_t);
     dim3 grid(Q / 32u, poly_count, 1u);
-    zeroPaddedCosetNttPass1Pruned64<P_NZ><<<grid, dim3(256u, 1u, 1u), dyn_smem, stream>>>(
+    zeroPaddedCosetNttPass1Pruned64<P_NZ><<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
         d_out, d_in, lg_ext, R1, R2, d_u_to_slot, num_slots);
     return cudaGetLastError();
 }
