@@ -3,7 +3,7 @@ pub mod reduce;
 mod sum;
 pub mod transpose;
 
-pub use dot::dot_along_dim_view;
+pub use dot::{batched_evaluate_traces_base_ext, dot_along_dim_view};
 use slop_alloc::{mem::CopyError, CpuBackend, HasBackend};
 use slop_tensor::{Tensor, TensorView, TensorViewMut};
 pub use transpose::{transpose_raw_into, DeviceTransposeKernel};

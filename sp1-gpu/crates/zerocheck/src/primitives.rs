@@ -3,14 +3,14 @@ use slop_alloc::{Backend, Buffer, CpuBackend, HasBackend, Slice};
 use slop_commit::Rounds;
 
 use slop_multilinear::{MleEval, Point};
-use slop_tensor::{Tensor, TensorView};
+use slop_tensor::Tensor;
 
 use sp1_gpu_cudart::sys::kernels::{
     fix_last_two_variables_jagged_felt, fix_last_variable_jagged_ext, fix_last_variable_jagged_felt,
 };
 use sp1_gpu_cudart::sys::runtime::KernelPtr;
 use sp1_gpu_cudart::{
-    args, dot_along_dim_view, DeviceBuffer, DevicePoint, DeviceTensor, TaskScope,
+    args, batched_evaluate_traces_base_ext, DevicePoint, DeviceTensor, TaskScope,
 };
 use sp1_gpu_utils::{Ext, Felt, JaggedTraceMle, TraceDenseData, TraceOffset};
 use std::collections::BTreeMap;
@@ -377,12 +377,9 @@ pub(crate) fn evaluate_jagged_fix_last_two_variables(
 /// `point` and return the per-column evaluations as host-side
 /// [`Ext`] values.
 ///
-/// Per chip: compute the row partial-Lagrange table for `point`, slice the
-/// chip's flat region out of the trace's dense backing buffer via a
-/// `TensorView`, and dot-product each column with the partial Lagrange along
-/// the row dimension. The aggregated result is one [`Ext`] per (chip,
-/// column), concatenated in the order
-/// `preprocessed_table_index ∪ main_table_index`.
+/// Evaluate every non-empty chip's columns at `point` against the shared row partial-Lagrange
+/// table in a single fused L2-blocked multi-chip pass. The aggregated result is one [`Ext`] per
+/// (chip, column), concatenated in the order `preprocessed_table_index ∪ main_table_index`.
 ///
 /// Chips whose dense region is empty are skipped (no contribution).
 #[inline(always)]
@@ -395,37 +392,38 @@ pub fn evaluate_traces(traces: &JaggedTraceMle<Felt, TaskScope>, point: &Point<E
         .preprocessed_table_index
         .values()
         .chain(trace_data.main_table_index.values())
+        .filter(|index| index.dense_offset.start != index.dense_offset.end)
         .map(|index| index.num_polys)
         .sum::<usize>();
-    let mut result_buffer =
-        DeviceBuffer::with_capacity_in(total_cols, backend.clone()).into_inner();
+    if total_cols == 0 {
+        return Vec::new();
+    }
 
-    let trace_ptr = trace_data.dense.as_ptr();
+    let mut columns: Vec<(usize, usize)> = Vec::with_capacity(total_cols);
     let chip_indices =
         trace_data.preprocessed_table_index.values().chain(trace_data.main_table_index.values());
     for index in chip_indices {
         if index.dense_offset.start == index.dense_offset.end {
             continue;
         }
-        // SAFETY: `dense_offset.start` is a valid in-bounds offset into the
-        // contiguous `trace_data.dense` buffer by construction (the offsets
-        // describe disjoint regions inside the same buffer); `num_polys *
-        // poly_size` equals the region's length, so the resulting
-        // `TensorView` aliases exactly that chip's slice. The view borrows
-        // through `chip_ptr`, which outlives this loop iteration.
-        let chip_ptr = unsafe { trace_ptr.add(index.dense_offset.start) };
-        let chip_view = unsafe {
-            TensorView::from_raw_parts(
-                chip_ptr,
-                [index.num_polys, index.poly_size].try_into().unwrap(),
-                backend.clone(),
-            )
-        };
-        let result = dot_along_dim_view(chip_view, partial_lagrange.guts().as_view(), 1);
-        result_buffer.extend_from_device_slice(result.as_buffer()).unwrap();
+        let poly_size = index.poly_size;
+        let base = index.dense_offset.start;
+        for c in 0..index.num_polys {
+            columns.push((base + c * poly_size, poly_size));
+        }
     }
 
-    DeviceBuffer::from_raw(result_buffer).to_host().unwrap()
+    // SAFETY: Each `(base + c * poly_size, poly_size)` describes an in-bounds contiguous column
+    // slice inside `trace_data.dense`, and `poly_size <= partial_lagrange.guts().total_len()`.
+    let result = unsafe {
+        batched_evaluate_traces_base_ext(
+            trace_data.dense.as_ptr(),
+            partial_lagrange.guts().as_view(),
+            &columns,
+            backend,
+        )
+    };
+    result.to_host().unwrap()
 }
 
 /// Evaluate every column of `jagged_mle` at `point` by iteratively folding

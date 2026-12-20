@@ -129,6 +129,113 @@ __global__ void fixLastVariableJagged(
         __syncthreads();
     }
 
+    if constexpr (sizeof(F) == sizeof(ext_t)) {
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t warp_off = threadIdx.x & ~31u;
+        const int dst_src_lane = (int)(((lane & 15u) << 1) | (lane >> 4));
+        const ext_t* __restrict__ in_ptr = inputJaggedMle.denseData.data;
+        ext_t* __restrict__ out_ptr = outputJaggedMle.denseData.data;
+
+        for (size_t base = g0 + warp_off; base < g1; base += blockDim.x) {
+            if (base + 32 <= g1) {
+                const size_t in_base = base << 1;
+                const ext_t a = jm_load_ext_ldg(in_ptr, in_base + lane);
+                const ext_t b = jm_load_ext_ldg(in_ptr, in_base + 32 + lane);
+                const ext_t peer = jm_shfl_xor_ext((lane & 1u) ? a : b, 1);
+                const ext_t v0 = (lane & 1u) ? peer : a;
+                const ext_t v1 = (lane & 1u) ? b : peer;
+                const ext_t res = v0 + alpha * (v1 - v0);
+                const ext_t out_val = jm_shfl_idx_ext(res, dst_src_lane);
+
+                uint32_t w_in_start = 0u, w_in_end = 0u, w_out_start = 0u;
+                if (lane == 0u) {
+                    if (use_sh) {
+                        uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)base) - 1u;
+                        w_in_start = sh_in[loc];
+                        w_in_end = sh_in[loc + 1u];
+                        w_out_start = sh_out[loc];
+                    } else {
+                        uint32_t loc =
+                            upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)base) - 1u;
+                        uint32_t col = c0 + loc;
+                        w_in_start = __ldg(in_starts + col);
+                        w_in_end = __ldg(in_starts + col + 1u);
+                        w_out_start = __ldg(out_starts + col);
+                    }
+                }
+                w_in_start = __shfl_sync(0xffffffffu, w_in_start, 0);
+                w_in_end = __shfl_sync(0xffffffffu, w_in_end, 0);
+                w_out_start = __shfl_sync(0xffffffffu, w_out_start, 0);
+
+                if (base + 32 <= (size_t)w_in_end) {
+                    const size_t rowIdx = (base - (size_t)w_in_start) + lane;
+                    const size_t restrictedIndex = ((size_t)w_out_start << 1) + rowIdx;
+                    ext_t::store(out_ptr, restrictedIndex, out_val);
+                    const uint32_t interactionHeight = w_in_end - w_in_start;
+                    if (lane == 31u && ((interactionHeight & 3u) != 0u) &&
+                        (base + 32 == (size_t)w_in_end)) {
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 1);
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 2);
+                    }
+                } else {
+                    const size_t i = base + lane;
+                    uint32_t in_start, in_end, out_start;
+                    if (use_sh) {
+                        uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)i) - 1u;
+                        in_start = sh_in[loc];
+                        in_end = sh_in[loc + 1u];
+                        out_start = sh_out[loc];
+                    } else {
+                        uint32_t loc =
+                            upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)i) - 1u;
+                        uint32_t col = c0 + loc;
+                        in_start = __ldg(in_starts + col);
+                        in_end = __ldg(in_starts + col + 1u);
+                        out_start = __ldg(out_starts + col);
+                    }
+                    const size_t rowIdx = i - (size_t)in_start;
+                    const size_t restrictedIndex = ((size_t)out_start << 1) + rowIdx;
+                    ext_t::store(out_ptr, restrictedIndex, out_val);
+                    const uint32_t interactionHeight = in_end - in_start;
+                    if (((interactionHeight & 3u) != 0u) &&
+                        (rowIdx + 1u == (size_t)interactionHeight)) {
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 1);
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 2);
+                    }
+                }
+            } else {
+                const size_t i = base + lane;
+                if (i < g1) {
+                    uint32_t in_start, in_end, out_start;
+                    if (use_sh) {
+                        uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)i) - 1u;
+                        in_start = sh_in[loc];
+                        in_end = sh_in[loc + 1u];
+                        out_start = sh_out[loc];
+                    } else {
+                        uint32_t loc =
+                            upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)i) - 1u;
+                        uint32_t col = c0 + loc;
+                        in_start = __ldg(in_starts + col);
+                        in_end = __ldg(in_starts + col + 1u);
+                        out_start = __ldg(out_starts + col);
+                    }
+                    const size_t rowIdx = i - (size_t)in_start;
+                    const size_t restrictedIndex = ((size_t)out_start << 1) + rowIdx;
+                    inputJaggedMle.denseData.fixLastVariable(
+                        outputJaggedMle.denseData, restrictedIndex, i << 1, (i << 1) | 1, alpha);
+                    const uint32_t interactionHeight = in_end - in_start;
+                    if (((interactionHeight & 3u) != 0u) &&
+                        (rowIdx + 1u == (size_t)interactionHeight)) {
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 1);
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 2);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     for (size_t i = g0 + threadIdx.x; i < g1; i += blockDim.x) {
         uint32_t in_start, in_end, out_start;
         if (use_sh) {
