@@ -40,7 +40,7 @@ const KB_NEG_TWO: u32 = KB_MOD - KB_TWO;
 /// shared memory and zero `__syncthreads()`.
 pub(crate) const JIT_TILE_SIZE: u32 = 32;
 const JIT_UNI_BLOCK_SIZE: u32 = JIT_TILE_SIZE * 3;
-const JIT_BIV_BLOCK_SIZE: u32 = JIT_TILE_SIZE * 6;
+const JIT_BIV_BLOCK_SIZE: u32 = JIT_TILE_SIZE * 4;
 /// Maximum number of Sequential chunks fused into one kernel group.
 /// Keeping each group <= ~250 live SSA nodes amortizes tile overhead, warp reductions, and
 /// cross-chunk leaf loads while keeping compile time and register pressure bounded.
@@ -57,7 +57,7 @@ const MAX_BATCH_MODULE_LIVE_NODES: usize = 3000;
 /// Number of concurrent non-blocking worker streams per checked-out stream pool.
 const JIT_WORKER_STREAMS: usize = 8;
 
-const CACHE_VERSION: &str = "zc_jit_v29";
+const CACHE_VERSION: &str = "zc_jit_v34";
 
 // ============================================================================
 // Dynamic CUDA Driver + NVRTC loader (zero extra crate dependencies)
@@ -408,7 +408,7 @@ pub(crate) struct BivBatchItem {
     pub chip_height: u32,
     pub quad_count: u32,
     pub group_id: u32,
-    pub _pad: u32,
+    pub quads_per_tile: u32,
 }
 
 /// Kernel arguments for launching a batched JIT extension-field univariate kernel (`zc_uni_ext_batch`).
@@ -444,9 +444,23 @@ pub(crate) struct BivBatchLaunchArgs {
 /// while keeping enough blocks to saturate all SMs on smaller rounds.
 #[inline]
 pub(crate) fn adaptive_uni_tile_rows(row_count: u32) -> u32 {
-    if row_count >= 4096 {
+    if row_count >= 16384 {
         JIT_TILE_SIZE * 4
-    } else if row_count >= 1024 {
+    } else if row_count >= 4096 {
+        JIT_TILE_SIZE * 2
+    } else {
+        JIT_TILE_SIZE
+    }
+}
+
+/// Quads per block (`tile_quads`) for `zc_biv_kb_batch`: multiples of 32 quads shared across
+/// 4 warps × 3 reps (all 12 bivariate nodes on the same hot L1 32-quad tile per step),
+/// amortizing binary search, warp reduces, lambda multiplies, and L2 atomics.
+#[inline]
+pub(crate) fn adaptive_biv_tile_quads(quad_count: u32) -> u32 {
+    if quad_count >= 4096 {
+        JIT_TILE_SIZE * 4
+    } else if quad_count >= 1024 {
         JIT_TILE_SIZE * 2
     } else {
         JIT_TILE_SIZE
@@ -841,13 +855,17 @@ impl MachineJit {
                     biv_min_blocks: u32,
                 }
 
-                // 4 buckets keyed by `(uni_min_blocks, biv_min_blocks)`:
-                // - uni (96 threads = 3 warps): min_blocks=4 -> 168 regs, min_blocks=3 -> 216 regs
-                //   for wide chips (> 76 SSA regs) to avoid local-memory stack spills.
-                // - biv (192 threads = 6 warps): min_blocks=4 -> 80 regs (50% occ),
-                //   min_blocks=2 -> 168 regs (25% occ, 0 spills; min_blocks=3 capped at 96 regs
-                //   and spilled on wide chips).
-                const TIER_KEYS: [(u32, u32); 4] = [(4, 4), (4, 2), (3, 4), (3, 2)];
+                // 4 spill-free occupancy tiers keyed by `(uni_min_blocks, biv_min_blocks)`
+                // on SM89/SM120 (4 warp schedulers/SM, 16,384 regs/sub-partition):
+                // - uni (96 threads = 3 warps):
+                //     min_blocks=4 -> 12 warps (168 regs, 25.0% occ, 0 spills on light/medium)
+                //     min_blocks=3 ->  9 warps (216 regs, 18.8% occ, 0 spills on medium-heavy)
+                //     min_blocks=2 ->  6 warps (255 regs, 12.5% occ, minimizes spills on wide)
+                // - biv (128 threads = 4 warps, perfectly balanced across all 4 sub-partitions):
+                //     min_blocks=5 -> 20 warps ( 96 regs, 41.7% occ)
+                //     min_blocks=4 -> 16 warps (128 regs, 33.3% occ)
+                //     min_blocks=3 -> 12 warps (168 regs, 25.0% occ)
+                const TIER_KEYS: [(u32, u32); 4] = [(4, 5), (4, 4), (3, 4), (2, 3)];
                 let mut buckets: [Vec<PendingGroupSpec>; 4] = std::array::from_fn(|_| Vec::new());
 
                 for &m_idx in &pending_m_indices {
@@ -894,18 +912,35 @@ impl MachineJit {
                             chunk_iter.by_ref().take(range.len()).collect();
                         let mut max_uni_regs = 0i32;
                         let mut max_biv_regs = 0i32;
+                        let mut seen_pubs: Vec<u32> = Vec::new();
                         for (_, ssa, _) in &group_chunks {
                             let (_, pu) = plan_ssa_chunk(ssa, true);
                             let (_, pb) = plan_ssa_chunk(ssa, false);
                             max_uni_regs = max_uni_regs.max(pu);
                             max_biv_regs = max_biv_regs.max(pb);
+                            for (id, &node) in ssa.nodes.iter().enumerate() {
+                                if ssa.live[id] {
+                                    if let SsaNode::Public(pv) = node {
+                                        if !seen_pubs.contains(&pv) {
+                                            seen_pubs.push(pv);
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        let uni_min_blocks = if max_uni_regs <= 76 { 4 } else { 3 };
-                        let biv_min_blocks = if max_biv_regs <= 18 { 4 } else { 2 };
-                        let b_idx = TIER_KEYS
-                            .iter()
-                            .position(|&k| k == (uni_min_blocks, biv_min_blocks))
-                            .unwrap_or(3);
+                        let pub_regs = seen_pubs.len() as i32;
+                        let eff_uni = max_uni_regs + pub_regs;
+                        let eff_biv = max_biv_regs + pub_regs;
+                        let b_idx = if eff_uni <= 52 && eff_biv <= 32 {
+                            0
+                        } else if eff_uni <= 52 {
+                            1
+                        } else if eff_uni <= 76 && eff_biv <= 36 {
+                            2
+                        } else {
+                            3
+                        };
+                        let (uni_min_blocks, biv_min_blocks) = TIER_KEYS[b_idx];
                         buckets[b_idx].push(PendingGroupSpec {
                             m_idx,
                             chip_name: chip_name.clone(),
@@ -1514,6 +1549,7 @@ const CUDA_PREAMBLE: &str = r#"
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
+typedef int int32_t;
 typedef unsigned long long uint64_t;
 typedef long long int64_t;
 
@@ -1551,7 +1587,7 @@ struct __align__(16) BivBatchItem {
     uint32_t chip_height;
     uint32_t quad_count;
     uint32_t group_id;
-    uint32_t _pad;
+    uint32_t quads_per_tile;
 };
 
 __device__ __forceinline__ uint32_t kb_add(uint32_t a, uint32_t b) {
@@ -1584,6 +1620,15 @@ __device__ __forceinline__ uint32_t kb_mul(uint32_t a, uint32_t b) {
     return min(th, th - KB_MOD);
 }
 
+// 3-IMAD Shoup modular multiplication by a compile-time constant `c_canon = (c_mont * R^-1) mod P`
+// with precomputed `wp = floor((c_canon << 32) / P)`: computes `(a * c_canon) mod P`, which maps
+// Montgomery `a = (x * R) mod P` directly to `((x * c) * R) mod P` in 3 IMADs (vs 5 for kb_mul).
+__device__ __forceinline__ uint32_t kb_shoup_mul(uint32_t a, uint32_t c_canon, uint32_t wp) {
+    uint32_t q = __umulhi(a, wp);
+    uint32_t t = a * c_canon - q * KB_MOD;
+    return min(t, t - KB_MOD);
+}
+
 __device__ __forceinline__ uint64_t kb_fold64(uint64_t x) {
     return (uint64_t)(uint32_t)x + (uint64_t)(uint32_t)(x >> 32) * (uint64_t)KB_MUL2_32;
 }
@@ -1606,7 +1651,7 @@ __device__ __forceinline__ Ext4 ext_zero() {
     return r;
 }
 
-__device__ __forceinline__ Ext4 load_ext(const Ext4* __restrict__ ptr, uint64_t idx) {
+__device__ __forceinline__ Ext4 load_ext(const Ext4* __restrict__ ptr, int64_t idx) {
     uint32_t x, y, z, w;
     asm volatile(
         "ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -1619,7 +1664,7 @@ __device__ __forceinline__ Ext4 load_ext(const Ext4* __restrict__ ptr, uint64_t 
 
 __device__ __forceinline__ uint32_t load_u32_nc(const uint32_t* __restrict__ ptr) {
     uint32_t x;
-    asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(x) : "l"(ptr));
+    asm("ld.global.nc.u32 %0, [%1];" : "=r"(x) : "l"(ptr));
     return x;
 }
 
@@ -1705,6 +1750,15 @@ __device__ __forceinline__ Ext4 ext_mul_kb(Ext4 a, uint32_t b) {
     return r;
 }
 
+__device__ __forceinline__ Ext4 ext_shoup_mul(Ext4 a, uint32_t c_canon, uint32_t wp) {
+    Ext4 r;
+    r.v[0] = kb_shoup_mul(a.v[0], c_canon, wp);
+    r.v[1] = kb_shoup_mul(a.v[1], c_canon, wp);
+    r.v[2] = kb_shoup_mul(a.v[2], c_canon, wp);
+    r.v[3] = kb_shoup_mul(a.v[3], c_canon, wp);
+    return r;
+}
+
 // Force ALU IADD instead of ptxas strength-reducing `a + a` into FMA-Heavy `IMAD.SHL.U32`.
 __device__ __forceinline__ uint32_t kb_double(uint32_t a) {
     uint32_t s;
@@ -1769,10 +1823,11 @@ __device__ __forceinline__ Ext4 ext_mul(Ext4 a, Ext4 b) {
 // <= 18.30e18 < 2^64, then one kb_fold64 (1 IMAD.WIDE) replaces kb_monty_reduce_4p2 + kb_add.
 __device__ __forceinline__ Acc64 ext_mul_add64_ptr(
     Acc64 acc,
-    const Ext4* __restrict__ alpha_ptr,
+    const Ext4* __restrict__ chip_alpha,
+    int64_t alpha_idx,
     Ext4 b
 ) {
-    Ext4 a = load_ext(alpha_ptr, 0ULL);
+    Ext4 a = load_ext(chip_alpha, alpha_idx);
     uint32_t x0 = a.v[0], x1 = a.v[1], x2 = a.v[2], x3 = a.v[3];
     uint32_t y0 = b.v[0], y1 = b.v[1], y2 = b.v[2], y3 = b.v[3];
     uint32_t w1 = kb_mul3(x1), w2 = kb_mul3(x2), w3 = kb_mul3(x3);
@@ -1788,17 +1843,16 @@ __device__ __forceinline__ Acc64 ext_mul_add64_ptr(
 }
 
 // Zero-IMAD, zero-LOP3 branchless linear interpolation of an Ext4 pair at e_idx in {0, 1, 2}
-// (e in {0, 2, -1}) using warp-uniform offsets `(off_a, off_b)`:
-//   e_idx=0 (e= 0): off_a=0, off_b=0 -> 2*z - z = z (never loads p[1])
-//   e_idx=1 (e= 2): off_a=1, off_b=0 -> 2*o - z
-//   e_idx=2 (e=-1): off_a=0, off_b=1 -> 2*z - o
+// (e in {0, 2, -1}) with pre-shifted pointer `p_a = p + off_a` and `delta_ba = off_b - off_a`:
+//   e_idx=0 (e= 0): p_a = p + 0, delta_ba =  0 -> 2*z - z = z
+//   e_idx=1 (e= 2): p_a = p + 1, delta_ba = -1 -> 2*o - z
+//   e_idx=2 (e=-1): p_a = p + 0, delta_ba = +1 -> 2*z - o
 __device__ __forceinline__ Ext4 interp_pair_ext_fast(
-    const Ext4* __restrict__ p,
-    uint32_t off_a,
-    uint32_t off_b
+    const Ext4* __restrict__ p_a,
+    int32_t delta_ba
 ) {
-    Ext4 a = load_ext(p, off_a);
-    Ext4 b = load_ext(p, off_b);
+    Ext4 a = load_ext(p_a, 0LL);
+    Ext4 b = load_ext(p_a, (int64_t)delta_ba);
     Ext4 r;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1807,34 +1861,33 @@ __device__ __forceinline__ Ext4 interp_pair_ext_fast(
     return r;
 }
 
-struct U32x2 {
-    uint32_t x, y;
+struct __align__(16) U32x4 {
+    uint32_t x, y, z, w;
 };
 
-__device__ __forceinline__ U32x2 load_u32x2_nc(const uint32_t* __restrict__ ptr) {
-    U32x2 r;
+__device__ __forceinline__ U32x4 load_u32x4_nc(const uint32_t* __restrict__ ptr) {
+    U32x4 r;
     asm volatile(
-        "ld.global.nc.v2.u32 {%0, %1}, [%2];"
-        : "=r"(r.x), "=r"(r.y)
+        "ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
         : "l"(ptr));
     return r;
 }
 
-// Branchless bilinear interpolation of a KoalaBear quadruple on the 12 non-boolean nodes of
-// {0, 1, 2, -1}^2 using two 64-bit loads (every column start and height is even). Straight-line
-// (0 CFG branches) for fast NVRTC compilation and optimal PTXAS scheduling.
+// Branchless bilinear interpolation of a 16-byte-aligned KoalaBear quadruple on the 12
+// non-boolean nodes of {0, 1, 2, -1}^2 using a single 128-bit load. Straight-line (0 CFG
+// branches) for fast NVRTC compilation and optimal PTXAS scheduling.
 __device__ __forceinline__ uint32_t interp_quad_kb_fast(
     const uint32_t* __restrict__ p,
     uint32_t biv_mode
 ) {
-    U32x2 q0 = load_u32x2_nc(p);
-    U32x2 q1 = (biv_mode & 16u) ? load_u32x2_nc(p + 2u) : U32x2{0u, 0u};
+    U32x4 q = load_u32x4_nc(p);
     const uint32_t ya = biv_mode & 1u;
     const uint32_t yb = (biv_mode >> 1) & 1u;
     const uint32_t xa = (biv_mode >> 2) & 1u;
     const uint32_t xb = (biv_mode >> 3) & 1u;
-    uint32_t t0 = kb_sub(kb_double(ya ? q0.y : q0.x), yb ? q0.y : q0.x);
-    uint32_t t1 = kb_sub(kb_double(ya ? q1.y : q1.x), yb ? q1.y : q1.x);
+    uint32_t t0 = kb_sub(kb_double(ya ? q.y : q.x), yb ? q.y : q.x);
+    uint32_t t1 = kb_sub(kb_double(ya ? q.w : q.z), yb ? q.w : q.z);
     return kb_sub(kb_double(xa ? t1 : t0), xb ? t1 : t0);
 }
 
@@ -2221,48 +2274,64 @@ fn val_ref_expr(v: ValRef) -> String {
     }
 }
 
-/// Strength-reduce `kb_mul(x, c)` for small KoalaBear Montgomery constants onto pure ALU ops
-/// (zero `IMAD`), offloading work from the saturated FMA-Heavy pipe onto the underutilized ALU pipe.
-fn kb_mul_const_expr(x: &str, c_mont: u32) -> Option<String> {
+/// Convert a KoalaBear Montgomery constant `c_mont = (c_canon * 2^32) mod P` into Shoup
+/// parameters `(c_canon, wp = floor((c_canon << 32) / P))` for 3-IMAD constant multiplication.
+#[inline]
+fn kb_shoup_params(c_mont: u32) -> (u32, u32) {
+    let c_canon = kb_mul_host(c_mont, 1);
+    let wp = (((c_canon as u64) << 32) / (KB_MOD as u64)) as u32;
+    (c_canon, wp)
+}
+
+/// Strength-reduce `kb_mul(x, c)` for KoalaBear Montgomery constants: pure ALU ops for small
+/// constants and 3-IMAD Shoup modular multiplication for all other constants.
+fn kb_mul_const_expr(x: &str, c_mont: u32) -> String {
     match c_mont {
-        0x0000_0000 => Some("0u".to_string()),
-        0x01ff_fffe => Some(x.to_string()),             // 1
-        0x03ff_fffc => Some(format!("kb_double({x})")), // 2
-        0x05ff_fffa => Some(format!("kb_mul3({x})")),   // 3
-        0x07ff_fff8 => Some(format!("kb_double(kb_double({x}))")), // 4
-        0x0fff_fff0 => Some(format!("kb_double(kb_double(kb_double({x})))")), // 8
-        0x7d00_0003 => Some(format!("kb_neg({x})")),    // -1
-        0x7b00_0005 => Some(format!("kb_neg(kb_double({x}))")), // -2
-        _ => None,
+        0x0000_0000 => "0u".to_string(),
+        0x01ff_fffe => x.to_string(),                                      // 1
+        0x03ff_fffc => format!("kb_double({x})"),                          // 2
+        0x05ff_fffa => format!("kb_mul3({x})"),                            // 3
+        0x07ff_fff8 => format!("kb_double(kb_double({x}))"),               // 4
+        0x0fff_fff0 => format!("kb_double(kb_double(kb_double({x})))"),    // 8
+        0x7d00_0003 => format!("kb_neg({x})"),                             // -1
+        0x7b00_0005 => format!("kb_neg(kb_double({x}))"),                  // -2
+        0x7900_0007 => format!("kb_neg(kb_mul3({x}))"),                    // -3
+        0x7700_0009 => format!("kb_neg(kb_double(kb_double({x})))"),       // -4
+        _ => {
+            let (c_canon, wp) = kb_shoup_params(c_mont);
+            format!("kb_shoup_mul({x}, 0x{c_canon:08x}u, 0x{wp:08x}u)")
+        }
     }
 }
 
 fn kb_mul_expr(op_a: ValRef, op_b: ValRef, ea: &str, eb: &str) -> String {
     if let ValRef::Const(c) = op_b {
-        if let Some(s) = kb_mul_const_expr(ea, c) {
-            return s;
-        }
+        return kb_mul_const_expr(ea, c);
     }
     if let ValRef::Const(c) = op_a {
-        if let Some(s) = kb_mul_const_expr(eb, c) {
-            return s;
-        }
+        return kb_mul_const_expr(eb, c);
     }
     format!("kb_mul({ea}, {eb})")
 }
 
 fn ext_mul_kb_expr(ext_expr: &str, kb_op: ValRef, kb_expr: &str) -> String {
     if let ValRef::Const(c) = kb_op {
-        match c {
-            0x0000_0000 => return "ext_zero()".to_string(),
-            0x01ff_fffe => return ext_expr.to_string(),
-            0x03ff_fffc => return format!("ext_double({ext_expr})"),
-            0x05ff_fffa => return format!("ext_mul3({ext_expr})"),
-            0x07ff_fff8 => return format!("ext_double(ext_double({ext_expr}))"),
-            0x7d00_0003 => return format!("ext_neg({ext_expr})"),
-            0x7b00_0005 => return format!("ext_neg(ext_double({ext_expr}))"),
-            _ => {}
-        }
+        return match c {
+            0x0000_0000 => "ext_zero()".to_string(),
+            0x01ff_fffe => ext_expr.to_string(),
+            0x03ff_fffc => format!("ext_double({ext_expr})"),
+            0x05ff_fffa => format!("ext_mul3({ext_expr})"),
+            0x07ff_fff8 => format!("ext_double(ext_double({ext_expr}))"),
+            0x0fff_fff0 => format!("ext_double(ext_double(ext_double({ext_expr})))"),
+            0x7d00_0003 => format!("ext_neg({ext_expr})"),
+            0x7b00_0005 => format!("ext_neg(ext_double({ext_expr}))"),
+            0x7900_0007 => format!("ext_neg(ext_mul3({ext_expr}))"),
+            0x7700_0009 => format!("ext_neg(ext_double(ext_double({ext_expr})))"),
+            _ => {
+                let (c_canon, wp) = kb_shoup_params(c);
+                format!("ext_shoup_mul({ext_expr}, 0x{c_canon:08x}u, 0x{wp:08x}u)")
+            }
+        };
     }
     format!("ext_mul_kb({ext_expr}, {kb_expr})")
 }
@@ -2276,7 +2345,7 @@ fn emit_kb_assert_accum(
 ) {
     let _ = writeln!(
         out,
-        "{indent}{{ Ext4 _a = load_ext(powers_of_alpha, chip_alpha_offset + {alpha_idx}u); \
+        "{indent}{{ Ext4 _a = load_ext(chip_alpha, {alpha_idx}LL); \
          uint32_t _r = {val_expr}; \
          s0 += (uint64_t)_a.v[0] * _r; s1 += (uint64_t)_a.v[1] * _r; \
          s2 += (uint64_t)_a.v[2] * _r; s3 += (uint64_t)_a.v[3] * _r; }}"
@@ -2302,7 +2371,7 @@ fn emit_ext_assert_accum(
     if is_base {
         let _ = writeln!(
             out,
-            "{indent}{{ Ext4 _a = load_ext(powers_of_alpha, chip_alpha_offset + {alpha_idx}u); \
+            "{indent}{{ Ext4 _a = load_ext(chip_alpha, {alpha_idx}LL); \
              uint32_t _r = {val_expr}; \
              acc.s[0] += (uint64_t)_a.v[0] * _r; acc.s[1] += (uint64_t)_a.v[1] * _r; \
              acc.s[2] += (uint64_t)_a.v[2] * _r; acc.s[3] += (uint64_t)_a.v[3] * _r; }}"
@@ -2319,7 +2388,7 @@ fn emit_ext_assert_accum(
         }
         let _ = writeln!(
             out,
-            "{indent}acc = ext_mul_add64_ptr(acc, powers_of_alpha + chip_alpha_offset + {alpha_idx}u, {val_expr});"
+            "{indent}acc = ext_mul_add64_ptr(acc, chip_alpha, {alpha_idx}LL, {val_expr});"
         );
     }
 }
@@ -2338,14 +2407,12 @@ fn emit_uni_ext_group_fn(
         out,
         r#"
 __device__ {qual} Ext4 zc_uni_group_{group_idx}(
-    const Ext4* __restrict__ main_row,
-    const Ext4* __restrict__ prep_row,
+    const Ext4* __restrict__ main_a,
+    const Ext4* __restrict__ prep_a,
     const uint32_t* __restrict__ public_values,
-    const Ext4* __restrict__ powers_of_alpha,
-    uint64_t h64,
-    uint32_t chip_alpha_offset,
-    uint32_t off_a,
-    uint32_t off_b
+    const Ext4* __restrict__ chip_alpha,
+    uint32_t h32,
+    int32_t delta_ba
 ) {{"#
     );
     emit_hoisted_publics_group(out, ssas, "    ");
@@ -2392,16 +2459,23 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                     };
                     let leaf = bc.leaves[leaf_idx as usize];
                     let row_ptr = if leaf.source == LEAF_SOURCE_MAIN_LOCAL {
-                        "main_row"
+                        "main_a"
                     } else {
                         debug_assert_eq!(leaf.source, LEAF_SOURCE_PREPROCESSED_LOCAL);
-                        "prep_row"
+                        "prep_a"
                     };
-                    let _ = writeln!(
-                        out,
-                        "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr} + {}ULL * h64, off_a, off_b);",
-                        leaf.col
-                    );
+                    if leaf.col == 0 {
+                        let _ = writeln!(
+                            out,
+                            "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr}, delta_ba);"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{inner}Ext4 l{id}_{ver} = interp_pair_ext_fast({row_ptr} + (uint64_t){}u * (uint64_t)h32, delta_ba);",
+                            leaf.col
+                        );
+                    }
                     if emit_asserts {
                         let expr = format!("l{id}_{ver}");
                         for &alpha_idx in &ssa.asserts_at[id] {
@@ -2590,9 +2664,10 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
     const uint32_t eff_rows = (it.row_count < row_limit) ? it.row_count : row_limit;
     const uint32_t row_base = local_tile * (it.rows_per_tile << 5) + lane;
     const ChipLayout lay = chip_layouts[it.chip_idx];
-    const uint64_t h64 = (uint64_t)it.row_count << 1;
+    const Ext4* __restrict__ chip_alpha = powers_of_alpha + it.chip_alpha_offset;
+    const uint32_t h32 = it.row_count << 1;
     const uint32_t off_a = (e_idx == 1u) ? 1u : 0u;
-    const uint32_t off_b = (e_idx == 2u) ? 1u : 0u;
+    const int32_t delta_ba = (e_idx == 0u) ? 0 : ((e_idx == 1u) ? -1 : 1);
     Ext4 thread_acc = ext_zero();
     #pragma unroll 1
     for (uint32_t step = 0u; step < it.rows_per_tile; ++step) {{
@@ -2600,22 +2675,22 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
         if (row_idx >= eff_rows) {{
             break;
         }}
-        const Ext4* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1);
-        const Ext4* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1);
+        const Ext4* __restrict__ main_a = trace_data + lay.main_ptr + ((uint64_t)row_idx << 1) + off_a;
+        const Ext4* __restrict__ prep_a = trace_data + lay.preprocessed_ptr + ((uint64_t)row_idx << 1) + off_a;
         Ext4 acc = ext_zero();"#
     );
 
     if mod_groups.len() == 1 {
         let _ = writeln!(
             out,
-            "        acc = zc_uni_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, off_a, off_b);"
+            "        acc = zc_uni_group_0(main_a, prep_a, public_values, chip_alpha, h32, delta_ba);"
         );
     } else {
         let _ = writeln!(out, "        switch (it.group_id) {{");
         for local_g in 0..mod_groups.len() {
             let _ = writeln!(
                 out,
-                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, off_a, off_b); break;"
+                "        case {local_g}u: acc = zc_uni_group_{local_g}(main_a, prep_a, public_values, chip_alpha, h32, delta_ba); break;"
             );
         }
         let _ = writeln!(out, "        default: break;\n        }}");
@@ -2623,12 +2698,12 @@ extern "C" __global__ __launch_bounds__(96, {min_blocks_per_sm}) void zc_uni_ext
 
     let _ = writeln!(
         out,
-        r#"        Ext4 eq = load_ext(partial_lagrange, row_idx);
+        r#"        Ext4 eq = load_ext(partial_lagrange, (int64_t)row_idx);
         thread_acc = ext_add(thread_acc, ext_mul(acc, eq));
     }}
     Ext4 warp_sum = warp_reduce_ext(thread_acc);
     if (lane == 0u) {{
-        Ext4 lambda = load_ext(powers_of_lambda, it.chip_idx);
+        Ext4 lambda = load_ext(powers_of_lambda, (int64_t)it.chip_idx);
         Ext4 v = ext_mul(warp_sum, lambda);
         const uint32_t bucket = (bid ^ it.chip_idx) & 31u;
         unsigned long long* dst = accum_u64 + ((size_t)bucket * 12u + (size_t)e_idx * 4u);
@@ -2658,9 +2733,8 @@ __device__ {qual} Ext4 zc_biv_group_{group_idx}(
     const uint32_t* __restrict__ main_row,
     const uint32_t* __restrict__ prep_row,
     const uint32_t* __restrict__ public_values,
-    const Ext4* __restrict__ powers_of_alpha,
-    uint64_t h64,
-    uint32_t chip_alpha_offset,
+    const Ext4* __restrict__ chip_alpha,
+    uint32_t h32,
     uint32_t biv_mode
 ) {{"#
     );
@@ -2698,11 +2772,18 @@ __device__ {qual} Ext4 zc_biv_group_{group_idx}(
                         debug_assert_eq!(leaf.source, LEAF_SOURCE_PREPROCESSED_LOCAL);
                         "prep_row"
                     };
-                    let _ = writeln!(
-                        out,
-                        "{inner}uint32_t l{id}_{ver} = interp_quad_kb_fast({row_ptr} + {}ULL * h64, biv_mode);",
-                        leaf.col
-                    );
+                    if leaf.col == 0 {
+                        let _ = writeln!(
+                            out,
+                            "{inner}uint32_t l{id}_{ver} = interp_quad_kb_fast({row_ptr}, biv_mode);"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{inner}uint32_t l{id}_{ver} = interp_quad_kb_fast({row_ptr} + (uint64_t){}u * (uint64_t)h32, biv_mode);",
+                            leaf.col
+                        );
+                    }
                     if emit_asserts {
                         let expr = format!("l{id}_{ver}");
                         for &alpha_idx in &ssa.asserts_at[id] {
@@ -2771,20 +2852,24 @@ fn emit_biv_kb_module_kernel(
     mod_groups: &[&[(ChunkBytecode, SsaChunk, usize)]],
     min_blocks_per_sm: u32,
 ) {
-    let noinline = mod_groups.len() > 1;
     for (local_g, group) in mod_groups.iter().enumerate() {
         let bcs: Vec<&ChunkBytecode> = group.iter().map(|(bc, _, _)| bc).collect();
         let ssas: Vec<&SsaChunk> = group.iter().map(|(_, ssa, _)| ssa).collect();
+        let group_live_nodes: usize = group.iter().map(|(_, _, live)| *live).sum();
+        // Keep heavy single-group callees out-of-line so ptxas LICM cannot hoist 100+
+        // `main_row + col * h32` pointers out of `for (rep = 0..3)` and spill them to stack.
+        let noinline = mod_groups.len() > 1 || group_live_nodes > 40;
         emit_biv_kb_group_fn(out, local_g, &bcs, &ssas, noinline);
     }
 
-    // 192 threads = 6 warps per block: each warp evaluates 2 of the 12 bivariate nodes
-    // (`e = warp_id` and `e = warp_id + 6`) on the exact same 32-quad tile hot in L1,
-    // accumulating directly into 32-bucket L2 `uint64_t` accumulators.
+    // 128 threads = 4 warps per block (1 warp per SM sub-partition): each warp evaluates 3 of
+    // the 12 bivariate nodes (`e = warp_id + rep * 4`) over `quads_per_tile` steps of 32 quads
+    // (outer step / inner rep keeps each 32-quad tile hot in L1 across all 12 nodes and loads
+    // `eq` once per quad), accumulating directly into 32-bucket L2 `uint64_t` accumulators.
     let _ = writeln!(
         out,
         r#"
-extern "C" __global__ __launch_bounds__(192, {min_blocks_per_sm}) void zc_biv_kb_batch(
+extern "C" __global__ __launch_bounds__(128, {min_blocks_per_sm}) void zc_biv_kb_batch(
     const ChipLayout* __restrict__ chip_layouts,
     const uint32_t* __restrict__ trace_data,
     const uint32_t* __restrict__ public_values,
@@ -2810,38 +2895,46 @@ extern "C" __global__ __launch_bounds__(192, {min_blocks_per_sm}) void zc_biv_kb
     const uint32_t local_tile = bid - it.tile_start;
     const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t quad_idx = local_tile * 32u + lane;
     const uint32_t row_limit = 1u << rest_point_dim;
-    const bool active = (quad_idx < it.quad_count) && (quad_idx < row_limit);
-    const ChipLayout lay = active ? chip_layouts[it.chip_idx] : ChipLayout{{0ULL, 0ULL, 0u, 0u}};
-    const uint64_t h64 = (uint64_t)it.chip_height;
-    const uint32_t fq_bit = (((quad_idx << 2) | 3u) < it.chip_height) ? 16u : 0u;
-    const uint32_t* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)quad_idx << 2);
-    const uint32_t* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)quad_idx << 2);
-    const Ext4 eq = active ? load_ext(partial_lagrange, quad_idx) : ext_zero();
+    const uint32_t eff_quads = (it.quad_count < row_limit) ? it.quad_count : row_limit;
+    const uint32_t quad_base = local_tile * (it.quads_per_tile << 5) + lane;
+    const ChipLayout lay = chip_layouts[it.chip_idx];
+    const Ext4* __restrict__ chip_alpha = powers_of_alpha + it.chip_alpha_offset;
+    const uint32_t h32 = it.chip_height;
+    // 4-bit (ya | yb<<1 | xa<<2 | xb<<3) table for e=0..3, e=4..7, e=8..11 on {{0,1,2,-1}}^2.
+    const uint32_t mode0 = (0xED21u >> (warp_id << 2)) & 0xFu;
+    const uint32_t mode1 = (0x6574u >> (warp_id << 2)) & 0xFu;
+    const uint32_t mode2 = (0xA9B8u >> (warp_id << 2)) & 0xFu;
+    Ext4 thread_acc0 = ext_zero();
+    Ext4 thread_acc1 = ext_zero();
+    Ext4 thread_acc2 = ext_zero();
 
     #pragma unroll 1
-    for (uint32_t rep = 0u; rep < 2u; ++rep) {{
-        const uint32_t e = warp_id + rep * 6u;
-        // 4-bit (ya | yb<<1 | xa<<2 | xb<<3) table for e=0..5 (LO) and e=6..11 (HI) on {{0,1,2,-1}}^2.
-        const uint32_t mode4 = ((rep == 0u ? 0x0074ED21u : 0x00A9B865u) >> (warp_id << 2)) & 0xFu;
-        const uint32_t biv_mode = mode4 | fq_bit;
-        Ext4 thread_acc = ext_zero();
-        if (active) {{
+    for (uint32_t step = 0u; step < it.quads_per_tile; ++step) {{
+        const uint32_t quad_idx = quad_base + (step << 5);
+        if (quad_idx >= eff_quads) {{
+            break;
+        }}
+        const uint32_t* __restrict__ main_row = trace_data + lay.main_ptr + ((uint64_t)quad_idx << 2);
+        const uint32_t* __restrict__ prep_row = trace_data + lay.preprocessed_ptr + ((uint64_t)quad_idx << 2);
+        const Ext4 eq = load_ext(partial_lagrange, (int64_t)quad_idx);
+        #pragma unroll 1
+        for (uint32_t rep = 0u; rep < 3u; ++rep) {{
+            const uint32_t biv_mode = (rep == 0u) ? mode0 : ((rep == 1u) ? mode1 : mode2);
             Ext4 acc = ext_zero();"#
     );
 
     if mod_groups.len() == 1 {
         let _ = writeln!(
             out,
-            "            acc = zc_biv_group_0(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, biv_mode);"
+            "            acc = zc_biv_group_0(main_row, prep_row, public_values, chip_alpha, h32, biv_mode);"
         );
     } else {
         let _ = writeln!(out, "            switch (it.group_id) {{");
         for local_g in 0..mod_groups.len() {
             let _ = writeln!(
                 out,
-                "            case {local_g}u: acc = zc_biv_group_{local_g}(main_row, prep_row, public_values, powers_of_alpha, h64, it.chip_alpha_offset, biv_mode); break;"
+                "            case {local_g}u: acc = zc_biv_group_{local_g}(main_row, prep_row, public_values, chip_alpha, h32, biv_mode); break;"
             );
         }
         let _ = writeln!(out, "            default: break;\n            }}");
@@ -2849,19 +2942,38 @@ extern "C" __global__ __launch_bounds__(192, {min_blocks_per_sm}) void zc_biv_kb
 
     let _ = writeln!(
         out,
-        r#"            thread_acc = ext_mul(acc, eq);
+        r#"            Ext4 prod = ext_mul(acc, eq);
+            if (rep == 0u) {{
+                thread_acc0 = ext_add(thread_acc0, prod);
+            }} else if (rep == 1u) {{
+                thread_acc1 = ext_add(thread_acc1, prod);
+            }} else {{
+                thread_acc2 = ext_add(thread_acc2, prod);
+            }}
         }}
-        Ext4 warp_sum = warp_reduce_ext(thread_acc);
-        if (lane == 0u) {{
-            Ext4 lambda = load_ext(powers_of_lambda, it.chip_idx);
-            Ext4 v = ext_mul(warp_sum, lambda);
-            const uint32_t bucket = (bid ^ it.chip_idx) & 31u;
-            unsigned long long* dst = accum_u64 + ((size_t)bucket * 48u + (size_t)e * 4u);
-            atomicAdd(dst + 0u, (unsigned long long)v.v[0]);
-            atomicAdd(dst + 1u, (unsigned long long)v.v[1]);
-            atomicAdd(dst + 2u, (unsigned long long)v.v[2]);
-            atomicAdd(dst + 3u, (unsigned long long)v.v[3]);
-        }}
+    }}
+    Ext4 ws0 = warp_reduce_ext(thread_acc0);
+    Ext4 ws1 = warp_reduce_ext(thread_acc1);
+    Ext4 ws2 = warp_reduce_ext(thread_acc2);
+    if (lane == 0u) {{
+        Ext4 lambda = load_ext(powers_of_lambda, (int64_t)it.chip_idx);
+        const uint32_t bucket = (bid ^ it.chip_idx) & 31u;
+        unsigned long long* base_dst = accum_u64 + ((size_t)bucket * 48u + (size_t)warp_id * 4u);
+        Ext4 v0 = ext_mul(ws0, lambda);
+        atomicAdd(base_dst + 0u, (unsigned long long)v0.v[0]);
+        atomicAdd(base_dst + 1u, (unsigned long long)v0.v[1]);
+        atomicAdd(base_dst + 2u, (unsigned long long)v0.v[2]);
+        atomicAdd(base_dst + 3u, (unsigned long long)v0.v[3]);
+        Ext4 v1 = ext_mul(ws1, lambda);
+        atomicAdd(base_dst + 16u, (unsigned long long)v1.v[0]);
+        atomicAdd(base_dst + 17u, (unsigned long long)v1.v[1]);
+        atomicAdd(base_dst + 18u, (unsigned long long)v1.v[2]);
+        atomicAdd(base_dst + 19u, (unsigned long long)v1.v[3]);
+        Ext4 v2 = ext_mul(ws2, lambda);
+        atomicAdd(base_dst + 32u, (unsigned long long)v2.v[0]);
+        atomicAdd(base_dst + 33u, (unsigned long long)v2.v[1]);
+        atomicAdd(base_dst + 34u, (unsigned long long)v2.v[2]);
+        atomicAdd(base_dst + 35u, (unsigned long long)v2.v[3]);
     }}
 }}"#
     );

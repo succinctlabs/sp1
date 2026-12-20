@@ -236,28 +236,71 @@ __global__ void fixLastVariableJagged(
         return;
     }
 
-    for (size_t i = g0 + threadIdx.x; i < g1; i += blockDim.x) {
-        uint32_t in_start, in_end, out_start;
-        if (use_sh) {
-            uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)i) - 1u;
-            in_start = sh_in[loc];
-            in_end = sh_in[loc + 1u];
-            out_start = sh_out[loc];
-        } else {
-            uint32_t loc = upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)i) - 1u;
-            uint32_t col = c0 + loc;
-            in_start = __ldg(in_starts + col);
-            in_end = __ldg(in_starts + col + 1u);
-            out_start = __ldg(out_starts + col);
-        }
-        const size_t rowIdx = i - (size_t)in_start;
-        const size_t restrictedIndex = ((size_t)out_start << 1) + rowIdx;
-        inputJaggedMle.denseData.fixLastVariable(
-            outputJaggedMle.denseData, restrictedIndex, i << 1, (i << 1) | 1, alpha);
-        const uint32_t interactionHeight = in_end - in_start;
-        if (((interactionHeight & 3u) != 0u) && (rowIdx + 1u == (size_t)interactionHeight)) {
-            inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 1);
-            inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 2);
+    {
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t warp_off = threadIdx.x & ~31u;
+        for (size_t base = g0 + warp_off; base < g1; base += blockDim.x) {
+            if (base + 32 <= g1) {
+                uint32_t w_in_start = 0u, w_in_end = 0u, w_out_start = 0u;
+                if (lane == 0u) {
+                    if (use_sh) {
+                        uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)base) - 1u;
+                        w_in_start = sh_in[loc];
+                        w_in_end = sh_in[loc + 1u];
+                        w_out_start = sh_out[loc];
+                    } else {
+                        uint32_t loc =
+                            upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)base) - 1u;
+                        uint32_t col = c0 + loc;
+                        w_in_start = __ldg(in_starts + col);
+                        w_in_end = __ldg(in_starts + col + 1u);
+                        w_out_start = __ldg(out_starts + col);
+                    }
+                }
+                w_in_start = __shfl_sync(0xffffffffu, w_in_start, 0);
+                w_in_end = __shfl_sync(0xffffffffu, w_in_end, 0);
+                w_out_start = __shfl_sync(0xffffffffu, w_out_start, 0);
+
+                if (base + 32 <= (size_t)w_in_end) {
+                    const size_t i = base + lane;
+                    const size_t rowIdx = (base - (size_t)w_in_start) + lane;
+                    const size_t restrictedIndex = ((size_t)w_out_start << 1) + rowIdx;
+                    inputJaggedMle.denseData.fixLastVariable(
+                        outputJaggedMle.denseData, restrictedIndex, i << 1, (i << 1) | 1, alpha);
+                    const uint32_t interactionHeight = w_in_end - w_in_start;
+                    if (lane == 31u && ((interactionHeight & 3u) != 0u) &&
+                        (base + 32 == (size_t)w_in_end)) {
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 1);
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 2);
+                    }
+                    continue;
+                }
+            }
+            const size_t i = base + lane;
+            if (i < g1) {
+                uint32_t in_start, in_end, out_start;
+                if (use_sh) {
+                    uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)i) - 1u;
+                    in_start = sh_in[loc];
+                    in_end = sh_in[loc + 1u];
+                    out_start = sh_out[loc];
+                } else {
+                    uint32_t loc = upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)i) - 1u;
+                    uint32_t col = c0 + loc;
+                    in_start = __ldg(in_starts + col);
+                    in_end = __ldg(in_starts + col + 1u);
+                    out_start = __ldg(out_starts + col);
+                }
+                const size_t rowIdx = i - (size_t)in_start;
+                const size_t restrictedIndex = ((size_t)out_start << 1) + rowIdx;
+                inputJaggedMle.denseData.fixLastVariable(
+                    outputJaggedMle.denseData, restrictedIndex, i << 1, (i << 1) | 1, alpha);
+                const uint32_t interactionHeight = in_end - in_start;
+                if (((interactionHeight & 3u) != 0u) && (rowIdx + 1u == (size_t)interactionHeight)) {
+                    inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 1);
+                    inputJaggedMle.denseData.pad(outputJaggedMle.denseData, restrictedIndex + 2);
+                }
+            }
         }
     }
 }
@@ -351,36 +394,90 @@ __global__ void fixLastTwoVariablesJagged(
         __syncthreads();
     }
 
-    for (size_t q = g0 + threadIdx.x; q < g1; q += blockDim.x) {
-        const size_t pairIdx = q << 1;
-        uint32_t in_start, in_end, out_start;
-        if (use_sh) {
-            uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)pairIdx) - 1u;
-            in_start = sh_in[loc];
-            in_end = sh_in[loc + 1u];
-            out_start = sh_out[loc];
-        } else {
-            uint32_t loc = upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)pairIdx) - 1u;
-            uint32_t col = c0 + loc;
-            in_start = __ldg(in_starts + col);
-            in_end = __ldg(in_starts + col + 1u);
-            out_start = __ldg(out_starts + col);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_off = threadIdx.x & ~31u;
+    for (size_t base = g0 + warp_off; base < g1; base += blockDim.x) {
+        if (base + 32 <= g1) {
+            uint32_t w_in_start = 0u, w_in_end = 0u, w_out_start = 0u;
+            if (lane == 0u) {
+                const uint32_t pair0 = (uint32_t)(base << 1);
+                if (use_sh) {
+                    uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, pair0) - 1u;
+                    w_in_start = sh_in[loc];
+                    w_in_end = sh_in[loc + 1u];
+                    w_out_start = sh_out[loc];
+                } else {
+                    uint32_t loc = upper_bound_u32(in_starts + c0, kcols + 1u, pair0) - 1u;
+                    uint32_t col = c0 + loc;
+                    w_in_start = __ldg(in_starts + col);
+                    w_in_end = __ldg(in_starts + col + 1u);
+                    w_out_start = __ldg(out_starts + col);
+                }
+            }
+            w_in_start = __shfl_sync(0xffffffffu, w_in_start, 0);
+            w_in_end = __shfl_sync(0xffffffffu, w_in_end, 0);
+            w_out_start = __shfl_sync(0xffffffffu, w_out_start, 0);
+
+            if (((base + 32) << 1) <= (size_t)w_in_end) {
+                const uint32_t interactionHeight = w_in_end - w_in_start;
+                if ((w_in_start & 1u) || (interactionHeight & 1u)) {
+                    __trap();
+                }
+                const size_t q = base + lane;
+                const size_t outStartElems = (size_t)w_out_start << 1;
+                const size_t quadRow = (base - (size_t)(w_in_start >> 1)) + lane;
+                inputJaggedMle.denseData.fixLastTwoVariablesWeighted(
+                    outputJaggedMle.denseData, outStartElems + quadRow, q << 2, w00, w01, w10, w11);
+                if (lane == 31u && ((base + 32) << 1) == (size_t)w_in_end) {
+                    const size_t realQuads = interactionHeight >> 1;
+                    const size_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
+                    const size_t hp2 = ((hp1 + 3u) >> 2) << 1;
+                    const size_t totalElems = hp2 << 1;
+                    for (size_t t = realQuads; t < totalElems; t++) {
+                        inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + t);
+                    }
+                }
+                continue;
+            }
         }
-        const uint32_t interactionHeight = in_end - in_start;
-        if (interactionHeight & 1u) {
-            __trap();
-        }
-        const size_t quadRow = (pairIdx - (size_t)in_start) >> 1;
-        const size_t outStartElems = (size_t)out_start << 1;
-        inputJaggedMle.denseData.fixLastTwoVariablesWeighted(
-            outputJaggedMle.denseData, outStartElems + quadRow, pairIdx << 1, w00, w01, w10, w11);
-        const size_t realQuads = interactionHeight >> 1;
-        if (quadRow + 1u == realQuads) {
-            const size_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
-            const size_t hp2 = ((hp1 + 3u) >> 2) << 1;
-            const size_t totalElems = hp2 << 1;
-            for (size_t t = realQuads; t < totalElems; t++) {
-                inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + t);
+        const size_t q = base + lane;
+        if (q < g1) {
+            const size_t pairIdx = q << 1;
+            uint32_t in_start, in_end, out_start;
+            if (use_sh) {
+                uint32_t loc = upper_bound_u32(sh_in, kcols + 1u, (uint32_t)pairIdx) - 1u;
+                in_start = sh_in[loc];
+                in_end = sh_in[loc + 1u];
+                out_start = sh_out[loc];
+            } else {
+                uint32_t loc = upper_bound_u32(in_starts + c0, kcols + 1u, (uint32_t)pairIdx) - 1u;
+                uint32_t col = c0 + loc;
+                in_start = __ldg(in_starts + col);
+                in_end = __ldg(in_starts + col + 1u);
+                out_start = __ldg(out_starts + col);
+            }
+            const uint32_t interactionHeight = in_end - in_start;
+            if (interactionHeight & 1u) {
+                __trap();
+            }
+            const size_t quadRow = (pairIdx - (size_t)in_start) >> 1;
+            const size_t outStartElems = (size_t)out_start << 1;
+            inputJaggedMle.denseData.fixLastTwoVariablesWeighted(
+                outputJaggedMle.denseData,
+                outStartElems + quadRow,
+                pairIdx << 1,
+                w00,
+                w01,
+                w10,
+                w11);
+            const size_t realQuads = interactionHeight >> 1;
+            if (quadRow + 1u == realQuads) {
+                const size_t hp1 = ((interactionHeight + 3u) >> 2) << 1;
+                const size_t hp2 = ((hp1 + 3u) >> 2) << 1;
+                const size_t totalElems = hp2 << 1;
+                for (size_t t = realQuads; t < totalElems; t++) {
+                    inputJaggedMle.denseData.pad(outputJaggedMle.denseData, outStartElems + t);
+                }
             }
         }
     }

@@ -190,6 +190,125 @@ constexpr PackedRootTable make_packed_roots() {
 
 __device__ const PackedRootTable KB31_PACKED = make_packed_roots();
 
+// Shoup 3-IMAD modular multiplication for KoalaBear (MOD_C = 0x7f000001 < 2^31):
+// Given any 32-bit unsigned `a < 2^32` (even unreduced a + b or a + (MOD_C - b) < 2*MOD_C)
+// and canonical twiddle `w < MOD_C` with `wp = floor(w * 2^32 / MOD_C)`:
+//   q = __umulhi(a, wp); r = a * w - q * MOD_C; -> guaranteed r in [0, 2*MOD_C).
+// Uses 3 IMADs (vs 5 IMADs for Montgomery) and works directly on Montgomery-form `a`
+// because (a * R) * w_canon === (a * w) * R (mod P).
+constexpr uint32_t shoup_wp_c(uint32_t w_canon) {
+    return static_cast<uint32_t>((static_cast<uint64_t>(w_canon) << 32) / MOD_C);
+}
+
+struct Root4096ShoupTable {
+    uint2 r[4096]; // .x = w_canon, .y = floor(w_canon * 2^32 / MOD_C)
+};
+
+constexpr Root4096ShoupTable make_root4096_shoup() {
+    Root4096ShoupTable tbl{};
+    const uint32_t g12 = pow_canon(G24_FWD_CANON, 1u << 12);
+    uint32_t cur = 1u;
+    for (int k = 0; k < 4096; k++) {
+        tbl.r[k] = uint2{cur, shoup_wp_c(cur)};
+        cur = mul_canon(cur, g12);
+    }
+    return tbl;
+}
+
+__device__ const Root4096ShoupTable KB31_ROOT4096_SHOUP = make_root4096_shoup();
+
+struct alignas(128) PackedShoupTable {
+    alignas(128) uint2 r1024_w1[256];
+    alignas(128) uint2 r1024_w2[256];
+    alignas(128) uint2 r1024_w3[256];
+    alignas(128) uint2 r512_w1[128];
+    alignas(128) uint2 r512_w2[128];
+    alignas(128) uint2 r512_w3[128];
+    alignas(128) uint2 r64_w1[64]; // [0..31] = w1_a, [32..63] = w1_a * W512
+    alignas(128) uint2 r64_w2[64]; // [0..31] = w2_a, [32..63] = w2_a * J
+    alignas(128) uint2 r64_w3[64]; // [0..31] = w3_a, [32..63] = w3_a * W1536
+    alignas(128) uint2 r64_w32[32];
+    alignas(128) uint2 r128_w1[32];
+    alignas(128) uint2 r128_w2[32];
+    alignas(128) uint2 r128_w3[32];
+    alignas(128) uint2 tw16[16];
+    alignas(128) uint2 tw8[8];
+    alignas(128) uint2 tw4[4];
+    alignas(128) uint2 r2048_sub1[512];
+    alignas(128) uint2 r2048_sub2[512];
+    alignas(128) uint2 r2048_sub3[512];
+};
+
+constexpr PackedShoupTable make_packed_shoup() {
+    PackedShoupTable t{};
+    Root4096ShoupTable r = make_root4096_shoup();
+    for (int i = 0; i < 256; i++) {
+        t.r1024_w1[i] = r.r[i << 2];
+        t.r1024_w2[i] = r.r[i << 3];
+        t.r1024_w3[i] = r.r[i * 12];
+    }
+    for (int i = 0; i < 128; i++) {
+        t.r512_w1[i] = r.r[i << 3];
+        t.r512_w2[i] = r.r[i << 4];
+        t.r512_w3[i] = r.r[i * 24];
+    }
+    for (int i = 0; i < 32; i++) {
+        t.r64_w1[i] = r.r[i << 4];
+        t.r64_w1[i + 32] = r.r[((i << 4) + 512) & 4095];
+        t.r64_w2[i] = r.r[i << 5];
+        t.r64_w2[i + 32] = r.r[((i << 5) + 1024) & 4095];
+        t.r64_w3[i] = r.r[i * 48];
+        t.r64_w3[i + 32] = r.r[(i * 48 + 1536) & 4095];
+        t.r64_w32[i] = r.r[i << 6];
+        t.r128_w1[i] = r.r[i << 5];
+        t.r128_w2[i] = r.r[i << 6];
+        t.r128_w3[i] = r.r[i * 96];
+    }
+    for (int i = 0; i < 16; i++) {
+        t.tw16[i] = r.r[i << 7];
+    }
+    for (int i = 0; i < 8; i++) {
+        t.tw8[i] = r.r[i << 8];
+    }
+    for (int i = 0; i < 4; i++) {
+        t.tw4[i] = r.r[i << 9];
+    }
+    for (int i = 0; i < 512; i++) {
+        t.r2048_sub1[i] = r.r[i << 2];
+        t.r2048_sub2[i] = r.r[i << 1];
+        t.r2048_sub3[i] = r.r[i * 6];
+    }
+    return t;
+}
+
+__device__ const PackedShoupTable KB31_PACKED_SHOUP = make_packed_shoup();
+
+__device__ __forceinline__ uint32_t kb_add_c(uint32_t a, uint32_t b) {
+    const uint32_t s = a + b;
+    return min(s, s - MOD_C);
+}
+
+__device__ __forceinline__ uint32_t kb_sub_c(uint32_t a, uint32_t b) {
+    const uint32_t d = a - b;
+    return min(d, d + MOD_C);
+}
+
+__device__ __forceinline__ uint32_t shoup_mul_u32(uint32_t a, uint2 tw) {
+    const uint32_t q = __umulhi(a, tw.y);
+    const uint32_t r = a * tw.x - q * MOD_C;
+    return min(r, r - MOD_C);
+}
+
+__device__ __forceinline__ uint32_t shoup_mul_imm(uint32_t a, uint32_t w, uint32_t wp) {
+    const uint32_t q = __umulhi(a, wp);
+    const uint32_t r = a * w - q * MOD_C;
+    return min(r, r - MOD_C);
+}
+
+__device__ __forceinline__ uint2 root4096_shoup_mod(uint32_t idx12) {
+    return __ldg(&KB31_ROOT4096_SHOUP.r[idx12 & 4095u]);
+}
+
 __device__ __forceinline__ fr_t load_fr_ldg(const uint32_t* p) {
     fr_t v;
     v.val = __ldg(p);
@@ -238,9 +357,21 @@ __device__ __forceinline__ fr_t warp_dif_5_stages(fr_t v, uint32_t lane) {
 }
 
 constexpr uint32_t G12_FWD_CANON = pow_canon(G24_FWD_CANON, 1u << 12);
-constexpr uint32_t W4096_512_MONT = to_mont_c(pow_canon(G12_FWD_CANON, 512u));
-constexpr uint32_t W4096_1024_MONT = to_mont_c(pow_canon(G12_FWD_CANON, 1024u)); // J
-constexpr uint32_t W4096_1536_MONT = to_mont_c(pow_canon(G12_FWD_CANON, 1536u));
+constexpr uint32_t W4096_256_CANON = pow_canon(G12_FWD_CANON, 256u);
+constexpr uint32_t W4096_256_WP = shoup_wp_c(W4096_256_CANON);
+constexpr uint32_t W4096_512_CANON = pow_canon(G12_FWD_CANON, 512u);
+constexpr uint32_t W4096_512_WP = shoup_wp_c(W4096_512_CANON);
+constexpr uint32_t W4096_512_MONT = to_mont_c(W4096_512_CANON);
+constexpr uint32_t W4096_768_CANON = pow_canon(G12_FWD_CANON, 768u);
+constexpr uint32_t W4096_768_WP = shoup_wp_c(W4096_768_CANON);
+constexpr uint32_t W4096_1024_CANON = pow_canon(G12_FWD_CANON, 1024u); // J (canonical)
+constexpr uint32_t W4096_1024_WP = shoup_wp_c(W4096_1024_CANON);
+constexpr uint32_t W4096_1024_MONT = to_mont_c(W4096_1024_CANON); // J (Montgomery)
+constexpr uint32_t W4096_1536_CANON = pow_canon(G12_FWD_CANON, 1536u);
+constexpr uint32_t W4096_1536_WP = shoup_wp_c(W4096_1536_CANON);
+constexpr uint32_t W4096_1536_MONT = to_mont_c(W4096_1536_CANON);
+constexpr uint32_t W4096_2304_CANON = pow_canon(G12_FWD_CANON, 2304u);
+constexpr uint32_t W4096_2304_WP = shoup_wp_c(W4096_2304_CANON);
 
 __device__ __forceinline__ fr_t fr_from_mont(uint32_t m) {
     fr_t v;
@@ -331,6 +462,131 @@ __device__ __forceinline__ void warp_dif_5_stages_pair_exch(
         else b.val = tmp;
         const fr_t s = a + b;
         const fr_t d = a - b;
+        a = s;
+        b = d;
+    }
+}
+
+// Shoup 3-IMAD branchless 2-per-lane exchange 5-stage warp DIF NTT.
+// Cuts twiddle multiplies from 5 IMAD -> 3 IMAD and eliminates min() on butterfly differences.
+__device__ __forceinline__ void warp_dif_5_stages_pair_exch_shoup(
+    uint32_t& a,
+    uint32_t& b,
+    uint32_t lane,
+    uint2 tw16,
+    uint2 tw8,
+    uint2 tw4) {
+    {
+        const bool hi = (lane & 16u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 16);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d = shoup_mul_u32(a - b + MOD_C, tw16);
+        a = s;
+        b = d;
+    }
+    {
+        const bool hi = (lane & 8u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 8);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d = shoup_mul_u32(a - b + MOD_C, tw8);
+        a = s;
+        b = d;
+    }
+    {
+        const bool hi = (lane & 4u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 4);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d = shoup_mul_u32(a - b + MOD_C, tw4);
+        a = s;
+        b = d;
+    }
+    {
+        const bool hi = (lane & 2u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 2);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d =
+            (lane & 1u) ? shoup_mul_imm(a - b + MOD_C, W4096_1024_CANON, W4096_1024_WP)
+                        : kb_sub_c(a, b);
+        a = s;
+        b = d;
+    }
+    {
+        const bool hi = (lane & 1u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 1);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d = kb_sub_c(a, b);
+        a = s;
+        b = d;
+    }
+}
+
+// Low-register variant for 40-reg/thread kernels (loads 224-byte L1-resident tw16/tw8/tw4 on demand).
+__device__ __forceinline__ void warp_dif_5_stages_pair_exch_shoup_ldg(
+    uint32_t& a,
+    uint32_t& b,
+    uint32_t lane) {
+    {
+        const bool hi = (lane & 16u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 16);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint2 tw16 = __ldg(&KB31_PACKED_SHOUP.tw16[lane & 15u]);
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d = shoup_mul_u32(a - b + MOD_C, tw16);
+        a = s;
+        b = d;
+    }
+    {
+        const bool hi = (lane & 8u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 8);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint2 tw8 = __ldg(&KB31_PACKED_SHOUP.tw8[lane & 7u]);
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d = shoup_mul_u32(a - b + MOD_C, tw8);
+        a = s;
+        b = d;
+    }
+    {
+        const bool hi = (lane & 4u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 4);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint2 tw4 = __ldg(&KB31_PACKED_SHOUP.tw4[lane & 3u]);
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d = shoup_mul_u32(a - b + MOD_C, tw4);
+        a = s;
+        b = d;
+    }
+    {
+        const bool hi = (lane & 2u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 2);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d =
+            (lane & 1u) ? shoup_mul_imm(a - b + MOD_C, W4096_1024_CANON, W4096_1024_WP)
+                        : kb_sub_c(a, b);
+        a = s;
+        b = d;
+    }
+    {
+        const bool hi = (lane & 1u) != 0u;
+        const uint32_t tmp = __shfl_xor_sync(0xffffffffu, hi ? a : b, 1);
+        if (hi) a = tmp;
+        else b = tmp;
+        const uint32_t s = kb_add_c(a, b);
+        const uint32_t d = kb_sub_c(a, b);
         a = s;
         b = d;
     }
@@ -894,8 +1150,6 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
         my_w_chunk = lookup_fwd_e24(e_c);
     }
 
-    const fr_t J = fr_from_mont(W4096_1024_MONT);
-
     for (uint32_t s = 0; s < B; s++) {
         uint32_t c64_mask = 0xffffffffu;
         if constexpr (MODE == 1) {
@@ -917,19 +1171,28 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
 #pragma unroll
             for (uint32_t idx = 0; idx < IN_VEC; idx++) {
                 const uint32_t p = g_p_tid + (idx << 8);
-                const fr_t tw = root4096_mod((p * s_rev) << r1_to_12);
                 const uint4 sv = in_vals[idx];
-                fr_t f0, f1, f2, f3;
-                f0.val = sv.x;
-                f1.val = sv.y;
-                f2.val = sv.z;
-                f3.val = sv.w;
-                f0 *= tw;
-                f1 *= tw;
-                f2 *= tw;
-                f3 *= tw;
-                *reinterpret_cast<uint4*>(&s_work[g_smem_base + (idx << 11)]) =
-                    make_uint4(f0.val, f1.val, f2.val, f3.val);
+                if constexpr (P_NZ == 1024u) {
+                    const uint2 tw = root4096_shoup_mod((p * s_rev) << r1_to_12);
+                    *reinterpret_cast<uint4*>(&s_work[g_smem_base + (idx << 11)]) = make_uint4(
+                        shoup_mul_u32(sv.x, tw),
+                        shoup_mul_u32(sv.y, tw),
+                        shoup_mul_u32(sv.z, tw),
+                        shoup_mul_u32(sv.w, tw));
+                } else {
+                    const fr_t tw = root4096_mod((p * s_rev) << r1_to_12);
+                    fr_t f0, f1, f2, f3;
+                    f0.val = sv.x;
+                    f1.val = sv.y;
+                    f2.val = sv.z;
+                    f3.val = sv.w;
+                    f0 *= tw;
+                    f1 *= tw;
+                    f2 *= tw;
+                    f3 *= tw;
+                    *reinterpret_cast<uint4*>(&s_work[g_smem_base + (idx << 11)]) =
+                        make_uint4(f0.val, f1.val, f2.val, f3.val);
+                }
             }
             __syncthreads();
         }
@@ -939,45 +1202,47 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
 #pragma unroll
             for (uint32_t it = 0; it < 4u; it++) {
                 const uint32_t j = (sub_w << 7) + (it << 5) + lane;
-                const fr_t x0 = s_work[swiz(j, w_q)];
-                const fr_t x1 = s_work[swiz(j + 256u, w_q)];
-                const fr_t x2 = s_work[swiz(j + 512u, w_q)];
-                const fr_t x3 = s_work[swiz(j + 768u, w_q)];
-                const fr_t t0 = x0 + x2;
-                const fr_t t1 = x1 + x3;
-                const fr_t d0 = x0 - x2;
-                const fr_t d1 = (x1 - x3) * J;
-                const fr_t w1 = load_fr_ldg(&KB31_PACKED.r1024_w1[j]);
-                const fr_t w2 = load_fr_ldg(&KB31_PACKED.r1024_w2[j]);
-                const fr_t w3 = load_fr_ldg(&KB31_PACKED.r1024_w3[j]);
-                s_work[swiz(j, w_q)] = t0 + t1;
-                s_work[swiz(j + 256u, w_q)] = (t0 - t1) * w2;
-                s_work[swiz(j + 512u, w_q)] = (d0 + d1) * w1;
-                s_work[swiz(j + 768u, w_q)] = (d0 - d1) * w3;
+                const uint32_t x0 = s_work[swiz(j, w_q)].val;
+                const uint32_t x1 = s_work[swiz(j + 256u, w_q)].val;
+                const uint32_t x2 = s_work[swiz(j + 512u, w_q)].val;
+                const uint32_t x3 = s_work[swiz(j + 768u, w_q)].val;
+                const uint32_t t0 = kb_add_c(x0, x2);
+                const uint32_t t1 = kb_add_c(x1, x3);
+                const uint32_t d0 = kb_sub_c(x0, x2);
+                const uint32_t d1 =
+                    shoup_mul_imm(x1 - x3 + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                const uint2 w1 = __ldg(&KB31_PACKED_SHOUP.r1024_w1[j]);
+                const uint2 w2 = __ldg(&KB31_PACKED_SHOUP.r1024_w2[j]);
+                const uint2 w3 = __ldg(&KB31_PACKED_SHOUP.r1024_w3[j]);
+                s_work[swiz(j, w_q)].val = kb_add_c(t0, t1);
+                s_work[swiz(j + 256u, w_q)].val = shoup_mul_u32(t0 - t1 + MOD_C, w2);
+                s_work[swiz(j + 512u, w_q)].val = shoup_mul_u32(d0 + d1, w1);
+                s_work[swiz(j + 768u, w_q)].val = shoup_mul_u32(d0 - d1 + MOD_C, w3);
             }
             __syncthreads();
 
             // Stage 2+3 + Stage 4..9 fused completely in warp registers (zero intermediate
             // SMEM round-trip and zero __syncwarp()).
-            const fr_t w32 = load_fr_ldg(&KB31_PACKED.r64_w32[lane]);
-            const fr_t tw16 = load_fr_ldg(&KB31_PACKED.tw16[lane & 15u]);
-            const fr_t tw8 = load_fr_ldg(&KB31_PACKED.tw8[lane & 7u]);
-            const fr_t tw4 = load_fr_ldg(&KB31_PACKED.tw4[lane & 3u]);
-            const fr_t W512 = fr_from_mont(W4096_512_MONT);
-            const fr_t W1536 = fr_from_mont(W4096_1536_MONT);
+            const uint2 w32 = __ldg(&KB31_PACKED_SHOUP.r64_w32[lane]);
+            const uint2 tw16 = __ldg(&KB31_PACKED_SHOUP.tw16[lane & 15u]);
+            const uint2 tw8 = __ldg(&KB31_PACKED_SHOUP.tw8[lane & 7u]);
+            const uint2 tw4 = __ldg(&KB31_PACKED_SHOUP.tw4[lane & 3u]);
 
-            auto finish_c64 = [&](uint32_t c64, fr_t v0, fr_t v1) {
-                fr_t u = v0 + v1;
-                fr_t w = (v0 - v1) * w32;
-                warp_dif_5_stages_pair_exch(u, w, lane, tw16, tw8, tw4);
+            auto finish_c64 = [&](uint32_t c64, uint32_t v0, uint32_t v1) {
+                uint32_t u = kb_add_c(v0, v1);
+                uint32_t w = shoup_mul_u32(v0 - v1 + MOD_C, w32);
+                warp_dif_5_stages_pair_exch_shoup(u, w, lane, tw16, tw8, tw4);
                 fr_t wc;
                 wc.val = __shfl_sync(
                     0xffffffffu, my_w_chunk.val, static_cast<int>((c64 << 1) | (lane >> 4)));
                 const fr_t wa = w_la_s * wc;
                 const fr_t wb = wa * w_bit4;
+                fr_t uf, wf;
+                uf.val = u;
+                wf.val = w;
                 const uint32_t p_a = (c64 << 6) + (lane << 1);
-                s_work[swiz(p_a, w_q)] = u * wa;
-                s_work[swiz(p_a | 1u, w_q)] = w * wb;
+                s_work[swiz(p_a, w_q)] = uf * wa;
+                s_work[swiz(p_a | 1u, w_q)] = wf * wb;
             };
 
 #pragma unroll 1
@@ -989,47 +1254,60 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
                     }
                 }
                 const uint32_t base = (blk << 8) + lane;
-                fr_t t0_a, t1_a, d0_a, d1_a;
+                uint32_t t0_a, t1_a, d0_a, d1_a;
                 {
-                    const fr_t x0 = s_work[swiz(base, w_q)];
-                    const fr_t x1 = s_work[swiz(base + 64u, w_q)];
-                    const fr_t x2 = s_work[swiz(base + 128u, w_q)];
-                    const fr_t x3 = s_work[swiz(base + 192u, w_q)];
-                    t0_a = x0 + x2;
-                    t1_a = x1 + x3;
-                    d0_a = x0 - x2;
-                    d1_a = (x1 - x3) * J;
+                    const uint32_t x0 = s_work[swiz(base, w_q)].val;
+                    const uint32_t x1 = s_work[swiz(base + 64u, w_q)].val;
+                    const uint32_t x2 = s_work[swiz(base + 128u, w_q)].val;
+                    const uint32_t x3 = s_work[swiz(base + 192u, w_q)].val;
+                    t0_a = kb_add_c(x0, x2);
+                    t1_a = kb_add_c(x1, x3);
+                    d0_a = kb_sub_c(x0, x2);
+                    d1_a = shoup_mul_imm(x1 - x3 + MOD_C, W4096_1024_CANON, W4096_1024_WP);
                 }
-                fr_t t0_b, t1_b, d0_b, d1_b;
+                uint32_t t0_b, t1_b, d0_b, d1_b;
                 {
-                    const fr_t x0 = s_work[swiz(base + 32u, w_q)];
-                    const fr_t x1 = s_work[swiz(base + 96u, w_q)];
-                    const fr_t x2 = s_work[swiz(base + 160u, w_q)];
-                    const fr_t x3 = s_work[swiz(base + 224u, w_q)];
-                    t0_b = x0 + x2;
-                    t1_b = x1 + x3;
-                    d0_b = x0 - x2;
-                    d1_b = (x1 - x3) * J;
+                    const uint32_t x0 = s_work[swiz(base + 32u, w_q)].val;
+                    const uint32_t x1 = s_work[swiz(base + 96u, w_q)].val;
+                    const uint32_t x2 = s_work[swiz(base + 160u, w_q)].val;
+                    const uint32_t x3 = s_work[swiz(base + 224u, w_q)].val;
+                    t0_b = kb_add_c(x0, x2);
+                    t1_b = kb_add_c(x1, x3);
+                    d0_b = kb_sub_c(x0, x2);
+                    d1_b = shoup_mul_imm(x1 - x3 + MOD_C, W4096_1024_CANON, W4096_1024_WP);
                 }
                 const uint32_t c64_base = blk << 2;
                 if (MODE != 1 || (c64_mask & (1u << (c64_base + 0u))) != 0u) {
-                    finish_c64(c64_base + 0u, t0_a + t1_a, t0_b + t1_b);
+                    finish_c64(c64_base + 0u, kb_add_c(t0_a, t1_a), kb_add_c(t0_b, t1_b));
                 }
                 if (MODE != 1 || (c64_mask & (1u << (c64_base + 1u))) != 0u) {
-                    const fr_t w2_a = load_fr_ldg(&KB31_PACKED.r64_w2[lane]);
-                    finish_c64(c64_base + 1u, (t0_a - t1_a) * w2_a, (t0_b - t1_b) * (w2_a * J));
+                    const uint2 w2_a = __ldg(&KB31_PACKED_SHOUP.r64_w2[lane]);
+                    const uint2 w2_b = __ldg(&KB31_PACKED_SHOUP.r64_w2[lane + 32u]);
+                    finish_c64(
+                        c64_base + 1u,
+                        shoup_mul_u32(t0_a - t1_a + MOD_C, w2_a),
+                        shoup_mul_u32(t0_b - t1_b + MOD_C, w2_b));
                 }
                 if (MODE != 1 || (c64_mask & (1u << (c64_base + 2u))) != 0u) {
-                    const fr_t w1_a = load_fr_ldg(&KB31_PACKED.r64_w1[lane]);
-                    finish_c64(c64_base + 2u, (d0_a + d1_a) * w1_a, (d0_b + d1_b) * (w1_a * W512));
+                    const uint2 w1_a = __ldg(&KB31_PACKED_SHOUP.r64_w1[lane]);
+                    const uint2 w1_b = __ldg(&KB31_PACKED_SHOUP.r64_w1[lane + 32u]);
+                    finish_c64(
+                        c64_base + 2u,
+                        shoup_mul_u32(d0_a + d1_a, w1_a),
+                        shoup_mul_u32(d0_b + d1_b, w1_b));
                 }
                 if (MODE != 1 || (c64_mask & (1u << (c64_base + 3u))) != 0u) {
-                    const fr_t w3_a = load_fr_ldg(&KB31_PACKED.r64_w3[lane]);
-                    finish_c64(c64_base + 3u, (d0_a - d1_a) * w3_a, (d0_b - d1_b) * (w3_a * W1536));
+                    const uint2 w3_a = __ldg(&KB31_PACKED_SHOUP.r64_w3[lane]);
+                    const uint2 w3_b = __ldg(&KB31_PACKED_SHOUP.r64_w3[lane + 32u]);
+                    finish_c64(
+                        c64_base + 3u,
+                        shoup_mul_u32(d0_a - d1_a + MOD_C, w3_a),
+                        shoup_mul_u32(d0_b - d1_b + MOD_C, w3_b));
                 }
             }
         } else {
-            // P_NZ == 512: Stage 0+1 (Radix-4, quarter = 128)
+            // P_NZ == 512: Stage 0+1 (Radix-4, quarter = 128) — Montgomery fits <= 40 regs, STACK:0.
+            const fr_t J = root4096_pos(1024u);
 #pragma unroll
             for (uint32_t it = 0; it < 2u; it++) {
                 const uint32_t j = (sub_w << 6) + (it << 5) + lane;
@@ -1192,7 +1470,7 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
         state[12].val = v3.x; state[13].val = v3.y; state[14].val = v3.z; state[15].val = v3.w;
     }
 
-    const fr_t J = fr_from_mont(W4096_1024_MONT);
+    const fr_t J = root4096_pos(1024u);
 
 #pragma unroll 1
     for (uint32_t j = 0; j < chunk_polys; j += 8u) {
@@ -1653,7 +1931,7 @@ __global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
     __shared__ uint8_t s_sub_off[5];
     __shared__ uint8_t s_cnt[4];
     __shared__ uint8_t s_cur[4];
-    __shared__ fr_t s_w64[16];
+    __shared__ uint2 s_w64_shoup[16];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;  // 0..7
@@ -1663,7 +1941,7 @@ __global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
     const uint32_t q = blockIdx.x * TILE_Q + lane;
 
     if (tid < 16u) {
-        s_w64[tid] = root4096_pos(tid << 6);
+        s_w64_shoup[tid] = __ldg(&KB31_ROOT4096_SHOUP.r[tid << 6]);
     }
     const uint32_t* q_meta = reinterpret_cast<const uint32_t*>(d_u_to_slot + (1u << R1));
     if (tid < 128u) {
@@ -1717,12 +1995,6 @@ __global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
     fr_t* out_poly = d_out + static_cast<size_t>(poly) * static_cast<size_t>(num_slots) * Q + q;
 
     const uint32_t r1_to_12 = 12u - R1;
-    const fr_t J = fr_from_mont(W4096_1024_MONT);
-    const fr_t w16_1 = s_w64[4];
-    const fr_t w16_2 = s_w64[8];
-    const fr_t w16_3 = s_w64[12];
-    const fr_t w16_6 = root4096_pos(1536u);
-    const fr_t w16_9 = root4096_pos(2304u);
 
     auto stage2_dot8 = [&](uint32_t k_u, uint32_t p0_base) -> fr_t {
         const uint32_t r_hi = (k_u >> 2) & 15u;
@@ -1755,19 +2027,26 @@ __global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
                 : "r"(v4.val), "r"(w4.val), "r"(v5.val), "r"(w5.val),
                   "r"(v6.val), "r"(w6.val), "r"(v7.val), "r"(w7.val));
         }
-        fr_t tA, tB;
-        tA.val = monty_reduce_4fma(pA);
-        tB.val = monty_reduce_4fma(pB);
-        return tA + tB;
+        // Reduce hi of pA and pB into [0, P) so pA' + pB' < 2*P*2^32 < 2^64,
+        // then perform a single monty_reduce_32 for all 8 terms.
+        uint32_t hiA = static_cast<uint32_t>(pA >> 32);
+        hiA = min(hiA, hiA - MOD_C);
+        uint32_t hiB = static_cast<uint32_t>(pB >> 32);
+        hiB = min(hiB, hiB - MOD_C);
+        const uint64_t pS = ((static_cast<uint64_t>(hiA) << 32) | static_cast<uint32_t>(pA)) +
+                            ((static_cast<uint64_t>(hiB) << 32) | static_cast<uint32_t>(pB));
+        fr_t res;
+        res.val = monty_reduce_4fma(pS);
+        return res;
     };
 
 #pragma unroll 1
     for (uint32_t p0_base = 0; p0_base < M0; p0_base += 8u) {
         const uint32_t p0 = p0_base + warp;
-        fr_t x_in[16];
+        uint32_t x_in[16];
 #pragma unroll
         for (uint32_t p1 = 0; p1 < 16u; p1++) {
-            x_in[p1].val = __ldg(reinterpret_cast<const uint32_t*>(
+            x_in[p1] = __ldg(reinterpret_cast<const uint32_t*>(
                 in_poly + static_cast<size_t>(p1 * M0 + p0) * Q));
         }
 
@@ -1776,7 +2055,7 @@ __global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
             if (s_sub > 0u) {
 #pragma unroll
                 for (uint32_t p1 = 1; p1 < 16u; p1++) {
-                    x_in[p1] *= s_w64[p1];
+                    x_in[p1] = shoup_mul_u32(x_in[p1], s_w64_shoup[p1]);
                 }
             }
             const uint32_t g_beg = s_sub_off[s_sub];
@@ -1788,46 +2067,64 @@ __global__ __launch_bounds__(256, 4) void zeroPaddedCosetNttPass1Pruned64(
                 __syncthreads();
             }
 
-            // 16-pt natural-order forward DFT via 4x4 Cooley-Tukey in registers.
-            fr_t u0[4], u1[4], u2[4], u3[4];
+            // 16-pt natural-order forward DFT via 4x4 Cooley-Tukey with Shoup 3-IMAD immediates.
+            uint32_t u0[4], u1[4], u2[4], u3[4];
             {
-                const fr_t t0 = x_in[0] + x_in[8], t1 = x_in[4] + x_in[12];
-                const fr_t d0 = x_in[0] - x_in[8], d1 = (x_in[4] - x_in[12]) * J;
-                u0[0] = t0 + t1; u0[1] = d0 + d1; u0[2] = t0 - t1; u0[3] = d0 - d1;
+                const uint32_t t0 = kb_add_c(x_in[0], x_in[8]);
+                const uint32_t t1 = kb_add_c(x_in[4], x_in[12]);
+                const uint32_t d0 = kb_sub_c(x_in[0], x_in[8]);
+                const uint32_t d1 =
+                    shoup_mul_imm(x_in[4] - x_in[12] + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                u0[0] = kb_add_c(t0, t1);
+                u0[1] = kb_add_c(d0, d1);
+                u0[2] = kb_sub_c(t0, t1);
+                u0[3] = kb_sub_c(d0, d1);
             }
             {
-                const fr_t t0 = x_in[1] + x_in[9], t1 = x_in[5] + x_in[13];
-                const fr_t d0 = x_in[1] - x_in[9], d1 = (x_in[5] - x_in[13]) * J;
-                u1[0] = t0 + t1;
-                u1[1] = (d0 + d1) * w16_1;
-                u1[2] = (t0 - t1) * w16_2;
-                u1[3] = (d0 - d1) * w16_3;
+                const uint32_t t0 = kb_add_c(x_in[1], x_in[9]);
+                const uint32_t t1 = kb_add_c(x_in[5], x_in[13]);
+                const uint32_t d0 = kb_sub_c(x_in[1], x_in[9]);
+                const uint32_t d1 =
+                    shoup_mul_imm(x_in[5] - x_in[13] + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                u1[0] = kb_add_c(t0, t1);
+                u1[1] = shoup_mul_imm(d0 + d1, W4096_256_CANON, W4096_256_WP);
+                u1[2] = shoup_mul_imm(t0 - t1 + MOD_C, W4096_512_CANON, W4096_512_WP);
+                u1[3] = shoup_mul_imm(d0 - d1 + MOD_C, W4096_768_CANON, W4096_768_WP);
             }
             {
-                const fr_t t0 = x_in[2] + x_in[10], t1 = x_in[6] + x_in[14];
-                const fr_t d0 = x_in[2] - x_in[10], d1 = (x_in[6] - x_in[14]) * J;
-                u2[0] = t0 + t1;
-                u2[1] = (d0 + d1) * w16_2;
-                u2[2] = (t0 - t1) * J;
-                u2[3] = (d0 - d1) * w16_6;
+                const uint32_t t0 = kb_add_c(x_in[2], x_in[10]);
+                const uint32_t t1 = kb_add_c(x_in[6], x_in[14]);
+                const uint32_t d0 = kb_sub_c(x_in[2], x_in[10]);
+                const uint32_t d1 =
+                    shoup_mul_imm(x_in[6] - x_in[14] + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                u2[0] = kb_add_c(t0, t1);
+                u2[1] = shoup_mul_imm(d0 + d1, W4096_512_CANON, W4096_512_WP);
+                u2[2] = shoup_mul_imm(t0 - t1 + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                u2[3] = shoup_mul_imm(d0 - d1 + MOD_C, W4096_1536_CANON, W4096_1536_WP);
             }
             {
-                const fr_t t0 = x_in[3] + x_in[11], t1 = x_in[7] + x_in[15];
-                const fr_t d0 = x_in[3] - x_in[11], d1 = (x_in[7] - x_in[15]) * J;
-                u3[0] = t0 + t1;
-                u3[1] = (d0 + d1) * w16_3;
-                u3[2] = (t0 - t1) * w16_6;
-                u3[3] = (d0 - d1) * w16_9;
+                const uint32_t t0 = kb_add_c(x_in[3], x_in[11]);
+                const uint32_t t1 = kb_add_c(x_in[7], x_in[15]);
+                const uint32_t d0 = kb_sub_c(x_in[3], x_in[11]);
+                const uint32_t d1 =
+                    shoup_mul_imm(x_in[7] - x_in[15] + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                u3[0] = kb_add_c(t0, t1);
+                u3[1] = shoup_mul_imm(d0 + d1, W4096_768_CANON, W4096_768_WP);
+                u3[2] = shoup_mul_imm(t0 - t1 + MOD_C, W4096_1536_CANON, W4096_1536_WP);
+                u3[3] = shoup_mul_imm(d0 - d1 + MOD_C, W4096_2304_CANON, W4096_2304_WP);
             }
 
 #pragma unroll
             for (uint32_t m0 = 0; m0 < 4u; m0++) {
-                const fr_t t0 = u0[m0] + u2[m0], t1 = u1[m0] + u3[m0];
-                const fr_t d0 = u0[m0] - u2[m0], d1 = (u1[m0] - u3[m0]) * J;
-                s_T[warp][0u + m0][lane] = t0 + t1;
-                s_T[warp][4u + m0][lane] = d0 + d1;
-                s_T[warp][8u + m0][lane] = t0 - t1;
-                s_T[warp][12u + m0][lane] = d0 - d1;
+                const uint32_t t0 = kb_add_c(u0[m0], u2[m0]);
+                const uint32_t t1 = kb_add_c(u1[m0], u3[m0]);
+                const uint32_t d0 = kb_sub_c(u0[m0], u2[m0]);
+                const uint32_t d1 =
+                    shoup_mul_imm(u1[m0] - u3[m0] + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                s_T[warp][0u + m0][lane].val = kb_add_c(t0, t1);
+                s_T[warp][4u + m0][lane].val = kb_add_c(d0, d1);
+                s_T[warp][8u + m0][lane].val = kb_sub_c(t0, t1);
+                s_T[warp][12u + m0][lane].val = kb_sub_c(d0, d1);
             }
             __syncthreads();
 

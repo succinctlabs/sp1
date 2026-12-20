@@ -121,6 +121,22 @@ __device__ __forceinline__ kb31_t lookup_fwd_twiddle_e24(uint32_t e24) {
     return a;
 }
 
+__device__ __forceinline__ kb31_t halve_kb31(kb31_t x) {
+    constexpr uint32_t HALF_P1 = (KB31_MOD_C + 1u) >> 1;
+    kb31_t r;
+    r.val = (x.val >> 1) + ((x.val & 1u) ? HALF_P1 : 0u);
+    return r;
+}
+
+__device__ __forceinline__ kb31_extension_t halve_ext(kb31_extension_t x) {
+    kb31_extension_t r;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        r.value[k] = halve_kb31(x.value[k]);
+    }
+    return r;
+}
+
 __device__ __forceinline__ kb31_extension_t warpReduceSumExtBf(kb31_extension_t v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -293,8 +309,7 @@ __global__ void foldCodeword(
         even.value[k].val = pair.x;
         odd.value[k].val = pair.y;
     }
-    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
-    const kb31_extension_t folded = (even + odd) * half + ((even - odd) * inverse_x) * half_beta;
+    const kb31_extension_t folded = halve_ext(even + odd) + ((even - odd) * inverse_x) * half_beta;
 #pragma unroll
     for (uint32_t k = 0; k < kb31_extension_t::D; ++k) {
         output[k * height + i] = folded.value[k];
@@ -312,7 +327,6 @@ __global__ void foldLeavesToLeaves(
     uint32_t log_in_half_height) {
     const uint32_t in_half_h = 1u << log_in_half_height;
     const uint32_t out_half_h = in_half_h >> 1;
-    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
 
     for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < out_half_h;
          j += blockDim.x * gridDim.x) {
@@ -340,8 +354,8 @@ __global__ void foldLeavesToLeaves(
             odd1.value[k].val = od.y;
         }
 
-        const kb31_extension_t folded0 = (even0 + odd0) * half + ((even0 - odd0) * inv_x0) * half_beta;
-        const kb31_extension_t folded1 = (even1 + odd1) * half + ((even1 - odd1) * inv_x1) * half_beta;
+        const kb31_extension_t folded0 = halve_ext(even0 + odd0) + ((even0 - odd0) * inv_x0) * half_beta;
+        const kb31_extension_t folded1 = halve_ext(even1 + odd1) + ((even1 - odd1) * inv_x1) * half_beta;
 
 #pragma unroll
         for (uint32_t k = 0; k < kb31_extension_t::D; ++k) {
@@ -361,7 +375,6 @@ __global__ void foldLeavesToLeavesDevBeta(
     const kb31_extension_t half_beta = kb31_extension_t::load(half_beta_ptr, 0);
     const uint32_t in_half_h = 1u << log_in_half_height;
     const uint32_t out_half_h = in_half_h >> 1;
-    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
 
     for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < out_half_h;
          j += blockDim.x * gridDim.x) {
@@ -387,8 +400,8 @@ __global__ void foldLeavesToLeavesDevBeta(
             odd1.value[k].val = od.y;
         }
 
-        const kb31_extension_t folded0 = (even0 + odd0) * half + ((even0 - odd0) * inv_x0) * half_beta;
-        const kb31_extension_t folded1 = (even1 + odd1) * half + ((even1 - odd1) * inv_x1) * half_beta;
+        const kb31_extension_t folded0 = halve_ext(even0 + odd0) + ((even0 - odd0) * inv_x0) * half_beta;
+        const kb31_extension_t folded1 = halve_ext(even1 + odd1) + ((even1 - odd1) * inv_x1) * half_beta;
 
 #pragma unroll
         for (uint32_t k = 0; k < kb31_extension_t::D; ++k) {
@@ -415,8 +428,7 @@ __global__ void foldLeavesFinal(
             even.value[k] = input[k * in_half_h];
             odd.value[k] = input[(k + kb31_extension_t::D) * in_half_h];
         }
-        const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
-        const kb31_extension_t folded = (even + odd) * half + (even - odd) * half_beta;
+        const kb31_extension_t folded = halve_ext(even + odd) + (even - odd) * half_beta;
         kb31_extension_t::store(output, 0, folded);
     }
 }
@@ -665,12 +677,11 @@ __global__ __launch_bounds__(128, 1) void basefoldFriStepDuplex(
             state->challenger.output_buffer[tid] = s_ch.output_buffer[tid];
         }
         if (tid == 0u) {
-            const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
             state->challenger.in_len = s_ch.in_len;
             state->challenger.out_len = s_ch.out_len;
             state->claim = z_reg + s_beta * o_reg;
             state->cur_beta = s_beta;
-            state->cur_half_beta = s_beta * half;
+            state->cur_half_beta = halve_ext(s_beta);
         }
     }
 }
@@ -704,6 +715,7 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
     __shared__ __align__(16) EF s_eq_a[512];
     __shared__ __align__(16) EF s_eq_b[256];
     __shared__ __align__(16) EF s_red[16];
+    __shared__ kb31_t s_top[2][128];
     __shared__ sp1_duplex::PackedDuplexState s_ch;
     __shared__ kb31_t s_obs[16];
     __shared__ EF s_zero_val;
@@ -711,12 +723,11 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
     __shared__ EF s_beta;
 
     const uint32_t tid = threadIdx.x;
-    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
 
     auto reduce_block_ext = [&](EF acc, EF& out_val) {
         acc = warpReduceSumExtBf(acc);
-        const uint32_t lane = tid & 31u;
-        const uint32_t warp = tid >> 5;
         if (lane == 0u) {
             s_red[warp] = acc;
         }
@@ -790,6 +801,7 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
         __syncthreads();
 
         // 2. Compress levels cur_log_h - 1 down to 1.
+        // Levels <= 4 (<= 16 nodes) run across up to 16 parallel warps via fullwarp32 (~1.87 us/lvl).
         for (int lvl = static_cast<int>(cur_log_h) - 1; lvl >= 1; --lvl) {
             const uint32_t layer_len = 1u << lvl;
             if (lvl >= 5) {
@@ -813,27 +825,22 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
                     dst[1] = make_uint4(state_c[4].val, state_c[5].val, state_c[6].val, state_c[7].val);
                 }
                 __syncthreads();
-            } else if (tid < 32u) {
-                if (tid < layer_len) {
-                    const uint32_t node_idx = tid + (layer_len - 1u);
-                    const uint4* src = reinterpret_cast<const uint4*>(
-                        digests_r + static_cast<size_t>((node_idx << 1) + 1u) * 8u);
-                    const uint4 a0 = src[0];
-                    const uint4 a1 = src[1];
-                    const uint4 b0 = src[2];
-                    const uint4 b1 = src[3];
-                    kb31_t state_c[16];
-                    state_c[0].val = a0.x;  state_c[1].val = a0.y;  state_c[2].val = a0.z;  state_c[3].val = a0.w;
-                    state_c[4].val = a1.x;  state_c[5].val = a1.y;  state_c[6].val = a1.z;  state_c[7].val = a1.w;
-                    state_c[8].val = b0.x;  state_c[9].val = b0.y;  state_c[10].val = b0.z; state_c[11].val = b0.w;
-                    state_c[12].val = b1.x; state_c[13].val = b1.y; state_c[14].val = b1.z; state_c[15].val = b1.w;
-                    poseidon2::KoalaBearHasher::permute_inline_digest(state_c);
-                    uint4* dst = reinterpret_cast<uint4*>(
-                        digests_r + static_cast<size_t>(node_idx) * 8u);
-                    dst[0] = make_uint4(state_c[0].val, state_c[1].val, state_c[2].val, state_c[3].val);
-                    dst[1] = make_uint4(state_c[4].val, state_c[5].val, state_c[6].val, state_c[7].val);
+            } else {
+                if (warp < layer_len) {
+                    const uint32_t node_idx = warp + (layer_len - 1u);
+                    const bool from_smem = (lvl < 4) && (lvl + 1 < static_cast<int>(cur_log_h));
+                    kb31_t v = kb31_t::zero();
+                    if (lane < 16u) {
+                        v = from_smem ? s_top[(lvl + 1) & 1][warp * 16u + lane]
+                                      : digests_r[static_cast<size_t>((node_idx << 1) + 1u) * 8u + lane];
+                    }
+                    v = sp1_duplex::poseidon2_permute_fullwarp32(v, lane);
+                    if (lane < 8u) {
+                        digests_r[static_cast<size_t>(node_idx) * 8u + lane] = v;
+                        s_top[lvl & 1][warp * 8u + lane] = v;
+                    }
                 }
-                __syncwarp();
+                __syncthreads();
             }
         }
 
@@ -842,7 +849,9 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
             kb31_t raw_lane = kb31_t::zero();
             if (cur_log_h >= 1u) {
                 if (tid < 16u) {
-                    raw_lane = (tid < 8u) ? digests_r[8u + tid] : digests_r[16u + (tid - 8u)];
+                    raw_lane = (cur_log_h >= 2u)
+                                   ? s_top[1][tid]
+                                   : ((tid < 8u) ? digests_r[8u + tid] : digests_r[16u + (tid - 8u)]);
                 }
                 raw_lane = sp1_duplex::poseidon2_permute_fullwarp32(raw_lane, tid);
                 if (tid < 8u) {
@@ -887,7 +896,7 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
 
         // 4. Fold mle/eq (computing next zero_val) + fold leaves, or emit final_poly.
         const EF beta = s_beta;
-        const EF half_beta = beta * half;
+        const EF half_beta = halve_ext(beta);
         if (r + 1u < num_rounds) {
             const EF* mle_src =
                 (r == 0u) ? init_mle : (((r & 1u) == 1u) ? s_mle_a : s_mle_b);
@@ -941,8 +950,8 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
                     odd1.value[k].val = od.y;
                 }
 
-                const EF folded0 = (even0 + odd0) * half + ((even0 - odd0) * inv_x0) * half_beta;
-                const EF folded1 = (even1 + odd1) * half + ((even1 - odd1) * inv_x1) * half_beta;
+                const EF folded0 = halve_ext(even0 + odd0) + ((even0 - odd0) * inv_x0) * half_beta;
+                const EF folded1 = halve_ext(even1 + odd1) + ((even1 - odd1) * inv_x1) * half_beta;
 
 #pragma unroll
                 for (uint32_t k = 0; k < EF::D; ++k) {
@@ -962,7 +971,7 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
                     even.value[k] = leaves_r[static_cast<size_t>(k) * h_r];
                     odd.value[k] = leaves_r[static_cast<size_t>(k + EF::D) * h_r];
                 }
-                out->final_poly = (even + odd) * half + (even - odd) * half_beta;
+                out->final_poly = halve_ext(even + odd) + (even - odd) * half_beta;
                 out->challenger.in_len = s_ch.in_len;
                 out->challenger.out_len = s_ch.out_len;
             }
@@ -1001,6 +1010,7 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
     __shared__ __align__(16) EF s_eq_a[512];
     __shared__ __align__(16) EF s_eq_b[256];
     __shared__ __align__(16) EF s_red[16];
+    __shared__ kb31_t s_top[2][128];
     __shared__ sp1_duplex::PackedDuplexState s_ch;
     __shared__ kb31_t s_obs[16];
     __shared__ EF s_zero_val;
@@ -1008,12 +1018,11 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
     __shared__ EF s_beta;
 
     const uint32_t tid = threadIdx.x;
-    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
 
     auto reduce_block_ext = [&](EF acc, EF& out_val) {
         acc = warpReduceSumExtBf(acc);
-        const uint32_t lane = tid & 31u;
-        const uint32_t warp = tid >> 5;
         if (lane == 0u) {
             s_red[warp] = acc;
         }
@@ -1108,27 +1117,22 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
                     dst[1] = make_uint4(state_c[4].val, state_c[5].val, state_c[6].val, state_c[7].val);
                 }
                 __syncthreads();
-            } else if (tid < 32u) {
-                if (tid < layer_len) {
-                    const uint32_t node_idx = tid + (layer_len - 1u);
-                    const uint4* src = reinterpret_cast<const uint4*>(
-                        digests_r + static_cast<size_t>((node_idx << 1) + 1u) * 8u);
-                    const uint4 a0 = src[0];
-                    const uint4 a1 = src[1];
-                    const uint4 b0 = src[2];
-                    const uint4 b1 = src[3];
-                    kb31_t state_c[16];
-                    state_c[0].val = a0.x;  state_c[1].val = a0.y;  state_c[2].val = a0.z;  state_c[3].val = a0.w;
-                    state_c[4].val = a1.x;  state_c[5].val = a1.y;  state_c[6].val = a1.z;  state_c[7].val = a1.w;
-                    state_c[8].val = b0.x;  state_c[9].val = b0.y;  state_c[10].val = b0.z; state_c[11].val = b0.w;
-                    state_c[12].val = b1.x; state_c[13].val = b1.y; state_c[14].val = b1.z; state_c[15].val = b1.w;
-                    poseidon2::KoalaBearHasher::permute_inline_digest(state_c);
-                    uint4* dst = reinterpret_cast<uint4*>(
-                        digests_r + static_cast<size_t>(node_idx) * 8u);
-                    dst[0] = make_uint4(state_c[0].val, state_c[1].val, state_c[2].val, state_c[3].val);
-                    dst[1] = make_uint4(state_c[4].val, state_c[5].val, state_c[6].val, state_c[7].val);
+            } else {
+                if (warp < layer_len) {
+                    const uint32_t node_idx = warp + (layer_len - 1u);
+                    const bool from_smem = (lvl < 4) && (lvl + 1 < static_cast<int>(cur_log_h));
+                    kb31_t v = kb31_t::zero();
+                    if (lane < 16u) {
+                        v = from_smem ? s_top[(lvl + 1) & 1][warp * 16u + lane]
+                                      : digests_r[static_cast<size_t>((node_idx << 1) + 1u) * 8u + lane];
+                    }
+                    v = sp1_duplex::poseidon2_permute_fullwarp32(v, lane);
+                    if (lane < 8u) {
+                        digests_r[static_cast<size_t>(node_idx) * 8u + lane] = v;
+                        s_top[lvl & 1][warp * 8u + lane] = v;
+                    }
                 }
-                __syncwarp();
+                __syncthreads();
             }
         }
 
@@ -1136,7 +1140,9 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
             kb31_t raw_lane = kb31_t::zero();
             if (cur_log_h >= 1u) {
                 if (tid < 16u) {
-                    raw_lane = (tid < 8u) ? digests_r[8u + tid] : digests_r[16u + (tid - 8u)];
+                    raw_lane = (cur_log_h >= 2u)
+                                   ? s_top[1][tid]
+                                   : ((tid < 8u) ? digests_r[8u + tid] : digests_r[16u + (tid - 8u)]);
                 }
                 raw_lane = sp1_duplex::poseidon2_permute_fullwarp32(raw_lane, tid);
                 if (tid < 8u) {
@@ -1180,7 +1186,7 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
         __syncthreads();
 
         const EF beta = s_beta;
-        const EF half_beta = beta * half;
+        const EF half_beta = halve_ext(beta);
         if (r + 1u < num_rounds) {
             const EF* mle_src =
                 (r == 0u) ? init_mle : (((r & 1u) == 1u) ? s_mle_a : s_mle_b);
@@ -1234,8 +1240,8 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
                     odd1.value[k].val = od.y;
                 }
 
-                const EF folded0 = (even0 + odd0) * half + ((even0 - odd0) * inv_x0) * half_beta;
-                const EF folded1 = (even1 + odd1) * half + ((even1 - odd1) * inv_x1) * half_beta;
+                const EF folded0 = halve_ext(even0 + odd0) + ((even0 - odd0) * inv_x0) * half_beta;
+                const EF folded1 = halve_ext(even1 + odd1) + ((even1 - odd1) * inv_x1) * half_beta;
 
 #pragma unroll
                 for (uint32_t k = 0; k < EF::D; ++k) {
@@ -1255,7 +1261,7 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
                     even.value[k] = leaves_r[static_cast<size_t>(k) * h_r];
                     odd.value[k] = leaves_r[static_cast<size_t>(k + EF::D) * h_r];
                 }
-                state->final_poly = (even + odd) * half + (even - odd) * half_beta;
+                state->final_poly = halve_ext(even + odd) + (even - odd) * half_beta;
                 state->challenger.in_len = s_ch.in_len;
                 state->challenger.out_len = s_ch.out_len;
             }
@@ -1392,6 +1398,132 @@ __device__ __forceinline__ void friBottom5ReduceWarp(
     }
 }
 
+// 4-warp cooperative bottom-5 Merkle reduction (1024 leaves -> 32 stored digests per block).
+// Runs leaf + levels 0, 1, 2 independently per warp (15 full-warp perms each = 60), then
+// cooperates across warps for level 3 (2 full-warp perms) and level 4 (1 full-warp perm):
+// 63 vs 68 warp-perms per 1024 leaves (-7.4% Poseidon2 compute, 100% lane utilization).
+// Must be launched with blockDim.x == 128 and smem_bytes == 12288 (768 uint4s).
+template <typename ProduceLeafFn>
+__device__ __forceinline__ void friBottom5ReduceBlock4(
+    ProduceLeafFn produce_and_hash_leaf,
+    kb31_t (*digests)[8],
+    size_t out_log_h,
+    uint4* s_mem) {
+    using Hasher_t = poseidon2::KoalaBearHasher;
+    constexpr uint32_t CHUNKS = 4u;
+    constexpr uint32_t SLOTS = 3u;
+    constexpr uint32_t MAX_CARRY = 2u;
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const size_t warpLeafBase =
+        static_cast<size_t>(blockIdx.x) * 1024u + static_cast<size_t>(warp_id) * 256u;
+
+    uint4* const s_warp = s_mem + static_cast<size_t>(warp_id) * (SLOTS * 64u);
+    uint4* const s_leaf = s_warp + (SLOTS - 1u) * 64u;
+
+    auto store_digest = [&](uint4* dst, const kb31_t state[16]) {
+        dst[2u * lane + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        dst[2u * lane + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+    };
+
+    auto compress_smem_and_reg = [&](const uint4* s_left, kb31_t state[16]) {
+        const uint32_t src_l = (lane & 15u) << 1;
+        const uint32_t src_r = src_l | 1u;
+        uint32_t tmp_l[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t v = state[k].val;
+            tmp_l[k] = __shfl_sync(0xffffffffu, v, src_l);
+            state[8 + k].val = __shfl_sync(0xffffffffu, v, src_r);
+        }
+        __syncwarp();
+        if (lane < 16u) {
+            const uint4 a0 = s_left[4u * lane + 0u];
+            const uint4 a1 = s_left[4u * lane + 1u];
+            const uint4 b0 = s_left[4u * lane + 2u];
+            const uint4 b1 = s_left[4u * lane + 3u];
+            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                state[k].val = tmp_l[k];
+            }
+        }
+        Hasher_t::permute_inline_digest(state);
+    };
+
+    kb31_t state[16];
+#pragma unroll 1
+    for (uint32_t c = 0u; c < CHUNKS; c++) {
+        const size_t eBase = warpLeafBase + static_cast<size_t>(c) * 64u;
+#pragma unroll 1
+        for (uint32_t sub = 0u; sub < 2u; sub++) {
+            produce_and_hash_leaf(eBase + static_cast<size_t>(sub) * 32u + lane, state);
+            if (sub == 0u) {
+                store_digest(s_leaf, state);
+            }
+        }
+        const uint32_t carries = static_cast<uint32_t>(__ffs(~c) - 1);
+#pragma unroll 1
+        for (uint32_t lvl = 0u; lvl <= carries; lvl++) {
+            const uint4* s_left = (lvl == 0u) ? s_leaf : (s_warp + (lvl - 1u) * 64u);
+            compress_smem_and_reg(s_left, state);
+        }
+        if (carries < MAX_CARRY) {
+            store_digest(s_warp + carries * 64u, state);
+        }
+    }
+
+    // Store each warp's 32 level-2 digests into its own s_warp[0..63].
+    store_digest(s_warp, state);
+    __syncthreads();
+
+    // Level 3: 128 -> 64 digests across warps 0..1 (100% full-warp).
+    // Outputs go to s_l3 = s_mem[64..191], disjoint from all s_warp[0..63] reads.
+    uint4* const s_l3 = s_mem + 64u;
+    if (warp_id < 2u) {
+        const uint32_t src_w = (warp_id << 1) | (lane >> 4);
+        const uint32_t src_pair = lane & 15u;
+        const uint4* src = s_mem + static_cast<size_t>(src_w) * (SLOTS * 64u) + 4u * src_pair;
+        const uint4 a0 = src[0];
+        const uint4 a1 = src[1];
+        const uint4 b0 = src[2];
+        const uint4 b1 = src[3];
+        state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+        state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+        state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+        state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+        Hasher_t::permute_inline_digest(state);
+        store_digest(s_l3 + static_cast<size_t>(warp_id) * 64u, state);
+    }
+    __syncthreads();
+
+    // Level 4: 64 -> 32 digests in warp 0 (100% full-warp), then coalesced uint4 global store.
+    if (warp_id == 0u) {
+        const uint4 a0 = s_l3[4u * lane + 0u];
+        const uint4 a1 = s_l3[4u * lane + 1u];
+        const uint4 b0 = s_l3[4u * lane + 2u];
+        const uint4 b1 = s_l3[4u * lane + 3u];
+        state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+        state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+        state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+        state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+        Hasher_t::permute_inline_digest(state);
+        store_digest(s_mem, state);
+        __syncwarp();
+        const size_t storedHeight = out_log_h - 5;
+        const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1;
+        uint4* out_dst4 = reinterpret_cast<uint4*>(
+            digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 32u]);
+        out_dst4[lane] = s_mem[lane];
+        out_dst4[lane + 32u] = s_mem[lane + 32u];
+    }
+}
+
 template <typename ProduceLeafFn>
 __device__ __forceinline__ void friBottom5Reduce64(
     ProduceLeafFn produce_and_hash_leaf,
@@ -1457,6 +1589,38 @@ static_assert(sizeof(FriBatchQueryBufs) == 896, "FriBatchQueryBufs size mismatch
 
 // Fused FRI round-0 transposeEvenOdd + leafHashAndCompressBottom5: reads codeword_batch once,
 // writes current_leaves[8, out_half_h], and hashes + reduces bottom-5 levels in registers/SMEM.
+__global__ __launch_bounds__(128, 8) void friTransposeAndHashBottom5_256(
+    const kb31_t* __restrict__ codeword_in,
+    kb31_t* __restrict__ leaves_out,
+    kb31_t (*digests)[8],
+    size_t out_log_h) {
+    extern __shared__ uint4 s_mem[];
+    const size_t out_half_h = static_cast<size_t>(1) << out_log_h;
+    const size_t in_h = out_half_h << 1;
+
+    friBottom5ReduceBlock4(
+        [&](size_t leafIdx, kb31_t state[16]) {
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const uint2 pair = __ldg(
+                    reinterpret_cast<const uint2*>(codeword_in + static_cast<size_t>(k) * in_h) +
+                    leafIdx);
+                leaves_out[static_cast<size_t>(k) * out_half_h + leafIdx].val = pair.x;
+                leaves_out[static_cast<size_t>(k + 4) * out_half_h + leafIdx].val = pair.y;
+                state[k].val = pair.x;
+                state[k + 4].val = pair.y;
+            }
+#pragma unroll
+            for (int k = 8; k < 16; k++) {
+                state[k].set_to_zero();
+            }
+            poseidon2::KoalaBearHasher::permute_inline_digest(state);
+        },
+        digests,
+        out_log_h,
+        s_mem);
+}
+
 template <uint32_t CHUNKS, uint32_t MIN_BLOCKS>
 __global__ __launch_bounds__(64, MIN_BLOCKS) void friTransposeAndHashBottom5(
     const kb31_t* __restrict__ codeword_in,
@@ -1521,7 +1685,7 @@ __global__ __launch_bounds__(64, 16) void friTransposeAndHashBottom5_64(
 }
 
 extern "C" void* fri_transpose_and_hash_bottom5_256_kernel() {
-    return (void*)friTransposeAndHashBottom5<4u, 16u>;
+    return (void*)friTransposeAndHashBottom5_256;
 }
 extern "C" void* fri_transpose_and_hash_bottom5_128_kernel() {
     return (void*)friTransposeAndHashBottom5<2u, 20u>;
@@ -1533,6 +1697,68 @@ extern "C" void* fri_transpose_and_hash_bottom5_64_kernel() {
 // Fused FRI foldLeavesToLeavesDevBeta + leafHashAndCompressBottom5: folds leaves_r[8, in_half_h]
 // -> leaves_{r+1}[8, out_half_h], stores leaves_{r+1}, and hashes + reduces bottom-5 levels in
 // registers/SMEM without reading leaves_{r+1} back from DRAM.
+__global__ __launch_bounds__(128, 8) void friFoldAndHashBottom5DevBeta_256(
+    const kb31_t* __restrict__ input,
+    kb31_t* __restrict__ output,
+    kb31_t (*digests)[8],
+    const kb31_extension_t* __restrict__ half_beta_ptr,
+    uint32_t log_in_half_height) {
+    extern __shared__ uint4 s_mem[];
+    const kb31_extension_t half_beta = kb31_extension_t::load(half_beta_ptr, 0);
+    const size_t in_half_h = static_cast<size_t>(1) << log_in_half_height;
+    const size_t out_log_h = static_cast<size_t>(log_in_half_height - 1u);
+    const size_t out_half_h = in_half_h >> 1;
+
+    friBottom5ReduceBlock4(
+        [&](size_t leafIdx, kb31_t state[16]) {
+            const uint32_t j = static_cast<uint32_t>(leafIdx);
+            const uint32_t e24_even = __brev(j << 1) >> 9;
+            kb31_t t0, t1, t2_ev, t2_od;
+            t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
+            t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+            const uint32_t b2 = e24_even >> 16;
+            t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
+            t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+            const kb31_t p01 = t0 * t1;
+            const kb31_t inv_x0 = p01 * t2_ev;
+            const kb31_t inv_x1 = p01 * t2_od;
+
+            kb31_extension_t even0, odd0, even1, odd1;
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; ++k) {
+                const uint2 ev = __ldg(
+                    reinterpret_cast<const uint2*>(input + static_cast<size_t>(k) * in_half_h) + j);
+                const uint2 od = __ldg(
+                    reinterpret_cast<const uint2*>(
+                        input + static_cast<size_t>(k + 4u) * in_half_h) +
+                    j);
+                even0.value[k].val = ev.x;
+                even1.value[k].val = ev.y;
+                odd0.value[k].val = od.x;
+                odd1.value[k].val = od.y;
+            }
+            const kb31_extension_t folded0 =
+                halve_ext(even0 + odd0) + ((even0 - odd0) * inv_x0) * half_beta;
+            const kb31_extension_t folded1 =
+                halve_ext(even1 + odd1) + ((even1 - odd1) * inv_x1) * half_beta;
+#pragma unroll
+            for (uint32_t k = 0; k < 4u; ++k) {
+                output[static_cast<size_t>(k) * out_half_h + j] = folded0.value[k];
+                output[static_cast<size_t>(k + 4u) * out_half_h + j] = folded1.value[k];
+                state[k] = folded0.value[k];
+                state[k + 4u] = folded1.value[k];
+            }
+#pragma unroll
+            for (int k = 8; k < 16; ++k) {
+                state[k].set_to_zero();
+            }
+            poseidon2::KoalaBearHasher::permute_inline_digest(state);
+        },
+        digests,
+        out_log_h,
+        s_mem);
+}
+
 template <uint32_t CHUNKS, uint32_t MIN_BLOCKS>
 __global__ __launch_bounds__(64, MIN_BLOCKS) void friFoldAndHashBottom5DevBeta(
     const kb31_t* __restrict__ input,
@@ -1542,7 +1768,6 @@ __global__ __launch_bounds__(64, MIN_BLOCKS) void friFoldAndHashBottom5DevBeta(
     uint32_t log_in_half_height) {
     extern __shared__ uint4 s_mem[];
     const kb31_extension_t half_beta = kb31_extension_t::load(half_beta_ptr, 0);
-    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
     const size_t in_half_h = static_cast<size_t>(1) << log_in_half_height;
     const size_t out_log_h = static_cast<size_t>(log_in_half_height - 1u);
     const size_t out_half_h = in_half_h >> 1;
@@ -1576,9 +1801,9 @@ __global__ __launch_bounds__(64, MIN_BLOCKS) void friFoldAndHashBottom5DevBeta(
                 odd1.value[k].val = od.y;
             }
             const kb31_extension_t folded0 =
-                (even0 + odd0) * half + ((even0 - odd0) * inv_x0) * half_beta;
+                halve_ext(even0 + odd0) + ((even0 - odd0) * inv_x0) * half_beta;
             const kb31_extension_t folded1 =
-                (even1 + odd1) * half + ((even1 - odd1) * inv_x1) * half_beta;
+                halve_ext(even1 + odd1) + ((even1 - odd1) * inv_x1) * half_beta;
 #pragma unroll
             for (uint32_t k = 0; k < 4u; ++k) {
                 output[static_cast<size_t>(k) * out_half_h + j] = folded0.value[k];
@@ -1604,7 +1829,6 @@ __global__ __launch_bounds__(64, 16) void friFoldAndHashBottom5DevBeta_64(
     const kb31_extension_t* __restrict__ half_beta_ptr,
     uint32_t log_in_half_height) {
     const kb31_extension_t half_beta = kb31_extension_t::load(half_beta_ptr, 0);
-    const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
     const size_t in_half_h = static_cast<size_t>(1) << log_in_half_height;
     const size_t out_log_h = static_cast<size_t>(log_in_half_height - 1u);
     const size_t out_half_h = in_half_h >> 1;
@@ -1638,9 +1862,9 @@ __global__ __launch_bounds__(64, 16) void friFoldAndHashBottom5DevBeta_64(
                 odd1.value[k].val = od.y;
             }
             const kb31_extension_t folded0 =
-                (even0 + odd0) * half + ((even0 - odd0) * inv_x0) * half_beta;
+                halve_ext(even0 + odd0) + ((even0 - odd0) * inv_x0) * half_beta;
             const kb31_extension_t folded1 =
-                (even1 + odd1) * half + ((even1 - odd1) * inv_x1) * half_beta;
+                halve_ext(even1 + odd1) + ((even1 - odd1) * inv_x1) * half_beta;
 #pragma unroll
             for (uint32_t k = 0; k < 4u; ++k) {
                 output[static_cast<size_t>(k) * out_half_h + j] = folded0.value[k];
@@ -1659,7 +1883,7 @@ __global__ __launch_bounds__(64, 16) void friFoldAndHashBottom5DevBeta_64(
 }
 
 extern "C" void* fri_fold_and_hash_bottom5_dev_beta_256_kernel() {
-    return (void*)friFoldAndHashBottom5DevBeta<4u, 16u>;
+    return (void*)friFoldAndHashBottom5DevBeta_256;
 }
 extern "C" void* fri_fold_and_hash_bottom5_dev_beta_128_kernel() {
     return (void*)friFoldAndHashBottom5DevBeta<2u, 16u>;
@@ -1670,9 +1894,10 @@ extern "C" void* fri_fold_and_hash_bottom5_dev_beta_64_kernel() {
 
 // Fused compressTopLevelsKb16 (start_layer <= 9 down to 0) + basefoldFriStepDuplex:
 // eliminates one grid=1 kernel launch boundary and raw_root DRAM round-trip per large FRI round,
-// and uses blockDim.x == min(1 << start_layer, 256) (<=16K regs, co-schedules with Pass2).
-// Must be launched with gridDim.x == 1, blockDim.x == max(min(1 << start_layer, 256), 32).
-__global__ __launch_bounds__(256, 2) void basefoldFriCompressTopAndStepDuplex(
+// uses scalar Poseidon2 for k >= 5 and multi-warp fullwarp32 for k <= 4 (~2.7x lower top-level
+// latency), and uses blockDim.x <= 256 (<=16K regs, co-schedules with Pass2).
+// Must be launched with gridDim.x == 1, blockDim.x <= 256.
+__global__ __launch_bounds__(256, 1) void basefoldFriCompressTopAndStepDuplex(
     kb31_t (*digests)[8],
     uint32_t start_layer,
     const kb31_extension_t* __restrict__ block_sums,
@@ -1686,6 +1911,7 @@ __global__ __launch_bounds__(256, 2) void basefoldFriCompressTopAndStepDuplex(
     using Hasher_t = poseidon2::KoalaBearHasher;
 
     __shared__ uint4 s_buf[1024]; // up to 512 digests (16 KiB)
+    __shared__ kb31_t s_top[2][128];
     __shared__ __align__(16) EF s_red[16];
     __shared__ __align__(16) EF s_zero_val;
     __shared__ sp1_duplex::PackedDuplexState s_ch;
@@ -1724,9 +1950,11 @@ __global__ __launch_bounds__(256, 2) void basefoldFriCompressTopAndStepDuplex(
         }
     }
 
-    // 2. Compress levels start_layer down to 0 (start_layer <= 9, layerLen <= bdim for all k).
+    // 2. Compress levels start_layer down to 1:
+    //    - k >= 5 (layerLen >= 32): scalar per-thread Poseidon2.
+    //    - k <= 4 (layerLen <= 16): parallel fullwarp32 across warps with s_top ping-pong.
     const int k0 = static_cast<int>(start_layer);
-    {
+    if (k0 >= 5) {
         const uint32_t layerLen = 1u << k0;
         for (uint32_t i = tid; i < layerLen; i += bdim) {
             const size_t nodeIdx = static_cast<size_t>(i) + (layerLen - 1u);
@@ -1750,52 +1978,70 @@ __global__ __launch_bounds__(256, 2) void basefoldFriCompressTopAndStepDuplex(
             s_buf[2u * i + 1u] = o1;
         }
         __syncthreads();
+
+        for (int k = k0 - 1; k >= 5; k--) {
+            const uint32_t layerLenK = 1u << k;
+            uint4 o0, o1;
+            if (tid < layerLenK) {
+                const uint4 a0 = s_buf[4u * tid + 0u];
+                const uint4 a1 = s_buf[4u * tid + 1u];
+                const uint4 b0 = s_buf[4u * tid + 2u];
+                const uint4 b1 = s_buf[4u * tid + 3u];
+                kb31_t st[16];
+                st[0].val = a0.x;  st[1].val = a0.y;  st[2].val = a0.z;  st[3].val = a0.w;
+                st[4].val = a1.x;  st[5].val = a1.y;  st[6].val = a1.z;  st[7].val = a1.w;
+                st[8].val = b0.x;  st[9].val = b0.y;  st[10].val = b0.z; st[11].val = b0.w;
+                st[12].val = b1.x; st[13].val = b1.y; st[14].val = b1.z; st[15].val = b1.w;
+                Hasher_t::permute_inline_digest(st);
+                o0 = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
+                o1 = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
+                uint4* dst = reinterpret_cast<uint4*>(digests[tid + (layerLenK - 1u)]);
+                dst[0] = o0;
+                dst[1] = o1;
+            }
+            __syncthreads();
+            if (tid < layerLenK) {
+                s_buf[2u * tid + 0u] = o0;
+                s_buf[2u * tid + 1u] = o1;
+            }
+            __syncthreads();
+        }
     }
 
-    for (int k = k0 - 1; k >= 0; k--) {
+    const int k_top = (k0 < 4) ? k0 : 4;
+    for (int k = k_top; k >= 1; k--) {
         const uint32_t layerLen = 1u << k;
-        if (k <= 4 && tid >= 32u) {
-            return;
+        for (uint32_t i = warp; i < layerLen; i += num_warps) {
+            const size_t nodeIdx = static_cast<size_t>(i) + (layerLen - 1u);
+            kb31_t v = kb31_t::zero();
+            if (lane < 16u) {
+                if (k == k0) {
+                    v = reinterpret_cast<const kb31_t*>(digests[(nodeIdx << 1) + 1])[lane];
+                } else if (k == 4) {
+                    v = reinterpret_cast<const kb31_t*>(s_buf)[i * 16u + lane];
+                } else {
+                    v = s_top[(k + 1) & 1][i * 16u + lane];
+                }
+            }
+            v = sp1_duplex::poseidon2_permute_fullwarp32(v, lane);
+            if (lane < 8u) {
+                digests[nodeIdx][lane] = v;
+                s_top[k & 1][i * 8u + lane] = v;
+            }
         }
-        uint4 o0, o1;
-        if (tid < layerLen) {
-            const uint4 a0 = s_buf[4u * tid + 0u];
-            const uint4 a1 = s_buf[4u * tid + 1u];
-            const uint4 b0 = s_buf[4u * tid + 2u];
-            const uint4 b1 = s_buf[4u * tid + 3u];
-            kb31_t st[16];
-            st[0].val = a0.x;  st[1].val = a0.y;  st[2].val = a0.z;  st[3].val = a0.w;
-            st[4].val = a1.x;  st[5].val = a1.y;  st[6].val = a1.z;  st[7].val = a1.w;
-            st[8].val = b0.x;  st[9].val = b0.y;  st[10].val = b0.z; st[11].val = b0.w;
-            st[12].val = b1.x; st[13].val = b1.y; st[14].val = b1.z; st[15].val = b1.w;
-            Hasher_t::permute_inline_digest(st);
-            o0 = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
-            o1 = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
-            uint4* dst = reinterpret_cast<uint4*>(digests[tid + (layerLen - 1u)]);
-            dst[0] = o0;
-            dst[1] = o1;
-        }
-        if (k >= 5) {
-            __syncthreads();
-        } else {
-            __syncwarp();
-        }
-        if (tid < layerLen) {
-            s_buf[2u * tid + 0u] = o0;
-            s_buf[2u * tid + 1u] = o1;
-        }
-        if (k >= 5) {
-            __syncthreads();
-        } else {
-            __syncwarp();
-        }
+        __syncthreads();
     }
 
-    // 3. Only warp 0 reaches here (k == 0 wrote root into s_buf[0..1] and synced warp 0).
+    // 3. Warp 0: k == 0 root (fullwarp32 with direct reg handoff) + meta-hash + duplex step.
     if (tid < 32u) {
-        const kb31_t raw_lane =
-            (tid < 8u) ? reinterpret_cast<const kb31_t*>(s_buf)[tid] : kb31_t::zero();
+        kb31_t raw_lane = kb31_t::zero();
+        if (tid < 16u) {
+            raw_lane = (k0 == 0) ? reinterpret_cast<const kb31_t*>(digests[1])[tid]
+                                 : s_top[1][tid];
+        }
+        raw_lane = sp1_duplex::poseidon2_permute_fullwarp32(raw_lane, tid);
         if (tid < 8u) {
+            digests[0][tid] = raw_lane;
             state->raw_roots[round_idx][tid] = raw_lane;
         }
 
@@ -1848,12 +2094,11 @@ __global__ __launch_bounds__(256, 2) void basefoldFriCompressTopAndStepDuplex(
             state->challenger.output_buffer[tid] = s_ch.output_buffer[tid];
         }
         if (tid == 0u) {
-            const kb31_t half = kb31_t::from_canonical_u32((kb31_t::MOD + 1u) / 2u);
             state->challenger.in_len = s_ch.in_len;
             state->challenger.out_len = s_ch.out_len;
             state->claim = z_reg + s_beta * o_reg;
             state->cur_beta = s_beta;
-            state->cur_half_beta = s_beta * half;
+            state->cur_half_beta = halve_ext(s_beta);
         }
     }
 }

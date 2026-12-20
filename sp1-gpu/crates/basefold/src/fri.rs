@@ -355,7 +355,7 @@ fn launch_fri_transpose_and_hash_bottom5<D: Copy + Send + Sync + 'static>(
                 (1usize << stored_height) / 2,
                 0usize,
             )
-        } else if out_log_h <= 17 {
+        } else if out_log_h <= 18 {
             let warps_per_block = 2usize;
             (
                 fri_transpose_and_hash_bottom5_128_kernel(),
@@ -364,7 +364,7 @@ fn launch_fri_transpose_and_hash_bottom5<D: Copy + Send + Sync + 'static>(
                 2048usize * warps_per_block,
             )
         } else {
-            let warps_per_block = 2usize;
+            let warps_per_block = 4usize;
             (
                 fri_transpose_and_hash_bottom5_256_kernel(),
                 32usize * warps_per_block,
@@ -409,7 +409,7 @@ fn launch_fri_fold_and_hash_bottom5_dev_beta<D: Copy + Send + Sync + 'static>(
                 (1usize << stored_height) / 2,
                 0usize,
             )
-        } else if out_log_h <= 17 {
+        } else if out_log_h <= 18 {
             let warps_per_block = 2usize;
             (
                 fri_fold_and_hash_bottom5_dev_beta_128_kernel(),
@@ -418,7 +418,7 @@ fn launch_fri_fold_and_hash_bottom5_dev_beta<D: Copy + Send + Sync + 'static>(
                 2048usize * warps_per_block,
             )
         } else {
-            let warps_per_block = 2usize;
+            let warps_per_block = 4usize;
             (
                 fri_fold_and_hash_bottom5_dev_beta_256_kernel(),
                 32usize * warps_per_block,
@@ -1263,7 +1263,13 @@ where
                                     .map_err(BasefoldProverError::CommitPhaseError)?;
                                 debug_assert!(fused_top >= 1 && fused_top <= 10);
                                 let start_layer = fused_top - 1;
-                                let block_dim = (1usize << start_layer).clamp(32, 256);
+                                let block_dim = if start_layer >= 7 {
+                                    256usize
+                                } else if start_layer >= 2 {
+                                    128usize
+                                } else {
+                                    32usize << start_layer
+                                };
                                 unsafe {
                                     let start_layer_u32 = start_layer as u32;
                                     let num_blocks_u32 = cur_grid_dim as u32;

@@ -418,6 +418,20 @@ impl ShardLayoutTracker {
             0
         }
     }
+
+    /// Returns true iff every column height in pair units is even, guaranteeing every
+    /// prefix-summed column start offset (`start_indices[col] * 2`) and chip height in
+    /// element units is a multiple of 4 (16-byte aligned when the base trace pointer is
+    /// 16-byte aligned).
+    #[inline]
+    pub fn is_quad_aligned(&self) -> bool {
+        self.chip_prep_h_pair
+            .iter()
+            .chain(self.chip_main_h_pair.iter())
+            .chain(self.prep_padding_h_pair.iter())
+            .chain(self.main_padding_h_pair.iter())
+            .all(|&h| (h & 1) == 0)
+    }
 }
 
 /// A per-chunk view into the flat machine-wide bytecode buffers
@@ -2500,7 +2514,12 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     let mut all_biv_items: Vec<crate::jit::BivBatchItem> = Vec::new();
     let mut jit_launches: Vec<JitBivBatchLaunch> = Vec::new();
     let mut chip_jit_handled = vec![false; poly.compiled.len()];
-    if let Some(machine_jit) = poly.machine_bytecode.jit.as_ref() {
+    if let Some(machine_jit) = poly
+        .machine_bytecode
+        .jit
+        .as_ref()
+        .filter(|_| poly.layout_tracker.is_quad_aligned() && ((trace_ptr as usize) & 15) == 0)
+    {
         let mut chip_heights = vec![(0u32, 0u32); poly.compiled.len()];
         let mut chip_reqs: Vec<(u32, u32, bool)> = Vec::with_capacity(poly.compiled.len());
         for chip in poly.compiled.iter() {
@@ -2515,11 +2534,13 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         }
         if let Some(res) = machine_jit.resolve_shard_batches(&chip_reqs) {
             let n_batches = res.batch_kernels.len();
-            let mut per_batch: Vec<Vec<(u32, u32, u32, u32, u32)>> =
+            let mut per_batch: Vec<Vec<(u32, u32, u32, u32, u32, u32)>> =
                 (0..n_batches).map(|_| Vec::new()).collect();
             for (chip_idx, locs) in res.handled_chips {
                 let (chip_height, quad_count) = chip_heights[chip_idx as usize];
-                let n_tiles = quad_count.div_ceil(crate::jit::JIT_TILE_SIZE);
+                let tile_quads = crate::jit::adaptive_biv_tile_quads(quad_count);
+                let quads_per_tile = tile_quads / crate::jit::JIT_TILE_SIZE;
+                let n_tiles = quad_count.div_ceil(tile_quads);
                 for loc in locs.iter() {
                     per_batch[loc.batch_id].push((
                         chip_idx,
@@ -2527,6 +2548,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
                         quad_count,
                         n_tiles,
                         loc.local_group_id,
+                        quads_per_tile,
                     ));
                 }
                 chip_jit_handled[chip_idx as usize] = true;
@@ -2540,7 +2562,9 @@ pub(crate) fn evaluate_zerocheck_bivariate(
                 let items_offset = all_biv_items.len();
                 let n_items = entries.len() as u32;
                 let mut tile_cursor = 0u32;
-                for (chip_idx, chip_height, quad_count, n_tiles, group_id) in entries {
+                for (chip_idx, chip_height, quad_count, n_tiles, group_id, quads_per_tile) in
+                    entries
+                {
                     let tile_start = tile_cursor;
                     tile_cursor += n_tiles;
                     all_biv_items.push(crate::jit::BivBatchItem {
@@ -2551,7 +2575,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
                         chip_height,
                         quad_count,
                         group_id,
-                        _pad: 0,
+                        quads_per_tile,
                     });
                 }
                 jit_launches.push(JitBivBatchLaunch {
