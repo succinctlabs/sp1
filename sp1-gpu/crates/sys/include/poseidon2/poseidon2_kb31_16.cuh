@@ -286,8 +286,7 @@ class KoalaBear {
             b = alu_shl<K - 8>(v) & 0x00ffffffu;
         }
         const uint32_t a = v >> (32 - K);
-        const uint32_t b7 = opaque_shl7(b);
-        const uint32_t s = (sum_red + a + b) - b7;
+        const uint32_t s = (sum_red + a) + b * 0xffffff81u;
         return min(s, s + kb31_t::MOD);
     }
 

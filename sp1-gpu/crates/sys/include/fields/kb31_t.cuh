@@ -111,7 +111,7 @@ class kb31_t {
 
     static inline const kb31_t one() { return kb31_t(ONE); }
 
-    static inline const kb31_t two() { return from_canonical_u32(2); }
+    static inline const kb31_t two() { return kb31_t(to_monty(2)); }
 
     static inline constexpr uint32_t to_monty(uint32_t x) {
         return (((uint64_t)x << MONTY_BITS) % MOD);
@@ -132,7 +132,11 @@ class kb31_t {
 
     static inline uint32_t from_monty(uint32_t x) { return monty_reduce((uint64_t)x); }
 
-    static inline kb31_t from_canonical_u32(uint32_t x) { return kb31_t(to_monty(x)); }
+    static inline kb31_t from_canonical_u32(uint32_t x) {
+        kb31_t r(x);
+        r.mul(kb31_t(RR));
+        return r;
+    }
 
     static inline kb31_t from_canonical_u16(uint16_t x) { return from_canonical_u32((uint32_t)x); }
 

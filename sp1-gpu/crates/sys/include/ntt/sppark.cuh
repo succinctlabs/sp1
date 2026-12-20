@@ -1166,6 +1166,7 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
                 0xFFFFFFu;
             w_la_s = w_lane_a * lookup_fwd_e24(e_s);
         }
+        const fr_t w_lb_s = w_la_s * w_bit4;
 
         if (s > 0u) {
 #pragma unroll
@@ -1236,7 +1237,7 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
                 wc.val = __shfl_sync(
                     0xffffffffu, my_w_chunk.val, static_cast<int>((c64 << 1) | (lane >> 4)));
                 const fr_t wa = w_la_s * wc;
-                const fr_t wb = wa * w_bit4;
+                const fr_t wb = w_lb_s * wc;
                 fr_t uf, wf;
                 uf.val = u;
                 wf.val = w;
@@ -1421,7 +1422,7 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
 // For R2_VAL == 10 (Q = 1024): gridDim.x = 2*P = M / 512, row_idx = blockIdx.x >> 1, sub = blockIdx.x & 1.
 // For R2_VAL == 11 (Q = 2048): gridDim.x = 4*P = M / 512, row_idx = blockIdx.x >> 2, sub = blockIdx.x & 3.
 template <uint32_t R2_VAL>
-__global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
+__global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
     const fr_t* __restrict__ d_chunk,
     uint4* __restrict__ d_sponge4,
     kb31_t (*digests)[poseidon2_kb31_16::constants::DIGEST_WIDTH],
@@ -1574,66 +1575,68 @@ __global__ __launch_bounds__(512, 3) void fusedNttPass2LeafHashBottom5(
         }
         __syncthreads();
 
-        // Step 2: 512-pt DIF NTT Stages 0+1 (Radix-4, quarter = 128).
+        // Step 2: 512-pt DIF NTT Stages 0+1 (Radix-4, quarter = 128) using 3-IMAD Shoup.
         {
-            const fr_t w1 = load_fr_ldg(&KB31_PACKED.r512_w1[ltid]);
-            const fr_t w2 = load_fr_ldg(&KB31_PACKED.r512_w2[ltid]);
-            const fr_t w3 = load_fr_ldg(&KB31_PACKED.r512_w3[ltid]);
+            const uint2 w1 = __ldg(&KB31_PACKED_SHOUP.r1024_w1[ltid << 1]);
+            const uint2 w2 = __ldg(&KB31_PACKED_SHOUP.r1024_w2[ltid << 1]);
+            const uint2 w3 = __ldg(&KB31_PACKED_SHOUP.r1024_w3[ltid << 1]);
 #pragma unroll
             for (uint32_t pass = 0; pass < 2u; pass++) {
                 const uint32_t g = (pass << 2) + grp4;
                 if (g < n) {
                     fr_t* s = s_ntt[g];
-                    const fr_t x0 = s[ltid];
-                    const fr_t x1 = s[ltid + 128u];
-                    const fr_t x2 = s[ltid + 256u];
-                    const fr_t x3 = s[ltid + 384u];
-                    const fr_t t0 = x0 + x2;
-                    const fr_t t1 = x1 + x3;
-                    const fr_t d0 = x0 - x2;
-                    const fr_t d1 = (x1 - x3) * J;
-                    s[ltid] = t0 + t1;
-                    s[ltid + 128u] = (t0 - t1) * w2;
-                    s[ltid + 256u] = (d0 + d1) * w1;
-                    s[ltid + 384u] = (d0 - d1) * w3;
+                    const uint32_t x0 = s[ltid].val;
+                    const uint32_t x1 = s[ltid + 128u].val;
+                    const uint32_t x2 = s[ltid + 256u].val;
+                    const uint32_t x3 = s[ltid + 384u].val;
+                    const uint32_t t0 = kb_add_c(x0, x2);
+                    const uint32_t t1 = kb_add_c(x1, x3);
+                    const uint32_t d0 = kb_sub_c(x0, x2);
+                    const uint32_t d1 =
+                        shoup_mul_imm(x1 - x3 + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                    s[ltid].val = kb_add_c(t0, t1);
+                    s[ltid + 128u].val = shoup_mul_u32(t0 - t1 + MOD_C, w2);
+                    s[ltid + 256u].val = shoup_mul_u32(d0 + d1, w1);
+                    s[ltid + 384u].val = shoup_mul_u32(d0 - d1 + MOD_C, w3);
                 }
             }
         }
         __syncthreads();
 
         // Step 3: 512-pt DIF NTT Stages 2+3 (Radix-4, quarter = 32) + Stages 4..8 (warp-shuffle)
-        // fused completely in warp registers with zero intermediate __syncthreads().
+        // fused completely in warp registers using 3-IMAD Shoup with zero intermediate __syncthreads().
         {
-            const fr_t tw16 = load_fr_ldg(&KB31_PACKED.tw16[lane & 15u]);
-            const fr_t tw8 = load_fr_ldg(&KB31_PACKED.tw8[lane & 7u]);
-            const fr_t tw4 = load_fr_ldg(&KB31_PACKED.tw4[lane & 3u]);
-            const fr_t w2_l = load_fr_ldg(&KB31_PACKED.r128_w2[lane]);
-            const fr_t w1_l = load_fr_ldg(&KB31_PACKED.r128_w1[lane]);
-            const fr_t w3_l = load_fr_ldg(&KB31_PACKED.r128_w3[lane]);
+            const uint2 tw16 = __ldg(&KB31_PACKED_SHOUP.tw16[lane & 15u]);
+            const uint2 tw8 = __ldg(&KB31_PACKED_SHOUP.tw8[lane & 7u]);
+            const uint2 tw4 = __ldg(&KB31_PACKED_SHOUP.tw4[lane & 3u]);
+            const uint2 w2_l = __ldg(&KB31_PACKED_SHOUP.r64_w2[lane << 1]);
+            const uint2 w1_l = __ldg(&KB31_PACKED_SHOUP.r64_w1[lane << 1]);
+            const uint2 w3_l = __ldg(&KB31_PACKED_SHOUP.r64_w3[lane << 1]);
             for (uint32_t blk_idx = warp; blk_idx < (n << 2); blk_idx += 16u) {
                 const uint32_t g = blk_idx >> 2;
                 const uint32_t base = (blk_idx & 3u) << 7;
                 fr_t* s = s_ntt[g];
-                const fr_t x0 = s[base + lane];
-                const fr_t x1 = s[base + 32u + lane];
-                const fr_t x2 = s[base + 64u + lane];
-                const fr_t x3 = s[base + 96u + lane];
-                const fr_t t0 = x0 + x2;
-                const fr_t t1 = x1 + x3;
-                const fr_t d0 = x0 - x2;
-                const fr_t d1 = (x1 - x3) * J;
+                const uint32_t x0 = s[base + lane].val;
+                const uint32_t x1 = s[base + 32u + lane].val;
+                const uint32_t x2 = s[base + 64u + lane].val;
+                const uint32_t x3 = s[base + 96u + lane].val;
+                const uint32_t t0 = kb_add_c(x0, x2);
+                const uint32_t t1 = kb_add_c(x1, x3);
+                const uint32_t d0 = kb_sub_c(x0, x2);
+                const uint32_t d1 =
+                    shoup_mul_imm(x1 - x3 + MOD_C, W4096_1024_CANON, W4096_1024_WP);
                 uint2* s2 = reinterpret_cast<uint2*>(&s[base]);
                 {
-                    fr_t y0 = t0 + t1;
-                    fr_t y1 = (t0 - t1) * w2_l;
-                    warp_dif_5_stages_pair_exch(y0, y1, lane, tw16, tw8, tw4);
-                    s2[lane] = make_uint2(y0.val, y1.val);
+                    uint32_t y0 = kb_add_c(t0, t1);
+                    uint32_t y1 = shoup_mul_u32(t0 - t1 + MOD_C, w2_l);
+                    warp_dif_5_stages_pair_exch_shoup(y0, y1, lane, tw16, tw8, tw4);
+                    s2[lane] = make_uint2(y0, y1);
                 }
                 {
-                    fr_t y2 = (d0 + d1) * w1_l;
-                    fr_t y3 = (d0 - d1) * w3_l;
-                    warp_dif_5_stages_pair_exch(y2, y3, lane, tw16, tw8, tw4);
-                    s2[32u + lane] = make_uint2(y2.val, y3.val);
+                    uint32_t y2 = shoup_mul_u32(d0 + d1, w1_l);
+                    uint32_t y3 = shoup_mul_u32(d0 - d1 + MOD_C, w3_l);
+                    warp_dif_5_stages_pair_exch_shoup(y2, y3, lane, tw16, tw8, tw4);
+                    s2[32u + lane] = make_uint2(y2, y3);
                 }
             }
         }

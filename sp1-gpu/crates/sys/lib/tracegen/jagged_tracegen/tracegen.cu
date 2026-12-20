@@ -138,8 +138,8 @@ extern "C" void* sum_to_trace_kernel() { return (void*)sumToTraceKernel; }
 
 // AIR-derived affine byte/range sends. Each block handles one interaction and a row tile.
 // Shard-private buffers, zeroed once, are shared by all producer launches on one stream.
-__device__ uint32_t
-lookupExpr(const felt_t* trace, size_t rows, size_t row, const uint32_t* words, uint32_t offset) {
+__device__ __forceinline__ uint32_t
+lookupExprFallback(const felt_t* trace, size_t rows, size_t row, const uint32_t* words, uint32_t offset) {
     felt_t value = felt_t::from_canonical_u32(words[offset]);
     uint32_t terms = words[offset + 1];
     for (uint32_t i = 0; i < terms; ++i) {
@@ -149,47 +149,121 @@ lookupExpr(const felt_t* trace, size_t rows, size_t row, const uint32_t* words, 
     }
     return value.as_canonical_u32();
 }
-__global__ void traceLookupCount(
-    const felt_t* trace,
+
+constexpr uint32_t LOOKUP_SMEM_MAX_TERMS = 12u;
+
+struct CachedLookupExprSmem {
+    uint32_t const_canon;
+    uint32_t const_mont;
+    uint32_t terms;
+    uint32_t offset;
+    uint32_t cols[LOOKUP_SMEM_MAX_TERMS];
+    uint32_t weights_mont[LOOKUP_SMEM_MAX_TERMS];
+};
+
+__device__ __forceinline__ uint32_t evalCachedLookupExpr(
+    const CachedLookupExprSmem& expr,
+    const felt_t* __restrict__ trace,
     size_t rows,
-    const uint32_t* words,
-    const uint32_t* offsets,
-    uint32_t* hist,
+    size_t row,
+    const uint32_t* __restrict__ words) {
+    const uint32_t terms = expr.terms;
+    if (terms == 0u) {
+        return expr.const_canon;
+    }
+    const uint32_t one_mont = felt_t::one().val;
+    if (terms == 1u && expr.const_mont == 0u) {
+        const felt_t v(
+            __ldg(reinterpret_cast<const uint32_t*>(trace + static_cast<size_t>(expr.cols[0]) * rows + row)));
+        const uint32_t w = expr.weights_mont[0];
+        if (w == one_mont) {
+            if (v.val == 0u) return 0u;
+            if (v.val == one_mont) return 1u;
+            return v.as_canonical_u32();
+        }
+        return felt_t(v * felt_t(w)).as_canonical_u32();
+    }
+    if (terms <= LOOKUP_SMEM_MAX_TERMS) {
+        felt_t value(expr.const_mont);
+        for (uint32_t i = 0u; i < terms; ++i) {
+            const felt_t v(
+                __ldg(reinterpret_cast<const uint32_t*>(trace + static_cast<size_t>(expr.cols[i]) * rows + row)));
+            const uint32_t w = expr.weights_mont[i];
+            if (w == one_mont) {
+                value += v;
+            } else {
+                value += v * felt_t(w);
+            }
+        }
+        if (value.val == 0u) return 0u;
+        if (value.val == one_mont) return 1u;
+        return value.as_canonical_u32();
+    }
+    return lookupExprFallback(trace, rows, row, words, expr.offset);
+}
+
+__global__ void traceLookupCount(
+    const felt_t* __restrict__ trace,
+    size_t rows,
+    const uint32_t* __restrict__ words,
+    const uint32_t* __restrict__ offsets,
+    uint32_t* __restrict__ hist,
     uint32_t replicas) {
     constexpr size_t bins = 8 * 65536;
-    auto ex = offsets + blockIdx.y * 5;
+    __shared__ CachedLookupExprSmem s_expr[5];
+
+    if (threadIdx.x < 5u) {
+        const uint32_t one_mont = felt_t::one().val;
+        const uint32_t off = __ldg(offsets + blockIdx.y * 5u + threadIdx.x);
+        const uint32_t c_canon = __ldg(words + off);
+        const uint32_t terms = __ldg(words + off + 1u);
+        s_expr[threadIdx.x].const_canon = c_canon;
+        s_expr[threadIdx.x].const_mont =
+            (c_canon == 0u) ? 0u : felt_t::from_canonical_u32(c_canon).val;
+        s_expr[threadIdx.x].terms = terms;
+        s_expr[threadIdx.x].offset = off;
+        const uint32_t n_cache = min(terms, LOOKUP_SMEM_MAX_TERMS);
+        for (uint32_t i = 0u; i < n_cache; ++i) {
+            s_expr[threadIdx.x].cols[i] = __ldg(words + off + 2u + i * 2u);
+            const uint32_t w_canon = __ldg(words + off + 3u + i * 2u);
+            s_expr[threadIdx.x].weights_mont[i] =
+                (w_canon == 1u) ? one_mont : felt_t::from_canonical_u32(w_canon).val;
+        }
+    }
+    __syncthreads();
+
     auto counters = hist + (blockIdx.x % replicas) * bins;
     for (size_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
          row += gridDim.x * blockDim.x) {
-        uint32_t mult = lookupExpr(trace, rows, row, words, ex[4]);
-        if (mult == 0)
+        uint32_t mult = evalCachedLookupExpr(s_expr[4], trace, rows, row, words);
+        if (mult == 0u)
             continue;
-        uint32_t op = lookupExpr(trace, rows, row, words, ex[0]);
-        uint32_t b = lookupExpr(trace, rows, row, words, ex[2]);
-        uint32_t c = lookupExpr(trace, rows, row, words, ex[3]);
+        uint32_t op = evalCachedLookupExpr(s_expr[0], trace, rows, row, words);
+        uint32_t b = evalCachedLookupExpr(s_expr[2], trace, rows, row, words);
+        uint32_t c = evalCachedLookupExpr(s_expr[3], trace, rows, row, words);
         uint32_t bin;
-        if (op == 6) {
-            uint32_t a = lookupExpr(trace, rows, row, words, ex[1]);
-            if (!(b <= 16 && a < (1u << b) && c == 0))
+        if (op == 6u) {
+            uint32_t a = evalCachedLookupExpr(s_expr[1], trace, rows, row, words);
+            if (!(b <= 16u && a < (1u << b) && c == 0u))
                 asm("trap;");
-            bin = 6 * 65536 + (1u << b) + a;
+            bin = 6u * 65536u + (1u << b) + a;
         } else {
-            if (!(op < 6 && b < 256 && c < 256))
+            if (!(op < 6u && b < 256u && c < 256u))
                 asm("trap;");
-            bin = op * 65536 + b * 256 + c;
+            bin = op * 65536u + b * 256u + c;
         }
         // Equal-bin lanes aggregate before the atomic. This handles concentrated inputs
         // without changing arbitrary AIR multiplicities.
         unsigned mask = __activemask();
         unsigned peers = __match_any_sync(mask, bin);
         // Use separate checked atomics if a warp reduction could overflow u32.
-        if (__reduce_max_sync(peers, mult) > 0xffffffffu / 32) {
+        if (__reduce_max_sync(peers, mult) > 0xffffffffu / 32u) {
             uint32_t old = atomicAdd(counters + bin, mult);
             if (old > 0xffffffffu - mult)
                 asm("trap;");
         } else {
             uint32_t sum = __reduce_add_sync(peers, mult);
-            if ((threadIdx.x & 31) == (__ffs(peers) - 1)) {
+            if ((threadIdx.x & 31u) == (__ffs(peers) - 1u)) {
                 uint32_t old = atomicAdd(counters + bin, sum);
                 if (old > 0xffffffffu - sum)
                     asm("trap;");

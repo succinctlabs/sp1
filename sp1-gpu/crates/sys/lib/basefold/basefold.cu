@@ -57,7 +57,7 @@ constexpr InvTwiddleTable make_inv_twiddle_table() {
     return tbl;
 }
 
-__constant__ constexpr InvTwiddleTable KB31_INV_TWIDDLES = make_inv_twiddle_table();
+__device__ constexpr InvTwiddleTable KB31_INV_TWIDDLES = make_inv_twiddle_table();
 
 // Canonical KoalaBear 2^24-th two-adic generator 3^127 mod P.
 constexpr uint32_t KB31_G24_CANON = kb31_pow_canon(3u, 127u);
@@ -99,13 +99,13 @@ constexpr FwdTwiddleTable make_fwd_twiddle_table() {
     return tbl;
 }
 
-__constant__ constexpr FwdTwiddleTable KB31_FWD_TWIDDLES = make_fwd_twiddle_table();
+__device__ constexpr FwdTwiddleTable KB31_FWD_TWIDDLES = make_fwd_twiddle_table();
 
 __device__ __forceinline__ kb31_t lookup_inv_twiddle_e24(uint32_t e24) {
     kb31_t a, b, c;
-    a.val = KB31_INV_TWIDDLES.t0[e24 & 0xFFu];
-    b.val = KB31_INV_TWIDDLES.t1[(e24 >> 8) & 0xFFu];
-    c.val = KB31_INV_TWIDDLES.t2[e24 >> 16];
+    a.val = __ldg(&KB31_INV_TWIDDLES.t0[e24 & 0xFFu]);
+    b.val = __ldg(&KB31_INV_TWIDDLES.t1[(e24 >> 8) & 0xFFu]);
+    c.val = __ldg(&KB31_INV_TWIDDLES.t2[e24 >> 16]);
     a *= b;
     a *= c;
     return a;
@@ -113,9 +113,9 @@ __device__ __forceinline__ kb31_t lookup_inv_twiddle_e24(uint32_t e24) {
 
 __device__ __forceinline__ kb31_t lookup_fwd_twiddle_e24(uint32_t e24) {
     kb31_t a, b, c;
-    a.val = KB31_FWD_TWIDDLES.t0[e24 & 0xFFu];
-    b.val = KB31_FWD_TWIDDLES.t1[(e24 >> 8) & 0xFFu];
-    c.val = KB31_FWD_TWIDDLES.t2[(e24 >> 16) & 0xFFu];
+    a.val = __ldg(&KB31_FWD_TWIDDLES.t0[e24 & 0xFFu]);
+    b.val = __ldg(&KB31_FWD_TWIDDLES.t1[(e24 >> 8) & 0xFFu]);
+    c.val = __ldg(&KB31_FWD_TWIDDLES.t2[(e24 >> 16) & 0xFFu]);
     a *= b;
     a *= c;
     return a;
@@ -187,6 +187,19 @@ extern "C" void* batch_koala_bear_base_ext_kernel() {
     return (void*)batchKernel<kb31_t, kb31_extension_t>;
 }
 
+__device__ __forceinline__ uint32_t kb31_monty_reduce_4p2(uint64_t x) {
+    uint32_t tl = static_cast<uint32_t>(x);
+    uint32_t th = static_cast<uint32_t>(x >> 32);
+    // x <= 4*(MOD-1)^2 => th < 2*MOD; fold th into [0, MOD) so th + (red*MOD + tl)>>32 < 2*MOD.
+    th = min(th, th - kb31_t::MOD);
+    const uint32_t red = tl * kb31_extension_t::M;
+    asm("mad.lo.cc.u32 %0, %2, %3, %0;\n\t"
+        "madc.hi.u32   %1, %2, %3, %1;\n\t"
+        : "+r"(tl), "+r"(th)
+        : "r"(red), "r"(kb31_t::MOD));
+    return min(th, th - kb31_t::MOD);
+}
+
 // Fused batching + flatten-to-base with shared-memory caching of betaPowers.
 template <typename F, typename EF>
 __global__ void batchAndFlattenKernel(
@@ -212,8 +225,39 @@ __global__ void batchAndFlattenKernel(
 
         if (valid) {
             const F* ptr = input + baseCol * height + rowIdx;
-            for (size_t c = 0; c < tileLen; c++) {
-                accumulator += s_beta[c] * ptr[c * height];
+            size_t c = 0;
+            for (; c + 4u <= tileLen; c += 4u) {
+                const uint32_t v0 = __ldg(&ptr[(c + 0u) * height].val);
+                const uint32_t v1 = __ldg(&ptr[(c + 1u) * height].val);
+                const uint32_t v2 = __ldg(&ptr[(c + 2u) * height].val);
+                const uint32_t v3 = __ldg(&ptr[(c + 3u) * height].val);
+                const EF b0 = s_beta[c + 0u];
+                const EF b1 = s_beta[c + 1u];
+                const EF b2 = s_beta[c + 2u];
+                const EF b3 = s_beta[c + 3u];
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    uint64_t acc = static_cast<uint64_t>(v0) * b0.value[k].val;
+                    acc += static_cast<uint64_t>(v1) * b1.value[k].val;
+                    acc += static_cast<uint64_t>(v2) * b2.value[k].val;
+                    acc += static_cast<uint64_t>(v3) * b3.value[k].val;
+                    accumulator.value[k] += kb31_t(kb31_monty_reduce_4p2(acc));
+                }
+            }
+            if (c < tileLen) {
+                uint64_t acc[4] = {0ull, 0ull, 0ull, 0ull};
+                for (; c < tileLen; c++) {
+                    const uint32_t v = __ldg(&ptr[c * height].val);
+                    const EF b = s_beta[c];
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        acc[k] += static_cast<uint64_t>(v) * b.value[k].val;
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    accumulator.value[k] += kb31_t(kb31_monty_reduce_4p2(acc[k]));
+                }
             }
         }
         __syncthreads();
@@ -334,11 +378,11 @@ __global__ void foldLeavesToLeaves(
         // __brev(2*j) >> 9 has bit 22 == 0; __brev(2*j + 1) >> 9 sets bit 22 (b2 | 64).
         const uint32_t e24_even = __brev(j << 1) >> 9;
         kb31_t t0, t1, t2_ev, t2_od;
-        t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
-        t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+        t0.val = __ldg(&KB31_INV_TWIDDLES.t0[e24_even & 0xFFu]);
+        t1.val = __ldg(&KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu]);
         const uint32_t b2 = e24_even >> 16;
-        t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
-        t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+        t2_ev.val = __ldg(&KB31_INV_TWIDDLES.t2[b2]);
+        t2_od.val = __ldg(&KB31_INV_TWIDDLES.t2[b2 | 64u]);
         const kb31_t p01 = t0 * t1;
         const kb31_t inv_x0 = p01 * t2_ev;
         const kb31_t inv_x1 = p01 * t2_od;
@@ -380,11 +424,11 @@ __global__ void foldLeavesToLeavesDevBeta(
          j += blockDim.x * gridDim.x) {
         const uint32_t e24_even = __brev(j << 1) >> 9;
         kb31_t t0, t1, t2_ev, t2_od;
-        t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
-        t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+        t0.val = __ldg(&KB31_INV_TWIDDLES.t0[e24_even & 0xFFu]);
+        t1.val = __ldg(&KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu]);
         const uint32_t b2 = e24_even >> 16;
-        t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
-        t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+        t2_ev.val = __ldg(&KB31_INV_TWIDDLES.t2[b2]);
+        t2_od.val = __ldg(&KB31_INV_TWIDDLES.t2[b2 | 64u]);
         const kb31_t p01 = t0 * t1;
         const kb31_t inv_x0 = p01 * t2_ev;
         const kb31_t inv_x1 = p01 * t2_od;
@@ -928,11 +972,11 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplex(
             for (uint32_t j = tid; j < out_h; j += 512u) {
                 const uint32_t e24_even = __brev(j << 1) >> 9;
                 kb31_t t0, t1, t2_ev, t2_od;
-                t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
-                t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+                t0.val = __ldg(&KB31_INV_TWIDDLES.t0[e24_even & 0xFFu]);
+                t1.val = __ldg(&KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu]);
                 const uint32_t b2 = e24_even >> 16;
-                t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
-                t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+                t2_ev.val = __ldg(&KB31_INV_TWIDDLES.t2[b2]);
+                t2_od.val = __ldg(&KB31_INV_TWIDDLES.t2[b2 | 64u]);
                 const kb31_t p01 = t0 * t1;
                 const kb31_t inv_x0 = p01 * t2_ev;
                 const kb31_t inv_x1 = p01 * t2_od;
@@ -1218,11 +1262,11 @@ __global__ __launch_bounds__(512, 1) void basefoldFusedFriTailDuplexFromState(
             for (uint32_t j = tid; j < out_h; j += 512u) {
                 const uint32_t e24_even = __brev(j << 1) >> 9;
                 kb31_t t0, t1, t2_ev, t2_od;
-                t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
-                t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+                t0.val = __ldg(&KB31_INV_TWIDDLES.t0[e24_even & 0xFFu]);
+                t1.val = __ldg(&KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu]);
                 const uint32_t b2 = e24_even >> 16;
-                t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
-                t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+                t2_ev.val = __ldg(&KB31_INV_TWIDDLES.t2[b2]);
+                t2_od.val = __ldg(&KB31_INV_TWIDDLES.t2[b2 | 64u]);
                 const kb31_t p01 = t0 * t1;
                 const kb31_t inv_x0 = p01 * t2_ev;
                 const kb31_t inv_x1 = p01 * t2_od;
@@ -1714,11 +1758,11 @@ __global__ __launch_bounds__(128, 8) void friFoldAndHashBottom5DevBeta_256(
             const uint32_t j = static_cast<uint32_t>(leafIdx);
             const uint32_t e24_even = __brev(j << 1) >> 9;
             kb31_t t0, t1, t2_ev, t2_od;
-            t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
-            t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+            t0.val = __ldg(&KB31_INV_TWIDDLES.t0[e24_even & 0xFFu]);
+            t1.val = __ldg(&KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu]);
             const uint32_t b2 = e24_even >> 16;
-            t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
-            t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+            t2_ev.val = __ldg(&KB31_INV_TWIDDLES.t2[b2]);
+            t2_od.val = __ldg(&KB31_INV_TWIDDLES.t2[b2 | 64u]);
             const kb31_t p01 = t0 * t1;
             const kb31_t inv_x0 = p01 * t2_ev;
             const kb31_t inv_x1 = p01 * t2_od;
@@ -1777,11 +1821,11 @@ __global__ __launch_bounds__(64, MIN_BLOCKS) void friFoldAndHashBottom5DevBeta(
             const uint32_t j = static_cast<uint32_t>(leafIdx);
             const uint32_t e24_even = __brev(j << 1) >> 9;
             kb31_t t0, t1, t2_ev, t2_od;
-            t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
-            t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+            t0.val = __ldg(&KB31_INV_TWIDDLES.t0[e24_even & 0xFFu]);
+            t1.val = __ldg(&KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu]);
             const uint32_t b2 = e24_even >> 16;
-            t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
-            t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+            t2_ev.val = __ldg(&KB31_INV_TWIDDLES.t2[b2]);
+            t2_od.val = __ldg(&KB31_INV_TWIDDLES.t2[b2 | 64u]);
             const kb31_t p01 = t0 * t1;
             const kb31_t inv_x0 = p01 * t2_ev;
             const kb31_t inv_x1 = p01 * t2_od;
@@ -1838,11 +1882,11 @@ __global__ __launch_bounds__(64, 16) void friFoldAndHashBottom5DevBeta_64(
             const uint32_t j = static_cast<uint32_t>(leafIdx);
             const uint32_t e24_even = __brev(j << 1) >> 9;
             kb31_t t0, t1, t2_ev, t2_od;
-            t0.val = KB31_INV_TWIDDLES.t0[e24_even & 0xFFu];
-            t1.val = KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu];
+            t0.val = __ldg(&KB31_INV_TWIDDLES.t0[e24_even & 0xFFu]);
+            t1.val = __ldg(&KB31_INV_TWIDDLES.t1[(e24_even >> 8) & 0xFFu]);
             const uint32_t b2 = e24_even >> 16;
-            t2_ev.val = KB31_INV_TWIDDLES.t2[b2];
-            t2_od.val = KB31_INV_TWIDDLES.t2[b2 | 64u];
+            t2_ev.val = __ldg(&KB31_INV_TWIDDLES.t2[b2]);
+            t2_od.val = __ldg(&KB31_INV_TWIDDLES.t2[b2 | 64u]);
             const kb31_t p01 = t0 * t1;
             const kb31_t inv_x0 = p01 * t2_ev;
             const kb31_t inv_x1 = p01 * t2_od;
@@ -2298,10 +2342,10 @@ __global__ void evalDftQuerySubtrees256Kernel(
 
     const uint32_t lane = m & 31u;
     kb31_t tw16, tw8, tw4, tw2;
-    tw16.val = KB31_FWD_TWIDDLES.w256[(lane & 15u) << 3];
-    tw8.val = KB31_FWD_TWIDDLES.w256[(lane & 7u) << 4];
-    tw4.val = KB31_FWD_TWIDDLES.w256[(lane & 3u) << 5];
-    tw2.val = KB31_FWD_TWIDDLES.w256[(lane & 1u) << 6];
+    tw16.val = __ldg(&KB31_FWD_TWIDDLES.w256[(lane & 15u) << 3]);
+    tw8.val = __ldg(&KB31_FWD_TWIDDLES.w256[(lane & 7u) << 4]);
+    tw4.val = __ldg(&KB31_FWD_TWIDDLES.w256[(lane & 3u) << 5]);
+    tw2.val = __ldg(&KB31_FWD_TWIDDLES.w256[(lane & 1u) << 6]);
 
     for (uint32_t qi = 0; qi < q_cnt; ++qi) {
         const uint32_t e24_r = s_e24_r[qi];
@@ -2316,7 +2360,7 @@ __global__ void evalDftQuerySubtrees256Kernel(
             kb31_t u = s_ntt[m];
             kb31_t v = s_ntt[m + 128u];
             kb31_t tw;
-            tw.val = KB31_FWD_TWIDDLES.w256[m];
+            tw.val = __ldg(&KB31_FWD_TWIDDLES.w256[m]);
             kb31_t diff = u - v;
             diff *= tw;
             s_ntt[m] = u + v;
@@ -2329,7 +2373,7 @@ __global__ void evalDftQuerySubtrees256Kernel(
             kb31_t u = s_ntt[m];
             kb31_t v = s_ntt[m + 64u];
             kb31_t tw;
-            tw.val = KB31_FWD_TWIDDLES.w256[(m & 63u) << 1];
+            tw.val = __ldg(&KB31_FWD_TWIDDLES.w256[(m & 63u) << 1]);
             kb31_t diff = u - v;
             diff *= tw;
             s_ntt[m] = u + v;
@@ -2342,7 +2386,7 @@ __global__ void evalDftQuerySubtrees256Kernel(
             kb31_t u = s_ntt[m];
             kb31_t v = s_ntt[m + 32u];
             kb31_t tw;
-            tw.val = KB31_FWD_TWIDDLES.w256[(m & 31u) << 2];
+            tw.val = __ldg(&KB31_FWD_TWIDDLES.w256[(m & 31u) << 2]);
             kb31_t diff = u - v;
             diff *= tw;
             s_ntt[m] = u + v;
@@ -2518,10 +2562,10 @@ __global__ void evalDftQuerySubtrees32Kernel(
     }
 
     kb31_t tw16, tw8, tw4, tw2;
-    tw16.val = KB31_FWD_TWIDDLES.w256[(lane & 15u) << 3];
-    tw8.val = KB31_FWD_TWIDDLES.w256[(lane & 7u) << 4];
-    tw4.val = KB31_FWD_TWIDDLES.w256[(lane & 3u) << 5];
-    tw2.val = KB31_FWD_TWIDDLES.w256[(lane & 1u) << 6];
+    tw16.val = __ldg(&KB31_FWD_TWIDDLES.w256[(lane & 15u) << 3]);
+    tw8.val = __ldg(&KB31_FWD_TWIDDLES.w256[(lane & 7u) << 4]);
+    tw4.val = __ldg(&KB31_FWD_TWIDDLES.w256[(lane & 3u) << 5]);
+    tw2.val = __ldg(&KB31_FWD_TWIDDLES.w256[(lane & 1u) << 6]);
 
     for (uint32_t qi = 0; qi < q_cnt; ++qi) {
         const kb31_t rm = lookup_fwd_twiddle_e24((e24_r[qi] * lane) & 0xFFFFFFu);
