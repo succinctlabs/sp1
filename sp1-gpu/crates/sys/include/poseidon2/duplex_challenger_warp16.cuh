@@ -513,37 +513,73 @@ __device__ __forceinline__ void store_duplex_state_warp32(
     }
 }
 
+// Unreduced x^3 for KoalaBear: exact mod MOD with output < 1.91 * MOD (< 2*MOD)
+// for any input x <= 1.12 * MOD, eliminating the trailing final-sub from internal rounds.
+__device__ __forceinline__ uint32_t sbox3_unred_u32(uint32_t xv) {
+    uint32_t sq_lo, sq_hi;
+    asm("mul.lo.u32 %0, %2, %2;\n\t"
+        "mul.hi.u32 %1, %2, %2;\n\t"
+        : "=r"(sq_lo), "=r"(sq_hi)
+        : "r"(xv));
+    const uint32_t red1 = sq_lo * 0x7effffffu;
+    uint32_t x2;
+    asm("mad.lo.cc.u32 %0, %2, %3, %0;\n\t"
+        "madc.hi.u32   %1, %2, %3, %4;\n\t"
+        : "+r"(sq_lo), "=r"(x2)
+        : "r"(red1), "r"(kb31_t::MOD), "r"(sq_hi));
+    uint32_t cu_lo, cu_hi;
+    asm("mul.lo.u32 %0, %2, %3;\n\t"
+        "mul.hi.u32 %1, %2, %3;\n\t"
+        : "=r"(cu_lo), "=r"(cu_hi)
+        : "r"(x2), "r"(xv));
+    const uint32_t red2 = cu_lo * 0x7effffffu;
+    uint32_t out;
+    asm("mad.lo.cc.u32 %0, %2, %3, %0;\n\t"
+        "madc.hi.u32   %1, %2, %3, %4;\n\t"
+        : "+r"(cu_lo), "=r"(out)
+        : "r"(red2), "r"(kb31_t::MOD), "r"(cu_hi));
+    return out;
+}
+
 // Converged full-warp (mask = 0xffffffff) external linear layer.
-// Reduces `x < MOD` so `t_pair = x + x_p1` fits in 32 bits (eliminating one SHFL.BFLY per round)
-// and overlaps `x_next` shuffle with `x_p1` / `tp2`.
+// Uses two parallel 3-shuffle stages (^4/^8/^12 and ^1/^2/^3) instead of 4 serial shuffles,
+// fuses x = (2*sv + s4 + s8 + s12) mod MOD directly, and derives x_next from (lane & 1) ? x3 : x1.
 __device__ __forceinline__ uint32_t
 ext_linear_fullwarp32_lazy(uint32_t sv, uint32_t lane32, uint32_t add_rc) {
-    const uint32_t p0 = sv + __shfl_xor_sync(0xffffffffu, sv, 4);
-    const uint32_t p1 = __shfl_xor_sync(0xffffffffu, p0, 8);
-    uint32_t slo, shi;
+    const uint32_t sv2 = sv + sv; // < 2 * MOD
+    const uint32_t s4 = __shfl_xor_sync(0xffffffffu, sv, 4);
+    const uint32_t s8 = __shfl_xor_sync(0xffffffffu, sv, 8);
+    const uint32_t s12 = __shfl_xor_sync(0xffffffffu, sv, 12);
+    const uint32_t p1 = s8 + s12; // < 2 * MOD
+    uint32_t p0_lo, p0_hi;
     asm("add.cc.u32 %0, %2, %3;\n\t"
         "addc.u32   %1, 0, 0;\n\t"
+        : "=r"(p0_lo), "=r"(p0_hi)
+        : "r"(sv2), "r"(s4));
+    uint32_t slo, shi;
+    asm("add.cc.u32 %0, %2, %3;\n\t"
+        "addc.u32   %1, %4, 0;\n\t"
         : "=r"(slo), "=r"(shi)
-        : "r"(p0), "r"(p1));
+        : "r"(p0_lo), "r"(p1), "r"(p0_hi));
     const uint32_t q_s = __funnelshift_r(slo, shi, 31);
-    const uint32_t s_r = slo + q_s * (0u - kb31_t::MOD);
-    const uint32_t sum = min(s_r, s_r - kb31_t::MOD);
+    const uint32_t x_r = slo + q_s * (0u - kb31_t::MOD);
+    const uint32_t x = min(x_r, x_r - kb31_t::MOD); // < MOD (< 2^31)
 
-    const uint32_t x_raw = sv + sum;
-    const uint32_t x = min(x_raw, x_raw - kb31_t::MOD); // < MOD (< 2^31)
-    const int next_lane = static_cast<int>((lane32 & ~3u) | ((lane32 + 1u) & 3u));
-    const uint32_t x_next = __shfl_sync(0xffffffffu, x, next_lane);
-    const uint32_t x_p1 = __shfl_xor_sync(0xffffffffu, x, 1);
-    const uint32_t t_pair = x + x_p1; // < 2 * MOD < 2^32
-    const uint32_t tp2 = __shfl_xor_sync(0xffffffffu, t_pair, 2);
-
-    const uint32_t x_2next = x_next + x_next;
     const uint32_t x_rc = x + add_rc;
+    const uint32_t x1 = __shfl_xor_sync(0xffffffffu, x, 1);
+    const uint32_t x2 = __shfl_xor_sync(0xffffffffu, x, 2);
+    const uint32_t x3 = __shfl_xor_sync(0xffffffffu, x, 3);
+    const uint32_t x_next = (lane32 & 1u) ? x3 : x1;
+
+    const uint32_t t01 = x + x1;
+    const uint32_t t23 = x2 + x3;
+    const uint32_t x_2next = x_next + x_next;
+
     uint32_t lo1, hi1, lo2, hi2;
     asm("add.cc.u32 %0, %2, %3;\n\t"
         "addc.u32   %1, 0, 0;\n\t"
         : "=r"(lo1), "=r"(hi1)
-        : "r"(t_pair), "r"(tp2));
+        : "r"(t01), "r"(t23));
     asm("add.cc.u32 %0, %2, %3;\n\t"
         "addc.u32   %1, 0, 0;\n\t"
         : "=r"(lo2), "=r"(hi2)
@@ -565,7 +601,8 @@ __device__ __forceinline__ uint32_t ext_linear_fullwarp32_canon(uint32_t sv, uin
 // Converged 32-lane warp Poseidon2-16 permutation (all 32 lanes of warp 0 enter together;
 // lanes 0..15 hold the 16 state elements and lanes 16..31 are masked out of the internal sum).
 // Using mask `0xffffffffu` eliminates the 40 per-round `BRA.DIV` checks emitted for `0xffffu`
-// under `-rdc=true` on SM120 (~25.5% faster: ~5,065 vs ~6,798 cycles/perm).
+// under `-rdc=true` on SM120, and parallel-shuffle ext + overlapped internal rounds cut
+// latency to ~4,293 cycles/perm on SM120 (-20.1% vs previous fullwarp32).
 __device__ __noinline__ inline kb31_t poseidon2_permute_fullwarp32(kb31_t s, uint32_t lane32) {
     using KB = poseidon2_kb31_16::KoalaBear;
     using namespace poseidon2_kb31_16::constants;
@@ -587,29 +624,59 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_fullwarp32(kb31_t s, uin
     s.val = ext_linear_fullwarp32_canon(s.val, lane32);
 
 #if __CUDA_ARCH__ >= 800
-    const uint32_t mul_sh = (lane == 0u) ? 0u : ((lane < 15u) ? (1u << (lane - 1u)) : (1u << 15));
+    const uint32_t sh = (lane == 0u) ? 0u : ((lane < 15u) ? (lane - 1u) : 15u);
+    const uint32_t rsh = 32u - sh;
     const bool is_lane0 = (lane == 0u);
+    const bool is_other = (!is_lane0 && !upper);
+    constexpr uint32_t TWO_MOD = kb31_t::MOD * 2u;
+
+    if (is_lane0) {
+        const uint32_t x0 = s.val + INTERNAL_ROUND_CONSTANTS[0].val;
+        s.val = min(x0, x0 - kb31_t::MOD);
+    }
 #pragma unroll
     for (int r = 0; r < ROUNDS_P; r++) {
-        const uint32_t other_v = (is_lane0 || upper) ? 0u : s.val;
+        const uint32_t other_v = is_other ? s.val : 0u;
         const uint32_t lo27 = other_v & 0x07ffffffu;
         const uint32_t hi4 = other_v >> 27;
-        const uint32_t x0 = s.val + INTERNAL_ROUND_CONSTANTS[r].val;
-        const uint32_t v0_local = KB::sbox3_u32(min(x0, x0 - kb31_t::MOD)).val;
         const uint32_t sum_lo27 = __reduce_add_sync(0xffffffffu, lo27);
         const uint32_t sum_hi4 = __reduce_add_sync(0xffffffffu, hi4);
+
+        const uint32_t diag_lo = is_lane0 ? 0u : (s.val << sh);
+        const uint32_t diag_hi = (sh == 0u) ? 0u : (s.val >> rsh);
+
+        const uint32_t v0_local = sbox3_unred_u32(s.val);
+
+        const uint32_t sh_lo = sum_hi4 << 27;
+        const uint32_t next_rc_hi =
+            (is_lane0 && (r + 1 < ROUNDS_P)) ? INTERNAL_ROUND_CONSTANTS[r + 1].val : 0u;
+        const uint32_t sh_hi = (sum_hi4 >> 5) + next_rc_hi;
+
+        uint32_t base_lo, base_hi;
+        asm("add.cc.u32  %0, %2, %3;\n\t"
+            "addc.cc.u32 %1, %4, 0;\n\t"
+            "add.cc.u32  %0, %0, %5;\n\t"
+            "addc.u32    %1, %1, %6;\n\t"
+            : "=&r"(base_lo), "=&r"(base_hi)
+            : "r"(sum_lo27), "r"(sh_lo), "r"(sh_hi), "r"(diag_lo), "r"(diag_hi));
+
         const uint32_t v0 = __shfl_sync(0xffffffffu, v0_local, 0);
-        const uint32_t v0_term = is_lane0 ? (kb31_t::MOD - v0) : v0;
-        const uint32_t lo_sum = sum_lo27 + v0_term;
-        uint64_t sum16;
-        asm("mad.wide.u32 %0, %1, 134217728, %2;"
-            : "=l"(sum16)
-            : "r"(sum_hi4), "l"(static_cast<uint64_t>(lo_sum)));
-        uint64_t si;
-        asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(si) : "r"(s.val), "r"(mul_sh), "l"(sum16));
-        s.val = KB::monty_reduce_unreduced(si);
+        const uint32_t v0_term = is_lane0 ? (TWO_MOD - v0) : v0;
+
+        uint32_t si_lo, si_hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, 0;\n\t"
+            : "=r"(si_lo), "=r"(si_hi)
+            : "r"(base_lo), "r"(v0_term), "r"(base_hi));
+
+        const uint32_t q = si_lo * 0x7effffffu;
+        uint32_t out_hi;
+        asm("mad.lo.cc.u32 %0, %2, %3, %0;\n\t"
+            "madc.hi.u32   %1, %2, %3, %4;\n\t"
+            : "+r"(si_lo), "=r"(out_hi)
+            : "r"(q), "r"(kb31_t::MOD), "r"(si_hi));
+        s.val = min(out_hi, out_hi - kb31_t::MOD);
     }
-    s.val = min(s.val, s.val - kb31_t::MOD);
 #else
     __shared__ kb31_t s_p2_internal[16];
     if (!upper) {

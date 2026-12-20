@@ -96,6 +96,24 @@ __global__ void extractOutput(
     }
 }
 
+static __device__ __forceinline__ ext_t transition_shfl_xor(const ext_t& v, int mask) {
+    ext_t out;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        out.value[c].val = __shfl_xor_sync(0xffffffffu, v.value[c].val, mask);
+    }
+    return out;
+}
+
+static __device__ __forceinline__ ext_t transition_shfl_idx(const ext_t& v, int src) {
+    ext_t out;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        out.value[c].val = __shfl_sync(0xffffffffu, v.value[c].val, src);
+    }
+    return out;
+}
+
 __global__ __launch_bounds__(256, 3) void logUpCircuitTransition2(
     const JaggedMle<JaggedGkrLayer> inputJaggedMle,
     JaggedMle<JaggedGkrLayer> midJaggedMle,
@@ -106,6 +124,10 @@ __global__ __launch_bounds__(256, 3) void logUpCircuitTransition2(
     const size_t tileStart = (static_cast<size_t>(blockIdx.x) * totalTiles) / gridDim.x;
     const size_t tileEnd = (static_cast<size_t>(blockIdx.x + 1u) * totalTiles) / gridDim.x;
     const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const bool is_odd = (lane & 1u) != 0u;
+    const int perm_src = static_cast<int>(((lane & 15u) << 1) | (lane >> 4));
 
     const ext_t* __restrict__ inLayer = inputJaggedMle.denseData.layer;
     ext_t* __restrict__ midLayer = midJaggedMle.denseData.layer;
@@ -118,24 +140,58 @@ __global__ __launch_bounds__(256, 3) void logUpCircuitTransition2(
         const size_t limit = (base + 256u < height) ? (base + 256u) : height;
         const size_t colFirst = inputJaggedMle.colIndex[base];
         const size_t colLast = inputJaggedMle.colIndex[limit - 1u];
-        const size_t i = base + tid;
-        if (i >= limit) {
-            continue;
-        }
+        const size_t warpBase = base + (static_cast<size_t>(warp) << 5);
+        const size_t i = warpBase + lane;
 
-        const size_t zeroIdx = i << 1;
         ext_t n0, d0, n1, d1;
-        {
-            const CircuitValues v0 = CircuitValues::load(inLayer, zeroIdx, height);
-            n0 = ext_t::mul_add_pair(
-                v0.denominatorOne, v0.numeratorZero, v0.denominatorZero, v0.numeratorOne);
-            d0 = v0.denominatorOne * v0.denominatorZero;
-        }
-        {
-            const CircuitValues v1 = CircuitValues::load(inLayer, zeroIdx + 1u, height);
-            n1 = ext_t::mul_add_pair(
-                v1.denominatorOne, v1.numeratorZero, v1.denominatorZero, v1.numeratorOne);
-            d1 = v1.denominatorOne * v1.denominatorZero;
+        if (warpBase + 32u <= limit) {
+            // 100% coalesced 512B warp loads across all 4 input planes, then 2-step warp shuffle
+            // to deliver (n0, d0) = pair(2*i) and (n1, d1) = pair(2*i+1) to lane `i - warpBase`.
+            const size_t inBase = warpBase << 1;
+            ext_t na, da, nb, db;
+            {
+                const CircuitValues vA = CircuitValues::load(inLayer, inBase + lane, height);
+                na = ext_t::mul_add_pair(
+                    vA.denominatorOne, vA.numeratorZero, vA.denominatorZero, vA.numeratorOne);
+                da = vA.denominatorOne * vA.denominatorZero;
+            }
+            {
+                const CircuitValues vB = CircuitValues::load(inLayer, inBase + 32u + lane, height);
+                nb = ext_t::mul_add_pair(
+                    vB.denominatorOne, vB.numeratorZero, vB.denominatorZero, vB.numeratorOne);
+                db = vB.denominatorOne * vB.denominatorZero;
+            }
+            {
+                const ext_t peerN = transition_shfl_xor(is_odd ? na : nb, 1);
+                const ext_t t0 = is_odd ? peerN : na;
+                const ext_t t1 = is_odd ? nb : peerN;
+                n0 = transition_shfl_idx(t0, perm_src);
+                n1 = transition_shfl_idx(t1, perm_src);
+            }
+            {
+                const ext_t peerD = transition_shfl_xor(is_odd ? da : db, 1);
+                const ext_t t0 = is_odd ? peerD : da;
+                const ext_t t1 = is_odd ? db : peerD;
+                d0 = transition_shfl_idx(t0, perm_src);
+                d1 = transition_shfl_idx(t1, perm_src);
+            }
+        } else {
+            if (i >= limit) {
+                continue;
+            }
+            const size_t zeroIdx = i << 1;
+            {
+                const CircuitValues v0 = CircuitValues::load(inLayer, zeroIdx, height);
+                n0 = ext_t::mul_add_pair(
+                    v0.denominatorOne, v0.numeratorZero, v0.denominatorZero, v0.numeratorOne);
+                d0 = v0.denominatorOne * v0.denominatorZero;
+            }
+            {
+                const CircuitValues v1 = CircuitValues::load(inLayer, zeroIdx + 1u, height);
+                n1 = ext_t::mul_add_pair(
+                    v1.denominatorOne, v1.numeratorZero, v1.denominatorZero, v1.numeratorOne);
+                d1 = v1.denominatorOne * v1.denominatorZero;
+            }
         }
 
         const size_t col = (colFirst == colLast) ? colFirst : inputJaggedMle.colIndex[i];

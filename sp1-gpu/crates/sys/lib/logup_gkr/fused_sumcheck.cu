@@ -1753,7 +1753,7 @@ __global__ __launch_bounds__(96, 4) void logupGkrStepUnivarChain(
         z_prev_idx, s);
 }
 
-__global__ __launch_bounds__(256, 2) void logupGkrFusedTailChain(
+__global__ __launch_bounds__(256, 1) void logupGkrFusedTailChain(
     const ext_t* __restrict__ init_layer,
     const ext_t* __restrict__ init_eq_int,
     uint32_t init_height,

@@ -386,22 +386,22 @@ static __device__ __forceinline__ CircuitValues vf_compute_folded_elem_fast(
     for (uint32_t t = 0u; t < nVal; t++) {
         uint4 lo, hi;
         vf_load_8_felt(s_val_col[t], outRow, lo, hi);
-        const ext_t cw0 = s_val_coeff_w[t][0];
-        const ext_t cw1 = s_val_coeff_w[t][1];
-        const ext_t cw2 = s_val_coeff_w[t][2];
-        const ext_t cw3 = s_val_coeff_w[t][3];
 #pragma unroll
         for (int k = 0; k < 4; k++) {
+            const uint32_t cw0 = s_val_coeff_w[t][0].value[k].val;
+            const uint32_t cw1 = s_val_coeff_w[t][1].value[k].val;
+            const uint32_t cw2 = s_val_coeff_w[t][2].value[k].val;
+            const uint32_t cw3 = s_val_coeff_w[t][3].value[k].val;
             uint64_t s0, s1;
-            mul_wide(s0, lo.x, cw0.value[k].val);
-            mad_wide(s0, lo.z, cw1.value[k].val, s0);
-            mad_wide(s0, hi.x, cw2.value[k].val, s0);
-            mad_wide(s0, hi.z, cw3.value[k].val, s0);
+            mul_wide(s0, lo.x, cw0);
+            mad_wide(s0, lo.z, cw1, s0);
+            mad_wide(s0, hi.x, cw2, s0);
+            mad_wide(s0, hi.z, cw3, s0);
 
-            mul_wide(s1, lo.y, cw0.value[k].val);
-            mad_wide(s1, lo.w, cw1.value[k].val, s1);
-            mad_wide(s1, hi.y, cw2.value[k].val, s1);
-            mad_wide(s1, hi.w, cw3.value[k].val, s1);
+            mul_wide(s1, lo.y, cw0);
+            mad_wide(s1, lo.w, cw1, s1);
+            mad_wide(s1, hi.y, cw2, s1);
+            mad_wide(s1, hi.w, cw3, s1);
 
             asm("add.cc.u32  %0, %0, %3;\n\t"
                 "addc.cc.u32 %1, %1, %4;\n\t"
@@ -488,22 +488,22 @@ static __device__ __forceinline__ CircuitValues vf_compute_folded_elem_fast(
         }
     }
 
-    const ext_t w0 = s_w[0];
-    const ext_t w1 = s_w[1];
-    const ext_t w2 = s_w[2];
-    const ext_t w3 = s_w[3];
 #pragma unroll
     for (int k = 0; k < 4; k++) {
+        const uint32_t wk0 = s_w[0].value[k].val;
+        const uint32_t wk1 = s_w[1].value[k].val;
+        const uint32_t wk2 = s_w[2].value[k].val;
+        const uint32_t wk3 = s_w[3].value[k].val;
         uint64_t acc0, acc1;
-        mul_wide(acc0, m0[0].val, w0.value[k].val);
-        mad_wide(acc0, m0[1].val, w1.value[k].val, acc0);
-        mad_wide(acc0, m0[2].val, w2.value[k].val, acc0);
-        mad_wide(acc0, m0[3].val, w3.value[k].val, acc0);
+        mul_wide(acc0, m0[0].val, wk0);
+        mad_wide(acc0, m0[1].val, wk1, acc0);
+        mad_wide(acc0, m0[2].val, wk2, acc0);
+        mad_wide(acc0, m0[3].val, wk3, acc0);
 
-        mul_wide(acc1, m1[0].val, w0.value[k].val);
-        mad_wide(acc1, m1[1].val, w1.value[k].val, acc1);
-        mad_wide(acc1, m1[2].val, w2.value[k].val, acc1);
-        mad_wide(acc1, m1[3].val, w3.value[k].val, acc1);
+        mul_wide(acc1, m1[0].val, wk0);
+        mad_wide(acc1, m1[1].val, wk1, acc1);
+        mad_wide(acc1, m1[2].val, wk2, acc1);
+        mad_wide(acc1, m1[3].val, wk3, acc1);
 
         out.numeratorZero.value[k].val = vf_monty_reduce_4p2(acc0);
         out.numeratorOne.value[k].val = vf_monty_reduce_4p2(acc1);
@@ -524,7 +524,7 @@ static __device__ __forceinline__ CircuitValues vf_compute_folded_elem_slow(
     out.denominatorZero = ext_t::zero();
     out.denominatorOne = ext_t::zero();
     const size_t baseElem = static_cast<size_t>(outRow) << 2;
-#pragma unroll
+#pragma unroll 1
     for (uint32_t q = 0u; q < 4u; q++) {
         const FirstLayerCircuitValues f = vf_eval_first_elem_slow(
             desc.interactions,
@@ -868,7 +868,7 @@ __global__ __launch_bounds__(256, 3) void logupGkrTwoRoundSumVirtualFirstLayerEq
 // ---------------------------------------------------------------------------
 // Kernel 2: Virtual 2-round fold (d -> d-2) + 2-round lookahead (d-2 -> d-4)
 // ---------------------------------------------------------------------------
-__global__ __launch_bounds__(256, 2) void
+__global__ __launch_bounds__(256, 3) void
 logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
     ext_t* __restrict__ result,
     const VirtualFirstChipDesc<felt_t>* __restrict__ descs,
@@ -894,6 +894,7 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
     __shared__ ext_t s_red[9][8];
     __shared__ ext_t s_tot[9];
     __shared__ ext_t s_w[4];
+    __shared__ ext_t s_lambda;
 
     __shared__ const felt_t* s_val_col[VF_MAX_SMEM_VAL_TERMS];
     __shared__ ext_t s_val_coeff_w[VF_MAX_SMEM_VAL_TERMS][4];
@@ -911,9 +912,9 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
         const ext_t a1 = ext_t::load(alpha1_ptr, 0);
         const ext_t a2 = ext_t::load(alpha2_ptr, 0);
         vf_init_two_round_weights(s_w, a1, a2);
+        s_lambda = ext_t::load(lambda_ptr, 0);
     }
     build_eq_smem_tables(row_pt_ptr, eq_m, s_eq_lo, s_eq_mid, s_eq_hi, tid);
-    const ext_t lambda = ext_t::load(lambda_ptr, 0);
 
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
@@ -975,8 +976,6 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
     uint32_t nVal = 0u;
     uint32_t nMult = 0u;
     bool useFast = true;
-    ext_t baseDenom = ext_t::zero();
-    felt_t multConstSigned = felt_t::zero();
 
     while (true) {
         if (tid == 0u) {
@@ -1061,8 +1060,6 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
                     nVal = s_n_val;
                     nMult = s_n_mult;
                     useFast = (s_use_fast != 0u);
-                    baseDenom = s_base_denom;
-                    multConstSigned = s_mult_const_signed;
                     if (useFast && tid < nVal) {
                         const ext_t coeff = s_val_coeff_w[tid][0];
                         s_val_coeff_w[tid][0] = coeff * s_w[0];
@@ -1088,8 +1085,8 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
                         outRow,
                         nVal,
                         nMult,
-                        baseDenom,
-                        multConstSigned,
+                        s_base_denom,
+                        s_mult_const_signed,
                         s_val_col,
                         s_val_coeff_w,
                         s_mult_col,
@@ -1103,7 +1100,7 @@ logupGkrTwoRoundFixAndTwoRoundSumVirtualFirstLayerDevAlphaEqSmem(
                     outputJaggedMle.denseData.layer,
                     curOutStartElems + outRow,
                     outputJaggedMle.denseData.height);
-                s = VfScaledVal::fromCircuit(myVal, lambda);
+                s = VfScaledVal::fromCircuit(myVal, s_lambda);
 
                 if (sub == 0u) {
                     const uint32_t r = outRow >> 2;

@@ -1114,7 +1114,7 @@ fn enqueue_virtual_first_layer_chain(
                     height: cur_height,
                 },
             };
-            let grid_dim = (vf.total_fix_tiles as usize).clamp(1, max_gkr_blocks_2_per_sm());
+            let grid_dim = (vf.total_fix_tiles as usize).clamp(1, max_gkr_blocks_3_per_sm());
             let fix_args = args!(
                 ws.partials.as_mut_ptr(),
                 fix_descs_ptr,
