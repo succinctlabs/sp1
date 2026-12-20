@@ -92,6 +92,28 @@ __device__ __forceinline__ ext_t load_eq_hi_factored(const ext_t* __restrict__ e
     return ext_t::load(eqHi, idx & 63u) * ext_t::load(eqHi, 64u + (idx >> 6));
 }
 
+__device__ __forceinline__ void accumulateTwoRoundLookahead(
+    ext_t p,
+    ext_t q,
+    uint32_t lane,
+    ext_t& accA,
+    ext_t& accB) {
+    const uint32_t k = lane & 3u;
+    const ext_t p_x1 = p + shflXorExtJs(p, 1);
+    const ext_t q_x1 = q + shflXorExtJs(q, 1);
+    const ext_t p_x2 = p + shflXorExtJs(p, 2);
+    const ext_t q_x2 = q + shflXorExtJs(q, 2);
+    const ext_t p_all = p_x1 + shflXorExtJs(p_x1, 2);
+    const ext_t q_all = q_x1 + shflXorExtJs(q_x1, 2);
+
+    const bool odd = (k & 1u) != 0u;
+    accA += (odd ? p_x1 : p) * (odd ? q_x1 : q);
+
+    const ext_t lhsB = (k == 1u) ? p : ((k == 2u) ? p_all : p_x2);
+    const ext_t rhsB = (k == 1u) ? q : ((k == 2u) ? q_all : q_x2);
+    accB += lhsB * rhsB;
+}
+
 } // namespace
 
 // Single-pass factored 4-round sumcheck kernel (`eqMid64 != nullptr && numCols > 0`, height % 16 == 0):
@@ -1283,7 +1305,8 @@ __global__ __launch_bounds__(256, 2) void jaggedTwoRoundSumAfterTwo(
 // univariate evaluations (evalZero, evalHalf) in registers. Uses 4-FMA uint64_t for p_val,
 // warp-chunked zero-colIndex tracking via startIndices, and factored SMEM eqMid64 + eqHi.
 // Must be launched with blockDim.x == 256.
-__global__ __launch_bounds__(256, 4) void jaggedFourRoundFixAndSum(
+template <bool TWO_ROUND>
+__global__ __launch_bounds__(256, 4) void jaggedFourRoundFixAndSumImpl(
     ext_t* evaluations,
     const JaggedMle<JaggedSumcheckData> inputJaggedMle,
     ext_t* __restrict__ output_p,
@@ -1320,8 +1343,8 @@ __global__ __launch_bounds__(256, 4) void jaggedFourRoundFixAndSum(
     const int q4 = lane & 3;
     const int sub = lane >> 2; // 0..7
 
-    // Even lanes accumulate evalZero; odd lanes accumulate evalHalf (100% SIMD utilization).
     ext_t evalAcc = ext_t::zero();
+    ext_t evalAccB = ext_t::zero();
 
     const size_t totalIters = inputJaggedMle.denseData.height >> 4; // height / 16 (32 elems each)
     const size_t totalWarps = static_cast<size_t>(gridDim.x) * 8;
@@ -1419,41 +1442,69 @@ __global__ __launch_bounds__(256, 4) void jaggedFourRoundFixAndSum(
             ext_t::store(output_q, outIdx, my_q);
         }
 
-        // Step 3: Even lanes accumulate q0 * p0 (evalZero); odd lanes accumulate (q0+q1)*(p0+p1) (evalHalf).
-        const ext_t p_other = shflXorExtJs(my_p, 1);
-        const ext_t q_other = shflXorExtJs(my_q, 1);
-        if (activeOut) {
-            if ((lane & 1) == 0) {
-                evalAcc += my_q * my_p;
-            } else {
-                evalAcc += (my_q + q_other) * (my_p + p_other);
+        // Step 3: Accumulate round-5 (or rounds 5 & 6 when TWO_ROUND) evaluations in registers.
+        if constexpr (TWO_ROUND) {
+            accumulateTwoRoundLookahead(my_p, my_q, static_cast<uint32_t>(lane), evalAcc, evalAccB);
+        } else {
+            const ext_t p_other = shflXorExtJs(my_p, 1);
+            const ext_t q_other = shflXorExtJs(my_q, 1);
+            if (activeOut) {
+                if ((lane & 1) == 0) {
+                    evalAcc += my_q * my_p;
+                } else {
+                    evalAcc += (my_q + q_other) * (my_p + p_other);
+                }
             }
         }
     }
 
-    __shared__ ext_t s_red0[8];
-    __shared__ ext_t s_red1[8];
-    // Reduce even lanes to lane 0 (evalZero) and odd lanes to lane 1 (evalHalf).
-    evalAcc += shflDownExtJs(evalAcc, 16);
-    evalAcc += shflDownExtJs(evalAcc, 8);
-    evalAcc += shflDownExtJs(evalAcc, 4);
-    evalAcc += shflDownExtJs(evalAcc, 2);
-    if (lane == 0) {
-        s_red0[warp] = evalAcc;
-    }
-    if (lane == 1) {
-        s_red1[warp] = evalAcc;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        ext_t tz = s_red0[0], th = s_red1[0];
-#pragma unroll
-        for (int w = 1; w < 8; w++) {
-            tz += s_red0[w];
-            th += s_red1[w];
+    if constexpr (TWO_ROUND) {
+        evalAcc += shflDownExtJs(evalAcc, 16);
+        evalAcc += shflDownExtJs(evalAcc, 8);
+        evalAcc += shflDownExtJs(evalAcc, 4);
+        evalAccB += shflDownExtJs(evalAccB, 16);
+        evalAccB += shflDownExtJs(evalAccB, 8);
+        evalAccB += shflDownExtJs(evalAccB, 4);
+        __syncthreads();
+        if (lane < 4) {
+            s_p[warp][lane] = evalAcc;
+            s_p[warp][4 + lane] = evalAccB;
         }
-        ext_t::store(evaluations, blockIdx.x, tz);
-        ext_t::store(evaluations, gridDim.x + blockIdx.x, th);
+        __syncthreads();
+        if (threadIdx.x < 8) {
+            const int slot = threadIdx.x;
+            ext_t total = s_p[0][slot];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                total += s_p[w][slot];
+            }
+            ext_t::store(evaluations, static_cast<size_t>(slot) * gridDim.x + blockIdx.x, total);
+        }
+    } else {
+        __shared__ ext_t s_red0[8];
+        __shared__ ext_t s_red1[8];
+        // Reduce even lanes to lane 0 (evalZero) and odd lanes to lane 1 (evalHalf).
+        evalAcc += shflDownExtJs(evalAcc, 16);
+        evalAcc += shflDownExtJs(evalAcc, 8);
+        evalAcc += shflDownExtJs(evalAcc, 4);
+        evalAcc += shflDownExtJs(evalAcc, 2);
+        if (lane == 0) {
+            s_red0[warp] = evalAcc;
+        }
+        if (lane == 1) {
+            s_red1[warp] = evalAcc;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            ext_t tz = s_red0[0], th = s_red1[0];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                tz += s_red0[w];
+                th += s_red1[w];
+            }
+            ext_t::store(evaluations, blockIdx.x, tz);
+            ext_t::store(evaluations, gridDim.x + blockIdx.x, th);
+        }
     }
 }
 
@@ -1696,8 +1747,15 @@ __global__ void jaggedFoldEqZRow2(
 }
 
 namespace {
-constexpr uint32_t JAGGED_FUSED_MAX_ROUNDS = 24u;
+constexpr uint32_t JAGGED_FUSED_MAX_ROUNDS = 32u;
 constexpr uint32_t JAGGED_FUSED_HALF_STRIDE = 8192u; // supports init_len <= 16384
+
+struct JaggedDuplexState {
+    ext_t alpha0;
+    ext_t alpha1;
+    ext_t claim;
+    sp1_duplex::PackedDuplexState ch;
+};
 
 struct JaggedFusedTailOutput {
     ext_t polys[JAGGED_FUSED_MAX_ROUNDS * 3];
@@ -1709,7 +1767,364 @@ struct JaggedFusedTailOutput {
     uint32_t _pad;
     sp1_duplex::PackedDuplexState challenger;
 };
+
+__device__ __forceinline__ ext_t loadExtLdgJs(const ext_t* __restrict__ ptr, size_t idx) {
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(ptr + idx));
+    ext_t r;
+    r.value[0].val = v.x;
+    r.value[1].val = v.y;
+    r.value[2].val = v.z;
+    r.value[3].val = v.w;
+    return r;
+}
+
+__device__ __forceinline__ Pair fixTwoVariablesInner(
+    const ext_t* __restrict__ base_input,
+    const ext_t* __restrict__ ext_input,
+    ext_t alpha0,
+    ext_t alpha1,
+    size_t inputHeight,
+    size_t outIdx) {
+    const size_t baseIdx = outIdx << 2;
+    const ext_t b0 = (baseIdx + 0 < inputHeight) ? loadExtLdgJs(base_input, baseIdx + 0) : ext_t::zero();
+    const ext_t b1 = (baseIdx + 1 < inputHeight) ? loadExtLdgJs(base_input, baseIdx + 1) : ext_t::zero();
+    const ext_t b2 = (baseIdx + 2 < inputHeight) ? loadExtLdgJs(base_input, baseIdx + 2) : ext_t::zero();
+    const ext_t b3 = (baseIdx + 3 < inputHeight) ? loadExtLdgJs(base_input, baseIdx + 3) : ext_t::zero();
+    const ext_t b01 = b0 + alpha0 * (b1 - b0);
+    const ext_t b23 = b2 + alpha0 * (b3 - b2);
+    const ext_t p = b01 + alpha1 * (b23 - b01);
+
+    const ext_t e0 = (baseIdx + 0 < inputHeight) ? loadExtLdgJs(ext_input, baseIdx + 0) : ext_t::zero();
+    const ext_t e1 = (baseIdx + 1 < inputHeight) ? loadExtLdgJs(ext_input, baseIdx + 1) : ext_t::zero();
+    const ext_t e2 = (baseIdx + 2 < inputHeight) ? loadExtLdgJs(ext_input, baseIdx + 2) : ext_t::zero();
+    const ext_t e3 = (baseIdx + 3 < inputHeight) ? loadExtLdgJs(ext_input, baseIdx + 3) : ext_t::zero();
+    const ext_t e01 = e0 + alpha0 * (e1 - e0);
+    const ext_t e23 = e2 + alpha0 * (e3 - e2);
+    const ext_t q = e01 + alpha1 * (e23 - e01);
+    return Pair{p, q};
+}
 } // namespace
+
+// Simple 1-variable fix reading `d_state->alpha0`, used only when `log_stacking_height` lands
+// on an intermediate round skipped by 2-variable folding while `cur_len > JAGGED_FUSED_MAX_LEN`.
+__global__ __launch_bounds__(256, 4) void paddedHadamardFixOneDevAlpha(
+    const ext_t* __restrict__ base_input,
+    const ext_t* __restrict__ ext_input,
+    ext_t* __restrict__ base_output,
+    ext_t* __restrict__ ext_output,
+    const JaggedDuplexState* __restrict__ d_state,
+    size_t inputHeight) {
+
+    const ext_t alpha = d_state->alpha0;
+    const size_t outputHeight = (inputHeight + 1) >> 1;
+    const size_t fullWarpChunks = inputHeight >> 6;
+    const uint32_t lane = threadIdx.x & 31u;
+    const int dstSrcLane = static_cast<int>(((lane & 15u) << 1) | (lane >> 4));
+    const size_t warpId = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const size_t numWarps = (static_cast<size_t>(gridDim.x) * blockDim.x) >> 5;
+
+    for (size_t chunk = warpId; chunk < fullWarpChunks; chunk += numWarps) {
+        const size_t inBase = chunk << 6;
+        const size_t outBase = chunk << 5;
+
+        const ext_t ba = loadExtLdgJs(base_input, inBase + lane);
+        const ext_t bb = loadExtLdgJs(base_input, inBase + 32 + lane);
+        const ext_t bPeer = shflXorExtJs((lane & 1u) ? ba : bb, 1);
+        const ext_t b0 = (lane & 1u) ? bPeer : ba;
+        const ext_t b1 = (lane & 1u) ? bb : bPeer;
+        const ext_t p = shflIdxExtJs(b0 + alpha * (b1 - b0), dstSrcLane);
+        ext_t::store(base_output, outBase + lane, p);
+
+        const ext_t ea = loadExtLdgJs(ext_input, inBase + lane);
+        const ext_t eb = loadExtLdgJs(ext_input, inBase + 32 + lane);
+        const ext_t ePeer = shflXorExtJs((lane & 1u) ? ea : eb, 1);
+        const ext_t e0 = (lane & 1u) ? ePeer : ea;
+        const ext_t e1 = (lane & 1u) ? eb : ePeer;
+        const ext_t q = shflIdxExtJs(e0 + alpha * (e1 - e0), dstSrcLane);
+        ext_t::store(ext_output, outBase + lane, q);
+    }
+
+    if (blockIdx.x == 0 && (threadIdx.x >> 5) == 0) {
+        const size_t outIdx = (fullWarpChunks << 5) + lane;
+        if (outIdx < outputHeight) {
+            const Pair pr = fixLastVariableInner(base_input, ext_input, alpha, inputHeight, outIdx);
+            ext_t::store(base_output, outIdx, pr.p);
+            ext_t::store(ext_output, outIdx, pr.q);
+        }
+    }
+}
+
+// Warp-coalesced 1- or 2-variable padded Hadamard fold fused with 2-round sumcheck lookahead.
+// Reads challenges from `d_state` (zero host sync) and writes 8 per-block partial sums:
+//   slot 0: S0 = sum p0*q0,       slot 1: H0 = sum (p0+p1)*(q0+q1),
+//   slot 2: S2 = sum p2*q2,       slot 3: H2 = sum (p2+p3)*(q2+q3),
+//   slot 4: U0 = sum (p0+p2)*(q0+q2), slot 5: S1 = sum p1*q1,
+//   slot 6: US = sum (p0+p1+p2+p3)*(q0+q1+q2+q3), slot 7: U1 = sum (p1+p3)*(q1+q3).
+// Must be launched with blockDim.x == 256.
+template <int FIX_ROUNDS>
+__global__ __launch_bounds__(256, 4) void paddedHadamardFixAndTwoRoundSumDevAlpha(
+    const ext_t* __restrict__ base_input,
+    const ext_t* __restrict__ ext_input,
+    ext_t* __restrict__ base_output,
+    ext_t* __restrict__ ext_output,
+    const JaggedDuplexState* __restrict__ d_state,
+    uint32_t alphaSlot,
+    ext_t* __restrict__ partials,
+    size_t inputHeight) {
+
+    const ext_t alpha0 = (FIX_ROUNDS == 1 && alphaSlot != 0u) ? d_state->alpha1 : d_state->alpha0;
+    const ext_t alpha1 = (FIX_ROUNDS == 2) ? d_state->alpha1 : ext_t::zero();
+
+    const size_t outputHeight =
+        (FIX_ROUNDS == 1) ? ((inputHeight + 1) >> 1) : ((inputHeight + 3) >> 2);
+    const size_t fullWarpChunks =
+        (FIX_ROUNDS == 1) ? (inputHeight >> 6) : (inputHeight >> 7);
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const bool odd = (lane & 1u) != 0u;
+    const bool b2 = (lane & 2u) != 0u;
+    const int dstSrcLane = (FIX_ROUNDS == 1)
+        ? static_cast<int>(((lane & 15u) << 1) | (lane >> 4))
+        : static_cast<int>(((lane & 7u) << 2) | ((lane >> 4) << 1) | ((lane >> 3) & 1u));
+
+    const size_t warpId = static_cast<size_t>(blockIdx.x) * 8 + warp;
+    const size_t numWarps = static_cast<size_t>(gridDim.x) * 8;
+
+    ext_t accA = ext_t::zero();
+    ext_t accB = ext_t::zero();
+
+    for (size_t chunk = warpId; chunk < fullWarpChunks; chunk += numWarps) {
+        const size_t inBase = (FIX_ROUNDS == 1) ? (chunk << 6) : (chunk << 7);
+        const size_t outBase = chunk << 5;
+
+        ext_t p;
+        if constexpr (FIX_ROUNDS == 1) {
+            const ext_t ba = loadExtLdgJs(base_input, inBase + lane);
+            const ext_t bb = loadExtLdgJs(base_input, inBase + 32 + lane);
+            const ext_t bPeer = shflXorExtJs(odd ? ba : bb, 1);
+            const ext_t b0 = odd ? bPeer : ba;
+            const ext_t b1 = odd ? bb : bPeer;
+            p = shflIdxExtJs(b0 + alpha0 * (b1 - b0), dstSrcLane);
+        } else {
+            const ext_t x0 = loadExtLdgJs(base_input, inBase + lane);
+            const ext_t x1 = loadExtLdgJs(base_input, inBase + 32 + lane);
+            const ext_t p01 = shflXorExtJs(odd ? x0 : x1, 1);
+            const ext_t a0 = odd ? p01 : x0;
+            const ext_t a1 = odd ? x1 : p01;
+            const ext_t y01 = a0 + alpha0 * (a1 - a0);
+
+            const ext_t x2 = loadExtLdgJs(base_input, inBase + 64 + lane);
+            const ext_t x3 = loadExtLdgJs(base_input, inBase + 96 + lane);
+            const ext_t p23 = shflXorExtJs(odd ? x2 : x3, 1);
+            const ext_t b0 = odd ? p23 : x2;
+            const ext_t b1 = odd ? x3 : p23;
+            const ext_t y23 = b0 + alpha0 * (b1 - b0);
+
+            const ext_t peer2 = shflXorExtJs(b2 ? y01 : y23, 2);
+            const ext_t c0 = b2 ? peer2 : y01;
+            const ext_t c1 = b2 ? y23 : peer2;
+            p = shflIdxExtJs(c0 + alpha1 * (c1 - c0), dstSrcLane);
+        }
+        ext_t::store(base_output, outBase + lane, p);
+
+        ext_t q;
+        if constexpr (FIX_ROUNDS == 1) {
+            const ext_t ea = loadExtLdgJs(ext_input, inBase + lane);
+            const ext_t eb = loadExtLdgJs(ext_input, inBase + 32 + lane);
+            const ext_t ePeer = shflXorExtJs(odd ? ea : eb, 1);
+            const ext_t e0 = odd ? ePeer : ea;
+            const ext_t e1 = odd ? eb : ePeer;
+            q = shflIdxExtJs(e0 + alpha0 * (e1 - e0), dstSrcLane);
+        } else {
+            const ext_t x0 = loadExtLdgJs(ext_input, inBase + lane);
+            const ext_t x1 = loadExtLdgJs(ext_input, inBase + 32 + lane);
+            const ext_t p01 = shflXorExtJs(odd ? x0 : x1, 1);
+            const ext_t a0 = odd ? p01 : x0;
+            const ext_t a1 = odd ? x1 : p01;
+            const ext_t y01 = a0 + alpha0 * (a1 - a0);
+
+            const ext_t x2 = loadExtLdgJs(ext_input, inBase + 64 + lane);
+            const ext_t x3 = loadExtLdgJs(ext_input, inBase + 96 + lane);
+            const ext_t p23 = shflXorExtJs(odd ? x2 : x3, 1);
+            const ext_t b0 = odd ? p23 : x2;
+            const ext_t b1 = odd ? x3 : p23;
+            const ext_t y23 = b0 + alpha0 * (b1 - b0);
+
+            const ext_t peer2 = shflXorExtJs(b2 ? y01 : y23, 2);
+            const ext_t c0 = b2 ? peer2 : y01;
+            const ext_t c1 = b2 ? y23 : peer2;
+            q = shflIdxExtJs(c0 + alpha1 * (c1 - c0), dstSrcLane);
+        }
+        ext_t::store(ext_output, outBase + lane, q);
+
+        accumulateTwoRoundLookahead(p, q, lane, accA, accB);
+    }
+
+    // At most 32 output elements (8 quads) remain beyond `fullWarpChunks`.
+    if (blockIdx.x == 0 && warp == 0 && (fullWarpChunks << 5) < outputHeight) {
+        const size_t outIdx = (fullWarpChunks << 5) + lane;
+        ext_t p = ext_t::zero();
+        ext_t q = ext_t::zero();
+        if (outIdx < outputHeight) {
+            const Pair pr = (FIX_ROUNDS == 1)
+                ? fixLastVariableInner(base_input, ext_input, alpha0, inputHeight, outIdx)
+                : fixTwoVariablesInner(base_input, ext_input, alpha0, alpha1, inputHeight, outIdx);
+            p = pr.p;
+            q = pr.q;
+            ext_t::store(base_output, outIdx, p);
+            ext_t::store(ext_output, outIdx, q);
+        }
+        accumulateTwoRoundLookahead(p, q, lane, accA, accB);
+    }
+
+    accA += shflDownExtJs(accA, 16);
+    accA += shflDownExtJs(accA, 8);
+    accA += shflDownExtJs(accA, 4);
+    accB += shflDownExtJs(accB, 16);
+    accB += shflDownExtJs(accB, 8);
+    accB += shflDownExtJs(accB, 4);
+
+    __shared__ ext_t s_red[8][8];
+    if (lane < 4u) {
+        s_red[warp][lane] = accA;
+        s_red[warp][4u + lane] = accB;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 8u) {
+        const uint32_t slot = threadIdx.x;
+        ext_t total = s_red[0][slot];
+#pragma unroll
+        for (int w = 1; w < 8; w++) {
+            total += s_red[w][slot];
+        }
+        ext_t::store(partials, static_cast<size_t>(slot) * gridDim.x + blockIdx.x, total);
+    }
+}
+
+// Single-block reduction + 2-round on-device KoalaBear DuplexChallenger stepper.
+// Must be launched with gridDim.x == 1, blockDim.x == 256.
+__global__ __launch_bounds__(256, 4) void jaggedStepTwoRoundDuplex(
+    const ext_t* __restrict__ partials,
+    uint32_t numBlocks,
+    uint32_t roundOffset,
+    JaggedDuplexState* __restrict__ d_state,
+    JaggedFusedTailOutput* __restrict__ out) {
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    __shared__ ext_t s_sums[8];
+    __shared__ sp1_duplex::PackedDuplexState s_ch;
+    __shared__ kb31_t s_poly_felts[12];
+    __shared__ ext_t s_alpha;
+    __shared__ ext_t s_alpha0;
+    __shared__ ext_t s_c0, s_c1, s_c2;
+
+    // 8 warps reduce the 8 partial-sum slots in parallel.
+    const ext_t* row = partials + static_cast<size_t>(warp) * numBlocks;
+    ext_t acc = ext_t::zero();
+    for (uint32_t b = lane; b < numBlocks; b += 32u) {
+        acc += ext_t::load(row, b);
+    }
+    acc = warpReduceSumJs(acc);
+    if (lane == 0u) {
+        s_sums[warp] = acc;
+    }
+    if (tid == 0u) {
+        s_ch = d_state->ch;
+    }
+    __syncthreads();
+
+    if (tid < 32u) {
+        kb31_t sponge_lane = (tid < 16u) ? s_ch.sponge_state[tid] : kb31_t::zero();
+
+        // Round A: evalZero = S0 + S2, evalHalf = H0 + H2.
+        if (tid == 0u) {
+            const ext_t claim = d_state->claim;
+            const ext_t evalZero = s_sums[0] + s_sums[2];
+            const ext_t evalHalf = s_sums[1] + s_sums[3];
+            const ext_t evalOne = claim - evalZero;
+            const ext_t c0 = evalZero;
+            const ext_t c2 = (claim + claim) - evalHalf;
+            const ext_t c1 = evalOne - c0 - c2;
+            s_c0 = c0;
+            s_c1 = c1;
+            s_c2 = c2;
+            out->polys[roundOffset * 3u + 0u] = c0;
+            out->polys[roundOffset * 3u + 1u] = c1;
+            out->polys[roundOffset * 3u + 2u] = c2;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                s_poly_felts[0 + k] = c0.value[k];
+                s_poly_felts[4 + k] = c1.value[k];
+                s_poly_felts[8 + k] = c2.value[k];
+            }
+        }
+        __syncwarp();
+
+        sp1_duplex::duplex_observe_12_and_sample_ext_fullwarp32(
+            sponge_lane, s_ch, s_poly_felts, s_alpha, tid);
+
+        // Round B: evaluate at x = alpha_a using S0, H0, U0, S1, US, U1.
+        if (tid == 0u) {
+            const ext_t alpha_a = s_alpha;
+            s_alpha0 = alpha_a;
+            out->alphas[roundOffset] = alpha_a;
+            const ext_t claim_a = s_c0 + alpha_a * (s_c1 + alpha_a * s_c2);
+
+            const ext_t one_m_x = ext_t::one() - alpha_a;
+            const ext_t w0 = one_m_x * one_m_x;
+            const ext_t w1 = alpha_a * one_m_x;
+            const ext_t w2 = alpha_a * alpha_a;
+
+            const ext_t S0 = s_sums[0];
+            const ext_t H0 = s_sums[1];
+            const ext_t U0 = s_sums[4];
+            const ext_t S1 = s_sums[5];
+            const ext_t US = s_sums[6];
+            const ext_t U1 = s_sums[7];
+
+            const ext_t evalZero = w0 * S0 + w1 * (H0 - S0 - S1) + w2 * S1;
+            const ext_t evalHalf = w0 * U0 + w1 * (US - U0 - U1) + w2 * U1;
+            const ext_t evalOne = claim_a - evalZero;
+            const ext_t c0 = evalZero;
+            const ext_t c2 = (claim_a + claim_a) - evalHalf;
+            const ext_t c1 = evalOne - c0 - c2;
+            s_c0 = c0;
+            s_c1 = c1;
+            s_c2 = c2;
+            out->polys[(roundOffset + 1u) * 3u + 0u] = c0;
+            out->polys[(roundOffset + 1u) * 3u + 1u] = c1;
+            out->polys[(roundOffset + 1u) * 3u + 2u] = c2;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                s_poly_felts[0 + k] = c0.value[k];
+                s_poly_felts[4 + k] = c1.value[k];
+                s_poly_felts[8 + k] = c2.value[k];
+            }
+        }
+        __syncwarp();
+
+        sp1_duplex::duplex_observe_12_and_sample_ext_fullwarp32(
+            sponge_lane, s_ch, s_poly_felts, s_alpha, tid);
+
+        if (tid < 16u) {
+            s_ch.sponge_state[tid] = sponge_lane;
+        }
+        __syncwarp();
+        if (tid == 0u) {
+            const ext_t alpha_b = s_alpha;
+            out->alphas[roundOffset + 1u] = alpha_b;
+            d_state->alpha0 = s_alpha0;
+            d_state->alpha1 = alpha_b;
+            d_state->claim = s_c0 + alpha_b * (s_c1 + alpha_b * s_c2);
+            d_state->ch = s_ch;
+        }
+    }
+}
 
 // Single-block fused jagged Hadamard sumcheck tail with on-device KoalaBear DuplexChallenger.
 // Runs all remaining sumcheck rounds once `cur_len <= 16384`, snapshots `stacked_evals` at
@@ -1865,6 +2280,182 @@ __global__ void jaggedSumcheckFusedTailDuplex(
     }
 }
 
+// Resumes the fused tail directly from device `d_state` after 2-round lookahead steps.
+// First fixes `d_state->alpha0` into `scratch[0]` (optionally snapshotting `stacked_evals`),
+// then runs all `num_rounds` remaining rounds starting with `d_state->alpha1` and `d_state->claim`,
+// appending polys/alphas at `round_offset`, and completes the final `fix_last_variable`.
+// Must be launched with gridDim.x == 1, blockDim.x == 256.
+__global__ void jaggedSumcheckFusedTailDuplexFromState(
+    const ext_t* __restrict__ init_p,
+    const ext_t* __restrict__ init_q,
+    uint32_t init_len,
+    uint32_t num_rounds,
+    uint32_t round_offset,
+    uint32_t prefix_snapshot,
+    int32_t snapshot_round,
+    ext_t* __restrict__ stacked_evals_out,
+    const JaggedDuplexState* __restrict__ d_state,
+    ext_t* __restrict__ scratch,
+    JaggedFusedTailOutput* __restrict__ out) {
+
+    __shared__ sp1_duplex::PackedDuplexState s_ch;
+    __shared__ ext_t s_alpha0;
+    __shared__ ext_t s_alpha;
+    __shared__ ext_t s_claim;
+    __shared__ ext_t s_red0[8];
+    __shared__ ext_t s_red1[8];
+    __shared__ kb31_t s_poly_felts[12];
+    __shared__ ext_t s_c0, s_c1, s_c2;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    if (tid == 0u) {
+        s_ch = d_state->ch;
+        s_alpha0 = d_state->alpha0;
+        s_alpha = d_state->alpha1;
+        s_claim = d_state->claim;
+        out->snapshot_len = 0u;
+    }
+    __syncthreads();
+
+    // Pre-fix `d_state->alpha0` from `init_p/init_q` (<= 16384) into `scratch[0]` (<= 8192).
+    const uint32_t pre_out_len = (init_len + 1u) >> 1;
+    ext_t* pre_p = scratch;
+    ext_t* pre_q = scratch + JAGGED_FUSED_HALF_STRIDE;
+    const ext_t alpha0 = s_alpha0;
+    for (uint32_t idx = tid; idx < pre_out_len; idx += 256u) {
+        const Pair pr = fixLastVariableInner(init_p, init_q, alpha0, init_len, idx);
+        ext_t::store(pre_p, idx, pr.p);
+        ext_t::store(pre_q, idx, pr.q);
+        if (prefix_snapshot != 0u) {
+            ext_t::store(stacked_evals_out, idx, pr.p);
+        }
+    }
+    if (tid == 0u && prefix_snapshot != 0u) {
+        out->snapshot_len = pre_out_len;
+    }
+    __syncthreads();
+
+    kb31_t sponge_lane = kb31_t::zero();
+    if (tid < 16u) {
+        sponge_lane = s_ch.sponge_state[tid];
+    }
+
+    const ext_t* cur_p = pre_p;
+    const ext_t* cur_q = pre_q;
+    uint32_t cur_len = pre_out_len;
+    uint32_t toggle = 1u;
+
+    for (uint32_t r = 0u; r < num_rounds; r++) {
+        const ext_t alpha = s_alpha;
+        const uint32_t out_len = (cur_len + 1u) >> 1;
+        const uint32_t half_out = (out_len + 1u) >> 1;
+        ext_t* nxt_p = scratch + static_cast<size_t>(toggle) * (2u * JAGGED_FUSED_HALF_STRIDE);
+        ext_t* nxt_q = nxt_p + JAGGED_FUSED_HALF_STRIDE;
+        const bool do_snapshot = (static_cast<int32_t>(r) == snapshot_round);
+
+        ext_t evalZero = ext_t::zero();
+        ext_t evalHalf = ext_t::zero();
+        for (uint32_t i = tid; i < half_out; i += 256u) {
+            const uint32_t idx0 = i << 1;
+            const uint32_t idx1 = idx0 + 1u;
+
+            const Pair pair1 = fixLastVariableInner(cur_p, cur_q, alpha, cur_len, idx0);
+            ext_t::store(nxt_p, idx0, pair1.p);
+            ext_t::store(nxt_q, idx0, pair1.q);
+            if (do_snapshot) {
+                ext_t::store(stacked_evals_out, idx0, pair1.p);
+            }
+
+            Pair pair2;
+            if (idx1 < out_len) {
+                pair2 = fixLastVariableInner(cur_p, cur_q, alpha, cur_len, idx1);
+                ext_t::store(nxt_p, idx1, pair2.p);
+                ext_t::store(nxt_q, idx1, pair2.q);
+                if (do_snapshot) {
+                    ext_t::store(stacked_evals_out, idx1, pair2.p);
+                }
+            } else {
+                pair2 = Pair{ext_t::zero(), ext_t::zero()};
+            }
+
+            evalZero += pair1.p * pair1.q;
+            evalHalf += (pair1.p + pair2.p) * (pair1.q + pair2.q);
+        }
+
+        const ext_t wz = warpReduceSumJs(evalZero);
+        const ext_t wh = warpReduceSumJs(evalHalf);
+        if (lane == 0u) {
+            s_red0[warp] = wz;
+            s_red1[warp] = wh;
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            ext_t tz = s_red0[0];
+            ext_t th = s_red1[0];
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                tz += s_red0[w];
+                th += s_red1[w];
+            }
+            const ext_t claim = s_claim;
+            const ext_t eval_one = claim - tz;
+            const ext_t c0 = tz;
+            const ext_t c2 = (claim + claim) - th;
+            const ext_t c1 = eval_one - tz - c2;
+            s_c0 = c0;
+            s_c1 = c1;
+            s_c2 = c2;
+            const uint32_t out_r = round_offset + r;
+            out->polys[out_r * 3u + 0u] = c0;
+            out->polys[out_r * 3u + 1u] = c1;
+            out->polys[out_r * 3u + 2u] = c2;
+            if (do_snapshot) {
+                out->snapshot_len = out_len;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                s_poly_felts[0 + k] = c0.value[k];
+                s_poly_felts[4 + k] = c1.value[k];
+                s_poly_felts[8 + k] = c2.value[k];
+            }
+        }
+        __syncthreads();
+
+        if (tid < 32u) {
+            sp1_duplex::duplex_observe_12_and_sample_ext_fullwarp32(
+                sponge_lane, s_ch, s_poly_felts, s_alpha, tid);
+            if (tid == 0u) {
+                const ext_t a = s_alpha;
+                out->alphas[round_offset + r] = a;
+                s_claim = s_c0 + a * (s_c1 + a * s_c2);
+            }
+        }
+        __syncthreads();
+
+        cur_p = nxt_p;
+        cur_q = nxt_q;
+        cur_len = out_len;
+        toggle ^= 1u;
+    }
+
+    // Final fix_last_variable on the remaining length-2 (or length-1) pair.
+    if (tid < 16u) {
+        s_ch.sponge_state[tid] = sponge_lane;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        const Pair final_pair = fixLastVariableInner(cur_p, cur_q, s_alpha, cur_len, 0u);
+        out->p_eval = final_pair.p;
+        out->q_eval = final_pair.q;
+        out->final_claim = s_claim;
+        out->challenger = s_ch;
+    }
+}
+
 extern "C" void* jagged_two_round_sum_as_poly() { return (void*)jaggedTwoRoundSumAsPoly; }
 
 extern "C" void* jagged_two_round_sum_as_poly_factored() {
@@ -1885,12 +2476,36 @@ extern "C" void* jagged_two_round_sum_after_two_factored() {
     return (void*)jaggedTwoRoundSumAfterTwoFactored;
 }
 
-extern "C" void* jagged_four_round_fix_and_sum() { return (void*)jaggedFourRoundFixAndSum; }
+extern "C" void* jagged_four_round_fix_and_sum() {
+    return (void*)jaggedFourRoundFixAndSumImpl<false>;
+}
+
+extern "C" void* jagged_four_round_fix_and_two_round_sum() {
+    return (void*)jaggedFourRoundFixAndSumImpl<true>;
+}
 
 extern "C" void* jagged_fold_eq_z_row_2() { return (void*)jaggedFoldEqZRow2; }
 
 extern "C" void* jagged_sumcheck_fused_tail_duplex() {
     return (void*)jaggedSumcheckFusedTailDuplex;
+}
+
+extern "C" void* jagged_sumcheck_fused_tail_duplex_from_state() {
+    return (void*)jaggedSumcheckFusedTailDuplexFromState;
+}
+
+extern "C" void* jagged_step_two_round_duplex() { return (void*)jaggedStepTwoRoundDuplex; }
+
+extern "C" void* padded_hadamard_fix_one_dev_alpha() {
+    return (void*)paddedHadamardFixOneDevAlpha;
+}
+
+extern "C" void* padded_hadamard_fix1_and_two_round_sum_dev_alpha() {
+    return (void*)paddedHadamardFixAndTwoRoundSumDevAlpha<1>;
+}
+
+extern "C" void* padded_hadamard_fix2_and_two_round_sum_dev_alpha() {
+    return (void*)paddedHadamardFixAndTwoRoundSumDevAlpha<2>;
 }
 
 extern "C" void* padded_hadamard_fix_and_sum() { return (void*)paddedHadamardFixAndSum; }

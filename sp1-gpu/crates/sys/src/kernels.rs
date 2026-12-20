@@ -245,8 +245,14 @@ extern "C" {
     pub fn jagged_two_round_sum_after_two() -> KernelPtr;
     pub fn jagged_two_round_sum_after_two_factored() -> KernelPtr;
     pub fn jagged_four_round_fix_and_sum() -> KernelPtr;
+    pub fn jagged_four_round_fix_and_two_round_sum() -> KernelPtr;
     pub fn jagged_fold_eq_z_row_2() -> KernelPtr;
     pub fn jagged_sumcheck_fused_tail_duplex() -> KernelPtr;
+    pub fn jagged_sumcheck_fused_tail_duplex_from_state() -> KernelPtr;
+    pub fn jagged_step_two_round_duplex() -> KernelPtr;
+    pub fn padded_hadamard_fix_one_dev_alpha() -> KernelPtr;
+    pub fn padded_hadamard_fix1_and_two_round_sum_dev_alpha() -> KernelPtr;
+    pub fn padded_hadamard_fix2_and_two_round_sum_dev_alpha() -> KernelPtr;
     pub fn padded_hadamard_fix_and_sum() -> KernelPtr;
 
     // Populate restrict eq

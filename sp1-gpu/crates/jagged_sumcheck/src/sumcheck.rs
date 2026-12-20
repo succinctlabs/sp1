@@ -5,11 +5,15 @@ use sp1_gpu_cudart::{
     args, cuda_sm_count,
     sys::kernels::{
         jagged_fold_eq_z_row_2, jagged_four_round_fix_and_sum,
-        jagged_four_round_sum_as_poly_factored, jagged_short_blocks_after_two,
-        jagged_sumcheck_fused_tail_duplex, jagged_two_round_fix_and_sum,
+        jagged_four_round_fix_and_two_round_sum, jagged_four_round_sum_as_poly_factored,
+        jagged_short_blocks_after_two, jagged_step_two_round_duplex, jagged_sumcheck_fused_tail_duplex,
+        jagged_sumcheck_fused_tail_duplex_from_state, jagged_two_round_fix_and_sum,
         jagged_two_round_sum_after_two, jagged_two_round_sum_after_two_factored,
         jagged_two_round_sum_as_poly, jagged_two_round_sum_as_poly_factored,
-        mle_fix_last_variable_koala_bear_ext_ext_zero_padding, padded_hadamard_fix_and_sum,
+        mle_fix_last_variable_koala_bear_ext_ext_zero_padding,
+        padded_hadamard_fix1_and_two_round_sum_dev_alpha,
+        padded_hadamard_fix2_and_two_round_sum_dev_alpha, padded_hadamard_fix_and_sum,
+        padded_hadamard_fix_one_dev_alpha,
     },
     DeviceBuffer, DeviceMle, DeviceTensor, TaskScope,
 };
@@ -460,7 +464,7 @@ fn short_blocks_after_two<'a>(
     result
 }
 
-const JAGGED_FUSED_MAX_ROUNDS: usize = 24;
+const JAGGED_FUSED_MAX_ROUNDS: usize = 32;
 const JAGGED_FUSED_MAX_LEN: usize = 16384;
 const JAGGED_FUSED_HALF_STRIDE: usize = 8192;
 
@@ -472,6 +476,15 @@ struct PackedDuplexState {
     output_buffer: [Felt; 8],
     in_len: u32,
     out_len: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JaggedDuplexStateC {
+    alpha0: Ext,
+    alpha1: Ext,
+    claim: Ext,
+    ch: PackedDuplexState,
 }
 
 impl PackedDuplexState {
@@ -877,6 +890,327 @@ fn derive_two_rounds_from_grid<C: FieldChallenger<Felt>>(
     (alpha_a, alpha_b, next_claim)
 }
 
+/// Completes rounds `5..num_variables` entirely on device starting from the 4-round direct fold:
+/// `jaggedFourRoundFixAndTwoRoundSum` folds `alpha_1..alpha_4` into `(p, q)` at 1/16th size and
+/// accumulates 2-round lookahead sums for rounds 5 & 6; `jaggedStepTwoRoundDuplex` derives both
+/// challenges on device; subsequent `paddedHadamardFixAndTwoRoundSumDevAlpha<2>` steps shrink 4×
+/// per launch (skipping the `L/2` write completely!) until `cur_len <= 16384`; and
+/// `jaggedSumcheckFusedTailDuplexFromState` finishes all remaining rounds in one block with a
+/// single final D2H transfer.
+struct FourRoundDuplexArgs<'a, 'b> {
+    poly: JaggedFirstRoundPoly<'a>,
+    alphas: [Ext; 4],
+    eq_z_row_4: Option<&'b Buffer<Ext, TaskScope>>,
+    factored: Option<&'b FactoredEqRow>,
+    claim: Ext,
+    claim_after_4: Ext,
+    log_stacking_height: usize,
+}
+
+fn finish_from_four_round_duplex(
+    cfg: FourRoundDuplexArgs<'_, '_>,
+    duplex: &mut KoalaBearDuplexChallenger,
+    mut univariate_poly_msgs: Vec<UnivariatePolynomial<Ext>>,
+    mut point: Vec<Ext>,
+) -> (PartialSumcheckProof<Ext>, Vec<Ext>, DeviceBuffer<Ext>) {
+    let FourRoundDuplexArgs {
+        poly,
+        alphas,
+        eq_z_row_4,
+        factored,
+        claim,
+        claim_after_4,
+        log_stacking_height,
+    } = cfg;
+    let [alpha_1, alpha_2, alpha_3, alpha_4] = alphas;
+    let task = poly.base.backend().clone();
+    let num_variables = poly.total_number_of_variables;
+    let height = poly.height;
+    assert_eq!(height % 16, 0, "the jagged poly height must be a multiple of 16");
+    let total_rem = num_variables as usize - 4;
+
+    let mut stacked_evals = DeviceBuffer::with_capacity_in(
+        1 << (num_variables as usize - log_stacking_height),
+        task.clone(),
+    );
+
+    let init_state = JaggedDuplexStateC {
+        alpha0: Ext::zero(),
+        alpha1: Ext::zero(),
+        claim: claim_after_4,
+        ch: PackedDuplexState::from_challenger(duplex),
+    };
+    let init_state_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            (&init_state as *const JaggedDuplexStateC) as *const u8,
+            std::mem::size_of::<JaggedDuplexStateC>(),
+        )
+    };
+    let mut d_state = DeviceBuffer::from_host_slice(init_state_bytes, &task).unwrap().into_inner();
+    let mut out_bytes = Buffer::<u8, TaskScope>::with_capacity_in(
+        std::mem::size_of::<JaggedFusedTailOutputC>(),
+        task.clone(),
+    );
+    unsafe {
+        out_bytes.assume_init();
+    }
+    let out_ptr = out_bytes.as_mut_ptr() as *mut JaggedFusedTailOutputC;
+    let d_state_ptr = d_state.as_mut_ptr() as *mut JaggedDuplexStateC;
+
+    const BLOCK_SIZE: usize = 256;
+    let max_grid = sm_wave_grid_cap(4);
+    let mut partials = Tensor::<Ext, TaskScope>::with_sizes_in([8, max_grid], task.clone());
+    unsafe {
+        partials.assume_init();
+    }
+
+    // Materialize (p, q) at 1/16th of dense size and accumulate 2-round lookahead sums (rounds 5 & 6).
+    let output_height = height >> 3;
+    let mut output_p: Tensor<Ext, TaskScope> =
+        Tensor::with_sizes_in([1, output_height], task.clone());
+    let mut output_q: Tensor<Ext, TaskScope> =
+        Tensor::with_sizes_in([1, output_height], task.clone());
+    let total_iters = height >> 4;
+    let grid_x = total_iters.div_ceil(BLOCK_SIZE * 2).clamp(1, max_grid);
+    let eq_z_row_4_ptr = eq_z_row_4.map_or(std::ptr::null(), |b| b.as_ptr());
+    let num_cols: u32 = poly.base.start_indices.len().saturating_sub(1) as u32;
+    let (eq_mid64, eq_hi, scale1234) =
+        factored.map_or((std::ptr::null(), std::ptr::null(), Ext::zero()), |f| {
+            let s12 = f.scale12(alpha_1, alpha_2);
+            (f.mid64_ptr(), f.hi_p2_ptr(), f.scale1234(s12, alpha_3, alpha_4))
+        });
+
+    unsafe {
+        output_p.assume_init();
+        output_q.assume_init();
+        let args = args!(
+            partials.as_mut_ptr(),
+            poly.as_ptr(),
+            output_p.as_mut_ptr(),
+            output_q.as_mut_ptr(),
+            alpha_1,
+            alpha_2,
+            alpha_3,
+            alpha_4,
+            eq_z_row_4_ptr,
+            num_cols,
+            eq_mid64,
+            eq_hi,
+            scale1234
+        );
+        task.launch_kernel(jagged_four_round_fix_and_two_round_sum(), grid_x, BLOCK_SIZE, &args, 0)
+            .unwrap();
+        let num_blocks_u32 = grid_x as u32;
+        let round_offset_0: u32 = 0;
+        let step_args =
+            args!(partials.as_ptr(), num_blocks_u32, round_offset_0, d_state_ptr, out_ptr);
+        task.launch_kernel(jagged_step_two_round_duplex(), 1usize, BLOCK_SIZE, &step_args, 0)
+            .unwrap();
+    }
+
+    let mut p = Mle::new(output_p);
+    let mut q = Mle::new(output_q);
+    let mut sc_round: usize = 6;
+    let mut round_offset: u32 = 2;
+    let mut stacked_snapshotted = false;
+
+    // Repeated 4x shrink steps (FIX_ROUNDS = 2) until `cur_len <= 16384`.
+    while p.guts().sizes()[1] > JAGGED_FUSED_MAX_LEN && (num_variables as usize - sc_round) >= 2 {
+        let in_len = p.guts().sizes()[1];
+        if !stacked_snapshotted && log_stacking_height + 1 == sc_round {
+            let mid_len = in_len.div_ceil(2);
+            let mut mid_p: Tensor<Ext, TaskScope> =
+                Tensor::with_sizes_in([1, mid_len], task.clone());
+            let mut mid_q: Tensor<Ext, TaskScope> =
+                Tensor::with_sizes_in([1, mid_len], task.clone());
+            let grid_mid = (in_len >> 6).div_ceil(8).clamp(1, max_grid);
+            unsafe {
+                mid_p.assume_init();
+                mid_q.assume_init();
+                let args = args!(
+                    p.guts().as_ptr(),
+                    q.guts().as_ptr(),
+                    mid_p.as_mut_ptr(),
+                    mid_q.as_mut_ptr(),
+                    d_state_ptr as *const JaggedDuplexStateC,
+                    in_len
+                );
+                task.launch_kernel(
+                    padded_hadamard_fix_one_dev_alpha(),
+                    grid_mid,
+                    BLOCK_SIZE,
+                    &args,
+                    0,
+                )
+                .unwrap();
+            }
+            stacked_evals.extend_from_device_slice(mid_p.as_buffer()).unwrap();
+            stacked_snapshotted = true;
+
+            let out_len = mid_len.div_ceil(2);
+            let mut next_p: Tensor<Ext, TaskScope> =
+                Tensor::with_sizes_in([1, out_len], task.clone());
+            let mut next_q: Tensor<Ext, TaskScope> =
+                Tensor::with_sizes_in([1, out_len], task.clone());
+            let grid_x = (mid_len >> 6).div_ceil(8).clamp(1, max_grid);
+            let alpha_slot: u32 = 1;
+            unsafe {
+                next_p.assume_init();
+                next_q.assume_init();
+                let args = args!(
+                    mid_p.as_ptr(),
+                    mid_q.as_ptr(),
+                    next_p.as_mut_ptr(),
+                    next_q.as_mut_ptr(),
+                    d_state_ptr as *const JaggedDuplexStateC,
+                    alpha_slot,
+                    partials.as_mut_ptr(),
+                    mid_len
+                );
+                task.launch_kernel(
+                    padded_hadamard_fix1_and_two_round_sum_dev_alpha(),
+                    grid_x,
+                    BLOCK_SIZE,
+                    &args,
+                    0,
+                )
+                .unwrap();
+                let num_blocks_u32 = grid_x as u32;
+                let step_args =
+                    args!(partials.as_ptr(), num_blocks_u32, round_offset, d_state_ptr, out_ptr);
+                task.launch_kernel(
+                    jagged_step_two_round_duplex(),
+                    1usize,
+                    BLOCK_SIZE,
+                    &step_args,
+                    0,
+                )
+                .unwrap();
+            }
+            p = Mle::new(next_p);
+            q = Mle::new(next_q);
+        } else {
+            let out_len = in_len.div_ceil(4);
+            let mut next_p: Tensor<Ext, TaskScope> =
+                Tensor::with_sizes_in([1, out_len], task.clone());
+            let mut next_q: Tensor<Ext, TaskScope> =
+                Tensor::with_sizes_in([1, out_len], task.clone());
+            let grid_x = (in_len >> 7).div_ceil(8).clamp(1, max_grid);
+            let alpha_slot: u32 = 0;
+            unsafe {
+                next_p.assume_init();
+                next_q.assume_init();
+                let args = args!(
+                    p.guts().as_ptr(),
+                    q.guts().as_ptr(),
+                    next_p.as_mut_ptr(),
+                    next_q.as_mut_ptr(),
+                    d_state_ptr as *const JaggedDuplexStateC,
+                    alpha_slot,
+                    partials.as_mut_ptr(),
+                    in_len
+                );
+                task.launch_kernel(
+                    padded_hadamard_fix2_and_two_round_sum_dev_alpha(),
+                    grid_x,
+                    BLOCK_SIZE,
+                    &args,
+                    0,
+                )
+                .unwrap();
+                let num_blocks_u32 = grid_x as u32;
+                let step_args =
+                    args!(partials.as_ptr(), num_blocks_u32, round_offset, d_state_ptr, out_ptr);
+                task.launch_kernel(
+                    jagged_step_two_round_duplex(),
+                    1usize,
+                    BLOCK_SIZE,
+                    &step_args,
+                    0,
+                )
+                .unwrap();
+            }
+            if !stacked_snapshotted && sc_round == log_stacking_height {
+                stacked_evals.extend_from_device_slice(next_p.as_buffer()).unwrap();
+                stacked_snapshotted = true;
+            }
+            p = Mle::new(next_p);
+            q = Mle::new(next_q);
+        }
+        sc_round += 2;
+        round_offset += 2;
+    }
+
+    // Finish all remaining rounds (<= 16384 elements) in one single-block kernel from `d_state`.
+    let cur_len = p.guts().sizes()[1];
+    debug_assert!(cur_len <= JAGGED_FUSED_MAX_LEN);
+    let rem_rounds = num_variables as usize - sc_round;
+    let prefix_snapshot: u32 =
+        if !stacked_snapshotted && log_stacking_height + 1 == sc_round { 1 } else { 0 };
+    let snapshot_round: i32 =
+        if !stacked_snapshotted && prefix_snapshot == 0 && log_stacking_height >= sc_round {
+            (log_stacking_height - sc_round) as i32
+        } else {
+            -1
+        };
+    let stacked_ptr = if prefix_snapshot != 0 || snapshot_round >= 0 {
+        stacked_evals.as_mut_ptr()
+    } else {
+        std::ptr::null_mut()
+    };
+    let mut scratch =
+        Buffer::<Ext, TaskScope>::with_capacity_in(4 * JAGGED_FUSED_HALF_STRIDE, task.clone());
+    unsafe {
+        scratch.assume_init();
+        let args = args!(
+            p.guts().as_ptr(),
+            q.guts().as_ptr(),
+            cur_len as u32,
+            rem_rounds as u32,
+            round_offset,
+            prefix_snapshot,
+            snapshot_round,
+            stacked_ptr,
+            d_state_ptr as *const JaggedDuplexStateC,
+            scratch.as_mut_ptr(),
+            out_ptr
+        );
+        task.launch_kernel(
+            jagged_sumcheck_fused_tail_duplex_from_state(),
+            1usize,
+            BLOCK_SIZE,
+            &args,
+            0,
+        )
+        .unwrap();
+    }
+
+    let host_bytes = unsafe { out_bytes.copy_into_host_vec() };
+    let out: JaggedFusedTailOutputC = unsafe {
+        std::ptr::read_unaligned(host_bytes.as_ptr() as *const JaggedFusedTailOutputC)
+    };
+    if prefix_snapshot != 0 || snapshot_round >= 0 {
+        unsafe {
+            stacked_evals.set_len(out.snapshot_len as usize);
+        }
+    }
+    for r in 0..total_rem {
+        univariate_poly_msgs.push(UnivariatePolynomial::new(vec![
+            out.polys[r * 3],
+            out.polys[r * 3 + 1],
+            out.polys[r * 3 + 2],
+        ]));
+        point.insert(0, out.alphas[r]);
+    }
+    out.challenger.write_back(duplex);
+    let proof = PartialSumcheckProof {
+        univariate_polys: univariate_poly_msgs,
+        claimed_sum: claim,
+        point_and_eval: (point.into(), out.final_claim),
+    };
+    (proof, vec![out.p_eval, out.q_eval], stacked_evals)
+}
+
 /// Runs the jagged sumcheck. In addition to the sumcheck proof, also returns intermediately-computed
 /// evals needed for the later stacked PCS. This requires passing in the log stacking height
 pub fn jagged_sumcheck<C>(
@@ -981,7 +1315,27 @@ where
         );
 
         // Pass 2 (only second pass over base trace!): fold all 4 challenges directly into (p, q)
-        // at 1/16th of dense size and produce round 5's univariate polynomial in registers.
+        // at 1/16th of dense size and complete rounds 5..num_variables entirely on device.
+        if num_variables >= 6 && (num_variables as usize - 4) <= JAGGED_FUSED_MAX_ROUNDS {
+            if let Some(duplex) =
+                (challenger as &mut dyn Any).downcast_mut::<KoalaBearDuplexChallenger>()
+            {
+                return finish_from_four_round_duplex(
+                    FourRoundDuplexArgs {
+                        poly,
+                        alphas: [alpha_1, alpha_2, alpha_3, alpha_4],
+                        eq_z_row_4: None,
+                        factored: Some(f),
+                        claim,
+                        claim_after_4,
+                        log_stacking_height,
+                    },
+                    duplex,
+                    univariate_poly_msgs,
+                    point,
+                );
+            }
+        }
         let (uni_poly, p, q) = fix_four_and_sum_fifth_round(
             poly,
             [alpha_1, alpha_2, alpha_3, alpha_4],
@@ -1036,7 +1390,27 @@ where
                 .and_then(|b2| fold_eq_z_row_2(b2.as_ptr(), b2.len(), alpha_3, alpha_4, &task));
 
             // Pass 3: fold all 4 challenges directly into (p, q) at 1/16th of dense size and
-            // produce round 5's univariate polynomial in registers.
+            // complete rounds 5..num_variables entirely on device.
+            if num_variables >= 6 && (num_variables as usize - 4) <= JAGGED_FUSED_MAX_ROUNDS {
+                if let Some(duplex) =
+                    (challenger as &mut dyn Any).downcast_mut::<KoalaBearDuplexChallenger>()
+                {
+                    return finish_from_four_round_duplex(
+                        FourRoundDuplexArgs {
+                            poly,
+                            alphas: [alpha_1, alpha_2, alpha_3, alpha_4],
+                            eq_z_row_4: eq_z_row_4.as_ref(),
+                            factored: factored.as_ref(),
+                            claim,
+                            claim_after_4,
+                            log_stacking_height,
+                        },
+                        duplex,
+                        univariate_poly_msgs,
+                        point,
+                    );
+                }
+            }
             let (uni_poly, p, q) = fix_four_and_sum_fifth_round(
                 poly,
                 [alpha_1, alpha_2, alpha_3, alpha_4],
@@ -1068,6 +1442,319 @@ where
         1 << (num_variables as usize - log_stacking_height),
         task.clone(),
     );
+
+    let total_rem = num_variables as usize - start_round;
+    if p.guts().sizes()[1] > JAGGED_FUSED_MAX_LEN
+        && total_rem >= 2
+        && total_rem <= JAGGED_FUSED_MAX_ROUNDS
+    {
+        if let Some(duplex) =
+            (challenger as &mut dyn Any).downcast_mut::<KoalaBearDuplexChallenger>()
+        {
+            let init_claim = univariate_poly_msgs.last().unwrap().eval_at_point(alpha);
+            let init_state = JaggedDuplexStateC {
+                alpha0: alpha,
+                alpha1: Ext::zero(),
+                claim: init_claim,
+                ch: PackedDuplexState::from_challenger(duplex),
+            };
+            let init_state_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    (&init_state as *const JaggedDuplexStateC) as *const u8,
+                    std::mem::size_of::<JaggedDuplexStateC>(),
+                )
+            };
+            let mut d_state =
+                DeviceBuffer::from_host_slice(init_state_bytes, &task).unwrap().into_inner();
+            let mut out_bytes = Buffer::<u8, TaskScope>::with_capacity_in(
+                std::mem::size_of::<JaggedFusedTailOutputC>(),
+                task.clone(),
+            );
+            unsafe {
+                out_bytes.assume_init();
+            }
+            let out_ptr = out_bytes.as_mut_ptr() as *mut JaggedFusedTailOutputC;
+            let d_state_ptr = d_state.as_mut_ptr() as *mut JaggedDuplexStateC;
+
+            const BLOCK_SIZE: usize = 256;
+            let max_grid = sm_wave_grid_cap(4);
+            let mut partials = Tensor::<Ext, TaskScope>::with_sizes_in([8, max_grid], task.clone());
+            unsafe {
+                partials.assume_init();
+            }
+
+            let mut sc_round = start_round;
+            let mut round_offset: u32 = 0;
+            let mut stacked_snapshotted = false;
+
+            // Step 1 (FIX_ROUNDS = 1): fix `d_state.alpha0` (`cur_len -> out_len`) and compute
+            // 2-round lookahead sums for rounds `sc_round` and `sc_round + 1` on device.
+            {
+                let in_len = p.guts().sizes()[1];
+                let out_len = in_len.div_ceil(2);
+                let mut next_p: Tensor<Ext, TaskScope> =
+                    Tensor::with_sizes_in([1, out_len], task.clone());
+                let mut next_q: Tensor<Ext, TaskScope> =
+                    Tensor::with_sizes_in([1, out_len], task.clone());
+                let grid_x = (in_len >> 6).div_ceil(8).clamp(1, max_grid);
+                let alpha_slot: u32 = 0;
+                unsafe {
+                    next_p.assume_init();
+                    next_q.assume_init();
+                    let args = args!(
+                        p.guts().as_ptr(),
+                        q.guts().as_ptr(),
+                        next_p.as_mut_ptr(),
+                        next_q.as_mut_ptr(),
+                        d_state_ptr as *const JaggedDuplexStateC,
+                        alpha_slot,
+                        partials.as_mut_ptr(),
+                        in_len
+                    );
+                    task.launch_kernel(
+                        padded_hadamard_fix1_and_two_round_sum_dev_alpha(),
+                        grid_x,
+                        BLOCK_SIZE,
+                        &args,
+                        0,
+                    )
+                    .unwrap();
+                    let num_blocks_u32 = grid_x as u32;
+                    let step_args =
+                        args!(partials.as_ptr(), num_blocks_u32, round_offset, d_state_ptr, out_ptr);
+                    task.launch_kernel(
+                        jagged_step_two_round_duplex(),
+                        1usize,
+                        BLOCK_SIZE,
+                        &step_args,
+                        0,
+                    )
+                    .unwrap();
+                }
+                if sc_round == log_stacking_height {
+                    stacked_evals.extend_from_device_slice(next_p.as_buffer()).unwrap();
+                    stacked_snapshotted = true;
+                }
+                p = Mle::new(next_p);
+                q = Mle::new(next_q);
+                sc_round += 2;
+                round_offset += 2;
+            }
+
+            // Subsequent steps (FIX_ROUNDS = 2, 4x shrink per step) until `cur_len <= 16384`.
+            while p.guts().sizes()[1] > JAGGED_FUSED_MAX_LEN
+                && (num_variables as usize - sc_round) >= 2
+            {
+                let in_len = p.guts().sizes()[1];
+                if !stacked_snapshotted && log_stacking_height + 1 == sc_round {
+                    // `log_stacking_height == sc_round - 1` would be skipped by a 2-variable fold;
+                    // fix `alpha0` first to snapshot `stacked_evals`, then fix `alpha1` + lookahead.
+                    let mid_len = in_len.div_ceil(2);
+                    let mut mid_p: Tensor<Ext, TaskScope> =
+                        Tensor::with_sizes_in([1, mid_len], task.clone());
+                    let mut mid_q: Tensor<Ext, TaskScope> =
+                        Tensor::with_sizes_in([1, mid_len], task.clone());
+                    let grid_mid = (in_len >> 6).div_ceil(8).clamp(1, max_grid);
+                    unsafe {
+                        mid_p.assume_init();
+                        mid_q.assume_init();
+                        let args = args!(
+                            p.guts().as_ptr(),
+                            q.guts().as_ptr(),
+                            mid_p.as_mut_ptr(),
+                            mid_q.as_mut_ptr(),
+                            d_state_ptr as *const JaggedDuplexStateC,
+                            in_len
+                        );
+                        task.launch_kernel(
+                            padded_hadamard_fix_one_dev_alpha(),
+                            grid_mid,
+                            BLOCK_SIZE,
+                            &args,
+                            0,
+                        )
+                        .unwrap();
+                    }
+                    stacked_evals.extend_from_device_slice(mid_p.as_buffer()).unwrap();
+                    stacked_snapshotted = true;
+
+                    let out_len = mid_len.div_ceil(2);
+                    let mut next_p: Tensor<Ext, TaskScope> =
+                        Tensor::with_sizes_in([1, out_len], task.clone());
+                    let mut next_q: Tensor<Ext, TaskScope> =
+                        Tensor::with_sizes_in([1, out_len], task.clone());
+                    let grid_x = (mid_len >> 6).div_ceil(8).clamp(1, max_grid);
+                    let alpha_slot: u32 = 1;
+                    unsafe {
+                        next_p.assume_init();
+                        next_q.assume_init();
+                        let args = args!(
+                            mid_p.as_ptr(),
+                            mid_q.as_ptr(),
+                            next_p.as_mut_ptr(),
+                            next_q.as_mut_ptr(),
+                            d_state_ptr as *const JaggedDuplexStateC,
+                            alpha_slot,
+                            partials.as_mut_ptr(),
+                            mid_len
+                        );
+                        task.launch_kernel(
+                            padded_hadamard_fix1_and_two_round_sum_dev_alpha(),
+                            grid_x,
+                            BLOCK_SIZE,
+                            &args,
+                            0,
+                        )
+                        .unwrap();
+                        let num_blocks_u32 = grid_x as u32;
+                        let step_args = args!(
+                            partials.as_ptr(),
+                            num_blocks_u32,
+                            round_offset,
+                            d_state_ptr,
+                            out_ptr
+                        );
+                        task.launch_kernel(
+                            jagged_step_two_round_duplex(),
+                            1usize,
+                            BLOCK_SIZE,
+                            &step_args,
+                            0,
+                        )
+                        .unwrap();
+                    }
+                    p = Mle::new(next_p);
+                    q = Mle::new(next_q);
+                } else {
+                    let out_len = in_len.div_ceil(4);
+                    let mut next_p: Tensor<Ext, TaskScope> =
+                        Tensor::with_sizes_in([1, out_len], task.clone());
+                    let mut next_q: Tensor<Ext, TaskScope> =
+                        Tensor::with_sizes_in([1, out_len], task.clone());
+                    let grid_x = (in_len >> 7).div_ceil(8).clamp(1, max_grid);
+                    let alpha_slot: u32 = 0;
+                    unsafe {
+                        next_p.assume_init();
+                        next_q.assume_init();
+                        let args = args!(
+                            p.guts().as_ptr(),
+                            q.guts().as_ptr(),
+                            next_p.as_mut_ptr(),
+                            next_q.as_mut_ptr(),
+                            d_state_ptr as *const JaggedDuplexStateC,
+                            alpha_slot,
+                            partials.as_mut_ptr(),
+                            in_len
+                        );
+                        task.launch_kernel(
+                            padded_hadamard_fix2_and_two_round_sum_dev_alpha(),
+                            grid_x,
+                            BLOCK_SIZE,
+                            &args,
+                            0,
+                        )
+                        .unwrap();
+                        let num_blocks_u32 = grid_x as u32;
+                        let step_args = args!(
+                            partials.as_ptr(),
+                            num_blocks_u32,
+                            round_offset,
+                            d_state_ptr,
+                            out_ptr
+                        );
+                        task.launch_kernel(
+                            jagged_step_two_round_duplex(),
+                            1usize,
+                            BLOCK_SIZE,
+                            &step_args,
+                            0,
+                        )
+                        .unwrap();
+                    }
+                    if !stacked_snapshotted && sc_round == log_stacking_height {
+                        stacked_evals.extend_from_device_slice(next_p.as_buffer()).unwrap();
+                        stacked_snapshotted = true;
+                    }
+                    p = Mle::new(next_p);
+                    q = Mle::new(next_q);
+                }
+                sc_round += 2;
+                round_offset += 2;
+            }
+
+            // Finish all remaining rounds (<= 16384 elements) in one single-block kernel from `d_state`.
+            let cur_len = p.guts().sizes()[1];
+            debug_assert!(cur_len <= JAGGED_FUSED_MAX_LEN);
+            let rem_rounds = num_variables as usize - sc_round;
+            let prefix_snapshot: u32 =
+                if !stacked_snapshotted && log_stacking_height + 1 == sc_round { 1 } else { 0 };
+            let snapshot_round: i32 =
+                if !stacked_snapshotted && prefix_snapshot == 0 && log_stacking_height >= sc_round {
+                    (log_stacking_height - sc_round) as i32
+                } else {
+                    -1
+                };
+            let stacked_ptr = if prefix_snapshot != 0 || snapshot_round >= 0 {
+                stacked_evals.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
+            let mut scratch = Buffer::<Ext, TaskScope>::with_capacity_in(
+                4 * JAGGED_FUSED_HALF_STRIDE,
+                task.clone(),
+            );
+            unsafe {
+                scratch.assume_init();
+                let args = args!(
+                    p.guts().as_ptr(),
+                    q.guts().as_ptr(),
+                    cur_len as u32,
+                    rem_rounds as u32,
+                    round_offset,
+                    prefix_snapshot,
+                    snapshot_round,
+                    stacked_ptr,
+                    d_state_ptr as *const JaggedDuplexStateC,
+                    scratch.as_mut_ptr(),
+                    out_ptr
+                );
+                task.launch_kernel(
+                    jagged_sumcheck_fused_tail_duplex_from_state(),
+                    1usize,
+                    BLOCK_SIZE,
+                    &args,
+                    0,
+                )
+                .unwrap();
+            }
+
+            let host_bytes = unsafe { out_bytes.copy_into_host_vec() };
+            let out: JaggedFusedTailOutputC = unsafe {
+                std::ptr::read_unaligned(host_bytes.as_ptr() as *const JaggedFusedTailOutputC)
+            };
+            if prefix_snapshot != 0 || snapshot_round >= 0 {
+                unsafe {
+                    stacked_evals.set_len(out.snapshot_len as usize);
+                }
+            }
+            for r in 0..total_rem {
+                univariate_poly_msgs.push(UnivariatePolynomial::new(vec![
+                    out.polys[r * 3],
+                    out.polys[r * 3 + 1],
+                    out.polys[r * 3 + 2],
+                ]));
+                point.insert(0, out.alphas[r]);
+            }
+            out.challenger.write_back(duplex);
+            let proof = PartialSumcheckProof {
+                univariate_polys: univariate_poly_msgs,
+                claimed_sum: claim,
+                point_and_eval: (point.into(), out.final_claim),
+            };
+            return (proof, vec![out.p_eval, out.q_eval], stacked_evals);
+        }
+    }
+
     let mut fused_done: Option<(Ext, Ext, Ext)> = None;
     for sc_round in start_round..num_variables as usize {
         // Get the round claims from the last round's univariate poly messages.
@@ -1308,6 +1995,146 @@ mod tests {
                 assert_eq!(proof_opt.point_and_eval, proof_ref.point_and_eval);
                 assert_eq!(evals_opt, evals_ref);
                 assert_eq!(stacked_opt.to_host().unwrap(), stacked_ref.to_host().unwrap());
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_jagged_sumcheck_two_round_duplex_matches_exact() {
+        use slop_challenger::{CanObserve, CanSample, CanSampleBits};
+
+        struct RefChallenger(KoalaBearDuplexChallenger);
+
+        impl CanObserve<Felt> for RefChallenger {
+            fn observe(&mut self, value: Felt) {
+                self.0.observe(value);
+            }
+        }
+        impl CanSample<Felt> for RefChallenger {
+            fn sample(&mut self) -> Felt {
+                self.0.sample()
+            }
+        }
+        impl CanSampleBits<usize> for RefChallenger {
+            fn sample_bits(&mut self, bits: usize) -> usize {
+                self.0.sample_bits(bits)
+            }
+        }
+        impl FieldChallenger<Felt> for RefChallenger {}
+
+        run_sync_in_place(|scope| {
+            let mut rng = StdRng::seed_from_u64(0x114b_face);
+            // Each case has `total_rows / 16 > 16384` so the multi-block 2-round lookahead +
+            // on-device duplex chain is exercised across all snapshot positions and remainders:
+            //  - Case 1: `cur_len = 65536 -> 32768 -> 8192`, `log_stacking = 17` (inside tail)
+            //  - Case 2: `cur_len = 65536 -> 32768 -> 8192`, `log_stacking = 8` (prefix_snapshot at sc_round=9)
+            //  - Case 3: `cur_len = 65536 -> 32768 -> 8192`, `log_stacking = 7` (FIX_ROUNDS=2 snapshot)
+            //  - Case 4: `cur_len = 65536 -> 32768 -> 8192`, `log_stacking = 5` (FIX_ROUNDS=1 snapshot)
+            //  - Case 5: `cur_len = 32836 -> 16418 -> 4105` (non-pow2, non-mult-64/128 remainders!)
+            //            with `log_stacking = 6` (intermediate round skipped by FIX_ROUNDS=2!)
+            let cases: &[(usize, usize, &[usize])] = &[
+                (19, 17, &[524_288, 262_144, 262_144]),
+                (19, 8, &[524_288, 262_144, 262_144]),
+                (19, 7, &[524_288, 262_144, 262_144]),
+                (19, 5, &[524_288, 262_144, 262_144]),
+                (19, 6, &[262_144, 131_072, 131_072, 1_088]),
+            ];
+            for &(max_log_row_count, log_stacking_height, col_row_counts) in cases {
+                let total_rows: usize = col_row_counts.iter().sum();
+                assert_eq!(total_rows % (1 << log_stacking_height), 0);
+                let total_pairs = total_rows / 2;
+
+                let dense_host: Vec<Felt> = (0..total_rows).map(|_| rng.gen()).collect();
+                let mut col_index_host = Vec::with_capacity(total_pairs);
+                let mut start_indices_host = Vec::with_capacity(col_row_counts.len() + 1);
+                let mut col_heights_host = Vec::with_capacity(col_row_counts.len());
+                let mut pair_cursor = 0u32;
+                for (c, &rows) in col_row_counts.iter().enumerate() {
+                    start_indices_host.push(pair_cursor);
+                    let pairs = (rows / 2) as u32;
+                    col_heights_host.push(pairs);
+                    col_index_host.extend(std::iter::repeat_n(c as u32, pairs as usize));
+                    pair_cursor += pairs;
+                }
+                start_indices_host.push(pair_cursor);
+
+                let dense_dev =
+                    DeviceBuffer::from_host_slice(&dense_host, &scope).unwrap().into_inner();
+                let col_index_dev =
+                    DeviceBuffer::from_host_slice(&col_index_host, &scope).unwrap().into_inner();
+                let start_indices_dev = DeviceBuffer::from_host_slice(&start_indices_host, &scope)
+                    .unwrap()
+                    .into_inner();
+                let col_heights_dev =
+                    DeviceBuffer::from_host_slice(&col_heights_host, &scope).unwrap().into_inner();
+
+                let trace_dense = TraceDenseData {
+                    dense: dense_dev,
+                    preprocessed_offset: 0,
+                    preprocessed_cols: 0,
+                    preprocessed_padding: 0,
+                    main_padding: 0,
+                    prep_padding_col_count: 0,
+                    main_padding_col_count: 0,
+                    prep_padding_heights: Vec::new(),
+                    main_padding_heights: Vec::new(),
+                    preprocessed_table_index: BTreeMap::new(),
+                    main_table_index: BTreeMap::new(),
+                };
+                let jagged = JaggedTraceMle::new(
+                    trace_dense,
+                    col_index_dev,
+                    start_indices_dev,
+                    col_heights_dev,
+                );
+
+                let z_row: Point<Ext> = Point::rand(&mut rng, max_log_row_count as u32);
+                let z_col: Point<Ext> =
+                    Point::rand(&mut rng, col_row_counts.len().next_power_of_two().ilog2());
+
+                let eq_z_row_host = partial_lagrange_host(&z_row.to_vec());
+                let eq_z_col_host = partial_lagrange_host(&z_col.to_vec());
+
+                let mut claim = Ext::zero();
+                let mut idx = 0usize;
+                for (c, &rows) in col_row_counts.iter().enumerate() {
+                    for r in 0..rows {
+                        claim +=
+                            Ext::from_base(dense_host[idx]) * eq_z_col_host[c] * eq_z_row_host[r];
+                        idx += 1;
+                    }
+                }
+
+                let z_row_dev = DevicePoint::from_host(&z_row, &scope).unwrap();
+                let z_col_dev = DevicePoint::from_host(&z_col, &scope).unwrap();
+
+                // Reference round-by-round path (via RefChallenger, bypassing duplex chain).
+                let eq_col_ref = z_col_dev.partial_lagrange();
+                let eq_row_ref = z_row_dev.partial_lagrange();
+                let poly_ref = generate_jagged_sumcheck_poly(&jagged, eq_col_ref, eq_row_ref)
+                    .with_z_row(z_row.to_vec());
+                let mut ch_ref = RefChallenger(TestGC::default_challenger());
+                let (proof_ref, evals_ref, stacked_ref) =
+                    jagged_sumcheck(poly_ref, &mut ch_ref, claim, log_stacking_height);
+
+                // Optimized 2-round lookahead + on-device duplex chain.
+                let eq_col_opt = z_col_dev.partial_lagrange();
+                let eq_row_opt = z_row_dev.partial_lagrange();
+                let poly_opt = generate_jagged_sumcheck_poly(&jagged, eq_col_opt, eq_row_opt)
+                    .with_z_row(z_row.to_vec());
+                let mut ch_opt = TestGC::default_challenger();
+                let (proof_opt, evals_opt, stacked_opt) =
+                    jagged_sumcheck(poly_opt, &mut ch_opt, claim, log_stacking_height);
+
+                assert_eq!(proof_opt.univariate_polys, proof_ref.univariate_polys);
+                assert_eq!(proof_opt.point_and_eval, proof_ref.point_and_eval);
+                assert_eq!(evals_opt, evals_ref);
+                assert_eq!(stacked_opt.to_host().unwrap(), stacked_ref.to_host().unwrap());
+                assert_eq!(
+                    ch_opt.sample_ext_element::<Ext>(),
+                    ch_ref.sample_ext_element::<Ext>()
+                );
             }
         })
         .unwrap();

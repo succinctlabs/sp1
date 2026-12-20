@@ -11,8 +11,14 @@ extern "C" void* jagged_two_round_fix_and_sum();
 extern "C" void* jagged_two_round_sum_after_two();
 extern "C" void* jagged_two_round_sum_after_two_factored();
 extern "C" void* jagged_four_round_fix_and_sum();
+extern "C" void* jagged_four_round_fix_and_two_round_sum();
 extern "C" void* jagged_fold_eq_z_row_2();
 extern "C" void* jagged_sumcheck_fused_tail_duplex();
+extern "C" void* jagged_sumcheck_fused_tail_duplex_from_state();
+extern "C" void* jagged_step_two_round_duplex();
+extern "C" void* padded_hadamard_fix_one_dev_alpha();
+extern "C" void* padded_hadamard_fix1_and_two_round_sum_dev_alpha();
+extern "C" void* padded_hadamard_fix2_and_two_round_sum_dev_alpha();
 
 struct Hadamard {
     ext_t* p;
