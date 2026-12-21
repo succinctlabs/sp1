@@ -6,7 +6,9 @@ The secp256k1 native references are separate Cargo projects under `secp256k1/nat
 
 ## Compare guest cycles
 
-The [cycle workflow](../.github/workflows/patch-testing-cycles.yml) checks out the PR base and head by SHA. Each checkout installs its own `succinct` toolchain and runs the tests with the same fixed seed. The job summary shows the comparison. The `patch-testing-results` artifact contains both measurements and lists the commit and compiler versions in `toolchains.txt`.
+The [cycle workflow](../.github/workflows/patch-testing-cycles.yml) benchmarks the PR head, reruns its tests with a fresh seed, then checks out and benchmarks the base. Each revision installs its own `succinct` toolchain. Both benchmarks use the same fixed seed.
+
+The job summary compares completed benchmarks. The `patch-testing-results` artifact contains the measurements and lists commit SHAs and compiler versions in `toolchains.txt`. If the base fails, the job fails and the artifact still contains the completed head measurements.
 
 To check repeatability, run these commands from `patch-testing/` with the SP1 toolchain installed.
 
@@ -22,7 +24,7 @@ Use a fresh output file for each run. Each measurement records the seed and SHA-
 
 ## Replay a randomized correctness test
 
-After the comparison, CI runs the suite again on the PR head with a fresh seed. These tests can fail the job without changing the cycle report.
+CI logs the seed before running the randomized head tests. If they fail, CI still compares the completed benchmarks and uploads the measurements before marking the job as failed.
 
 To replay a run, check out the same commit and use the same toolchain. From `patch-testing/`, run the command from the job log. This example uses seed `42`.
 
