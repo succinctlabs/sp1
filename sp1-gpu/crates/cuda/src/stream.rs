@@ -108,6 +108,13 @@ impl CudaStream {
     fn synchronize(&self) -> Result<(), CudaError> {
         CudaError::result_from_ffi(unsafe { cuda_stream_synchronize(self.0) })
     }
+
+    /// Returns the raw `cudaStream_t` (`CUstream`) handle for launching CUDA Driver API kernels
+    /// on this stream.
+    #[inline]
+    pub fn raw_handle(&self) -> *mut c_void {
+        self.0 .0
+    }
 }
 
 impl Default for CudaStream {
