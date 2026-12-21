@@ -2,7 +2,6 @@ use std::{borrow::BorrowMut, mem::MaybeUninit};
 
 use hashbrown::HashMap;
 use itertools::Itertools;
-use rayon::prelude::*;
 use slop_air::BaseAir;
 use slop_algebra::PrimeField32;
 use sp1_core_executor::{
@@ -12,7 +11,10 @@ use sp1_core_executor::{
 use sp1_hypercube::{air::MachineAir, Word};
 use struct_reflection::StructReflectionHelper;
 
-use crate::{utils::next_multiple_of_32, TrustMode, UserMode};
+use crate::{
+    utils::{next_multiple_of_32, par_chunks_mut_enumerate, par_chunks_mut_enumerate_map},
+    TrustMode, UserMode,
+};
 
 use super::{JalrChip, JalrColumns};
 
@@ -66,7 +68,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for JalrChip<M> {
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * width) };
 
         if input.byte_lookups_deferred {
-            values.par_chunks_mut(chunk_size * width).enumerate().for_each(|(i, rows)| {
+            par_chunks_mut_enumerate(values, chunk_size * width, &|i, rows| {
                 let mut blu = ();
                 rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
                     let idx = i * chunk_size + j;
@@ -84,10 +86,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for JalrChip<M> {
                 });
             });
         } else {
-            let blu_events = values
-                .par_chunks_mut(chunk_size * width)
-                .enumerate()
-                .map(|(i, rows)| {
+            let blu_events =
+                par_chunks_mut_enumerate_map(values, chunk_size * width, &|i, rows| {
                     let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
                     rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
                         let idx = i * chunk_size + j;
@@ -105,8 +105,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for JalrChip<M> {
                         }
                     });
                     blu
-                })
-                .collect::<Vec<_>>();
+                });
 
             output.add_byte_lookup_events_from_maps(blu_events.iter().collect_vec());
         }

@@ -2,7 +2,6 @@ use std::{borrow::BorrowMut, mem::MaybeUninit};
 
 use slop_algebra::PrimeField32;
 use slop_keccak_air::{NUM_ROUNDS, RC, U64_LIMBS};
-use slop_maybe_rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 use sp1_core_executor::{
     events::{ByteLookupEvent, KeccakPermuteEvent, PrecompileEvent},
     ExecutionRecord, Program, SyscallCode,
@@ -24,7 +23,7 @@ const KECCAK_R: [[u32; 5]; 5] = [
     [27, 20, 39, 8, 14],
 ];
 
-#[inline(always)]
+#[inline]
 fn write_u64_bits<F: PrimeField32>(dst: &mut [F; 64], mut word: u64, bit_lut: [F; 2]) {
     for slot in dst.iter_mut() {
         *slot = bit_lut[(word & 1) as usize];
@@ -43,7 +42,7 @@ unsafe fn write_u64_bits_avx512(dst: *mut u32, word: u64, v_one: std::arch::x86_
     _mm512_storeu_si512(dst.add(48).cast(), _mm512_maskz_mov_epi32((word >> 48) as u16, v_one));
 }
 
-#[inline(always)]
+#[inline]
 fn write_u64_limbs<F: PrimeField32>(dst: &mut [F; U64_LIMBS], word: u64) {
     dst[0] = F::from_canonical_u16((word & 0xFFFF) as u16);
     dst[1] = F::from_canonical_u16(((word >> 16) & 0xFFFF) as u16);
@@ -336,8 +335,10 @@ impl<F: PrimeField32> MachineAir<F> for KeccakPermuteChip {
         let mut dummy_chunk = vec![F::zero(); NUM_ROUNDS * NUM_KECCAK_MEM_COLS];
         populate_keccak_perm_in_place(&mut dummy_chunk, [0; STATE_SIZE], None);
 
-        values.par_chunks_mut(chunk_size * NUM_KECCAK_MEM_COLS * NUM_ROUNDS).enumerate().for_each(
-            |(i, rows)| {
+        crate::utils::par_chunks_mut_enumerate(
+            values,
+            chunk_size * NUM_KECCAK_MEM_COLS * NUM_ROUNDS,
+            &|i, rows| {
                 let start_idx = i * chunk_size;
                 for (j, rounds) in rows.chunks_mut(NUM_ROUNDS * NUM_KECCAK_MEM_COLS).enumerate() {
                     let idx = start_idx + j;

@@ -34,6 +34,7 @@ const MAX_STACK_LIMBS: usize = 64;
 const MAX_STACK_WITNESS: usize = 128;
 
 impl<F: PrimeField32, P: FieldParameters> FieldInnerProductCols<F, P> {
+    #[inline(never)]
     pub fn populate(
         &mut self,
         record: &mut impl ByteRecord,

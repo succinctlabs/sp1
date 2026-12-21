@@ -5,7 +5,7 @@ use crate::{
         field::{field_op::FieldOpCols, range::FieldLtCols},
         AddrAddOperation, AddressSlicePageProtOperation, SyscallAddrOperation,
     },
-    utils::{limbs_to_words, next_multiple_of_32, zeroed_f_vec},
+    utils::{limbs_to_words, next_multiple_of_32, par_chunks_mut_enumerate, zeroed_f_vec},
     SupervisorMode, TrustMode, UserMode,
 };
 use core::{
@@ -86,6 +86,7 @@ impl<E: EllipticCurve + WeierstrassParameters, M: TrustMode> WeierstrassDoubleAs
         Self { _marker: PhantomData }
     }
 
+    #[inline(never)]
     fn populate_field_ops<F: PrimeField32>(
         blu_events: &mut impl ByteRecord,
         cols: &mut WeierstrassDoubleAssignCols<F, E::BaseField, M>,
@@ -300,7 +301,7 @@ impl<F: PrimeField32, E: EllipticCurve + WeierstrassParameters, M: TrustMode> Ma
         cols.p_access[num_words_field_element].populate(dummy_record_enum, &mut dummy_blu);
         Self::populate_field_ops(&mut dummy_blu, cols, zero, one);
 
-        values.par_chunks_mut(chunk_size * num_cols).enumerate().for_each(|(i, rows)| {
+        par_chunks_mut_enumerate(values, chunk_size * num_cols, &|i, rows| {
             rows.chunks_mut(num_cols).enumerate().for_each(|(j, row)| {
                 let idx = i * chunk_size + j;
                 if idx < events.len() {
@@ -348,6 +349,7 @@ impl<F: PrimeField32, E: EllipticCurve + WeierstrassParameters, M: TrustMode> Ma
 }
 
 impl<E: EllipticCurve + WeierstrassParameters, M: TrustMode> WeierstrassDoubleAssignChip<E, M> {
+    #[inline(never)]
     pub fn populate_row<F: PrimeField32>(
         event: &EllipticCurveDoubleEvent,
         cols: &mut WeierstrassDoubleAssignCols<F, E::BaseField, M>,

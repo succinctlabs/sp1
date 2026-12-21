@@ -14,8 +14,7 @@ use slop_air::{Air, AirBuilder, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
 use slop_maybe_rayon::prelude::{
-    IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator, ParallelSlice,
-    ParallelSliceMut,
+    IntoParallelRefIterator, ParallelIterator, ParallelSlice, ParallelSliceMut,
 };
 use sp1_core_executor::{
     events::{ByteLookupCounts, ByteRecord, GlobalInteractionEvent, MemoryInitializeFinalizeEvent},
@@ -194,8 +193,10 @@ impl<F: PrimeField32> MachineAir<F> for MemoryGlobalChip {
         };
 
         const CHUNK_ROWS: usize = 4096;
-        values.par_chunks_mut(CHUNK_ROWS * NUM_MEMORY_INIT_COLS).enumerate().for_each(
-            |(chunk_idx, chunk_values)| {
+        crate::utils::par_chunks_mut_enumerate(
+            values,
+            CHUNK_ROWS * NUM_MEMORY_INIT_COLS,
+            &|chunk_idx, chunk_values| {
                 let base_idx = chunk_idx * CHUNK_ROWS;
                 let chunk_rows = chunk_values.len() / NUM_MEMORY_INIT_COLS;
                 let mut inv_inputs = [F::zero(); 2 * CHUNK_ROWS];

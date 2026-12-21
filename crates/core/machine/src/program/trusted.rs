@@ -3,11 +3,14 @@ use core::{
     mem::{size_of, MaybeUninit},
 };
 
-use crate::{air::ProgramAirBuilder, program::InstructionCols, utils::next_multiple_of_32};
+use crate::{
+    air::ProgramAirBuilder,
+    program::InstructionCols,
+    utils::{next_multiple_of_32, par_chunk_ranges, par_chunks_mut_enumerate},
+};
 use slop_air::{Air, BaseAir, PairBuilder};
 use slop_algebra::PrimeField32;
 use slop_matrix::Matrix;
-use slop_maybe_rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 use sp1_core_executor::{ExecutionRecord, Program};
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::air::{MachineAir, SP1AirBuilder};
@@ -102,26 +105,24 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
         };
         let chunk_size = std::cmp::max((nb_rows + 1) / rayon::current_num_threads(), 256);
 
-        values.par_chunks_mut(chunk_size * NUM_PROGRAM_PREPROCESSED_COLS).enumerate().for_each(
-            |(i, rows)| {
-                rows.chunks_mut(NUM_PROGRAM_PREPROCESSED_COLS).enumerate().for_each(|(j, row)| {
-                    let mut idx = i * chunk_size + j;
-                    if idx >= nb_rows {
-                        idx = 0;
-                    }
-                    let cols: &mut ProgramPreprocessedCols<F> = row.borrow_mut();
-                    let pc = program.pc_base + idx as u64 * 4;
-                    assert!(pc < (1 << 48));
-                    cols.pc = [
-                        F::from_canonical_u16((pc & 0xFFFF) as u16),
-                        F::from_canonical_u16(((pc >> 16) & 0xFFFF) as u16),
-                        F::from_canonical_u16(((pc >> 32) & 0xFFFF) as u16),
-                    ];
-                    let instruction = program.instructions[idx];
-                    cols.instruction.populate(&instruction);
-                });
-            },
-        );
+        par_chunks_mut_enumerate(values, chunk_size * NUM_PROGRAM_PREPROCESSED_COLS, &|i, rows| {
+            rows.chunks_mut(NUM_PROGRAM_PREPROCESSED_COLS).enumerate().for_each(|(j, row)| {
+                let mut idx = i * chunk_size + j;
+                if idx >= nb_rows {
+                    idx = 0;
+                }
+                let cols: &mut ProgramPreprocessedCols<F> = row.borrow_mut();
+                let pc = program.pc_base + idx as u64 * 4;
+                assert!(pc < (1 << 48));
+                cols.pc = [
+                    F::from_canonical_u16((pc & 0xFFFF) as u16),
+                    F::from_canonical_u16(((pc >> 16) & 0xFFFF) as u16),
+                    F::from_canonical_u16(((pc >> 32) & 0xFFFF) as u16),
+                ];
+                let instruction = program.instructions[idx];
+                cols.instruction.populate(&instruction);
+            });
+        });
     }
 
     fn generate_dependencies(&self, _input: &ExecutionRecord, _output: &mut ExecutionRecord) {
@@ -135,7 +136,6 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
         buffer: &mut [MaybeUninit<F>],
     ) {
         use core::sync::atomic::{AtomicU32, Ordering};
-        use slop_maybe_rayon::prelude::ParallelSlice;
 
         let base = input.program.pc_base;
         let instructions = input.program.instructions.len();
@@ -143,7 +143,7 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
         let atomic_counts: &[AtomicU32] = &counts;
         let instr_len = instructions as u64;
 
-        #[inline(always)]
+        #[inline(never)]
         fn count_chunk<T>(
             chunk: &[T],
             pc_of: impl Fn(&T) -> u64,
@@ -181,7 +181,6 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
             }
         }
 
-        #[inline]
         fn count_slice<T: Sync>(
             slice: &[T],
             pc_of: impl Fn(&T) -> u64 + Sync,
@@ -190,8 +189,8 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
             counts: &[AtomicU32],
         ) {
             if slice.len() >= 8192 {
-                slice.par_chunks(8192).for_each(|chunk| {
-                    count_chunk(chunk, &pc_of, base, instr_len, counts);
+                par_chunk_ranges(slice.len(), 8192, &|_, start, end| {
+                    count_chunk(&slice[start..end], &pc_of, base, instr_len, counts);
                 });
             } else if !slice.is_empty() {
                 count_chunk(slice, &pc_of, base, instr_len, counts);
@@ -236,16 +235,15 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
         let padded_rows = <Self as MachineAir<F>>::num_rows(self, input).unwrap();
         const _: () = assert!(NUM_PROGRAM_MULT_COLS == 1);
         let zero = F::zero();
-        buffer[..instructions].par_chunks_mut(16384).zip(atomic_counts.par_chunks(16384)).for_each(
-            |(rows, cnts)| {
-                for (row, count) in rows.iter_mut().zip(cnts.iter()) {
-                    let count = count.load(Ordering::Relaxed);
-                    row.write(if count == 0 { zero } else { F::from_canonical_u32(count) });
-                }
-            },
-        );
+        par_chunks_mut_enumerate(&mut buffer[..instructions], 16384, &|chunk_idx, rows| {
+            let base_idx = chunk_idx * 16384;
+            for (row, count) in rows.iter_mut().zip(&atomic_counts[base_idx..]) {
+                let count = count.load(Ordering::Relaxed);
+                row.write(if count == 0 { zero } else { F::from_canonical_u32(count) });
+            }
+        });
         if padded_rows > instructions {
-            buffer[instructions..padded_rows].par_chunks_mut(16384).for_each(|chunk| {
+            par_chunks_mut_enumerate(&mut buffer[instructions..padded_rows], 16384, &|_, chunk| {
                 chunk.fill(MaybeUninit::new(zero));
             });
         }

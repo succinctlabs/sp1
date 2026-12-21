@@ -8,7 +8,7 @@ use crate::{
     air::SP1CoreAirBuilder,
     memory::MemoryAccessColsU8,
     operations::{AddrAddOperation, AddressSlicePageProtOperation, SyscallAddrOperation},
-    utils::{limbs_to_words, next_multiple_of_32},
+    utils::{limbs_to_words, next_multiple_of_32, par_chunks_mut_enumerate},
     SupervisorMode, TrustMode, UserMode,
 };
 use hashbrown::HashMap;
@@ -17,9 +17,7 @@ use num::{BigUint, Zero};
 use slop_air::{Air, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
-use slop_maybe_rayon::prelude::{
-    IndexedParallelIterator, ParallelIterator, ParallelSlice, ParallelSliceMut,
-};
+use slop_maybe_rayon::prelude::{ParallelIterator, ParallelSlice, ParallelSliceMut};
 use sp1_core_executor::{
     events::{
         ByteLookupEvent, ByteRecord, EllipticCurveAddEvent, FieldOperation, MemoryRecordEnum,
@@ -86,6 +84,7 @@ impl<E: EllipticCurve + EdwardsParameters, M: TrustMode> EdAddAssignChip<E, M> {
         Self { _marker: PhantomData }
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn populate_field_ops<F: PrimeField32>(
         record: &mut impl ByteRecord,
@@ -172,7 +171,7 @@ impl<F: PrimeField32, E: EllipticCurve + EdwardsParameters, M: TrustMode> Machin
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, num_event_rows * width) };
 
-        values.par_chunks_mut(width).enumerate().for_each(|(idx, row)| {
+        par_chunks_mut_enumerate(values, width, &|idx, row| {
             if idx < events.len() {
                 let (_, event) = &events[idx];
                 let event = if let PrecompileEvent::EdAdd(event) = event {
@@ -254,6 +253,7 @@ impl<F: PrimeField32, E: EllipticCurve + EdwardsParameters, M: TrustMode> Machin
 
 impl<E: EllipticCurve + EdwardsParameters, M: TrustMode> EdAddAssignChip<E, M> {
     /// Create a row from an event.
+    #[inline(never)]
     fn event_to_row<F: PrimeField32>(
         &self,
         event: &EllipticCurveAddEvent,

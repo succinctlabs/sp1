@@ -209,7 +209,6 @@ fn mod_inv_odd_fixed<const N: usize>(a: &BigUint, modulus: &BigUint) -> Option<B
 /// Uses stack-allocated binary extended GCD for odd moduli up to 384 bits (covering BN254,
 /// Secp256k1, Secp256r1, Ed25519, and BLS12-381), falling back to Fermat's little theorem
 /// `a.modpow(modulus - 2, modulus)` otherwise.
-#[inline]
 pub fn fast_mod_inv(a: &BigUint, modulus: &BigUint) -> BigUint {
     let bits = modulus.bits();
     let is_odd = modulus.iter_u64_digits().next().is_some_and(|w| (w & 1) == 1);

@@ -125,3 +125,48 @@ pub fn reverse_slice_index_bits<T>(slice: &mut [T]) {
         }
     }
 }
+
+/// Executes `f(chunk_idx, start, end)` in parallel over chunks of `0..len` of size `chunk_len`.
+///
+/// Non-generic and `#[inline(never)]` so Rayon's parallel-iterator machinery is only monomorphized
+/// once across the crate instead of once per chip or event type.
+#[inline(never)]
+pub fn par_chunk_ranges(len: usize, chunk_len: usize, f: &(dyn Fn(usize, usize, usize) + Sync)) {
+    use slop_maybe_rayon::prelude::*;
+    assert!(chunk_len > 0);
+    let num_chunks = len.div_ceil(chunk_len);
+    (0..num_chunks).into_par_iter().for_each(|i| {
+        let start = i * chunk_len;
+        let end = (start + chunk_len).min(len);
+        f(i, start, end);
+    });
+}
+
+/// Executes `f(chunk_idx, chunk)` in parallel over mutable chunks of `slice` of size `chunk_len`.
+///
+/// Type-erases the closure and marks `#[inline(never)]` so Rayon's `ChunksMut`/`Enumerate`/
+/// `ForEach` machinery is only monomorphized once per element type `T` instead of once per chip.
+#[inline(never)]
+pub fn par_chunks_mut_enumerate<T: Send>(
+    slice: &mut [T],
+    chunk_len: usize,
+    f: &(dyn Fn(usize, &mut [T]) + Sync),
+) {
+    use slop_maybe_rayon::prelude::*;
+    slice.par_chunks_mut(chunk_len).enumerate().for_each(|(i, chunk)| f(i, chunk));
+}
+
+/// Maps `f(chunk_idx, chunk)` in parallel over mutable chunks of `slice` of size `chunk_len`,
+/// collecting results in chunk order.
+///
+/// Type-erases the closure and marks `#[inline(never)]` so Rayon's `ChunksMut`/`Enumerate`/
+/// `Map`/`Collect` machinery is only monomorphized once per `(T, R)` pair instead of once per chip.
+#[inline(never)]
+pub fn par_chunks_mut_enumerate_map<T: Send, R: Send>(
+    slice: &mut [T],
+    chunk_len: usize,
+    f: &(dyn Fn(usize, &mut [T]) -> R + Sync),
+) -> Vec<R> {
+    use slop_maybe_rayon::prelude::*;
+    slice.par_chunks_mut(chunk_len).enumerate().map(|(i, chunk)| f(i, chunk)).collect()
+}

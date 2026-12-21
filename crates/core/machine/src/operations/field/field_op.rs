@@ -215,6 +215,7 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
         (result, carry)
     }
 
+    #[inline(never)]
     pub fn populate_carry_and_witness(
         &mut self,
         a: &BigUint,

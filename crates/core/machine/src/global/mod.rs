@@ -212,7 +212,7 @@ impl<F: PrimeField32> MachineAir<F> for GlobalChip {
         let start_digest_plus_dummy = start_digest.add_incomplete(dummy);
 
         let chunk_size = std::cmp::max(padded_nb_rows / num_cpus::get(), 0) + 1;
-        values.par_chunks_mut(chunk_size * NUM_GLOBAL_COLS).enumerate().for_each(|(i, rows)| {
+        crate::utils::par_chunks_mut_enumerate(values, chunk_size * NUM_GLOBAL_COLS, &|i, rows| {
             rows.chunks_mut(NUM_GLOBAL_COLS).enumerate().for_each(|(j, row)| {
                 let idx = i * chunk_size + j;
                 if idx >= nb_rows {
