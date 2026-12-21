@@ -6,7 +6,7 @@ The secp256k1 native references are separate Cargo projects under `secp256k1/nat
 
 ## Compare guest cycles
 
-The [cycle workflow](../.github/workflows/patch-testing-cycles.yml) checks out the PR base and head by SHA. Each checkout installs its own `succinct` toolchain before running the tests. The `patch-testing-results` artifact contains both measurements and the commit and compiler versions in `toolchains.txt`.
+The [cycle workflow](../.github/workflows/patch-testing-cycles.yml) checks out the PR base and head by SHA. Each checkout installs its own `succinct` toolchain and runs the tests with the same fixed seed. The job summary shows the comparison. The `patch-testing-results` artifact contains both measurements and lists the commit and compiler versions in `toolchains.txt`.
 
 To check repeatability, run these commands from `patch-testing/` with the SP1 toolchain installed.
 
@@ -18,9 +18,19 @@ SP1_PATCH_BENCH="$NEW_CYCLE_STATS" cargo test --release -- --test-threads=1
 cargo run --release --bin compare-results
 ```
 
-Use a fresh output file for each run. With `SP1_PATCH_BENCH` set, each test starts its own seeded RNG. Use `sp1_test::test_rng()` once per test and pass it to helpers. Without the variable, the helper uses fresh entropy.
+Use a fresh output file for each run. Each measurement records the seed and SHA-256 hashes of the serialized guest input and ELF. The table shows the change in cycles and percent only for matching inputs with a nonzero baseline. `Input unknown` means a revision did not record the input hash.
 
-Each measurement records the seed and SHA-256 hashes of the serialized guest input and ELF. The table shows a percentage only for matching inputs with a nonzero baseline. `Input unknown` means a revision did not record the input hash.
+## Replay a randomized correctness test
+
+After the comparison, CI runs the suite again on the PR head with a fresh seed. These tests can fail the job without changing the cycle report.
+
+To replay a run, check out the same commit and use the same toolchain. From `patch-testing/`, run the command from the job log. This example uses seed `42`.
+
+```bash
+env -u SP1_PATCH_BENCH SP1_PATCH_TEST_SEED=42 cargo test --release -- --test-threads=1
+```
+
+Set only one of `SP1_PATCH_TEST_SEED` and `SP1_PATCH_BENCH`. With neither set, tests use fresh entropy. In randomized tests, call `sp1_test::test_rng()` once per test and pass the RNG to helpers.
 
 ## Add a patch test
 

@@ -41,8 +41,9 @@ jobs:
 
       - name: Benchmark base and head
         run: |
+          set -eo pipefail
           # Keep host and guest builds local to each checkout and bypass setup's sccache.
-          unset CARGO_TARGET_DIR RUSTC_WRAPPER
+          unset CARGO_TARGET_DIR RUSTC_WRAPPER SP1_PATCH_TEST_SEED
           mkdir results
 
           benchmark_revision() (
@@ -62,7 +63,10 @@ jobs:
 
       - name: Compare results
         working-directory: head/patch-testing
-        run: cargo run --release --bin compare-results
+        run: |
+          set -eo pipefail
+          unset CARGO_TARGET_DIR RUSTC_WRAPPER
+          cargo run --release --bin compare-results | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload cycle stats
         uses: actions/upload-artifact@v4
@@ -73,3 +77,11 @@ jobs:
             results/old_cycle_stats.json
             results/toolchains.txt
           retention-days: 1
+
+      - name: Test head with a random seed
+        working-directory: head/patch-testing
+        run: |
+          unset CARGO_TARGET_DIR RUSTC_WRAPPER SP1_PATCH_BENCH
+          seed=$(python3 -c 'import secrets; print(secrets.randbits(64))')
+          echo "Replay from patch-testing/: env -u SP1_PATCH_BENCH SP1_PATCH_TEST_SEED=$seed cargo test --release -- --test-threads=1"
+          SP1_PATCH_TEST_SEED="$seed" cargo test --release -- --test-threads=1

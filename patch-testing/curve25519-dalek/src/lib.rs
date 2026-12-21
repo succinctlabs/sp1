@@ -49,6 +49,13 @@ fn test_decompressed_expected_value(
 
             decompress_outputs.push(None);
         } else {
+            // Use the invalid y = 2 encoding only if every random sample was valid.
+            if decompress_outputs.len() + 1 == how_many_points
+                && decompress_outputs.iter().all(Option::is_some)
+            {
+                compressed = CompressedEdwardsY([0; 32]);
+                compressed.0[0] = 2;
+            }
             decompress_outputs.push(compressed.decompress());
         }
 

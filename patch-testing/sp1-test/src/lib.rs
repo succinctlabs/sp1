@@ -1,7 +1,7 @@
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use sha2_v0_9_8::{Digest, Sha256};
-use std::path::PathBuf;
+use std::{ffi::OsStr, path::PathBuf};
 
 pub mod utils;
 
@@ -20,10 +20,24 @@ const BENCHMARK_SEED: u64 = 0x535031;
 
 /// Start a fresh stream per test so test order cannot change the benchmark corpus.
 pub fn test_rng() -> StdRng {
-    if std::env::var_os("SP1_PATCH_BENCH").is_some() {
-        StdRng::seed_from_u64(BENCHMARK_SEED)
-    } else {
-        StdRng::from_entropy()
+    rng_for_run(
+        std::env::var_os("SP1_PATCH_BENCH").is_some(),
+        std::env::var_os("SP1_PATCH_TEST_SEED").as_deref(),
+    )
+}
+
+fn rng_for_run(benchmark: bool, test_seed: Option<&OsStr>) -> StdRng {
+    match (benchmark, test_seed) {
+        (true, Some(_)) => panic!("SP1_PATCH_TEST_SEED and SP1_PATCH_BENCH are mutually exclusive"),
+        (true, None) => StdRng::seed_from_u64(BENCHMARK_SEED),
+        (false, None) => StdRng::from_entropy(),
+        (false, Some(value)) => {
+            let seed = value
+                .to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .expect("SP1_PATCH_TEST_SEED must be a decimal u64");
+            StdRng::seed_from_u64(seed)
+        }
     }
 }
 
@@ -150,14 +164,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_benchmark_runs_repeat_inputs() {
+    fn seeded_runs_repeat_inputs() {
         let first = random_preimages_with_bounded_len(100, 100);
         let second = random_preimages_with_bounded_len(100, 100);
-        if std::env::var_os("SP1_PATCH_BENCH").is_some() {
+        if std::env::var_os("SP1_PATCH_BENCH").is_some()
+            || std::env::var_os("SP1_PATCH_TEST_SEED").is_some()
+        {
             assert_eq!(first, second);
         } else {
             assert_ne!(first, second);
         }
+    }
+
+    #[test]
+    fn correctness_seed_controls_the_input_stream() {
+        let sample = |seed: &str| rng_for_run(false, Some(OsStr::new(seed))).gen::<[u8; 32]>();
+        assert_eq!(sample("80"), sample("80"));
+        assert_ne!(sample("80"), sample("81"));
+        assert_eq!(
+            rng_for_run(true, None).gen::<[u8; 32]>(),
+            StdRng::seed_from_u64(BENCHMARK_SEED).gen::<[u8; 32]>()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "SP1_PATCH_TEST_SEED must be a decimal u64")]
+    fn invalid_correctness_seed_fails() {
+        let _ = rng_for_run(false, Some(OsStr::new("not-a-seed")));
+    }
+
+    #[test]
+    #[should_panic(expected = "mutually exclusive")]
+    fn correctness_seed_cannot_change_a_benchmark() {
+        let _ = rng_for_run(true, Some(OsStr::new("80")));
     }
 
     #[test]

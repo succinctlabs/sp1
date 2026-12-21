@@ -96,8 +96,9 @@ fn cycle_diff(old: &BenchEntry, new: &BenchEntry) -> String {
         return "Zero baseline".into();
     }
 
-    let percent = (new.cycles as f64 - old.cycles as f64) / old.cycles as f64 * 100.0;
-    format!("{percent:.4}%")
+    let delta = i128::from(new.cycles) - i128::from(old.cycles);
+    let percent = delta as f64 / old.cycles as f64 * 100.0;
+    format!("{delta:+} ({percent:+.4}%)")
 }
 
 /// Compare cycle counts only for tests with matching guest inputs.
@@ -168,8 +169,15 @@ mod tests {
         let output = pretty_comparison(old, new).unwrap();
         assert_eq!(
             output.lines().skip(2).collect::<Vec<_>>(),
-            ["| faster | 80 | 60 | -25.0000% |", "| slower | 100 | 120 | 20.0000% |"]
+            ["| faster | 80 | 60 | -20 (-25.0000%) |", "| slower | 100 | 120 | +20 (+20.0000%) |"]
         );
+    }
+
+    #[test]
+    fn keeps_the_exact_cycle_change_for_large_counts() {
+        let old = entry("large", u64::MAX);
+        let new = entry("large", 0);
+        assert_eq!(cycle_diff(&old, &new), format!("-{} (-100.0000%)", u64::MAX));
     }
 
     #[test]
