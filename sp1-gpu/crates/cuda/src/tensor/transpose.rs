@@ -13,6 +13,9 @@ use crate::{args, DeviceCopy, DeviceTensor, TaskScope};
 /// # Safety
 pub unsafe trait DeviceTransposeKernel<T> {
     fn transpose_kernel() -> KernelPtr;
+    fn transpose_block_dim() -> Dim3 {
+        (32u32, 8u32, 1u32).into()
+    }
 }
 
 impl<T: DeviceCopy> DeviceTensor<T>
@@ -31,13 +34,9 @@ where
         assert_eq!(dim_x, dst_view.sizes()[num_dims - 1]);
         assert_eq!(dim_y, dst_view.sizes()[num_dims - 2]);
 
-        let block_dim: Dim3 = (32u32, 32u32, 1u32).into();
-        let grid_dim: Dim3 = (
-            dim_x.div_ceil(block_dim.x as usize),
-            dim_y.div_ceil(block_dim.y as usize),
-            dim_z.div_ceil(block_dim.z as usize),
-        )
-            .into();
+        let block_dim = <TaskScope as DeviceTransposeKernel<T>>::transpose_block_dim();
+        let grid_dim: Dim3 =
+            (dim_x.div_ceil(32), dim_y.div_ceil(32), dim_z.clamp(1, 65_535)).into();
         let args = args!(src.as_ptr(), dst_view.as_mut_ptr(), dim_x, dim_y, dim_z);
         unsafe {
             src.backend()
@@ -61,6 +60,31 @@ where
     }
 }
 
+/// Transposes a 2D `[dim_x, dim_y]` row-major device buffer directly into `[dim_y, dim_x]`
+/// column-major destination memory `dst` on `backend`'s stream.
+///
+/// # Safety
+/// `src` and `dst` must point to valid non-overlapping device allocations of at least
+/// `dim_x * dim_y` elements accessible on `backend`.
+pub unsafe fn transpose_raw_into<T: DeviceCopy>(
+    src: *const T,
+    dst: *mut T,
+    dim_x: usize,
+    dim_y: usize,
+    backend: &TaskScope,
+) where
+    TaskScope: DeviceTransposeKernel<T>,
+{
+    if dim_x == 0 || dim_y == 0 {
+        return;
+    }
+    let block_dim = <TaskScope as DeviceTransposeKernel<T>>::transpose_block_dim();
+    let grid_dim: Dim3 = (dim_x.div_ceil(32), dim_y.div_ceil(32), 1usize).into();
+    let dim_z: usize = 1;
+    let args = args!(src, dst, dim_x, dim_y, dim_z);
+    backend.launch_kernel(TaskScope::transpose_kernel(), grid_dim, block_dim, &args, 0).unwrap();
+}
+
 unsafe impl DeviceTransposeKernel<u32> for TaskScope {
     fn transpose_kernel() -> KernelPtr {
         unsafe { transpose_kernel_u32() }
@@ -70,6 +94,9 @@ unsafe impl DeviceTransposeKernel<u32> for TaskScope {
 unsafe impl DeviceTransposeKernel<[u32; 8]> for TaskScope {
     fn transpose_kernel() -> KernelPtr {
         unsafe { transpose_kernel_u32_digest() }
+    }
+    fn transpose_block_dim() -> Dim3 {
+        (32u32, 32u32, 1u32).into()
     }
 }
 
@@ -88,6 +115,9 @@ unsafe impl DeviceTransposeKernel<SP1ExtensionField> for TaskScope {
 unsafe impl DeviceTransposeKernel<[SP1Field; 8]> for TaskScope {
     fn transpose_kernel() -> KernelPtr {
         unsafe { transpose_kernel_koala_bear_digest() }
+    }
+    fn transpose_block_dim() -> Dim3 {
+        (32u32, 32u32, 1u32).into()
     }
 }
 
