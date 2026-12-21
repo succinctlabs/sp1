@@ -28,12 +28,14 @@ mod attr;
 /// ```rust,ignore
 /// #[sp1_test("sha_256_program")]
 /// fn test_expected_digest_rand_times_lte_100_test(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(SP1PublicValues) {
-///    let times = rand::random::<u8>().min(100);
+///    use rand::Rng;
+///    let mut rng = sp1_test::test_rng();
+///    let times = rng.gen::<u8>().min(100);
 ///
 ///    let preimages: Vec<Vec<u8>> = (0..times)
 ///        .map(|_| {
-///            let rand_len = rand::random::<u8>();
-///            (0..rand_len).map(|_| rand::random::<u8>()).collect::<Vec<u8>>()
+///            let rand_len = rng.gen::<u8>();
+///            (0..rand_len).map(|_| rng.gen::<u8>()).collect::<Vec<u8>>()
 ///        })
 ///        .collect();
 ///
@@ -153,6 +155,7 @@ pub fn sp1_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 
             #maybe_client_setup
 
+            let benchmark = ::sp1_test::Benchmark::capture(&__macro_internal_stdin, &__MACRO_INTERNAL_ELF);
             let (__macro_internal_public, __macro_internal_execution_report) =
                 ::sp1_sdk::Prover::execute(__macro_internal_client, __MACRO_INTERNAL_ELF, __macro_internal_stdin).await?;
 
@@ -164,14 +167,19 @@ pub fn sp1_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 
             __macro_internal_cb(__macro_internal_public);
 
-            println!("Cycle Count: {}", __macro_internal_execution_report.total_instruction_count());
+            let cycles = __macro_internal_execution_report.total_instruction_count();
+            println!("Cycle Count: {cycles}");
 
-            ::tokio::task::spawn_blocking(move || {
-                ::sp1_test::write_cycles(
-                    concat!(env!("CARGO_CRATE_NAME"), "_", stringify!(#test_name)),
-                    __macro_internal_execution_report.total_instruction_count(),
-                );
-            }).await?;
+            if let Some((path, metadata)) = benchmark {
+                ::tokio::task::spawn_blocking(move || {
+                    ::sp1_test::write_cycles(
+                        path,
+                        concat!(env!("CARGO_CRATE_NAME"), "_", stringify!(#test_name)),
+                        cycles,
+                        metadata,
+                    );
+                }).await?;
+            }
 
             Ok(())
         }

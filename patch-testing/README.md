@@ -4,6 +4,26 @@ Run `bash ./fetch-patch-deps.sh` from this directory to fetch the pinned patch c
 
 The secp256k1 native references are separate Cargo projects under `secp256k1/native`. They compare exact original crate versions with the same patch commits used by the guests. Their lockfiles are checked in and their build outputs stay under Cargo's build directory. They do not need local patch checkouts.
 
+## Compare guest cycles
+
+The [cycle workflow](../.github/workflows/patch-testing-cycles.yml) checks out the PR base and head by SHA. Each checkout installs its own `succinct` toolchain before running the tests. The `patch-testing-results` artifact contains both measurements and the commit and compiler versions in `toolchains.txt`.
+
+To check repeatability, run these commands from `patch-testing/` with the SP1 toolchain installed.
+
+```bash
+results=$(mktemp -d)
+export OLD_CYCLE_STATS="$results/old.json" NEW_CYCLE_STATS="$results/new.json"
+SP1_PATCH_BENCH="$OLD_CYCLE_STATS" cargo test --release -- --test-threads=1
+SP1_PATCH_BENCH="$NEW_CYCLE_STATS" cargo test --release -- --test-threads=1
+cargo run --release --bin compare-results
+```
+
+Use a fresh output file for each run. With `SP1_PATCH_BENCH` set, each test starts its own seeded RNG. Use `sp1_test::test_rng()` once per test and pass it to helpers. Without the variable, the helper uses fresh entropy.
+
+Each measurement records the seed and SHA-256 hashes of the serialized guest input and ELF. The table shows a percentage only for matching inputs with a nonzero baseline. `Input unknown` means a revision did not record the input hash.
+
+## Add a patch test
+
 Patch tests are done by creating a bin per test case, which is then used to autogenerate a harness to run as regular tests.
 
 A single package (a member of a workspace) can contain multiple bins, and you can name the bins in the Cargo.toml.

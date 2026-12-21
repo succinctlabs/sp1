@@ -1,4 +1,7 @@
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use sha2_v0_9_8::{Digest, Sha256};
+use std::path::PathBuf;
 
 pub mod utils;
 
@@ -13,17 +16,51 @@ pub static BENCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub static SERIAL_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+const BENCHMARK_SEED: u64 = 0x535031;
+
+/// Start a fresh stream per test so test order cannot change the benchmark corpus.
+pub fn test_rng() -> StdRng {
+    if std::env::var_os("SP1_PATCH_BENCH").is_some() {
+        StdRng::seed_from_u64(BENCHMARK_SEED)
+    } else {
+        StdRng::from_entropy()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct BenchEntry {
     pub name: String,
     pub cycles: u64,
+    /// Older base revisions recorded only the name and cycle count.
+    pub benchmark: Option<Benchmark>,
 }
 
-pub fn write_cycles(name: &str, cycles: u64) {
-    let Some(file) = std::env::var("SP1_PATCH_BENCH").ok().map(std::path::PathBuf::from) else {
-        return;
-    };
+#[derive(Serialize, Deserialize)]
+pub struct Benchmark {
+    pub seed: u64,
+    pub input_sha256: String,
+    pub elf_sha256: String,
+}
 
+impl Benchmark {
+    fn new(stdin: &sp1_sdk::SP1Stdin, elf: &[u8]) -> Self {
+        // Serialize the entire input so different read boundaries also change the digest.
+        let input = bincode::serialize(stdin).expect("serialize benchmark input");
+        Self {
+            seed: BENCHMARK_SEED,
+            input_sha256: format!("{:x}", Sha256::digest(&input)),
+            elf_sha256: format!("{:x}", Sha256::digest(elf)),
+        }
+    }
+
+    /// Capture the input before the executor consumes it. Ordinary tests skip hashing.
+    pub fn capture(stdin: &sp1_sdk::SP1Stdin, elf: &[u8]) -> Option<(PathBuf, Self)> {
+        let path = std::env::var_os("SP1_PATCH_BENCH")?;
+        Some((path.into(), Self::new(stdin, elf)))
+    }
+}
+
+pub fn write_cycles(file: PathBuf, name: &str, cycles: u64, benchmark: Benchmark) {
     // Take the lock to ensure thread safety.
     let _lock = BENCH_LOCK.lock();
 
@@ -40,7 +77,7 @@ pub fn write_cycles(name: &str, cycles: u64) {
         vec![]
     };
 
-    entries.push(BenchEntry { name: name.to_string(), cycles });
+    entries.push(BenchEntry { name: name.to_string(), cycles, benchmark: Some(benchmark) });
 
     // Re-serialize the file.
     std::fs::write(file, serde_json::to_string(&entries).unwrap()).unwrap();
@@ -87,21 +124,16 @@ pub fn add_hash_fn_edge_cases(corpus: &mut Vec<Vec<u8>>) {
 
 /// Generate `count` random preimages with bounded length `len`.
 pub fn random_preimages_with_bounded_len(count: u8, len: usize) -> Vec<Vec<u8>> {
-    use rand::distributions::Distribution;
-
+    let mut rng = test_rng();
     (0..count)
         .map(|_| {
-            let len =
-                rand::distributions::Uniform::new(0_usize, len).sample(&mut rand::thread_rng());
-
-            (0..len).map(|_| rand::random::<u8>()).collect::<Vec<u8>>()
+            let len = rng.gen_range(0..usize::from(len));
+            (0..len).map(|_| rng.gen()).collect()
         })
         .collect()
 }
 
 pub fn random_prehash() -> [u8; 32] {
-    use sha2_v0_9_8::Digest;
-
     let prehash = rand::random::<[u8; 32]>();
 
     let mut sha = sha2_v0_9_8::Sha256::new();
@@ -112,3 +144,34 @@ pub fn random_prehash() -> [u8; 32] {
 
 #[doc(inline)]
 pub use sp1_test_macro::sp1_test;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_benchmark_runs_repeat_inputs() {
+        let first = random_preimages_with_bounded_len(100, 100);
+        let second = random_preimages_with_bounded_len(100, 100);
+        if std::env::var_os("SP1_PATCH_BENCH").is_some() {
+            assert_eq!(first, second);
+        } else {
+            assert_ne!(first, second);
+        }
+    }
+
+    #[test]
+    fn benchmark_tracks_elf_and_input_boundaries_independently() {
+        let stdin = sp1_sdk::SP1Stdin::from(&[1, 2]);
+        let a = Benchmark::new(&stdin, b"old");
+        let b = Benchmark::new(&stdin, b"new");
+        assert_eq!(a.input_sha256, b.input_sha256);
+        assert_ne!(a.elf_sha256, b.elf_sha256);
+
+        let mut split = sp1_sdk::SP1Stdin::from(&[1]);
+        split.write_slice(&[2]);
+        let c = Benchmark::new(&split, b"new");
+        assert_ne!(b.input_sha256, c.input_sha256);
+        assert_eq!(b.elf_sha256, c.elf_sha256);
+    }
+}

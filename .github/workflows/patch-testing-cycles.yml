@@ -18,53 +18,58 @@ jobs:
     permissions:
       contents: read
       packages: read
-      pull-requests: write
-      issues: write
+    env:
+      OLD_CYCLE_STATS: ${{ github.workspace }}/results/old_cycle_stats.json
+      NEW_CYCLE_STATS: ${{ github.workspace }}/results/new_cycle_stats.json
     steps:
-      - name: "Checkout sources"
-        uses: "actions/checkout@v6"
+      - name: Check out PR base
+        uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+
+      - name: Check out PR head
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
 
       - name: Setup CI
-        uses: ./.github/actions/setup
+        uses: ./head/.github/actions/setup
         with:
           pull_token: ${{ secrets.PRIVATE_PULL_TOKEN }}
 
-      - name: Install SP1 toolchain from repo
+      - name: Benchmark base and head
         run: |
-          cargo run -p sp1-cli --no-default-features -- prove install-toolchain
+          # Keep host and guest builds local to each checkout and bypass setup's sccache.
+          unset CARGO_TARGET_DIR RUSTC_WRAPPER
+          mkdir results
 
-      - name: "Run patch testing on new branch"
-        run: |
-          cd ./patch-testing
-          SP1_PATCH_BENCH=../new_cycle_stats.json cargo test --release -- --test-threads=1
+          benchmark_revision() (
+            cd "$1"
+            cargo run -p sp1-cli --no-default-features -- prove install-toolchain
+            sha=$(git rev-parse HEAD)
+            compiler=$(rustc +succinct --version)
+            echo "$1 $sha $compiler" | tee -a "$GITHUB_WORKSPACE/results/toolchains.txt"
 
-      - name: "Checkout old patches"
-        run: |
-          cd ./patch-testing
-          git checkout origin/${{ github.event.pull_request.base.ref }} -- . ':(exclude)new_cycle_stats.json' ':(exclude)sp1-test/' ':(exclude)sp1-test-macro/'
+            cd patch-testing
+            SP1_PATCH_BENCH="$2" cargo test --release -- --test-threads=1
+          )
 
-      - name: "Run patch testing on old branch"
-        run: |
-          # Install the toolchain from the old head.
-          cargo run -p sp1-cli -- prove install-toolchain
-          cd ./patch-testing
-          SP1_PATCH_BENCH=../old_cycle_stats.json cargo test --release -- --test-threads=1
+          # Each install replaces the shared +succinct toolchain.
+          benchmark_revision base "$OLD_CYCLE_STATS"
+          benchmark_revision head "$NEW_CYCLE_STATS"
 
-      - name: "Compare results"
-        run: |
-          cd ./patch-testing
-          cargo run --bin compare-results
-        env:
-          OLD_CYCLE_STATS: ${{ github.workspace }}/patch-testing/old_cycle_stats.json
-          NEW_CYCLE_STATS: ${{ github.workspace }}/patch-testing/new_cycle_stats.json
+      - name: Compare results
+        working-directory: head/patch-testing
+        run: cargo run --release --bin compare-results
 
-      - name: "Upload cycle stats"
+      - name: Upload cycle stats
         uses: actions/upload-artifact@v4
         with:
           name: patch-testing-results
           path: |
-            patch-testing/new_cycle_stats.json
-            patch-testing/old_cycle_stats.json
+            results/new_cycle_stats.json
+            results/old_cycle_stats.json
+            results/toolchains.txt
           retention-days: 1

@@ -24,13 +24,14 @@ pub fn test_v2_point_checks(_: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::S
 pub fn test_sqrt_fp_100(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use bls12_381::fp::Fp;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let rand = Fp::random(&mut rand::thread_rng());
+        let rand = Fp::random(&mut rng);
 
         stdin.write(&rand.to_bytes().to_vec());
 
@@ -54,13 +55,14 @@ pub fn test_sqrt_fp_100(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::S
 pub fn test_inverse_fp_100(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use bls12_381::fp::Fp;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<Option<Vec<u8>>> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let rand = Fp::random(&mut rand::thread_rng());
+        let rand = Fp::random(&mut rng);
 
         stdin.write(&rand.to_bytes().to_vec());
 
@@ -82,13 +84,14 @@ pub fn test_inverse_fp_100(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk
 pub fn test_sqrt_fp2_100(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use bls12_381::fp2::Fp2;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let rand = Fp2::random(&mut rand::thread_rng());
+        let rand = Fp2::random(&mut rng);
 
         stdin.write(&rand.to_bytes().to_vec());
 
@@ -114,13 +117,14 @@ pub fn test_inverse_fp2_100(
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use bls12_381::fp2::Fp2;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<Option<Vec<u8>>> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let rand = Fp2::random(&mut rand::thread_rng());
+        let rand = Fp2::random(&mut rng);
 
         stdin.write(&rand.to_bytes().to_vec());
 
@@ -144,14 +148,15 @@ pub fn test_bls_add_100(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::S
     use bls12_381::g1::G1Projective;
     use group::Group;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<Vec<u8>> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let rand = G1Projective::random(&mut rand::thread_rng());
-        let rand2 = G1Projective::random(&mut rand::thread_rng());
+        let rand = G1Projective::random(&mut rng);
+        let rand2 = G1Projective::random(&mut rng);
 
         let rand_compressed = G1Affine::from(rand).to_uncompressed().to_vec();
         let rand2_compressed = G1Affine::from(rand2).to_uncompressed().to_vec();
@@ -180,13 +185,14 @@ pub fn test_bls_double_100(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk
     use bls12_381::g1::G1Projective;
     use group::Group;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<Vec<u8>> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let rand = G1Projective::random(&mut rand::thread_rng());
+        let rand = G1Projective::random(&mut rng);
 
         let rand_compressed = G1Affine::from(rand).to_uncompressed().to_vec();
 
