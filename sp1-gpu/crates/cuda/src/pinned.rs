@@ -32,8 +32,9 @@ unsafe impl Allocator for PinnedAllocator {
         Ok(NonNull::slice_from_raw_parts(NonNull::new_unchecked(ptr), layout.size()))
     }
 
-    unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, _layout: std::alloc::Layout) {
-        CudaError::result_from_ffi(cuda_free_host(ptr.as_ptr() as *mut c_void)).unwrap()
+    unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, layout: std::alloc::Layout) {
+        CudaError::result_from_ffi(cuda_free_host(ptr.as_ptr() as *mut c_void, layout.size()))
+            .unwrap()
     }
 }
 

@@ -10,14 +10,12 @@ use crate::{
     utils::next_multiple_of_32,
     SupervisorMode, TrustMode, UserMode,
 };
-use hashbrown::HashMap;
-use itertools::Itertools;
 use rayon::iter::{ParallelBridge, ParallelIterator};
 use slop_air::{Air, AirBuilder, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
 use sp1_core_executor::{
-    events::{ByteLookupEvent, ByteRecord, MemInstrEvent, MemoryAccessPosition},
+    events::{ByteLookupCounts, ByteRecord, MemInstrEvent, MemoryAccessPosition},
     ExecutionRecord, Opcode, Program, CLK_INC, PC_INC,
 };
 use sp1_derive::AlignedBorrow;
@@ -113,7 +111,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for LoadHalfChip<M> {
     fn generate_trace_into(
         &self,
         input: &ExecutionRecord,
-        output: &mut ExecutionRecord,
+        _output: &mut ExecutionRecord,
         buffer: &mut [MaybeUninit<F>],
     ) {
         if input.program.enable_untrusted_programs == M::IS_TRUSTED {
@@ -135,32 +133,53 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for LoadHalfChip<M> {
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * width) };
 
-        let blu_events = values
-            .chunks_mut(chunk_size * width)
-            .enumerate()
-            .par_bridge()
-            .map(|(i, rows)| {
-                let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
-                rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
-                    let idx = i * chunk_size + j;
-                    let cols: &mut LoadHalfColumns<F, M> = row.borrow_mut();
+        values.chunks_mut(chunk_size * width).enumerate().par_bridge().for_each(|(i, rows)| {
+            let mut blu = ();
+            rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
+                let idx = i * chunk_size + j;
+                let cols: &mut LoadHalfColumns<F, M> = row.borrow_mut();
 
-                    if idx < input.memory_load_half_events.len() {
-                        let event = &input.memory_load_half_events[idx];
-                        self.event_to_row(&event.0, cols, &mut blu);
-                        cols.state.populate(&mut blu, event.0.clk, event.0.pc);
-                        cols.adapter.populate(&mut blu, event.1);
-                        if !M::IS_TRUSTED {
-                            let cols: &mut LoadHalfColumns<F, UserMode> = row.borrow_mut();
-                            cols.adapter_cols.is_trusted = F::from_bool(!event.1.is_untrusted);
-                        }
+                if idx < input.memory_load_half_events.len() {
+                    let event = &input.memory_load_half_events[idx];
+                    self.event_to_row(&event.0, cols, &mut blu);
+                    cols.state.populate(&mut blu, event.0.clk, event.0.pc);
+                    cols.adapter.populate(&mut blu, event.1);
+                    if !M::IS_TRUSTED {
+                        let cols: &mut LoadHalfColumns<F, UserMode> = row.borrow_mut();
+                        cols.adapter_cols.is_trusted = F::from_bool(!event.1.is_untrusted);
                     }
+                }
+            });
+        });
+    }
+
+    fn generate_dependencies(&self, input: &Self::Record, output: &mut Self::Record) {
+        if input.program.enable_untrusted_programs == M::IS_TRUSTED {
+            return;
+        }
+
+        let chunk_size = std::cmp::max(input.memory_load_half_events.len() / num_cpus::get(), 1);
+        let width = <Self as BaseAir<F>>::width(self);
+
+        let blu_batches = input
+            .memory_load_half_events
+            .chunks(chunk_size)
+            .par_bridge()
+            .map(|events| {
+                let mut blu = ByteLookupCounts::default();
+                let mut row = vec![F::zero(); width];
+                events.iter().for_each(|event| {
+                    row.fill(F::zero());
+                    let cols: &mut LoadHalfColumns<F, M> = row.as_mut_slice().borrow_mut();
+                    self.event_to_row(&event.0, cols, &mut blu);
+                    cols.state.populate(&mut blu, event.0.clk, event.0.pc);
+                    cols.adapter.populate(&mut blu, event.1);
                 });
-                blu
+                blu.finish()
             })
             .collect::<Vec<_>>();
 
-        output.add_byte_lookup_events_from_maps(blu_events.iter().collect_vec());
+        output.add_byte_lookup_counts(blu_batches.into_iter().flatten());
     }
 
     fn included(&self, shard: &Self::Record) -> bool {
@@ -182,7 +201,7 @@ impl<M: TrustMode> LoadHalfChip<M> {
         &self,
         event: &MemInstrEvent,
         cols: &mut LoadHalfColumns<F, M>,
-        blu: &mut HashMap<ByteLookupEvent, usize>,
+        blu: &mut impl ByteRecord,
     ) {
         // Populate memory accesses for reading from memory.
         cols.memory_access.populate(event.mem_access, blu);

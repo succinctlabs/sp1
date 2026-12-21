@@ -13,6 +13,8 @@ extern "C" {
     pub fn generate_start_indices() -> KernelPtr;
     pub fn fill_buffer() -> KernelPtr;
     pub fn count_and_add_kernel() -> KernelPtr;
+    pub fn trace_lookup_count() -> KernelPtr;
+    pub fn trace_lookup_finalize() -> KernelPtr;
     pub fn sum_to_trace_kernel() -> KernelPtr;
 
     // Reduce kernels
@@ -120,6 +122,7 @@ extern "C" {
     // n_columns. See `include/jagged_assist/fold_metadata.cuh` for the
     // caller-init contract on `block_counter`, `flags`, `scan_values`.
     pub fn jagged_fold_metadata_kernel() -> KernelPtr;
+    pub fn jagged_fold_metadata_specialized_kernel(folds: u32, single: bool) -> KernelPtr;
     pub fn jagged_fold_metadata_block_dim() -> u32;
     pub fn jagged_fold_metadata_section_size() -> u32;
 
@@ -187,6 +190,7 @@ extern "C" {
 
     // Logup GKR kernels - Fused fix and sum kernels
     pub fn logup_gkr_fix_and_sum_circuit_layer() -> KernelPtr;
+    pub fn logup_gkr_fix_and_sum_circuit_layer_dev_alpha() -> KernelPtr;
     pub fn logup_gkr_fix_and_sum_last_circuit_layer() -> KernelPtr;
     pub fn logup_gkr_fix_and_sum_interactions_layer() -> KernelPtr;
 
@@ -195,10 +199,24 @@ extern "C" {
     pub fn logup_gkr_two_round_sum_first_layer() -> KernelPtr;
     pub fn logup_gkr_two_round_fix_and_sum_circuit_layer() -> KernelPtr;
     pub fn logup_gkr_two_round_fix_and_sum_first_layer() -> KernelPtr;
+    pub fn logup_gkr_two_round_fix_and_sum_circuit_layer_dev_alpha() -> KernelPtr;
+    pub fn logup_gkr_two_round_fix_and_sum_first_layer_dev_alpha() -> KernelPtr;
+
+    // Logup GKR kernels - Single-block fused tail & async zero-sync duplex steppers
+    pub fn logup_gkr_fused_tail_sumcheck_duplex() -> KernelPtr;
+    pub fn logup_gkr_fused_tail_from_state() -> KernelPtr;
+    pub fn logup_gkr_step_two_round_duplex() -> KernelPtr;
+    pub fn logup_gkr_step_univar_duplex() -> KernelPtr;
+    pub fn logup_gkr_eq_row_fold1_dev_alpha() -> KernelPtr;
+    pub fn logup_gkr_eq_row_fold2_dev_alpha() -> KernelPtr;
 
     // ******** Jagged sumcheck kernels ********
     pub fn jagged_two_round_sum_as_poly() -> KernelPtr;
     pub fn jagged_two_round_fix_and_sum() -> KernelPtr;
+    pub fn jagged_two_round_sum_after_two() -> KernelPtr;
+    pub fn jagged_four_round_fix_and_sum() -> KernelPtr;
+    pub fn jagged_fold_eq_z_row_2() -> KernelPtr;
+    pub fn jagged_sumcheck_fused_tail_duplex() -> KernelPtr;
     pub fn padded_hadamard_fix_and_sum() -> KernelPtr;
 
     // Populate restrict eq

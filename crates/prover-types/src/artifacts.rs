@@ -389,7 +389,7 @@ impl ProofArtifacts {
 
 #[derive(Clone)]
 pub struct InMemoryArtifactClient {
-    artifacts: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    artifacts: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
     refs: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     index: ProofArtifacts,
 }
@@ -414,6 +414,11 @@ impl InMemoryArtifactClient {
             index,
         }
     }
+
+    async fn shared_bytes(&self, artifact: &impl ArtifactId) -> Result<Arc<Vec<u8>>> {
+        let artifacts = self.artifacts.read().await;
+        artifacts.get(artifact.id()).cloned().ok_or_else(|| anyhow!("artifact not found"))
+    }
 }
 
 impl Default for InMemoryArtifactClient {
@@ -430,7 +435,7 @@ impl ArtifactClient for InMemoryArtifactClient {
         data: Vec<u8>,
     ) -> Result<()> {
         let mut artifacts = self.artifacts.write().await;
-        artifacts.insert(artifact.id().to_string(), data.clone());
+        artifacts.insert(artifact.id().to_string(), Arc::new(data));
         Ok(())
     }
 
@@ -439,9 +444,17 @@ impl ArtifactClient for InMemoryArtifactClient {
         artifact: &impl ArtifactId,
         _artifact_type: ArtifactType,
     ) -> Result<Vec<u8>> {
-        let artifacts = self.artifacts.read().await;
-        let bytes = artifacts.get(artifact.id()).ok_or_else(|| anyhow!("artifact not found"))?;
-        Ok(bytes.clone())
+        Ok(self.shared_bytes(artifact).await?.as_ref().clone())
+    }
+
+    async fn download_with_type<T: DeserializeOwned + Send + Sync + 'static>(
+        &self,
+        artifact: &impl ArtifactId,
+        _artifact_type: ArtifactType,
+    ) -> Result<T> {
+        // Keep the stored bytes alive while decoding, without copying them or holding the lock.
+        let bytes = self.shared_bytes(artifact).await?;
+        Ok(tokio::task::spawn_blocking(move || bincode::deserialize(bytes.as_slice())).await??)
     }
 
     async fn exists(
@@ -506,5 +519,35 @@ impl ArtifactClient for InMemoryArtifactClient {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_artifact_snapshots_survive_replacement_and_deletion() {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let client = InMemoryArtifactClient::new();
+            let artifact = client.create_artifact().unwrap();
+            let original = vec![17u8; 4096];
+            client.upload(&artifact, &original).await.unwrap();
+            assert_eq!(client.download::<Vec<u8>>(&artifact).await.unwrap(), original);
+
+            let snapshot = client.shared_bytes(&artifact).await.unwrap();
+            let mut raw = client
+                .download_raw(&artifact, ArtifactType::UnspecifiedArtifactType)
+                .await
+                .unwrap();
+            raw.fill(0);
+            assert_eq!(client.download::<Vec<u8>>(&artifact).await.unwrap(), original);
+
+            client.upload(&artifact, vec![23u8; 16]).await.unwrap();
+            assert_eq!(client.download::<Vec<u8>>(&artifact).await.unwrap(), vec![23u8; 16]);
+            client.delete(&artifact, ArtifactType::UnspecifiedArtifactType).await.unwrap();
+            assert!(client.download::<Vec<u8>>(&artifact).await.is_err());
+            assert_eq!(bincode::deserialize::<Vec<u8>>(snapshot.as_slice()).unwrap(), original);
+        });
     }
 }

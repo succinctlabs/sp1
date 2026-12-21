@@ -739,6 +739,20 @@ pub fn create_all_input_shapes(
     result
 }
 
+/// The number of distinct shapes in [`create_all_input_shapes`].
+pub fn num_input_shapes(
+    core_shape: &MachineShape<SP1Field, RiscvAir<SP1Field>>,
+    max_arity: usize,
+) -> usize {
+    let (max_preprocessed_multiple, _, _) = normalize_program_parameter_space();
+    let max_num_padding_cols =
+        ((1 << CORE_LOG_STACKING_HEIGHT) as usize).div_ceil(1 << CORE_MAX_LOG_ROW_COUNT);
+    let areas: usize =
+        (1..=max_preprocessed_multiple).map(max_main_multiple_for_preprocessed_multiple).sum();
+    let clusters = core_shape.chip_clusters.iter().collect::<BTreeSet<_>>().len();
+    areas * max_num_padding_cols * max_num_padding_cols * clusters + max_arity + 2
+}
+
 pub fn normalize_program_parameter_space() -> (usize, usize, usize) {
     let max_preprocessed_multiple = (MAX_PROGRAM_SIZE * NUM_PROGRAM_PREPROCESSED_COLS
         + (1 << 17) * NUM_RANGE_PREPROCESSED_COLS
@@ -1156,6 +1170,7 @@ mod tests {
         let machine = RiscvAir::<SP1Field>::machine();
         let shapes = create_all_input_shapes(machine.shape(), DEFAULT_ARITY);
         let unique_count = shapes.iter().collect::<BTreeSet<_>>().len();
+        assert_eq!(num_input_shapes(machine.shape(), DEFAULT_ARITY), unique_count);
 
         // Distinct-label breakdown, for diagnostic output.
         let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();

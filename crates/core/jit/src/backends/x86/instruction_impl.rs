@@ -686,13 +686,13 @@ impl ComputeInstructions for TranspilerBackend {
             test Rd(TEMP_B), Rd(TEMP_B);
             jz >rem_by_zero;
 
-            // Handle 32-bit overflow case on x86-64: INT_MIN / -1 traps (#DE)
-            cmp eax, i32::MIN;   // dividend == INT_MIN?
+            // Handle 32-bit overflow case on x86-64: INT_MIN % -1 traps (#DE).
+            // RISC-V defines the remainder as 0; it must land in RDX, which is what gets stored.
+            cmp eax, i32::MIN;               // dividend == INT_MIN?
             jne >do_div;
             cmp Rd(TEMP_B), -1;              // divisor == -1?
             jne >do_div;
-            mov eax, i32::MIN;   // result = INT_MIN
-            movsxd rax, eax;                 // sign-extend to 64-bit
+            xor rdx, rdx;                    // remainder = 0
             jmp >done;
 
             do_div:;
@@ -701,11 +701,6 @@ impl ComputeInstructions for TranspilerBackend {
             cdq;                        // sign-extend EAX into EDX
             idiv Rd(TEMP_B);               // remainder → EDX
             movsxd rdx, edx;               // sign-extend result to 64 bits
-            jmp >done;
-
-            // Handle overflow: i32::MIN % -1 = 0 (wrapping)
-            overflow:;
-            xor rdx, rdx;                  // remainder = 0
             jmp >done;
 
             rem_by_zero:;
@@ -808,14 +803,15 @@ impl ControlFlowInstructions for TranspilerBackend {
         // ------------------------------------
         // 2. Update PC value
         // ------------------------------------
-        self.emit_risc_operand_load(rs1.into(), TEMP_A);
+        // Keep the runtime target in RAX through the clock and trace checks.
+        self.emit_risc_operand_load(rs1.into(), Rq::RAX as u8);
         dynasm! {
             self;
             .arch x64;
 
-            add Rq(TEMP_A), imm as i32;
-            and Rq(TEMP_A), -2;
-            mov QWORD [Rq(CONTEXT) + PC_OFFSET], Rq(TEMP_A)
+            add rax, imm as i32;
+            and rax, -2;
+            mov QWORD [Rq(CONTEXT) + PC_OFFSET], rax
         }
 
         // ------------------------------------
@@ -827,7 +823,7 @@ impl ControlFlowInstructions for TranspilerBackend {
         // Add the base amount of cycles for the instruction.
         self.bump_clk();
 
-        self.end_branch(jump_target);
+        self.end_jalr(jump_target);
     }
 
     fn beq(&mut self, rs1: RiscRegister, rs2: RiscRegister, imm: u64) {

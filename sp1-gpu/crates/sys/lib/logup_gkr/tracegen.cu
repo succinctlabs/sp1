@@ -67,78 +67,124 @@ __device__ __forceinline__ GkrInput interactionValue(
 
 __global__ void populateLastCircuitLayer(
     Interactions<felt_t> interactions,
-    const uint32_t* startIndices,
-    uint32_t* colIndex,
-    felt_t* numeratorValues,
-    ext_t* denominatorValues,
-    felt_t* const preprocessed,
-    felt_t* const main,
+    const uint32_t* __restrict__ startIndices,
+    uint32_t* __restrict__ colIndex,
+    felt_t* __restrict__ numeratorValues,
+    ext_t* __restrict__ denominatorValues,
+    felt_t* const __restrict__ preprocessed,
+    felt_t* const __restrict__ main,
     ext_t alpha,
-    ext_t* const beta,
+    ext_t* const __restrict__ beta,
     size_t interactionOffset,
     size_t traceHeight,
     size_t outputHeight,
     bool is_padding) {
 
-    size_t halfTraceHeight;
-    if (traceHeight == 0) {
-        halfTraceHeight = 1;
-    } else {
-        halfTraceHeight = (traceHeight + 1) >> 1;
-    }
+    const size_t halfTraceHeight = (traceHeight == 0) ? 1 : ((traceHeight + 1) >> 1);
+    const size_t numInteractions = interactions.num_interactions;
+    const size_t rowStart = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t rowStride = static_cast<size_t>(blockDim.x) * gridDim.x;
 
-    size_t numInteractions = interactions.num_interactions;
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < halfTraceHeight;
-         i += blockDim.x * gridDim.x) {
-        size_t zeroIdx = i << 1;
-        size_t oneIdx = (i << 1) + 1;
-        size_t parity = i & 1;
+    // Outer loop over interactions `j` (uniform across the entire block so all metadata,
+    // `baseDenom`, `colBase`, `weight`, and `beta[k]` loads broadcast across the warp).
+    for (size_t j = static_cast<size_t>(blockIdx.y) * blockDim.y + threadIdx.y; j < numInteractions;
+         j += static_cast<size_t>(blockDim.y) * gridDim.y) {
+        const size_t colIdx = j + interactionOffset;
+        const size_t startIdx = static_cast<size_t>(startIndices[colIdx]) << 1;
 
-        for (size_t j = blockIdx.y * blockDim.y + threadIdx.y; j < numInteractions;
-             j += blockDim.y * gridDim.y) {
-            size_t colIdx = j + interactionOffset;
-            size_t startIdx = startIndices[colIdx] << 1;
-
-            size_t restrictedIndex = startIdx + i;
-            if (is_padding) {
+        if (is_padding) {
+            for (size_t i = rowStart; i < halfTraceHeight; i += rowStride) {
+                const size_t restrictedIndex = startIdx + i;
                 FirstLayerCircuitValues values = FirstLayerCircuitValues::paddingValues();
                 values.store(numeratorValues, denominatorValues, restrictedIndex, outputHeight);
                 values.store(numeratorValues, denominatorValues, restrictedIndex + 1, outputHeight);
                 values.store(numeratorValues, denominatorValues, restrictedIndex + 2, outputHeight);
                 values.store(numeratorValues, denominatorValues, restrictedIndex + 3, outputHeight);
                 colIndex[(restrictedIndex >> 1) + 1] = colIdx;
-            } else {
-                GkrInput zeroValue;
-                GkrInput oneValue;
-                zeroValue = interactionValue(
-                    j,
-                    zeroIdx,
-                    interactions,
-                    preprocessed,
-                    main,
-                    alpha,
-                    beta,
-                    traceHeight);
-                oneValue = interactionValue(
-                    j,
-                    oneIdx,
-                    interactions,
-                    preprocessed,
-                    main,
-                    alpha,
-                    beta,
-                    traceHeight);
-                FirstLayerCircuitValues values;
-                values.numeratorZero = zeroValue.numerator;
-                values.numeratorOne = oneValue.numerator;
-                values.denominatorZero = zeroValue.denominator;
-                values.denominatorOne = oneValue.denominator;
-                values.store(numeratorValues, denominatorValues, restrictedIndex, outputHeight);
+                if ((i & 1) == 0) {
+                    colIndex[restrictedIndex >> 1] = colIdx;
+                }
+            }
+            continue;
+        }
+
+        const size_t valStart = interactions.values_ptr[j];
+        const size_t valEnd = interactions.values_ptr[j + 1];
+        const size_t multStart = interactions.multiplicities_ptr[j];
+        const size_t multEnd = interactions.multiplicities_ptr[j + 1];
+        const bool isSend = interactions.is_send[j];
+        const felt_t multConst = interactions.mult_constants[j];
+
+        // Precompute the row-independent constant part of the denominator once per interaction.
+        ext_t baseDenom = alpha + beta[0] * interactions.arg_indices[j];
+        for (size_t k = valStart; k < valEnd; k++) {
+            const felt_t vc = interactions.values_constants[k];
+            if (vc.val != 0u) {
+                baseDenom += beta[k - valStart + 1] * vc;
+            }
+        }
+
+        for (size_t i = rowStart; i < halfTraceHeight; i += rowStride) {
+            const size_t zeroIdx = i << 1;
+            const size_t oneIdx = zeroIdx + 1;
+
+            ext_t denom0 = baseDenom;
+            ext_t denom1 = baseDenom;
+
+            for (size_t k = valStart; k < valEnd; k++) {
+                const size_t cwStart = interactions.values_col_weights_ptr[k];
+                const size_t cwEnd = interactions.values_col_weights_ptr[k + 1];
+                if (cwStart < cwEnd) {
+                    felt_t acc0 = felt_t::zero();
+                    felt_t acc1 = felt_t::zero();
+                    for (size_t l = cwStart; l < cwEnd; l++) {
+                        const PairCol<felt_t> pc = interactions.values_col_weights[l];
+                        const felt_t* colBase =
+                            (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
+                        felt_t v0 = colBase[zeroIdx];
+                        felt_t v1 = colBase[oneIdx];
+                        if (pc.weight != kb31_t::one()) {
+                            v0 *= pc.weight;
+                            v1 *= pc.weight;
+                        }
+                        acc0 += v0;
+                        acc1 += v1;
+                    }
+                    const ext_t bk = beta[k - valStart + 1];
+                    denom0 += bk * acc0;
+                    denom1 += bk * acc1;
+                }
             }
 
-            // Write the output interaction data and dimension. Do it only once per
-            // pair of points.
-            if (parity == 0) {
+            felt_t mult0 = multConst;
+            felt_t mult1 = multConst;
+            for (size_t k = multStart; k < multEnd; k++) {
+                const PairCol<felt_t> pc = interactions.mult_col_weights[k];
+                const felt_t* colBase =
+                    (pc.is_preprocessed ? preprocessed : main) + pc.column_idx * traceHeight;
+                felt_t v0 = colBase[zeroIdx];
+                felt_t v1 = colBase[oneIdx];
+                if (pc.weight != kb31_t::one()) {
+                    v0 *= pc.weight;
+                    v1 *= pc.weight;
+                }
+                mult0 += v0;
+                mult1 += v1;
+            }
+            if (!isSend) {
+                mult0 = felt_t::zero() - mult0;
+                mult1 = felt_t::zero() - mult1;
+            }
+
+            const size_t restrictedIndex = startIdx + i;
+            FirstLayerCircuitValues values;
+            values.numeratorZero = mult0;
+            values.numeratorOne = mult1;
+            values.denominatorZero = denom0;
+            values.denominatorOne = denom1;
+            values.store(numeratorValues, denominatorValues, restrictedIndex, outputHeight);
+
+            if ((i & 1) == 0) {
                 colIndex[restrictedIndex >> 1] = colIdx;
             }
         }

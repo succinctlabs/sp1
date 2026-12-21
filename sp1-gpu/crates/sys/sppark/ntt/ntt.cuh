@@ -27,22 +27,20 @@ private:
         int gpu_id;
         size_t sharedMemPerBlock;
         int multiProcessorCount;
-        bool initialized = false;
+
+        DeviceProp() {
+            cudaGetDevice(&gpu_id);
+
+            cudaDeviceProp deviceProp;
+            cudaGetDeviceProperties(&deviceProp, gpu_id);
+
+            sharedMemPerBlock = deviceProp.sharedMemPerBlock;
+            multiProcessorCount = deviceProp.multiProcessorCount;
+        }
     };
 
     static DeviceProp& device_prop() {
         static DeviceProp prop;
-        if (!prop.initialized) {
-            cudaGetDevice(&prop.gpu_id);
-
-            cudaDeviceProp deviceProp;
-            cudaGetDeviceProperties(&deviceProp, prop.gpu_id);
-
-            prop.sharedMemPerBlock = deviceProp.sharedMemPerBlock;
-            prop.multiProcessorCount = deviceProp.multiProcessorCount;
-            prop.initialized = true;
-
-        }
         return prop;
     }
 

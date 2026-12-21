@@ -10,7 +10,7 @@ extern "C" rustCudaError_t cuda_host_register(void* hostPtr, size_t size);
 
 extern "C" rustCudaError_t cuda_free(void* devPtr);
 
-extern "C" rustCudaError_t cuda_free_host(void* devPtr);
+extern "C" rustCudaError_t cuda_free_host(void* devPtr, size_t size);
 
 extern "C" rustCudaError_t cuda_host_unregister(void* hostPtr);
 
