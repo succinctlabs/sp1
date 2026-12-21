@@ -66,14 +66,17 @@ impl InstructionFetchChip {
         assert_eq!(encoded, event.encoded_instruction);
 
         let pc = event.pc; // input.program.pc_base + event.pc as u64 * 4;
+        let pc1 = ((pc >> 16) & 0xFFFF) as u16;
+        let pc2 = ((pc >> 32) & 0xFFFF) as u16;
         cols.pc = [
             F::from_canonical_u16((pc & 0xFFFF) as u16),
-            F::from_canonical_u16(((pc >> 16) & 0xFFFF) as u16),
-            F::from_canonical_u16(((pc >> 32) & 0xFFFF) as u16),
+            F::from_canonical_u16(pc1),
+            F::from_canonical_u16(pc2),
         ];
 
-        let sum_top_two_limb = cols.pc[1] + cols.pc[2];
-        cols.top_two_limb_inv = sum_top_two_limb.inverse();
+        let sum_top_two_limb = pc1 as u32 + pc2 as u32;
+        assert!(sum_top_two_limb != 0, "sum_top_two_limb must be nonzero");
+        cols.top_two_limb_inv = crate::utils::small_inv(sum_top_two_limb);
 
         let clk_high = (event.clk >> 24) as u32;
         let clk_low = (event.clk & 0xFFFFFF) as u32;

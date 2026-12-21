@@ -181,26 +181,33 @@ impl<F: PrimeField32, E: EllipticCurve + EdwardsParameters, M: TrustMode> Machin
                     unreachable!();
                 };
                 let cols: &mut EdAddAssignCols<F, M> = row.borrow_mut();
-                let mut blu = Vec::new();
+                let mut blu = ();
                 self.event_to_row(event, cols, &mut blu);
             }
         });
 
-        for idx in num_event_rows..padded_nb_rows {
-            let row_start = idx * width;
-            let row = unsafe {
-                core::slice::from_raw_parts_mut(buffer[row_start..].as_mut_ptr() as *mut F, width)
-            };
-            let cols: &mut EdAddAssignCols<F, M> = row.borrow_mut();
+        if padded_nb_rows > num_event_rows {
+            let mut dummy_row = vec![F::zero(); width];
+            let cols: &mut EdAddAssignCols<F, M> = dummy_row.as_mut_slice().borrow_mut();
             let zero = BigUint::zero();
+            let mut blu = ();
             Self::populate_field_ops(
-                &mut vec![],
+                &mut blu,
                 cols,
                 zero.clone(),
                 zero.clone(),
                 zero.clone(),
                 zero,
             );
+            let pad_values = unsafe {
+                core::slice::from_raw_parts_mut(
+                    buffer[num_event_rows * width..].as_mut_ptr() as *mut F,
+                    (padded_nb_rows - num_event_rows) * width,
+                )
+            };
+            pad_values.par_chunks_exact_mut(width).for_each(|row| {
+                row.copy_from_slice(&dummy_row);
+            });
         }
     }
 

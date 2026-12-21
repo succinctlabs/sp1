@@ -7,7 +7,7 @@ use crate::{air::ProgramAirBuilder, program::InstructionCols, utils::next_multip
 use slop_air::{Air, BaseAir, PairBuilder};
 use slop_algebra::PrimeField32;
 use slop_matrix::Matrix;
-use slop_maybe_rayon::prelude::{ParallelBridge, ParallelIterator};
+use slop_maybe_rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 use sp1_core_executor::{ExecutionRecord, Program};
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::air::{MachineAir, SP1AirBuilder};
@@ -100,13 +100,10 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
                 padded_nb_rows * NUM_PROGRAM_PREPROCESSED_COLS,
             )
         };
-        let chunk_size = std::cmp::max((nb_rows + 1) / num_cpus::get(), 1);
+        let chunk_size = std::cmp::max((nb_rows + 1) / rayon::current_num_threads(), 256);
 
-        values
-            .chunks_mut(chunk_size * NUM_PROGRAM_PREPROCESSED_COLS)
-            .enumerate()
-            .par_bridge()
-            .for_each(|(i, rows)| {
+        values.par_chunks_mut(chunk_size * NUM_PROGRAM_PREPROCESSED_COLS).enumerate().for_each(
+            |(i, rows)| {
                 rows.chunks_mut(NUM_PROGRAM_PREPROCESSED_COLS).enumerate().for_each(|(j, row)| {
                     let mut idx = i * chunk_size + j;
                     if idx >= nb_rows {
@@ -123,7 +120,8 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
                     let instruction = program.instructions[idx];
                     cols.instruction.populate(&instruction);
                 });
-            });
+            },
+        );
     }
 
     fn generate_dependencies(&self, _input: &ExecutionRecord, _output: &mut ExecutionRecord) {
@@ -136,19 +134,73 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
         _output: &mut ExecutionRecord,
         buffer: &mut [MaybeUninit<F>],
     ) {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use slop_maybe_rayon::prelude::ParallelSlice;
+
         let base = input.program.pc_base;
         let instructions = input.program.instructions.len();
-        let mut counts = vec![0usize; instructions];
-        // Untrusted and unaligned PCs have no row in the trusted program table.
-        let mut count_pc = |pc: u64| {
-            let offset = pc.wrapping_sub(base);
-            if offset.is_multiple_of(4) && offset / 4 < instructions as u64 {
-                counts[(offset / 4) as usize] += 1;
+        let mut counts = vec![0u32; instructions];
+        let atomic_counts = AtomicU32::from_mut_slice(&mut counts);
+        let instr_len = instructions as u64;
+
+        #[inline(always)]
+        fn count_chunk<T>(
+            chunk: &[T],
+            pc_of: impl Fn(&T) -> u64,
+            base: u64,
+            instr_len: u64,
+            counts: &[AtomicU32],
+        ) {
+            const CACHE_SIZE: usize = 512;
+            const CACHE_MASK: usize = CACHE_SIZE - 1;
+            let mut cache = [(u32::MAX, 0u32); CACHE_SIZE];
+            for ev in chunk {
+                let offset = pc_of(ev).wrapping_sub(base);
+                if (offset & 3) == 0 {
+                    let idx = offset >> 2;
+                    if idx < instr_len {
+                        let idx = idx as u32;
+                        let slot = (idx as usize) & CACHE_MASK;
+                        if cache[slot].0 == idx {
+                            cache[slot].1 += 1;
+                        } else {
+                            let prev_cnt = cache[slot].1;
+                            if prev_cnt != 0 {
+                                counts[cache[slot].0 as usize]
+                                    .fetch_add(prev_cnt, Ordering::Relaxed);
+                            }
+                            cache[slot] = (idx, 1);
+                        }
+                    }
+                }
             }
-        };
+            for &(idx, cnt) in &cache {
+                if cnt != 0 {
+                    counts[idx as usize].fetch_add(cnt, Ordering::Relaxed);
+                }
+            }
+        }
+
+        #[inline]
+        fn count_slice<T: Sync>(
+            slice: &[T],
+            pc_of: impl Fn(&T) -> u64 + Sync,
+            base: u64,
+            instr_len: u64,
+            counts: &[AtomicU32],
+        ) {
+            if slice.len() >= 8192 {
+                slice.par_chunks(8192).for_each(|chunk| {
+                    count_chunk(chunk, &pc_of, base, instr_len, counts);
+                });
+            } else if !slice.is_empty() {
+                count_chunk(slice, &pc_of, base, instr_len, counts);
+            }
+        }
+
         macro_rules! count_events {
             ($($field:ident),+ $(,)?) => {
-                $(input.$field.iter().for_each(|event| count_pc(event.0.pc));)+
+                $(count_slice(&input.$field, |event| event.0.pc, base, instr_len, atomic_counts);)+
             };
         }
         count_events!(
@@ -183,10 +235,19 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
 
         let padded_rows = <Self as MachineAir<F>>::num_rows(self, input).unwrap();
         const _: () = assert!(NUM_PROGRAM_MULT_COLS == 1);
-        for (row, count) in buffer[..instructions].iter_mut().zip(counts) {
-            row.write(F::from_canonical_usize(count));
+        let zero = F::zero();
+        buffer[..instructions].par_chunks_mut(16384).zip(counts.par_chunks(16384)).for_each(
+            |(rows, cnts)| {
+                for (row, &count) in rows.iter_mut().zip(cnts.iter()) {
+                    row.write(if count == 0 { zero } else { F::from_canonical_u32(count) });
+                }
+            },
+        );
+        if padded_rows > instructions {
+            buffer[instructions..padded_rows].par_chunks_mut(16384).for_each(|chunk| {
+                chunk.fill(MaybeUninit::new(zero));
+            });
         }
-        buffer[instructions..padded_rows].fill(MaybeUninit::new(F::zero()));
     }
 
     fn included(&self, _: &Self::Record) -> bool {

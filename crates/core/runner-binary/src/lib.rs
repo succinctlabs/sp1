@@ -15,6 +15,12 @@ pub struct Input {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NextRun {
+    pub id: String,
+    pub input: VecDeque<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Output {
     pub public_values_stream: Vec<u8>,
     pub hints: Vec<(u64, Vec<u8>)>,

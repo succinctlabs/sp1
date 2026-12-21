@@ -236,7 +236,7 @@ pub mod fp_ops {
 
         assert!(!element.is_zero(), "FpOp: Inverse called with zero");
 
-        let inverse = element.modpow(&(&modulus - BigUint::from(2u64)), &modulus);
+        let inverse = sp1_curves::utils::fast_mod_inv(&element, &modulus);
 
         vec![pad_to_be(&inverse, len)]
     }
@@ -485,7 +485,7 @@ pub fn hook_ed_decompress(_: HookEnv, buf: &[u8]) -> Vec<Vec<u8>> {
     assert!(v < modulus, "V is not a valid field element");
 
     // For a point to be decompressable, (yy - 1) / (yy * d + 1) must be a quadratic residue.
-    let v_inv = v.modpow(&(&modulus - BigUint::from(2u64)), &modulus);
+    let v_inv = sp1_curves::utils::fast_mod_inv(&v, &modulus);
     let u = (&y * &y + &modulus - BigUint::one()) % &modulus;
     let u_div_v = (&u * &v_inv) % &modulus;
 
@@ -583,8 +583,7 @@ pub mod bls {
 
         let modulus = BigUint::from_bytes_le(BLS12_381_MODULUS);
 
-        // Compute the inverse using Fermat's little theorem, ie, a^(p-2) = a^-1 mod p.
-        let inverse = field_element.modpow(&(&modulus - BigUint::from(2u64)), &modulus);
+        let inverse = sp1_curves::utils::fast_mod_inv(&field_element, &modulus);
 
         vec![pad_to_be(&inverse, 48)]
     }

@@ -11,7 +11,7 @@ use crate::{
 };
 use hashbrown::HashMap;
 use itertools::Itertools;
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use rayon::prelude::*;
 use rrs_lib::instruction_formats::{OPCODE_LOAD, OPCODE_STORE};
 use slop_air::{Air, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
@@ -121,7 +121,8 @@ impl<F: PrimeField32> MachineAir<F> for TrapMemChip {
         output: &mut ExecutionRecord,
         buffer: &mut [MaybeUninit<F>],
     ) {
-        let chunk_size = std::cmp::max((input.trap_load_store_events.len()) / num_cpus::get(), 1);
+        let chunk_size =
+            std::cmp::max((input.trap_load_store_events.len()) / rayon::current_num_threads(), 256);
         let padded_nb_rows = <TrapMemChip as MachineAir<F>>::num_rows(self, input).unwrap();
         let width = <TrapMemChip as BaseAir<F>>::width(self);
         let num_event_rows = input.trap_load_store_events.len();
@@ -138,9 +139,8 @@ impl<F: PrimeField32> MachineAir<F> for TrapMemChip {
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * width) };
 
         let blu_events = values
-            .chunks_mut(chunk_size * width)
+            .par_chunks_mut(chunk_size * width)
             .enumerate()
-            .par_bridge()
             .map(|(i, rows)| {
                 let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
                 rows.chunks_mut(width).enumerate().for_each(|(j, row)| {

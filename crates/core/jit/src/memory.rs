@@ -108,6 +108,10 @@ impl SharedMemory {
         self.handle = Some(ShmMemory::open_readwrite(id)?);
         Ok(())
     }
+
+    pub fn close(&mut self) {
+        self.handle = None;
+    }
 }
 
 impl AsRawFd for SharedMemory {
