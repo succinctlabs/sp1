@@ -92,6 +92,10 @@ __constant__ constexpr const kb31_t MAT_INTERNAL_DIAG_M1[WIDTH] = {
 #endif
 __constant__ constexpr const kb31_t MONTY_INVERSE = kb31_t(1057030144);
 
+__constant__ constexpr const uint32_t INTERNAL_DIAG_SHIFTS[WIDTH - 1] = {
+    1u << 0,  1u << 1,  1u << 2,  1u << 3,  1u << 4,  1u << 5,  1u << 6,  1u << 7,
+    1u << 8,  1u << 9,  1u << 10, 1u << 11, 1u << 12, 1u << 13, 1u << 15};
+
 } // namespace constants
 
 class KoalaBear {
@@ -111,71 +115,314 @@ class KoalaBear {
     static constexpr pF_t* MAT_INTERNAL_DIAG_M1 = constants::MAT_INTERNAL_DIAG_M1;
     static constexpr pF_t MONTY_INVERSE = constants::MONTY_INVERSE;
 
+    // Reduces x < 16 * MOD to [0, 2^31 + 15 * (2^24 - 1)) < 1.127 * MOD without final_sub.
+    // Safe to feed directly into sbox3_u32 (proved exact for all inputs <= 1.12 * MOD).
+    // Note: lo + q * (2^32 - MOD) == (lo & 0x7fffffff) + q * 0x00ffffff (mod 2^32) because
+    // bit 31 of lo equals bit 0 of q, so (lo_31 + b*2^31) + (2*hi + b)*2^31 === lo_31 (mod 2^32).
+    __device__ __forceinline__ static uint32_t reduce_lazy_lt_16mod(uint64_t x) {
+        const uint32_t lo = static_cast<uint32_t>(x);
+        const uint32_t hi = static_cast<uint32_t>(x >> 32);
+        const uint32_t q = __funnelshift_r(lo, hi, 31);
+        return lo + q * (0u - kb31_t::MOD);
+    }
+
     __device__ __forceinline__ static uint32_t reduce_lt_36mod(uint64_t x) {
-        // MOD = 2^31 - 2^24 + 1 => 2^31 == 2^24 - 1 = 0x00ffffff (mod MOD).
-        // For x < 36 * MOD, hi = x >> 31 <= 35, so lo + hi * 0x00ffffff < 2 * MOD < 2^32.
-        const uint32_t lo = static_cast<uint32_t>(x) & 0x7fffffffu;
-        const uint32_t hi = static_cast<uint32_t>(x >> 31);
-        const uint32_t r = lo + hi * 0x00ffffffu;
-        return r >= kb31_t::MOD ? (r - kb31_t::MOD) : r;
+        const uint32_t r = reduce_lazy_lt_16mod(x);
+        return min(r, r - kb31_t::MOD);
+    }
+
+    __device__ __forceinline__ static uint64_t add_u32_to_u64(uint32_t a, uint32_t b) {
+        uint32_t lo, hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, 0, 0;\n\t"
+            : "=r"(lo), "=r"(hi)
+            : "r"(a), "r"(b));
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    }
+
+    __device__ __forceinline__ static uint64_t add_u32_to_64(uint64_t acc, uint32_t v) {
+        uint32_t lo = static_cast<uint32_t>(acc);
+        uint32_t hi = static_cast<uint32_t>(acc >> 32);
+        asm("add.cc.u32 %0, %0, %2;\n\t"
+            "addc.u32   %1, %1, 0;\n\t"
+            : "+r"(lo), "+r"(hi)
+            : "r"(v));
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    }
+
+    template <uint32_t K>
+    __device__ __forceinline__ static uint64_t mad_wide_imm(uint32_t a, uint64_t c) {
+        uint64_t d;
+        asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(d) : "r"(a), "n"(K), "l"(c));
+        return d;
+    }
+
+    __device__ __forceinline__ static uint64_t mad_wide_u32(uint32_t a, uint32_t b, uint64_t c) {
+        uint64_t d;
+        asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(d) : "r"(a), "r"(b), "l"(c));
+        return d;
+    }
+
+    // Fast 32-bit KoalaBear modular add for inputs < MOD.
+    __device__ __forceinline__ static uint32_t kb_add32(uint32_t a, uint32_t b) {
+        const uint32_t s = a + b;
+        const uint32_t d = s - kb31_t::MOD;
+        return min(s, d);
     }
 
     // Montgomery reduction without final_sub: returns th = (x + red*MOD) >> 32.
     // For x <= 32784 * (MOD + 17000), th <= MOD + 16264 < MOD + 17000 < 2^31.
     __device__ __forceinline__ static uint32_t monty_reduce_unreduced(uint64_t x) {
-        constexpr uint32_t MONTY_M = 0x7effffffu; // -MOD^{-1} mod 2^32 (= MOD - 2)
-        uint32_t tl, th, red;
-        unpack(tl, th, x);
-        mul_lo(red, tl, MONTY_M);
-        mad_lo_cc(tl, red, kb31_t::MOD, tl);
-        madc_hi(th, red, kb31_t::MOD, th);
+        uint32_t tl = static_cast<uint32_t>(x);
+        uint32_t th = static_cast<uint32_t>(x >> 32);
+        const uint32_t red = tl * 0x7effffffu; // -MOD^{-1} mod 2^32 (= MOD - 2)
+        asm("mad.lo.cc.u32 %0, %2, %3, %0;\n\t"
+            "madc.hi.u32 %1, %2, %3, %1;\n\t"
+            : "+r"(tl), "+r"(th)
+            : "r"(red), "r"(kb31_t::MOD));
         return th;
     }
 
-    // Fast x^3 for KoalaBear (x < MOD): skips final_sub on x^2 since x^2 < 1.5*MOD =>
-    // (x^2 * x) * R^{-1} < 1.75*MOD < 2*MOD, so a single final_sub at the end is exact.
-    __device__ __forceinline__ static F_t sbox3(F_t x) {
+    __device__ __forceinline__ static uint32_t monty_reduce_32(uint64_t x) {
+        const uint32_t r = monty_reduce_unreduced(x);
+        return min(r, r - kb31_t::MOD);
+    }
+
+    // Fast x^3 for KoalaBear: exact canonical result in [0, MOD) for any x <= 1.12 * MOD
+    // (x <= 2,382,364,657 => x2 <= 3,452,174,316 => cu_red <= 4,045,584,373 < 2 * MOD).
+    __device__ __forceinline__ static F_t sbox3_u32(uint32_t xv) {
         uint64_t sq;
-        mul_wide(sq, x.val, x.val);
+        asm("mul.wide.u32 %0, %1, %2;" : "=l"(sq) : "r"(xv), "r"(xv));
         const uint32_t x2 = monty_reduce_unreduced(sq);
         uint64_t cu;
-        mul_wide(cu, x2, x.val);
-        return F_t(kb31_t::monty_reduce(cu));
+        asm("mul.wide.u32 %0, %1, %2;" : "=l"(cu) : "r"(x2), "r"(xv));
+        return F_t(monty_reduce_32(cu));
+    }
+
+    __device__ __forceinline__ static F_t sbox3(F_t x) {
+        return sbox3_u32(x.val);
+    }
+
+    // Sum 4 canonical elements (< MOD) and reduce to [0, MOD) in 1 VIMNMX instead of 3:
+    // p0, p1 <= 2*MOD - 2 < 2^32; (hi:lo) <= 4*MOD - 4 => q <= 3 => r < 2*MOD.
+    __device__ __forceinline__ static uint32_t sum4_mod(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        const uint32_t p0 = a + b;
+        const uint32_t p1 = c + d;
+        uint32_t lo, hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, 0, 0;\n\t"
+            : "=r"(lo), "=r"(hi)
+            : "r"(p0), "r"(p1));
+        const uint32_t q = __funnelshift_r(lo, hi, 31);
+        const uint32_t r = lo + q * (0u - kb31_t::MOD);
+        return min(r, r - kb31_t::MOD);
+    }
+
+    // True-ALU left shift via shf.l.clamp so ptxas keeps shifts off the FMA-Heavy pipe.
+    template <int K>
+    __device__ __forceinline__ static uint32_t alu_shl(uint32_t x) {
+        uint32_t y;
+        asm("shf.l.clamp.b32 %0, 0, %1, %2;" : "=r"(y) : "r"(x), "n"(K));
+        return y;
+    }
+
+    // 32-bit in-place 4x4 MDS block M4: zero 64-bit arithmetic, inputs & outputs < MOD.
+    __device__ __forceinline__ static void
+    m4_32(uint32_t& x0, uint32_t& x1, uint32_t& x2, uint32_t& x3) {
+        const uint32_t t01 = kb_add32(x0, x1);
+        const uint32_t t23 = kb_add32(x2, x3);
+        const uint32_t t0123 = kb_add32(t01, t23);
+        const uint32_t t01123 = kb_add32(t0123, x1);
+        const uint32_t t01233 = kb_add32(t0123, x3);
+        const uint32_t x0_s = alu_shl<1>(x0);
+        const uint32_t x2_s = alu_shl<1>(x2);
+        const uint32_t x0_2 = min(x0_s, x0_s - kb31_t::MOD);
+        const uint32_t x2_2 = min(x2_s, x2_s - kb31_t::MOD);
+        x3 = kb_add32(t01233, x0_2);
+        x1 = kb_add32(t01123, x2_2);
+        x0 = kb_add32(t01123, t01);
+        x2 = kb_add32(t01233, t23);
+    }
+
+    // Opaque shift-by-7 prevents ptxas folding b - (b << 7) into IMAD while preserving IADD3 fusion.
+    __device__ __forceinline__ static uint32_t opaque_shl7(uint32_t x) {
+        uint32_t y;
+        asm("shf.l.clamp.b32 %0, 0, %1, 7;" : "=r"(y) : "r"(x));
+        return y;
+    }
+
+    // Compile-time immediate (v << K) + sum64 on the ALU pipe (shf + shr + add.cc/addc)
+    // so ptxas does not fold it into FMA-Heavy IMAD.WIDE. Reuses rlo/rhi for the shift
+    // temporaries to keep peak register pressure minimal (zero spills at 40 regs/thread).
+    template <int K>
+    __device__ __forceinline__ static uint64_t
+    shl_add64(uint32_t v, uint32_t sum_lo, uint32_t sum_hi) {
+        uint32_t rlo, rhi;
+        asm("shf.l.clamp.b32 %0, 0, %2, %4;\n\t"
+            "shr.u32 %1, %2, %5;\n\t"
+            "add.cc.u32 %0, %0, %3;\n\t"
+            "addc.u32   %1, %1, %6;\n\t"
+            : "=&r"(rlo), "=&r"(rhi)
+            : "r"(v), "r"(sum_lo), "n"(K), "n"(32 - K), "r"(sum_hi));
+        return (static_cast<uint64_t>(rhi) << 32) | rlo;
+    }
+
+    __device__ __forceinline__ static uint64_t shl1_add64(uint64_t acc, uint32_t v) {
+        return shl_add64<1>(v, static_cast<uint32_t>(acc), static_cast<uint32_t>(acc >> 32));
+    }
+
+    // Exact ALU-only (sum_red + (v << K) * 2^-32) mod P for K in {8..15}:
+    // Write v << K = a * 2^32 + b * 2^8 with a = v >> (32-K) < 16384, b = (v << (K-8)) & 0xffffff.
+    // Since P = 127 * 2^24 + 1, 2^-24 === -127 = 1 - 2^7 (mod P), so
+    //   sum_red + a + b - (b << 7) in [-(P - 128), P + 16382],
+    // and min(s, s + P) lands in [0, P + 16256] using zero FMA-Heavy instructions.
+    template <int K>
+    __device__ __forceinline__ static uint32_t
+    lane_hi_k_iadd3(uint32_t v, uint32_t sum_red) {
+        uint32_t b;
+        if constexpr (K == 8) {
+            b = v & 0x00ffffffu;
+        } else {
+            b = alu_shl<K - 8>(v) & 0x00ffffffu;
+        }
+        const uint32_t a = v >> (32 - K);
+        const uint32_t s = (sum_red + a) + b * 0xffffff81u;
+        return min(s, s + kb31_t::MOD);
     }
 
     // Internal linear layer keeping lanes 1..15 in [0, MOD + 16264] without final_sub across
-    // all 20 internal rounds (fixed point since 2*(MOD+17000) < 2^32 and 32784*(MOD+17000)/2^32 <= 16264).
-    // Lane 0 is kept strictly < MOD for the next round's add_rc + sbox3.
-    __device__ static void internalLinearLayerLazy(F_t state[WIDTH]) {
-        uint64_t sum64 = static_cast<uint64_t>(state[0].val + state[1].val);
-        sum64 += static_cast<uint64_t>(state[2].val + state[3].val);
-        sum64 += static_cast<uint64_t>(state[4].val + state[5].val);
-        sum64 += static_cast<uint64_t>(state[6].val + state[7].val);
-        sum64 += static_cast<uint64_t>(state[8].val + state[9].val);
-        sum64 += static_cast<uint64_t>(state[10].val + state[11].val);
-        sum64 += static_cast<uint64_t>(state[12].val + state[13].val);
-        sum64 += static_cast<uint64_t>(state[14].val + state[15].val);
+    // all 20 internal rounds. Splits work across FMA-Heavy (lanes 1..8) and ALU (lanes 9..15
+    // via 2^-24 === 1 - 2^7 mod P), eliminating 560 FMA-Heavy ops per permutation.
+    __device__ __forceinline__ static void internalRoundLazy(F_t state[WIDTH], F_t rc) {
+        // Each state[i] <= MOD + 16264 < 2^31, so pairwise sums fit in uint32_t without carry.
+        const uint32_t p0 = state[1].val + state[2].val;
+        const uint32_t p1 = state[3].val + state[4].val;
+        const uint32_t p2 = state[5].val + state[6].val;
+        const uint32_t p3 = state[7].val + state[8].val;
+        const uint32_t p4 = state[9].val + state[10].val;
+        const uint32_t p5 = state[11].val + state[12].val;
+        const uint32_t p6 = state[13].val + state[14].val;
+        const uint32_t p7 = state[15].val;
 
-        static constexpr uint32_t MUL_SH[WIDTH - 1] = {
-            1u << 0,  1u << 1,  1u << 2,  1u << 3,  1u << 4,  1u << 5,  1u << 6,  1u << 7,
-            1u << 8,  1u << 9,  1u << 10, 1u << 11, 1u << 12, 1u << 13, 1u << 15};
-        const uint32_t v0 = state[0].val;
-        const uint64_t s0 = sum64 + static_cast<uint64_t>(2u * kb31_t::MOD - (v0 << 1));
-        state[0].val = kb31_t::monty_reduce(s0);
-#pragma unroll
-        for (int i = 1; i < WIDTH; i++) {
-            uint64_t si;
-            mad_wide(si, state[i].val, MUL_SH[i - 1], sum64);
-            state[i].val = monty_reduce_unreduced(si);
-        }
+        const uint32_t v0 = sbox3(F_t(kb_add32(state[0].val, rc.val))).val;
+
+        uint32_t lo_a = p0, hi_a = 0u;
+        uint32_t lo_b = p4, hi_b = 0u;
+        asm("add.cc.u32 %0, %0, %4;\n\t"
+            "addc.u32   %1, %1, 0;\n\t"
+            "add.cc.u32 %2, %2, %5;\n\t"
+            "addc.u32   %3, %3, 0;\n\t"
+            "add.cc.u32 %0, %0, %6;\n\t"
+            "addc.u32   %1, %1, 0;\n\t"
+            "add.cc.u32 %2, %2, %7;\n\t"
+            "addc.u32   %3, %3, 0;\n\t"
+            "add.cc.u32 %0, %0, %8;\n\t"
+            "addc.u32   %1, %1, 0;\n\t"
+            "add.cc.u32 %2, %2, %9;\n\t"
+            "addc.u32   %3, %3, 0;\n\t"
+            : "+r"(lo_a), "+r"(hi_a), "+r"(lo_b), "+r"(hi_b)
+            : "r"(p1), "r"(p5), "r"(p2), "r"(p6), "r"(p3), "r"(p7));
+
+        uint32_t lo, hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, %5;\n\t"
+            : "=r"(lo), "=r"(hi)
+            : "r"(lo_a), "r"(lo_b), "r"(hi_a), "r"(hi_b));
+
+        uint32_t sum_lo, sum_hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, 0;\n\t"
+            : "=r"(sum_lo), "=r"(sum_hi)
+            : "r"(lo), "r"(v0), "r"(hi));
+
+        const uint32_t neg_v0 = kb31_t::MOD - v0;
+        uint32_t s0_lo, s0_hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, 0;\n\t"
+            : "=r"(s0_lo), "=r"(s0_hi)
+            : "r"(lo), "r"(neg_v0), "r"(hi));
+        state[0].val = monty_reduce_32((static_cast<uint64_t>(s0_hi) << 32) | s0_lo);
+        const uint32_t sum_red = monty_reduce_32((static_cast<uint64_t>(sum_hi) << 32) | sum_lo);
+
+        // Lane 1 has shift multiplier 1: avoid IMAD.WIDE.
+        uint32_t s1_lo, s1_hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, 0;\n\t"
+            : "=r"(s1_lo), "=r"(s1_hi)
+            : "r"(sum_lo), "r"(state[1].val), "r"(sum_hi));
+        state[1].val = monty_reduce_unreduced((static_cast<uint64_t>(s1_hi) << 32) | s1_lo);
+
+        state[2].val = monty_reduce_unreduced(shl_add64<1>(state[2].val, sum_lo, sum_hi));
+        state[3].val = monty_reduce_unreduced(shl_add64<2>(state[3].val, sum_lo, sum_hi));
+        state[4].val = monty_reduce_unreduced(shl_add64<3>(state[4].val, sum_lo, sum_hi));
+        state[5].val = monty_reduce_unreduced(shl_add64<4>(state[5].val, sum_lo, sum_hi));
+        state[6].val = monty_reduce_unreduced(shl_add64<5>(state[6].val, sum_lo, sum_hi));
+        state[7].val = monty_reduce_unreduced(shl_add64<6>(state[7].val, sum_lo, sum_hi));
+        state[8].val = monty_reduce_unreduced(shl_add64<7>(state[8].val, sum_lo, sum_hi));
+        state[9].val = lane_hi_k_iadd3<8>(state[9].val, sum_red);
+        state[10].val = lane_hi_k_iadd3<9>(state[10].val, sum_red);
+        state[11].val = lane_hi_k_iadd3<10>(state[11].val, sum_red);
+        state[12].val = lane_hi_k_iadd3<11>(state[12].val, sum_red);
+        state[13].val = lane_hi_k_iadd3<12>(state[13].val, sum_red);
+        state[14].val = lane_hi_k_iadd3<13>(state[14].val, sum_red);
+        state[15].val = lane_hi_k_iadd3<15>(state[15].val, sum_red);
     }
 
-    __device__ static void finalizeLazyState(F_t state[WIDTH]) {
+    __device__ static void internalLinearLayerLazy(F_t state[WIDTH]) {
+        uint32_t lo = state[1].val;
+        uint32_t hi = 0u;
+#pragma unroll
+        for (int i = 2; i < WIDTH; i++) {
+            asm("add.cc.u32 %0, %0, %2;\n\t"
+                "addc.u32   %1, %1, 0;\n\t"
+                : "+r"(lo), "+r"(hi)
+                : "r"(state[i].val));
+        }
+
+        const uint32_t v0 = state[0].val;
+        uint32_t sum_lo, sum_hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, 0;\n\t"
+            : "=r"(sum_lo), "=r"(sum_hi)
+            : "r"(lo), "r"(v0), "r"(hi));
+
+        const uint32_t neg_v0 = kb31_t::MOD - v0;
+        uint32_t s0_lo, s0_hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, 0;\n\t"
+            : "=r"(s0_lo), "=r"(s0_hi)
+            : "r"(lo), "r"(neg_v0), "r"(hi));
+        state[0].val = monty_reduce_32((static_cast<uint64_t>(s0_hi) << 32) | s0_lo);
+        const uint32_t sum_red = monty_reduce_32((static_cast<uint64_t>(sum_hi) << 32) | sum_lo);
+
+        uint32_t s1_lo, s1_hi;
+        asm("add.cc.u32 %0, %2, %3;\n\t"
+            "addc.u32   %1, %4, 0;\n\t"
+            : "=r"(s1_lo), "=r"(s1_hi)
+            : "r"(sum_lo), "r"(state[1].val), "r"(sum_hi));
+        state[1].val = monty_reduce_unreduced((static_cast<uint64_t>(s1_hi) << 32) | s1_lo);
+
+        state[2].val = monty_reduce_unreduced(shl_add64<1>(state[2].val, sum_lo, sum_hi));
+        state[3].val = monty_reduce_unreduced(shl_add64<2>(state[3].val, sum_lo, sum_hi));
+        state[4].val = monty_reduce_unreduced(shl_add64<3>(state[4].val, sum_lo, sum_hi));
+        state[5].val = monty_reduce_unreduced(shl_add64<4>(state[5].val, sum_lo, sum_hi));
+        state[6].val = monty_reduce_unreduced(shl_add64<5>(state[6].val, sum_lo, sum_hi));
+        state[7].val = monty_reduce_unreduced(shl_add64<6>(state[7].val, sum_lo, sum_hi));
+        state[8].val = monty_reduce_unreduced(shl_add64<7>(state[8].val, sum_lo, sum_hi));
+        state[9].val = lane_hi_k_iadd3<8>(state[9].val, sum_red);
+        state[10].val = lane_hi_k_iadd3<9>(state[10].val, sum_red);
+        state[11].val = lane_hi_k_iadd3<10>(state[11].val, sum_red);
+        state[12].val = lane_hi_k_iadd3<11>(state[12].val, sum_red);
+        state[13].val = lane_hi_k_iadd3<12>(state[13].val, sum_red);
+        state[14].val = lane_hi_k_iadd3<13>(state[14].val, sum_red);
+        state[15].val = lane_hi_k_iadd3<15>(state[15].val, sum_red);
+    }
+
+    __device__ __forceinline__ static void finalizeLazyState(F_t state[WIDTH]) {
 #pragma unroll
         for (int i = 1; i < WIDTH; i++) {
-            if (state[i].val >= kb31_t::MOD) {
-                state[i].val -= kb31_t::MOD;
-            }
+            const uint32_t v = state[i].val;
+            state[i].val = min(v, v - kb31_t::MOD);
         }
     }
 
@@ -184,61 +431,213 @@ class KoalaBear {
         finalizeLazyState(state);
     }
 
-    __device__ static void externalLinearLayer(F_t state[WIDTH]) {
-        uint64_t y[WIDTH];
-#pragma unroll
-        for (int i = 0; i < WIDTH; i += 4) {
-            const uint32_t s0 = state[i + 0].val;
-            const uint32_t s1 = state[i + 1].val;
-            const uint32_t s2 = state[i + 2].val;
-            const uint32_t s3 = state[i + 3].val;
-            const uint32_t t01 = s0 + s1;
-            const uint32_t t23 = s2 + s3;
-            const uint64_t t0123 = static_cast<uint64_t>(t01) + static_cast<uint64_t>(t23);
-            const uint64_t t01123 = t0123 + static_cast<uint64_t>(s1);
-            const uint64_t t01233 = t0123 + static_cast<uint64_t>(s3);
-            y[i + 0] = t01123 + static_cast<uint64_t>(t01);
-            y[i + 1] = t01123 + static_cast<uint64_t>(s2 << 1);
-            y[i + 2] = t01233 + static_cast<uint64_t>(t23);
-            y[i + 3] = t01233 + static_cast<uint64_t>(s0 << 1);
+    __device__ __forceinline__ static uint32_t reduce_lazy_lt_16mod_hl(uint32_t lo, uint32_t hi) {
+        const uint32_t q = __funnelshift_r(lo, hi, 31);
+        return lo + q * (0u - kb31_t::MOD);
+    }
+
+    __device__ __forceinline__ static uint32_t reduce_lt_36mod_hl(uint32_t lo, uint32_t hi) {
+        const uint32_t r = reduce_lazy_lt_16mod_hl(lo, hi);
+        return min(r, r - kb31_t::MOD);
+    }
+
+    __device__ __forceinline__ static void
+    externalLinearLayerBlock(F_t state[WIDTH], int i, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
+        const uint32_t x0 = state[i + 0].val + s0; // < 2*MOD < 2^32
+        const uint32_t x1 = state[i + 1].val + s1;
+        const uint32_t x2 = state[i + 2].val + s2;
+        const uint32_t x3 = state[i + 3].val + s3;
+        uint32_t t01_lo, t01_hi, t23_lo, t23_hi, s_lo, s_hi;
+        asm("add.cc.u32 %0, %6, %7;\n\t"
+            "addc.u32   %1, 0, 0;\n\t"
+            "add.cc.u32 %2, %8, %9;\n\t"
+            "addc.u32   %3, 0, 0;\n\t"
+            "add.cc.u32 %4, %0, %2;\n\t"
+            "addc.u32   %5, %1, %3;\n\t"
+            : "=&r"(t01_lo), "=&r"(t01_hi), "=&r"(t23_lo), "=&r"(t23_hi), "=r"(s_lo), "=r"(s_hi)
+            : "r"(x0), "r"(x1), "r"(x2), "r"(x3));
+        {
+            uint32_t lo1, hi1, y0_lo, y0_hi, y1_lo, y1_hi;
+            asm("add.cc.u32 %0, %6, %8;\n\t"
+                "addc.u32   %1, %7, 0;\n\t"
+                "add.cc.u32 %2, %0, %9;\n\t"
+                "addc.u32   %3, %1, %10;\n\t"
+                "add.cc.u32 %4, %0, %11;\n\t"
+                "addc.u32   %5, %1, 0;\n\t"
+                "add.cc.u32 %4, %4, %11;\n\t"
+                "addc.u32   %5, %5, 0;\n\t"
+                : "=&r"(lo1), "=&r"(hi1), "=&r"(y0_lo), "=&r"(y0_hi), "=&r"(y1_lo), "=&r"(y1_hi)
+                : "r"(s_lo), "r"(s_hi), "r"(x1), "r"(t01_lo), "r"(t01_hi), "r"(x2));
+            state[i + 0].val = reduce_lt_36mod_hl(y0_lo, y0_hi);
+            state[i + 1].val = reduce_lt_36mod_hl(y1_lo, y1_hi);
         }
-        uint64_t sums[4];
-#pragma unroll
-        for (int k = 0; k < 4; k++) {
-            sums[k] = y[k] + y[k + 4] + y[k + 8] + y[k + 12];
-        }
-#pragma unroll
-        for (int i = 0; i < WIDTH; i++) {
-            state[i].val = reduce_lt_36mod(y[i] + sums[i & 3]);
+        {
+            uint32_t lo3, hi3, y2_lo, y2_hi, y3_lo, y3_hi;
+            asm("add.cc.u32 %0, %6, %8;\n\t"
+                "addc.u32   %1, %7, 0;\n\t"
+                "add.cc.u32 %2, %0, %9;\n\t"
+                "addc.u32   %3, %1, %10;\n\t"
+                "add.cc.u32 %4, %0, %11;\n\t"
+                "addc.u32   %5, %1, 0;\n\t"
+                "add.cc.u32 %4, %4, %11;\n\t"
+                "addc.u32   %5, %5, 0;\n\t"
+                : "=&r"(lo3), "=&r"(hi3), "=&r"(y2_lo), "=&r"(y2_hi), "=&r"(y3_lo), "=&r"(y3_hi)
+                : "r"(s_lo), "r"(s_hi), "r"(x3), "r"(t23_lo), "r"(t23_hi), "r"(x0));
+            state[i + 2].val = reduce_lt_36mod_hl(y2_lo, y2_hi);
+            state[i + 3].val = reduce_lt_36mod_hl(y3_lo, y3_hi);
         }
     }
 
-    __device__ static void externalLinearLayerAddRc(F_t state[WIDTH], pF_t rc[WIDTH]) {
-        uint64_t y[WIDTH];
+    // Exploits linearity of the 4x4 MDS block M4:
+    //   M4(x_c) + sum_j M4(x_j) == M4(x_c + sum_j x_j)
+    // Optional masks skip unused halves of the final permutation output (rate state[0..7] when
+    // overwritten by the next sponge absorb, or capacity state[8..15] on Merkle digests).
+    __device__ __forceinline__ static void
+    externalLinearLayerMasked(F_t state[WIDTH], bool need_lo, bool need_hi) {
+        const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
+        const uint32_t s1 = sum4_mod(state[1].val, state[5].val, state[9].val, state[13].val);
+        const uint32_t s2 = sum4_mod(state[2].val, state[6].val, state[10].val, state[14].val);
+        const uint32_t s3 = sum4_mod(state[3].val, state[7].val, state[11].val, state[15].val);
+        if (need_lo) {
+            externalLinearLayerBlock(state, 0, s0, s1, s2, s3);
+            externalLinearLayerBlock(state, 4, s0, s1, s2, s3);
+        }
+        if (need_hi) {
+            externalLinearLayerBlock(state, 8, s0, s1, s2, s3);
+            externalLinearLayerBlock(state, 12, s0, s1, s2, s3);
+        }
+    }
+
+    __device__ __forceinline__ static void externalLinearLayer(F_t state[WIDTH]) {
+        externalLinearLayerMasked(state, true, true);
+    }
+
+    __device__ __forceinline__ static void externalLinearLayerAddRc(F_t state[WIDTH], pF_t rc[WIDTH]) {
+        const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
+        const uint32_t s1 = sum4_mod(state[1].val, state[5].val, state[9].val, state[13].val);
+        const uint32_t s2 = sum4_mod(state[2].val, state[6].val, state[10].val, state[14].val);
+        const uint32_t s3 = sum4_mod(state[3].val, state[7].val, state[11].val, state[15].val);
 #pragma unroll
         for (int i = 0; i < WIDTH; i += 4) {
-            const uint32_t s0 = state[i + 0].val;
-            const uint32_t s1 = state[i + 1].val;
-            const uint32_t s2 = state[i + 2].val;
-            const uint32_t s3 = state[i + 3].val;
-            const uint32_t t01 = s0 + s1;
-            const uint32_t t23 = s2 + s3;
-            const uint64_t t0123 = static_cast<uint64_t>(t01) + static_cast<uint64_t>(t23);
-            const uint64_t t01123 = t0123 + static_cast<uint64_t>(s1);
-            const uint64_t t01233 = t0123 + static_cast<uint64_t>(s3);
-            y[i + 0] = t01123 + static_cast<uint64_t>(t01);
-            y[i + 1] = t01123 + static_cast<uint64_t>(s2 << 1);
-            y[i + 2] = t01233 + static_cast<uint64_t>(t23);
-            y[i + 3] = t01233 + static_cast<uint64_t>(s0 << 1);
+            const uint32_t x0 = state[i + 0].val + s0;
+            const uint32_t x1 = state[i + 1].val + s1;
+            const uint32_t x2 = state[i + 2].val + s2;
+            const uint32_t x3 = state[i + 3].val + s3;
+            uint32_t t01_lo, t01_hi, t23_lo, t23_hi, s_lo, s_hi;
+            asm("add.cc.u32 %0, %6, %7;\n\t"
+                "addc.u32   %1, 0, 0;\n\t"
+                "add.cc.u32 %2, %8, %9;\n\t"
+                "addc.u32   %3, 0, 0;\n\t"
+                "add.cc.u32 %4, %0, %2;\n\t"
+                "addc.u32   %5, %1, %3;\n\t"
+                : "=&r"(t01_lo), "=&r"(t01_hi), "=&r"(t23_lo), "=&r"(t23_hi), "=r"(s_lo), "=r"(s_hi)
+                : "r"(x0), "r"(x1), "r"(x2), "r"(x3));
+            {
+                uint32_t lo1, hi1, y0_lo, y0_hi, y1_lo, y1_hi;
+                asm("add.cc.u32 %0, %6, %8;\n\t"
+                    "addc.u32   %1, %7, 0;\n\t"
+                    "add.cc.u32 %2, %0, %9;\n\t"
+                    "addc.u32   %3, %1, %10;\n\t"
+                    "add.cc.u32 %2, %2, %12;\n\t"
+                    "addc.u32   %3, %3, 0;\n\t"
+                    "add.cc.u32 %4, %0, %11;\n\t"
+                    "addc.u32   %5, %1, 0;\n\t"
+                    "add.cc.u32 %4, %4, %11;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    "add.cc.u32 %4, %4, %13;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    : "=&r"(lo1), "=&r"(hi1), "=&r"(y0_lo), "=&r"(y0_hi), "=&r"(y1_lo), "=&r"(y1_hi)
+                    : "r"(s_lo), "r"(s_hi), "r"(x1), "r"(t01_lo), "r"(t01_hi), "r"(x2),
+                      "r"(rc[i + 0].val), "r"(rc[i + 1].val));
+                state[i + 0].val = reduce_lt_36mod_hl(y0_lo, y0_hi);
+                state[i + 1].val = reduce_lt_36mod_hl(y1_lo, y1_hi);
+            }
+            {
+                uint32_t lo3, hi3, y2_lo, y2_hi, y3_lo, y3_hi;
+                asm("add.cc.u32 %0, %6, %8;\n\t"
+                    "addc.u32   %1, %7, 0;\n\t"
+                    "add.cc.u32 %2, %0, %9;\n\t"
+                    "addc.u32   %3, %1, %10;\n\t"
+                    "add.cc.u32 %2, %2, %12;\n\t"
+                    "addc.u32   %3, %3, 0;\n\t"
+                    "add.cc.u32 %4, %0, %11;\n\t"
+                    "addc.u32   %5, %1, 0;\n\t"
+                    "add.cc.u32 %4, %4, %11;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    "add.cc.u32 %4, %4, %13;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    : "=&r"(lo3), "=&r"(hi3), "=&r"(y2_lo), "=&r"(y2_hi), "=&r"(y3_lo), "=&r"(y3_hi)
+                    : "r"(s_lo), "r"(s_hi), "r"(x3), "r"(t23_lo), "r"(t23_hi), "r"(x0),
+                      "r"(rc[i + 2].val), "r"(rc[i + 3].val));
+                state[i + 2].val = reduce_lt_36mod_hl(y2_lo, y2_hi);
+                state[i + 3].val = reduce_lt_36mod_hl(y3_lo, y3_hi);
+            }
         }
-        uint64_t sums[4];
+    }
+
+    // Fused externalLinearLayer + addRc + sbox3 using explicit 32-bit carry-chain PTX (avoiding
+    // 64-bit IADD.64 / HFMA2 zeroing overhead) and lazy reduction to < 1.12*MOD into sbox3_u32.
+    __device__ __forceinline__ static void
+    externalLinearLayerAddRcSbox(F_t state[WIDTH], pF_t rc[WIDTH]) {
+        const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
+        const uint32_t s1 = sum4_mod(state[1].val, state[5].val, state[9].val, state[13].val);
+        const uint32_t s2 = sum4_mod(state[2].val, state[6].val, state[10].val, state[14].val);
+        const uint32_t s3 = sum4_mod(state[3].val, state[7].val, state[11].val, state[15].val);
 #pragma unroll
-        for (int k = 0; k < 4; k++) {
-            sums[k] = y[k] + y[k + 4] + y[k + 8] + y[k + 12];
-        }
-#pragma unroll
-        for (int i = 0; i < WIDTH; i++) {
-            state[i].val = reduce_lt_36mod(y[i] + sums[i & 3] + static_cast<uint64_t>(rc[i].val));
+        for (int i = 0; i < WIDTH; i += 4) {
+            const uint32_t x0 = state[i + 0].val + s0;
+            const uint32_t x1 = state[i + 1].val + s1;
+            const uint32_t x2 = state[i + 2].val + s2;
+            const uint32_t x3 = state[i + 3].val + s3;
+            uint32_t t01_lo, t01_hi, t23_lo, t23_hi, s_lo, s_hi;
+            asm("add.cc.u32 %0, %6, %7;\n\t"
+                "addc.u32   %1, 0, 0;\n\t"
+                "add.cc.u32 %2, %8, %9;\n\t"
+                "addc.u32   %3, 0, 0;\n\t"
+                "add.cc.u32 %4, %0, %2;\n\t"
+                "addc.u32   %5, %1, %3;\n\t"
+                : "=&r"(t01_lo), "=&r"(t01_hi), "=&r"(t23_lo), "=&r"(t23_hi), "=r"(s_lo), "=r"(s_hi)
+                : "r"(x0), "r"(x1), "r"(x2), "r"(x3));
+            {
+                uint32_t lo1, hi1, y0_lo, y0_hi, y1_lo, y1_hi;
+                asm("add.cc.u32 %0, %6, %8;\n\t"
+                    "addc.u32   %1, %7, 0;\n\t"
+                    "add.cc.u32 %2, %0, %9;\n\t"
+                    "addc.u32   %3, %1, %10;\n\t"
+                    "add.cc.u32 %2, %2, %12;\n\t"
+                    "addc.u32   %3, %3, 0;\n\t"
+                    "add.cc.u32 %4, %0, %11;\n\t"
+                    "addc.u32   %5, %1, 0;\n\t"
+                    "add.cc.u32 %4, %4, %11;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    "add.cc.u32 %4, %4, %13;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    : "=&r"(lo1), "=&r"(hi1), "=&r"(y0_lo), "=&r"(y0_hi), "=&r"(y1_lo), "=&r"(y1_hi)
+                    : "r"(s_lo), "r"(s_hi), "r"(x1), "r"(t01_lo), "r"(t01_hi), "r"(x2),
+                      "r"(rc[i + 0].val), "r"(rc[i + 1].val));
+                state[i + 0] = sbox3_u32(reduce_lazy_lt_16mod_hl(y0_lo, y0_hi));
+                state[i + 1] = sbox3_u32(reduce_lazy_lt_16mod_hl(y1_lo, y1_hi));
+            }
+            {
+                uint32_t lo3, hi3, y2_lo, y2_hi, y3_lo, y3_hi;
+                asm("add.cc.u32 %0, %6, %8;\n\t"
+                    "addc.u32   %1, %7, 0;\n\t"
+                    "add.cc.u32 %2, %0, %9;\n\t"
+                    "addc.u32   %3, %1, %10;\n\t"
+                    "add.cc.u32 %2, %2, %12;\n\t"
+                    "addc.u32   %3, %3, 0;\n\t"
+                    "add.cc.u32 %4, %0, %11;\n\t"
+                    "addc.u32   %5, %1, 0;\n\t"
+                    "add.cc.u32 %4, %4, %11;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    "add.cc.u32 %4, %4, %13;\n\t"
+                    "addc.u32   %5, %5, 0;\n\t"
+                    : "=&r"(lo3), "=&r"(hi3), "=&r"(y2_lo), "=&r"(y2_hi), "=&r"(y3_lo), "=&r"(y3_hi)
+                    : "r"(s_lo), "r"(s_hi), "r"(x3), "r"(t23_lo), "r"(t23_hi), "r"(x0),
+                      "r"(rc[i + 2].val), "r"(rc[i + 3].val));
+                state[i + 2] = sbox3_u32(reduce_lazy_lt_16mod_hl(y2_lo, y2_hi));
+                state[i + 3] = sbox3_u32(reduce_lazy_lt_16mod_hl(y3_lo, y3_hi));
+            }
         }
     }
 

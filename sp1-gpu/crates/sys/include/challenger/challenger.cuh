@@ -50,6 +50,10 @@ class DuplexChallenger {
     static constexpr const size_t NUM_ELEMENTS = WIDTH + 2 * RATE;
 
     __device__ __forceinline__ kb31_t getVal(size_t idx) { return sponge_state[idx % 16]; }
+    __device__ __forceinline__ kb31_t* raw_sponge() const { return sponge_state; }
+    __device__ __forceinline__ kb31_t* raw_input() const { return input_buffer; }
+    __device__ __forceinline__ kb31_t* raw_output() const { return output_buffer; }
+    __device__ __forceinline__ size_t* raw_sizes() const { return buffer_sizes; }
 
     __device__ __forceinline__ DuplexChallenger load(kb31_t* shared, size_t* buffer_sizes) {
         DuplexChallenger challenger;
