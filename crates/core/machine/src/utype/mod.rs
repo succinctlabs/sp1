@@ -1,6 +1,5 @@
 use hashbrown::HashMap;
 use itertools::Itertools;
-use rayon::iter::{ParallelBridge, ParallelIterator};
 use slop_air::{Air, AirBuilder, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
@@ -234,7 +233,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for UTypeChip<M> {
         }
 
         let padded_nb_rows = <UTypeChip<M> as MachineAir<F>>::num_rows(self, input).unwrap();
-        let chunk_size = std::cmp::max((input.utype_events.len()) / num_cpus::get(), 1);
+        let chunk_size =
+            std::cmp::max((input.utype_events.len()) / rayon::current_num_threads(), 256);
         let num_event_rows = input.utype_events.len();
         let width = <UTypeChip<M> as BaseAir<F>>::width(self);
 
@@ -249,17 +249,13 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for UTypeChip<M> {
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, num_event_rows * width) };
 
-        let blu_events = values
-            .chunks_mut(chunk_size * width)
-            .enumerate()
-            .par_bridge()
-            .map(|(i, rows)| {
-                let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
+        if input.byte_lookups_deferred {
+            crate::utils::par_chunks_mut_enumerate(values, chunk_size * width, &|i, rows| {
+                let mut blu = ();
                 rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
                     let idx = i * chunk_size + j;
-                    let cols: &mut UTypeColumns<F, M> = row.borrow_mut();
-
                     if idx < input.utype_events.len() {
+                        let cols: &mut UTypeColumns<F, M> = row.borrow_mut();
                         let (event, record) = &input.utype_events[idx];
                         cols.is_auipc = F::from_bool(event.opcode == Opcode::AUIPC);
                         cols.is_real = F::one();
@@ -280,11 +276,44 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for UTypeChip<M> {
                         }
                     }
                 });
-                blu
-            })
-            .collect::<Vec<_>>();
+            });
+        } else {
+            let blu_events = crate::utils::par_chunks_mut_enumerate_map(
+                values,
+                chunk_size * width,
+                &|i, rows| {
+                    let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
+                    rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
+                        let idx = i * chunk_size + j;
+                        let cols: &mut UTypeColumns<F, M> = row.borrow_mut();
 
-        output.add_byte_lookup_events_from_maps(blu_events.iter().collect_vec());
+                        if idx < input.utype_events.len() {
+                            let (event, record) = &input.utype_events[idx];
+                            cols.is_auipc = F::from_bool(event.opcode == Opcode::AUIPC);
+                            cols.is_real = F::one();
+                            let a = if event.opcode == Opcode::AUIPC { event.pc } else { 0 };
+                            cols.addend[0] = F::from_canonical_u16((a & 0xFFFF) as u16);
+                            cols.addend[1] = F::from_canonical_u16((a >> 16) as u16);
+                            cols.addend[2] = F::from_canonical_u16((a >> 32) as u16);
+                            if record.op_a != 0 {
+                                cols.add_operation.populate(&mut blu, a, event.b);
+                            } else {
+                                cols.add_operation.value = Word::from(0u64);
+                            }
+                            cols.state.populate(&mut blu, event.clk, event.pc);
+                            cols.adapter.populate(&mut blu, *record);
+                            if !M::IS_TRUSTED {
+                                let cols: &mut UTypeColumns<F, UserMode> = row.borrow_mut();
+                                cols.adapter_cols.is_trusted = F::from_bool(!record.is_untrusted);
+                            }
+                        }
+                    });
+                    blu
+                },
+            );
+
+            output.add_byte_lookup_events_from_maps(blu_events.iter().collect_vec());
+        }
     }
 
     fn included(&self, shard: &Self::Record) -> bool {

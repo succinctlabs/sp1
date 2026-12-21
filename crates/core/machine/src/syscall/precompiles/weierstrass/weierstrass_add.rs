@@ -5,7 +5,7 @@ use crate::{
         field::{field_op::FieldOpCols, range::FieldLtCols},
         AddrAddOperation, AddressSlicePageProtOperation, SyscallAddrOperation,
     },
-    utils::{limbs_to_words, next_multiple_of_32, zeroed_f_vec},
+    utils::{limbs_to_words, next_multiple_of_32, par_chunks_mut_enumerate, zeroed_f_vec},
     SupervisorMode, TrustMode, UserMode,
 };
 use core::{
@@ -18,7 +18,7 @@ use num::{BigUint, One, Zero};
 use slop_air::{Air, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
-use slop_maybe_rayon::prelude::{ParallelBridge, ParallelIterator, ParallelSlice};
+use slop_maybe_rayon::prelude::*;
 use sp1_core_executor::{
     events::{
         ByteLookupEvent, ByteRecord, EllipticCurveAddEvent, FieldOperation, MemoryReadRecord,
@@ -93,9 +93,10 @@ impl<E: EllipticCurve, M: TrustMode> WeierstrassAddAssignChip<E, M> {
         Self { _marker: PhantomData }
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn populate_field_ops<F: PrimeField32>(
-        blu_events: &mut Vec<ByteLookupEvent>,
+        blu_events: &mut impl ByteRecord,
         cols: &mut WeierstrassAddAssignCols<F, E::BaseField, M>,
         p_x: BigUint,
         p_y: BigUint,
@@ -213,7 +214,7 @@ impl<F: PrimeField32, E: EllipticCurve + WeierstrassParameters, M: TrustMode> Ma
         };
 
         let num_cols = <WeierstrassAddAssignChip<E, M> as BaseAir<F>>::width(self);
-        let chunk_size = std::cmp::max(events.len() / num_cpus::get(), 1);
+        let chunk_size = std::cmp::max(events.len() / rayon::current_num_threads(), 256);
 
         let blu_events: Vec<Vec<ByteLookupEvent>> = events
             .par_chunks(chunk_size)
@@ -289,15 +290,16 @@ impl<F: PrimeField32, E: EllipticCurve + WeierstrassParameters, M: TrustMode> Ma
         let zero = BigUint::zero();
         let one = BigUint::one();
         let dummy_memory_record_enum = MemoryRecordEnum::Read(dummy_memory_record);
-        cols.q_access[0].populate(dummy_memory_record_enum, &mut vec![]);
-        cols.q_access[num_words_field_element].populate(dummy_memory_record_enum, &mut vec![]);
-        Self::populate_field_ops(&mut vec![], cols, zero.clone(), zero, one.clone(), one);
+        let mut dummy_blu = ();
+        cols.q_access[0].populate(dummy_memory_record_enum, &mut dummy_blu);
+        cols.q_access[num_words_field_element].populate(dummy_memory_record_enum, &mut dummy_blu);
+        Self::populate_field_ops(&mut dummy_blu, cols, zero.clone(), zero, one.clone(), one);
 
-        values.chunks_mut(chunk_size * num_cols).enumerate().par_bridge().for_each(|(i, rows)| {
+        par_chunks_mut_enumerate(values, chunk_size * num_cols, &|i, rows| {
             rows.chunks_mut(num_cols).enumerate().for_each(|(j, row)| {
                 let idx = i * chunk_size + j;
                 if idx < events.len() {
-                    let mut new_byte_lookup_events = Vec::new();
+                    let mut new_byte_lookup_events = ();
                     let cols: &mut WeierstrassAddAssignCols<F, E::BaseField, M> = row.borrow_mut();
                     match &events[idx].1 {
                         PrecompileEvent::Secp256k1Add(event)
@@ -604,10 +606,11 @@ where
 }
 
 impl<E: EllipticCurve, M: TrustMode> WeierstrassAddAssignChip<E, M> {
+    #[inline(never)]
     pub fn populate_row<F: PrimeField32>(
         event: &EllipticCurveAddEvent,
         cols: &mut WeierstrassAddAssignCols<F, E::BaseField, M>,
-        new_byte_lookup_events: &mut Vec<ByteLookupEvent>,
+        new_byte_lookup_events: &mut impl ByteRecord,
     ) {
         // Decode affine points.
         let p = &event.p;

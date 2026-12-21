@@ -4,9 +4,9 @@ use crate::{
 };
 use enum_map::EnumMap;
 use hashbrown::{HashMap, HashSet};
-use std::str::FromStr;
+use std::{str::FromStr, sync::OnceLock};
 
-use super::shapes::riscv_air_id_from_opcode_flag;
+use super::shapes::{riscv_air_id_from_opcode_flag, rv64im_costs};
 
 // Trusted gas estimation calculator
 // For a given executor, calculate the total complexity and trace area
@@ -21,6 +21,8 @@ pub struct ReportGenerator {
     pub(crate) local_mem_counts: u64,
     /// The number of local page prot accesses during this cycle.
     pub(crate) local_page_prot_counts: u64,
+    has_external_read: bool,
+    has_external_page_prot: bool,
     is_last_read_external: CompressedMemory,
     /// Whether the last page prot access was external, ie: it was read from a deferred precompile.
     is_last_page_prot_access_external: HashMap<u64, bool>,
@@ -37,13 +39,8 @@ pub struct ReportGenerator {
 
 impl ReportGenerator {
     pub fn new(shard_start_clk: u64, enable_untrusted_programs: bool) -> Self {
-        let costs: HashMap<String, usize> =
-            serde_json::from_str(include_str!("../artifacts/rv64im_costs.json")).unwrap();
-        let costs: EnumMap<RiscvAirId, u64> =
-            costs.into_iter().map(|(k, v)| (RiscvAirId::from_str(&k).unwrap(), v as u64)).collect();
-
         Self {
-            trace_cost_lookup: costs,
+            trace_cost_lookup: *rv64im_costs(),
             opcode_counts: EnumMap::default(),
             syscall_counts: EnumMap::default(),
             deferred_syscall_counts: EnumMap::default(),
@@ -51,6 +48,8 @@ impl ReportGenerator {
             syscall_sent: false,
             local_mem_counts: 0,
             local_page_prot_counts: 0,
+            has_external_read: false,
+            has_external_page_prot: false,
             is_last_read_external: CompressedMemory::new(),
             is_last_page_prot_access_external: HashMap::new(),
             page_prot_entry_count: 0,
@@ -63,7 +62,24 @@ impl ReportGenerator {
     /// Set the start clock of the shard.
     #[inline]
     pub fn reset(&mut self, clk: u64) {
-        *self = Self::new(clk, self.enable_untrusted_programs);
+        self.opcode_counts = EnumMap::default();
+        self.syscall_counts = EnumMap::default();
+        self.deferred_syscall_counts = EnumMap::default();
+        self.system_chips_counts = EnumMap::default();
+        self.syscall_sent = false;
+        self.local_mem_counts = 0;
+        self.local_page_prot_counts = 0;
+        if self.has_external_read {
+            self.is_last_read_external.clear();
+            self.has_external_read = false;
+        }
+        if self.has_external_page_prot {
+            self.is_last_page_prot_access_external.clear();
+            self.has_external_page_prot = false;
+        }
+        self.page_prot_entry_count = 0;
+        self.shard_start_clk = clk;
+        self.exit_code = 0;
     }
 
     pub fn get_costs(&self) -> (u64, u64) {
@@ -205,13 +221,20 @@ impl ReportGenerator {
 
     #[inline]
     pub fn handle_mem_event(&mut self, addr: u64, clk: u64) {
+        let is_external = self.syscall_sent;
+        let is_first_read_this_shard = self.shard_start_clk > clk;
+
+        if !is_external && !self.has_external_read {
+            self.local_mem_counts += is_first_read_this_shard as u64;
+            return;
+        }
+
         // Round down to the nearest 8-byte aligned address.
         let addr = if addr > 31 { addr & !0b111 } else { addr };
 
-        let is_external = self.syscall_sent;
-
-        let is_first_read_this_shard = self.shard_start_clk > clk;
-
+        if is_external {
+            self.has_external_read = true;
+        }
         let is_last_read_external = self.is_last_read_external.insert(addr, is_external);
 
         self.local_mem_counts +=
@@ -227,6 +250,13 @@ impl ReportGenerator {
     pub fn handle_page_prot_event(&mut self, page_idx: u64, clk: u64) {
         let is_external = self.syscall_sent;
         let is_first_read_this_shard = self.shard_start_clk > clk;
+        if !is_external && !self.has_external_page_prot {
+            self.local_page_prot_counts += is_first_read_this_shard as u64;
+            return;
+        }
+        if is_external {
+            self.has_external_page_prot = true;
+        }
         let is_last_page_prot_access_external =
             self.is_last_page_prot_access_external.insert(page_idx, is_external).unwrap_or(false);
 
@@ -369,11 +399,14 @@ impl ReportGenerator {
 /// This provides the complexity cost for each AIR component in the system.
 #[must_use]
 pub fn get_complexity_mapping() -> EnumMap<RiscvAirId, u64> {
-    #[cfg(not(feature = "mprotect"))]
-    let json = include_str!("../artifacts/rv64im_complexity.json");
-    #[cfg(feature = "mprotect")]
-    let json = include_str!("../artifacts/rv64im_complexity_mprotect.json");
+    static COMPLEXITY: OnceLock<EnumMap<RiscvAirId, u64>> = OnceLock::new();
+    *COMPLEXITY.get_or_init(|| {
+        #[cfg(not(feature = "mprotect"))]
+        let json = include_str!("../artifacts/rv64im_complexity.json");
+        #[cfg(feature = "mprotect")]
+        let json = include_str!("../artifacts/rv64im_complexity_mprotect.json");
 
-    let complexity: HashMap<String, u64> = serde_json::from_str(json).unwrap();
-    complexity.into_iter().map(|(k, v)| (RiscvAirId::from_str(&k).unwrap(), v)).collect()
+        let complexity: HashMap<String, u64> = serde_json::from_str(json).unwrap();
+        complexity.into_iter().map(|(k, v)| (RiscvAirId::from_str(&k).unwrap(), v)).collect()
+    })
 }

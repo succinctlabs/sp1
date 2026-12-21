@@ -131,7 +131,7 @@ pub fn decompress(compressed_point: &CompressedEdwardsY) -> Option<AffinePoint<E
     let u = (yy + modulus - BigUint::one()) % modulus; // u =  y²-1
     let v = &((yy * &Ed25519Parameters::d_biguint()) + &BigUint::one()) % modulus; // v = dy²+1
 
-    let v_inv = v.modpow(&(modulus - BigUint::from(2u64)), modulus);
+    let v_inv = crate::utils::fast_mod_inv(&v, modulus);
     let u_div_v = (u * &v_inv) % modulus;
 
     let mut x = ed25519_sqrt(&u_div_v)?;

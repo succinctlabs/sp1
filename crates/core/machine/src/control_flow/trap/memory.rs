@@ -6,12 +6,11 @@ use crate::{
     air::{SP1CoreAirBuilder, SP1Operation},
     eval_untrusted_program,
     operations::{AddrAddOperation, AddrAddOperationInput, PageProtOperation, TrapOperation},
-    utils::next_multiple_of_32,
+    utils::{next_multiple_of_32, par_chunks_mut_enumerate_map},
     UserModeReaderCols,
 };
 use hashbrown::HashMap;
 use itertools::Itertools;
-use rayon::iter::{ParallelBridge, ParallelIterator};
 use rrs_lib::instruction_formats::{OPCODE_LOAD, OPCODE_STORE};
 use slop_air::{Air, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
@@ -121,7 +120,8 @@ impl<F: PrimeField32> MachineAir<F> for TrapMemChip {
         output: &mut ExecutionRecord,
         buffer: &mut [MaybeUninit<F>],
     ) {
-        let chunk_size = std::cmp::max((input.trap_load_store_events.len()) / num_cpus::get(), 1);
+        let chunk_size =
+            std::cmp::max((input.trap_load_store_events.len()) / rayon::current_num_threads(), 256);
         let padded_nb_rows = <TrapMemChip as MachineAir<F>>::num_rows(self, input).unwrap();
         let width = <TrapMemChip as BaseAir<F>>::width(self);
         let num_event_rows = input.trap_load_store_events.len();
@@ -137,31 +137,26 @@ impl<F: PrimeField32> MachineAir<F> for TrapMemChip {
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * width) };
 
-        let blu_events = values
-            .chunks_mut(chunk_size * width)
-            .enumerate()
-            .par_bridge()
-            .map(|(i, rows)| {
-                let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
-                rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
-                    let idx = i * chunk_size + j;
-                    let cols: &mut TrapMemColumns<F> = row.borrow_mut();
+        let blu_events = par_chunks_mut_enumerate_map(values, chunk_size * width, &|i, rows| {
+            let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
+            rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
+                let idx = i * chunk_size + j;
+                let cols: &mut TrapMemColumns<F> = row.borrow_mut();
 
-                    if idx < input.trap_load_store_events.len() {
-                        let event = &input.trap_load_store_events[idx];
-                        cols.state.populate(&mut blu, event.0.clk, event.0.pc);
-                        cols.adapter.populate(&mut blu, event.1);
-                        #[cfg(feature = "mprotect")]
-                        for i in 0..3 {
-                            cols.addresses[i] = addr_to_limbs(input.public_values.trap_context[i]);
-                        }
-                        cols.user_mode_reader_cols.is_trusted = F::from_bool(!event.1.is_untrusted);
-                        self.event_to_row(&event.0, cols, &mut blu);
+                if idx < input.trap_load_store_events.len() {
+                    let event = &input.trap_load_store_events[idx];
+                    cols.state.populate(&mut blu, event.0.clk, event.0.pc);
+                    cols.adapter.populate(&mut blu, event.1);
+                    #[cfg(feature = "mprotect")]
+                    for i in 0..3 {
+                        cols.addresses[i] = addr_to_limbs(input.public_values.trap_context[i]);
                     }
-                });
-                blu
-            })
-            .collect::<Vec<_>>();
+                    cols.user_mode_reader_cols.is_trusted = F::from_bool(!event.1.is_untrusted);
+                    self.event_to_row(&event.0, cols, &mut blu);
+                }
+            });
+            blu
+        });
 
         output.add_byte_lookup_events_from_maps(blu_events.iter().collect_vec());
     }

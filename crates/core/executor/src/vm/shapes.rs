@@ -1,12 +1,21 @@
 use enum_map::EnumMap;
 use hashbrown::{HashMap, HashSet};
-use std::{marker::PhantomData, str::FromStr};
+use std::{marker::PhantomData, str::FromStr, sync::OnceLock};
 
 use crate::{
     events::NUM_PAGE_PROT_ENTRIES_PER_ROW_EXEC, vm::memory::CompressedMemory, ExecutionMode,
     Instruction, Opcode, RiscvAirId, ShardingThreshold, SupervisorMode, SyscallCode, UserMode,
     BYTE_NUM_ROWS, RANGE_NUM_ROWS,
 };
+
+pub(crate) fn rv64im_costs() -> &'static EnumMap<RiscvAirId, u64> {
+    static COSTS: OnceLock<EnumMap<RiscvAirId, u64>> = OnceLock::new();
+    COSTS.get_or_init(|| {
+        let costs: HashMap<String, usize> =
+            serde_json::from_str(include_str!("../artifacts/rv64im_costs.json")).unwrap();
+        costs.into_iter().map(|(k, v)| (RiscvAirId::from_str(&k).unwrap(), v as u64)).collect()
+    })
+}
 
 /// The maximum trace area from padding with next multiple of 32.
 /// The correctness of this value is checked in the test `test_maximum_padding`.
@@ -27,7 +36,7 @@ pub const HALT_HEIGHT: u64 = 1 << 10;
 /// The type parameter `M` determines whether page protection checks are enabled.
 pub struct ShapeChecker<M: ExecutionMode> {
     _mode: PhantomData<M>,
-    program_len: u64,
+    initial_trace_area: u64,
     trace_area: u64,
     max_height: u64,
     is_commit_on: bool,
@@ -44,6 +53,10 @@ pub struct ShapeChecker<M: ExecutionMode> {
     pub(crate) local_mem_counts: u64,
     /// The number of local page prot accesses during this cycle.
     pub(crate) local_page_prot_counts: u64,
+    /// Whether any external read has been recorded in `is_last_read_external` during this shard.
+    has_external_read: bool,
+    /// Whether any external page prot access has been recorded during this shard.
+    has_external_page_prot: bool,
     /// Whether the last read was external, ie: it was read from a deferred precompile.
     is_last_read_external: CompressedMemory,
     /// Whether the last page prot access was external, ie: it was read from a deferred precompile.
@@ -54,19 +67,18 @@ pub struct ShapeChecker<M: ExecutionMode> {
 
 impl<M: ExecutionMode> ShapeChecker<M> {
     pub fn new(program_len: u64, shard_start_clk: u64, elem_threshold: ShardingThreshold) -> Self {
-        let costs: HashMap<String, usize> =
-            serde_json::from_str(include_str!("../artifacts/rv64im_costs.json")).unwrap();
-        let costs: EnumMap<RiscvAirId, u64> =
-            costs.into_iter().map(|(k, v)| (RiscvAirId::from_str(&k).unwrap(), v as u64)).collect();
+        let costs = *rv64im_costs();
 
         let preprocessed_trace_area = program_len.next_multiple_of(32) * costs[RiscvAirId::Program]
             + BYTE_NUM_ROWS * costs[RiscvAirId::Byte]
             + RANGE_NUM_ROWS * costs[RiscvAirId::Range];
+        let initial_trace_area =
+            preprocessed_trace_area + MAXIMUM_PADDING_AREA + MAXIMUM_CYCLE_AREA;
 
         Self {
             _mode: PhantomData,
-            program_len,
-            trace_area: preprocessed_trace_area + MAXIMUM_PADDING_AREA + MAXIMUM_CYCLE_AREA,
+            initial_trace_area,
+            trace_area: initial_trace_area,
             max_height: 0,
             is_commit_on: false,
             syscall_sent: false,
@@ -77,6 +89,8 @@ impl<M: ExecutionMode> ShapeChecker<M> {
             // Assume that all registers will be touched in each shard.
             local_mem_counts: 32,
             local_page_prot_counts: 0,
+            has_external_read: false,
+            has_external_page_prot: false,
             is_last_read_external: CompressedMemory::new(),
             is_last_page_prot_access_external: HashMap::new(),
             shard_distinct_instructions: HashSet::new(),
@@ -96,12 +110,17 @@ impl<M: ExecutionMode> ShapeChecker<M> {
 
     #[inline]
     pub fn handle_mem_event(&mut self, addr: u64, clk: u64) {
-        // Round down to the nearest 8-byte aligned address.
-        let addr = addr & !0b111;
-
         let is_external = self.syscall_sent;
         let is_first_read_this_shard = self.shard_start_clk > clk;
-        let is_last_read_external = self.is_last_read_external.insert(addr, is_external);
+        let is_last_read_external = if is_external {
+            self.has_external_read = true;
+            // Round down to the nearest 8-byte aligned address.
+            self.is_last_read_external.insert(addr & !0b111, true)
+        } else if self.has_external_read {
+            self.is_last_read_external.insert(addr & !0b111, false)
+        } else {
+            false
+        };
 
         self.local_mem_counts +=
             (is_first_read_this_shard || (is_last_read_external && !is_external)) as u64;
@@ -116,8 +135,14 @@ impl<M: ExecutionMode> ShapeChecker<M> {
     pub fn handle_page_prot_event(&mut self, page_idx: u64, clk: u64) {
         let is_external = self.syscall_sent;
         let is_first_read_this_shard = self.shard_start_clk > clk;
-        let is_last_page_prot_access_external =
-            self.is_last_page_prot_access_external.insert(page_idx, is_external).unwrap_or(false);
+        let is_last_page_prot_access_external = if is_external {
+            self.has_external_page_prot = true;
+            self.is_last_page_prot_access_external.insert(page_idx, true).unwrap_or(false)
+        } else if self.has_external_page_prot {
+            self.is_last_page_prot_access_external.insert(page_idx, false).unwrap_or(false)
+        } else {
+            false
+        };
 
         self.local_page_prot_counts += (is_first_read_this_shard
             || (is_last_page_prot_access_external && !is_external))
@@ -228,7 +253,23 @@ impl<M: ExecutionMode> ShapeChecker<M> {
     /// Set the start clock of the shard.
     #[inline]
     pub fn reset(&mut self, clk: u64) {
-        *self = Self::new(self.program_len, clk, self.sharding_threshold);
+        self.trace_area = self.initial_trace_area;
+        self.max_height = 0;
+        self.is_commit_on = false;
+        self.syscall_sent = false;
+        self.shard_start_clk = clk;
+        self.heights = EnumMap::default();
+        self.local_mem_counts = 32;
+        self.local_page_prot_counts = 0;
+        if self.has_external_read {
+            self.is_last_read_external.clear();
+            self.has_external_read = false;
+        }
+        if self.has_external_page_prot {
+            self.is_last_page_prot_access_external.clear();
+            self.has_external_page_prot = false;
+        }
+        self.shard_distinct_instructions.clear();
     }
 
     /// Check if the shard limit has been reached.

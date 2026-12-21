@@ -412,3 +412,24 @@ impl<M: JitResetableMemory> JitFunction<M> {
         self.insert_memory_image();
     }
 }
+
+#[cfg(sp1_native_executor_available)]
+impl JitFunction<memory::SharedMemory> {
+    /// Reset execution state and attach to a fresh shared-memory region for a subsequent run,
+    /// reusing the already-transpiled machine code and initial memory image.
+    pub fn reset_for_shared_run(&mut self, id: &str) -> std::io::Result<()> {
+        self.pc = self.pc_start;
+        self.registers = [0; 32];
+        self.clk = 1;
+        self.global_clk = 0;
+        self.exit_code = 0;
+        self.input_buffer.clear();
+        self.hints.clear();
+        self.public_values_stream.clear();
+        self.public_value_digest = [0; context::PUBLIC_VALUE_DIGEST_WORDS];
+        self.memory.close();
+        self.memory.open_readwrite(id)?;
+        self.insert_memory_image();
+        Ok(())
+    }
+}
