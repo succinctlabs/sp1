@@ -3,7 +3,7 @@ use sp1_core_executor::{
     publish_output_line, ExecutionError, MinimalTranspiler, Opcode, OutputConsumers, Program,
     UnsafeMemory, DEFAULT_MEMORY_LIMIT, DEFAULT_TRACE_CHUNK_SLOTS,
 };
-use sp1_core_executor_runner_binary::{Input, NextRun, Output};
+use sp1_core_executor_runner_binary::{Input, NextRun, Output, STDERR_SYNC_SENTINEL};
 use sp1_jit::{
     memory::SharedMemory,
     shm::{ShmTraceRing, TraceResult},
@@ -18,7 +18,7 @@ use std::{
     ptr::NonNull,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -28,12 +28,44 @@ use sysinfo::{Pid, System};
 const MEMORY_MONITOR_INTERAL_MILLIS: u64 = 100;
 const CONSUMER_TIMEOUT_MILLIS: u64 = 100;
 
+struct StderrSync {
+    state: Mutex<(u64, bool)>,
+    cvar: Condvar,
+}
+
+impl StderrSync {
+    fn new() -> Self {
+        Self { state: Mutex::new((0, false)), cvar: Condvar::new() }
+    }
+
+    fn mark_run_flushed(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 += 1;
+        self.cvar.notify_all();
+    }
+
+    fn mark_closed(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        self.cvar.notify_all();
+    }
+
+    fn wait_for_run(&self, expected_run: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.0 < expected_run && !guard.1 {
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 struct PersistentChild {
     child: Child,
     stdin: Option<BufWriter<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
     log_thread: JoinHandle<()>,
     monitor: Arc<MonitorState>,
+    stderr_sync: Arc<StderrSync>,
+    runs_started: u64,
     running: bool,
 }
 
@@ -168,6 +200,7 @@ impl MinimalExecutorRunner {
                     && writer.flush().is_ok()
             });
             if send_ok {
+                proc.runs_started += 1;
                 proc.running = true;
                 return Ok(());
             }
@@ -190,14 +223,21 @@ impl MinimalExecutorRunner {
         let stderr = child.stderr.take().expect("open stderr");
         let id = self.input.id.clone();
         let output_consumers = self.output_consumers.clone();
+        let stderr_sync = Arc::new(StderrSync::new());
+        let stderr_sync_thread = stderr_sync.clone();
         let log_handle = thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for l in reader.lines().map_while(Result::ok) {
+                if l == STDERR_SYNC_SENTINEL {
+                    stderr_sync_thread.mark_run_flushed();
+                    continue;
+                }
                 let consumers = output_consumers.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if !redirect_output(&consumers, &l) {
                     tracing::debug!("CHILD {}: {}", id, l);
                 }
             }
+            stderr_sync_thread.mark_closed();
         });
 
         // Send the initial program + input, keeping stdin and stdout open for subsequent runs.
@@ -229,6 +269,8 @@ impl MinimalExecutorRunner {
             stdout: BufReader::new(stdout),
             log_thread: log_handle,
             monitor,
+            stderr_sync,
+            runs_started: 1,
             running: true,
         });
         Ok(())
@@ -336,6 +378,7 @@ impl MinimalExecutorRunner {
         match output {
             Ok(output) => {
                 if let Some(proc) = self.process.as_mut() {
+                    proc.stderr_sync.wait_for_run(proc.runs_started);
                     proc.running = false;
                 }
                 self.global_clk = output.global_clk;

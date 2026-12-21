@@ -43,7 +43,7 @@ pub mod signal {
 #[cfg(sp1_use_native_executor)]
 fn main() {
     use sp1_core_executor::{MinimalTranspiler, HALT_PC};
-    use sp1_core_executor_runner_binary::{Input, NextRun, Output};
+    use sp1_core_executor_runner_binary::{Input, NextRun, Output, STDERR_SYNC_SENTINEL};
     use sp1_jit::{memory::SharedMemory, shm::ShmTraceRing, trace_capacity, TraceChunkHeader};
     use std::{
         io::{self, BufReader, BufWriter, Write},
@@ -132,6 +132,12 @@ fn main() {
             exit_code: compiled.exit_code,
             public_value_digest: compiled.public_value_digest,
         };
+
+        {
+            let mut err = io::stderr().lock();
+            let _ = writeln!(err, "{STDERR_SYNC_SENTINEL}");
+            let _ = err.flush();
+        }
 
         bincode::serialize_into(&mut writer, &output).expect("serialize output");
         writer.flush().expect("flush");

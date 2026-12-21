@@ -7,7 +7,7 @@ use slop_air::AirBuilder;
 use slop_algebra::PrimeField32;
 
 use sp1_core_executor::events::{ByteRecord, FieldOperation};
-use sp1_curves::utils::{biguint_to_le_bytes_into, fast_mod_inv};
+use sp1_curves::utils::biguint_to_le_bytes_into;
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::air::SP1AirBuilder;
 use sp1_primitives::polynomial::Polynomial;
@@ -343,6 +343,7 @@ impl<F: PrimeField32, P: FieldParameters> FieldOpCols<F, P> {
                             % rug_modulus.clone();
                         let result = rug_to_biguint(&rug_result);
                     } else {
+                        use sp1_curves::utils::fast_mod_inv;
                         let b_inv = fast_mod_inv(b, modulus);
                         let result = (a * b_inv) % modulus;
                     }

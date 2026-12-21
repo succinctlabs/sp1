@@ -29,3 +29,7 @@ pub struct Output {
     pub exit_code: u32,
     pub public_value_digest: [u32; sp1_jit::PUBLIC_VALUE_DIGEST_WORDS],
 }
+
+/// Sentinel line emitted on stderr after each run so the parent's stderr reader thread
+/// flushes all guest output lines before returning from a persistent-child run.
+pub const STDERR_SYNC_SENTINEL: &str = "\x1eSP1_RUNNER_STDERR_SYNC\x1e";

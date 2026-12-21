@@ -381,6 +381,7 @@ impl KeccakPermuteChip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slop_algebra::AbstractField;
     use slop_keccak_air::{generate_trace_rows, NUM_KECCAK_COLS};
     use slop_matrix::Matrix;
     use sp1_primitives::SP1Field;

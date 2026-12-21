@@ -69,7 +69,9 @@ pub trait FieldParameters:
         if Self::NB_LIMBS <= 64 {
             let mut bytes = [0u8; 64];
             crate::utils::biguint_to_le_bytes_into(x, &mut bytes[..Self::NB_LIMBS]);
-            Limbs(GenericArray::<E, Self::Limbs>::generate(|i| F::from_canonical_u8(bytes[i]).into()))
+            Limbs(GenericArray::<E, Self::Limbs>::generate(|i| {
+                F::from_canonical_u8(bytes[i]).into()
+            }))
         } else {
             limbs_from_vec(Self::to_limbs_field_vec(x))
         }

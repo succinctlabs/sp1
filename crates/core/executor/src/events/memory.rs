@@ -351,7 +351,7 @@ pub struct RegisterAccessRecord {
 impl RegisterAccessRecord {
     /// Converts a [`MemoryRecordEnum`] from register access tracking into a compact 16-byte record.
     #[must_use]
-    #[inline(always)]
+    #[inline]
     pub const fn from_memory_record(rec: MemoryRecordEnum) -> Self {
         let (prev_value, prev_ts, cur_ts) = match rec {
             MemoryRecordEnum::Read(r) => (r.value, r.prev_timestamp, r.timestamp),
@@ -367,7 +367,7 @@ impl RegisterAccessRecord {
 
     /// Returns the previous register value.
     #[must_use]
-    #[inline(always)]
+    #[inline]
     pub const fn prev_value(&self) -> u64 {
         self.prev_value
     }
