@@ -13,11 +13,10 @@ The job summary compares completed benchmarks. The `patch-testing-results` artif
 To check repeatability, run these commands from `patch-testing/` with the SP1 toolchain installed.
 
 ```bash
-results=$(mktemp -d)
-export OLD_CYCLE_STATS="$results/old.json" NEW_CYCLE_STATS="$results/new.json"
-SP1_PATCH_BENCH="$OLD_CYCLE_STATS" cargo test --release -- --test-threads=1
-SP1_PATCH_BENCH="$NEW_CYCLE_STATS" cargo test --release -- --test-threads=1
-cargo run --release --bin compare-results
+results=$(mktemp -d) &&
+  SP1_PATCH_BENCH="$results/old.json" cargo test --release -- --test-threads=1 &&
+  SP1_PATCH_BENCH="$results/new.json" cargo test --release -- --test-threads=1 &&
+  OLD_CYCLE_STATS="$results/old.json" NEW_CYCLE_STATS="$results/new.json" cargo run --release --bin compare-results
 ```
 
 Use a fresh output file for each run. Each measurement records the seed and SHA-256 hashes of the serialized guest input and ELF. The table shows the change in cycles and percent only for matching inputs with a nonzero baseline. `Input unknown` means a revision did not record the input hash.
