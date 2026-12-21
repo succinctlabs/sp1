@@ -6,6 +6,7 @@
 pub struct CompressedMemory {
     index: Vec<u32>,
     bits: Vec<Page>,
+    active_pages: Vec<u32>,
 }
 
 #[allow(clippy::new_without_default)]
@@ -22,7 +23,21 @@ impl CompressedMemory {
     /// Create a new compressed memory, preallocating all the index slots.
     #[must_use]
     pub fn new() -> Self {
-        Self { index: vec![u32::MAX; Self::MAX_NUM_PAGES], bits: Vec::new() }
+        Self {
+            index: vec![u32::MAX; Self::MAX_NUM_PAGES],
+            bits: Vec::new(),
+            active_pages: Vec::new(),
+        }
+    }
+
+    /// Clear all set bits in O(active_pages) without reallocating the 2 MiB index table.
+    #[inline]
+    pub fn clear(&mut self) {
+        for &upper in &self.active_pages {
+            self.index[upper as usize] = u32::MAX;
+        }
+        self.active_pages.clear();
+        self.bits.clear();
     }
 
     /// Set/clear the bit at `addr`. Returns the previous bit value.
@@ -36,6 +51,7 @@ impl CompressedMemory {
                 let id = self.bits.len() as u32;
                 self.bits.push(Page::new());
                 self.index[upper] = id;
+                self.active_pages.push(upper as u32);
                 id
             }
             id => id,
@@ -70,11 +86,13 @@ impl CompressedMemory {
     /// Return all concrete byte addresses whose bit is set (ascending).
     #[must_use]
     pub fn is_set(&self) -> Vec<u64> {
+        let mut sorted_pages = self.active_pages.clone();
+        sorted_pages.sort_unstable();
         let mut out = Vec::new();
-        for (upper, &pid) in self.index.iter().enumerate() {
-            if pid == u32::MAX {
-                continue;
-            }
+        for upper_u32 in sorted_pages {
+            let upper = upper_u32 as usize;
+            let pid = self.index[upper];
+            debug_assert_ne!(pid, u32::MAX);
             let base = upper * Self::PAGE_SIZE; // base compressed index for this page
             for lower in self.bits[pid as usize].iter_set_indices() {
                 let compressed = base + lower;
@@ -92,16 +110,17 @@ impl CompressedMemory {
 
     /// Union `other` into `self` by bitwise-OR of each page that is non-empty in `other`.
     pub fn merge(&mut self, other: &CompressedMemory) {
-        for (upper, &other_pid) in other.index.iter().enumerate() {
-            if other_pid == u32::MAX {
-                continue;
-            }
+        for &upper_u32 in &other.active_pages {
+            let upper = upper_u32 as usize;
+            let other_pid = other.index[upper];
+            debug_assert_ne!(other_pid, u32::MAX);
             let other_page = &other.bits[other_pid as usize];
             let self_pid = match self.index[upper] {
                 u32::MAX => {
                     let id = self.bits.len() as u32;
                     self.bits.push(Page::new());
                     self.index[upper] = id;
+                    self.active_pages.push(upper_u32);
                     id
                 }
                 id => id,
@@ -119,6 +138,7 @@ impl CompressedMemory {
 pub struct CompressedPages {
     index: Vec<u32>,
     bits: Vec<PageBits>,
+    active_pages: Vec<u32>,
 }
 
 #[allow(clippy::new_without_default)]
@@ -136,7 +156,21 @@ impl CompressedPages {
     /// Create a new compressed pages tracker, preallocating all the index slots.
     #[must_use]
     pub fn new() -> Self {
-        Self { index: vec![u32::MAX; Self::MAX_NUM_BITSET_PAGES], bits: Vec::new() }
+        Self {
+            index: vec![u32::MAX; Self::MAX_NUM_BITSET_PAGES],
+            bits: Vec::new(),
+            active_pages: Vec::new(),
+        }
+    }
+
+    /// Clear all set bits in O(active_pages) without reallocating the index table.
+    #[inline]
+    pub fn clear(&mut self) {
+        for &upper in &self.active_pages {
+            self.index[upper as usize] = u32::MAX;
+        }
+        self.active_pages.clear();
+        self.bits.clear();
     }
 
     /// Set/clear the bit at `page_idx`. Returns the previous bit value.
@@ -150,6 +184,7 @@ impl CompressedPages {
                 let id = self.bits.len() as u32;
                 self.bits.push(PageBits::new());
                 self.index[upper] = id;
+                self.active_pages.push(upper as u32);
                 id
             }
             id => id,
@@ -183,11 +218,13 @@ impl CompressedPages {
     /// Return all page indices whose bit is set (ascending).
     #[must_use]
     pub fn is_set(&self) -> Vec<u64> {
+        let mut sorted_pages = self.active_pages.clone();
+        sorted_pages.sort_unstable();
         let mut out = Vec::new();
-        for (upper, &pid) in self.index.iter().enumerate() {
-            if pid == u32::MAX {
-                continue;
-            }
+        for upper_u32 in sorted_pages {
+            let upper = upper_u32 as usize;
+            let pid = self.index[upper];
+            debug_assert_ne!(pid, u32::MAX);
             let base = upper * Self::BITSET_PAGE_SIZE;
             for lower in self.bits[pid as usize].iter_set_indices() {
                 out.push((base + lower) as u64);
@@ -204,16 +241,17 @@ impl CompressedPages {
 
     /// Union `other` into `self` by bitwise-OR of each bitset page that is non-empty in `other`.
     pub fn merge(&mut self, other: &CompressedPages) {
-        for (upper, &other_pid) in other.index.iter().enumerate() {
-            if other_pid == u32::MAX {
-                continue;
-            }
+        for &upper_u32 in &other.active_pages {
+            let upper = upper_u32 as usize;
+            let other_pid = other.index[upper];
+            debug_assert_ne!(other_pid, u32::MAX);
             let other_page = &other.bits[other_pid as usize];
             let self_pid = match self.index[upper] {
                 u32::MAX => {
                     let id = self.bits.len() as u32;
                     self.bits.push(PageBits::new());
                     self.index[upper] = id;
+                    self.active_pages.push(upper_u32);
                     id
                 }
                 id => id,

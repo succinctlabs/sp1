@@ -165,6 +165,19 @@ impl SP1NormalizeCache {
         self.lru.lock().unwrap().push(shape, program);
     }
 
+    pub fn get_or_insert(
+        &self,
+        shape: SP1NormalizeInputShape,
+        program: Arc<RecursionProgram<SP1Field>>,
+    ) -> Arc<RecursionProgram<SP1Field>> {
+        let mut lru = self.lru.lock().unwrap();
+        if let Some(existing) = lru.get(&shape) {
+            return existing.clone();
+        }
+        lru.push(shape, program.clone());
+        program
+    }
+
     pub fn stats(&self) -> (usize, usize, f64) {
         (
             self.total_calls.load(Ordering::Relaxed),

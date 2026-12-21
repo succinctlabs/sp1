@@ -246,7 +246,7 @@ pub fn get_normalize_program(
     program.shape = Some(reduce_shape.shape.clone());
     let program = Arc::new(program);
     if let Some(c) = cache {
-        c.push(shape, program.clone());
+        return c.get_or_insert(shape, program);
     }
     program
 }

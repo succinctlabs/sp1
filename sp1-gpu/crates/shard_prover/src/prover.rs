@@ -103,7 +103,7 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
         let max_program_setups = if drop_ldes {
             let total_vram = sp1_gpu_cudart::cuda_memory_info().map_or(0, |(_, total)| total);
             if total_vram >= 28usize << 30 {
-                12
+                16
             } else {
                 3
             }
@@ -512,8 +512,8 @@ impl ShardWorkspace {
             codeword,
             logup: interaction_rows * LOGUP_BYTES_PER_ROW + SCRATCH_BYTES,
             first_layer: 0,
-            // Measured on core and recursion shards: 12 bytes a trace cell at the most.
-            openings: cells * 13 + SCRATCH_BYTES,
+            // FRI openings evaluate query subtrees directly without materializing full LDEs.
+            openings: cells * 10 + SCRATCH_BYTES,
             // Measured the same way: 5 bytes a trace cell at the most.
             zerocheck: cells * 5 + SCRATCH_BYTES,
         }

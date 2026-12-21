@@ -642,10 +642,11 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_fullwarp32(kb31_t s, uin
         const uint32_t sum_lo27 = __reduce_add_sync(0xffffffffu, lo27);
         const uint32_t sum_hi4 = __reduce_add_sync(0xffffffffu, hi4);
 
+        const uint32_t v0_local = sbox3_unred_u32(s.val);
+        const uint32_t v0 = __shfl_sync(0xffffffffu, v0_local, 0);
+
         const uint32_t diag_lo = is_lane0 ? 0u : (s.val << sh);
         const uint32_t diag_hi = (sh == 0u) ? 0u : (s.val >> rsh);
-
-        const uint32_t v0_local = sbox3_unred_u32(s.val);
 
         const uint32_t sh_lo = sum_hi4 << 27;
         const uint32_t next_rc_hi =
@@ -660,7 +661,6 @@ __device__ __noinline__ inline kb31_t poseidon2_permute_fullwarp32(kb31_t s, uin
             : "=&r"(base_lo), "=&r"(base_hi)
             : "r"(sum_lo27), "r"(sh_lo), "r"(sh_hi), "r"(diag_lo), "r"(diag_hi));
 
-        const uint32_t v0 = __shfl_sync(0xffffffffu, v0_local, 0);
         const uint32_t v0_term = is_lane0 ? (TWO_MOD - v0) : v0;
 
         uint32_t si_lo, si_hi;

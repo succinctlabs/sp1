@@ -37,7 +37,14 @@ fn default_worker_threads() -> Option<usize> {
 
 #[allow(clippy::print_stdout)]
 fn main() {
-    tracing_subscriber::fmt::init();
+    if std::env::var("SP1_GPU_TRACE_SPANS").is_ok_and(|v| v == "1") {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .init();
+    } else {
+        tracing_subscriber::fmt::init();
+    }
 
     let args = Args::parse();
 

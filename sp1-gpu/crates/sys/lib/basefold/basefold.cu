@@ -1466,9 +1466,11 @@ __device__ __forceinline__ void friBottom5ReduceBlock4(
     uint4* const s_warp = s_mem + static_cast<size_t>(warp_id) * (SLOTS * 64u);
     uint4* const s_leaf = s_warp + (SLOTS - 1u) * 64u;
 
+    auto sw = [](uint32_t u) -> uint32_t { return u ^ ((u >> 3) & 7u); };
+
     auto store_digest = [&](uint4* dst, const kb31_t state[16]) {
-        dst[2u * lane + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
-        dst[2u * lane + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+        dst[sw(2u * lane + 0u)] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        dst[sw(2u * lane + 1u)] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
     };
 
     auto compress_smem_and_reg = [&](const uint4* s_left, kb31_t state[16]) {
@@ -1483,10 +1485,10 @@ __device__ __forceinline__ void friBottom5ReduceBlock4(
         }
         __syncwarp();
         if (lane < 16u) {
-            const uint4 a0 = s_left[4u * lane + 0u];
-            const uint4 a1 = s_left[4u * lane + 1u];
-            const uint4 b0 = s_left[4u * lane + 2u];
-            const uint4 b1 = s_left[4u * lane + 3u];
+            const uint4 a0 = s_left[sw(4u * lane + 0u)];
+            const uint4 a1 = s_left[sw(4u * lane + 1u)];
+            const uint4 b0 = s_left[sw(4u * lane + 2u)];
+            const uint4 b1 = s_left[sw(4u * lane + 3u)];
             state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
             state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
             state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
@@ -1532,11 +1534,11 @@ __device__ __forceinline__ void friBottom5ReduceBlock4(
     if (warp_id < 2u) {
         const uint32_t src_w = (warp_id << 1) | (lane >> 4);
         const uint32_t src_pair = lane & 15u;
-        const uint4* src = s_mem + static_cast<size_t>(src_w) * (SLOTS * 64u) + 4u * src_pair;
-        const uint4 a0 = src[0];
-        const uint4 a1 = src[1];
-        const uint4 b0 = src[2];
-        const uint4 b1 = src[3];
+        const uint4* src = s_mem + static_cast<size_t>(src_w) * (SLOTS * 64u);
+        const uint4 a0 = src[sw(4u * src_pair + 0u)];
+        const uint4 a1 = src[sw(4u * src_pair + 1u)];
+        const uint4 b0 = src[sw(4u * src_pair + 2u)];
+        const uint4 b1 = src[sw(4u * src_pair + 3u)];
         state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
         state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
         state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
@@ -1548,10 +1550,10 @@ __device__ __forceinline__ void friBottom5ReduceBlock4(
 
     // Level 4: 64 -> 32 digests in warp 0 (100% full-warp), then coalesced uint4 global store.
     if (warp_id == 0u) {
-        const uint4 a0 = s_l3[4u * lane + 0u];
-        const uint4 a1 = s_l3[4u * lane + 1u];
-        const uint4 b0 = s_l3[4u * lane + 2u];
-        const uint4 b1 = s_l3[4u * lane + 3u];
+        const uint4 a0 = s_l3[sw(4u * lane + 0u)];
+        const uint4 a1 = s_l3[sw(4u * lane + 1u)];
+        const uint4 b0 = s_l3[sw(4u * lane + 2u)];
+        const uint4 b1 = s_l3[sw(4u * lane + 3u)];
         state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
         state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
         state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
@@ -1563,8 +1565,8 @@ __device__ __forceinline__ void friBottom5ReduceBlock4(
         const size_t storedLeafBase = (static_cast<size_t>(1) << storedHeight) - 1;
         uint4* out_dst4 = reinterpret_cast<uint4*>(
             digests[storedLeafBase + static_cast<size_t>(blockIdx.x) * 32u]);
-        out_dst4[lane] = s_mem[lane];
-        out_dst4[lane + 32u] = s_mem[lane + 32u];
+        out_dst4[lane] = s_mem[sw(lane)];
+        out_dst4[lane + 32u] = s_mem[sw(lane + 32u)];
     }
 }
 

@@ -1361,7 +1361,10 @@ extern "C" rustCudaError_t launch_fused_jagged_eval_sumcheck_coop(
     // For single-block launches (desired_blocks <= 1), skip cooperative launch overhead and
     // host occupancy/attribute queries; single-block non-cooperative launch runs concurrently
     // alongside other shard streams with zero grid-wide barriers.
-    if (desired_blocks <= 1u && block_x <= 256u) {
+    if (desired_blocks <= 1u &&
+        (block_x <= 256u ||
+         (block_x <= 512u &&
+          kernel_ptr == (void *)fusedJaggedEvalSumcheck<kb31_t, kb31_extension_t, DuplexChallenger, 512>))) {
         dim3 grid(1, 1, 1);
         dim3 block(block_x, 1, 1);
         CUDA_OK(cudaLaunchKernel(kernel_ptr, grid, block, kernel_args, 0, stream));
@@ -1426,7 +1429,7 @@ extern "C" void *fixLastVariable_kernel()
 
 extern "C" void *fused_jagged_eval_sumcheck_kernel_duplex()
 {
-    return (void *)fusedJaggedEvalSumcheck<kb31_t, kb31_extension_t, DuplexChallenger, 256>;
+    return (void *)fusedJaggedEvalSumcheck<kb31_t, kb31_extension_t, DuplexChallenger, 512>;
 }
 
 extern "C" void *fused_jagged_eval_sumcheck_kernel_multi_field_32()

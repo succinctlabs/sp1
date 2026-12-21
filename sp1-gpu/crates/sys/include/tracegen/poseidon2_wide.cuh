@@ -730,7 +730,9 @@ namespace poseidon2_wide
         for (size_t r = 0; r < NUM_INTERNAL_ROUNDS; r++) {
             KB::internalRoundLazy(state, INTERNAL_ROUND_CONSTANTS[r]);
             if (r < NUM_INTERNAL_ROUNDS - 1) {
-                input_row[start + (INTERNAL_S0_OFF + r) * stride] = state[0];
+                const uint32_t s0 = state[0].val;
+                input_row[start + (INTERNAL_S0_OFF + r) * stride] =
+                    kb31_t(min(s0, s0 - kb31_t::MOD));
             }
         }
         KB::finalizeLazyState(state);

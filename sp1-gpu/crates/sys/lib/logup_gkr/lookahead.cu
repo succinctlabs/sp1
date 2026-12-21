@@ -112,15 +112,51 @@ shflXorExt(const ext_t& v, int mask) {
     return out;
 }
 
+#if __CUDA_ARCH__ >= 1000
+static __device__ __forceinline__ void
+loadExtPairLdg256(const ext_t* __restrict__ ptr, ext_t& a, ext_t& b) {
+    uint64_t q0, q1, q2, q3;
+    asm("ld.global.nc.v4.b64 {%0, %1, %2, %3}, [%4];"
+        : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3)
+        : "l"(ptr));
+    a.value[0].val = static_cast<uint32_t>(q0);
+    a.value[1].val = static_cast<uint32_t>(q0 >> 32);
+    a.value[2].val = static_cast<uint32_t>(q1);
+    a.value[3].val = static_cast<uint32_t>(q1 >> 32);
+    b.value[0].val = static_cast<uint32_t>(q2);
+    b.value[1].val = static_cast<uint32_t>(q2 >> 32);
+    b.value[2].val = static_cast<uint32_t>(q3);
+    b.value[3].val = static_cast<uint32_t>(q3 >> 32);
+}
+#endif
+
 // Warp-coalesced 100%-lane-utilization zero-SMEM two-round fold for 32 contiguous quads
-// (128 contiguous `ext_t` starting at `warpInBase`): 4 coalesced 512B LDG.128 loads ->
-// 3 warp shuffles (^1, ^2, final natural-order permute) -> saves 16 KiB SMEM/block.
+// (128 contiguous `ext_t` starting at `warpInBase`). On SM100+, uses 2 coalesced 1024B LDG.256
+// loads (eliminating both round-1 warp shuffles); on SM89, uses 4 coalesced 512B LDG.128 loads.
 static __device__ __forceinline__ ext_t twoRoundFoldExtPlaneShuffle(
     const ext_t* __restrict__ plane,
     uint32_t warpInBase,
     uint32_t lane,
     ext_t alpha1,
     ext_t alpha2) {
+#if __CUDA_ARCH__ >= 1000
+    // All callers pass `plane = base_alloc + k * (height << 1)` and `warpInBase = (...) << 2`,
+    // so `plane + warpInBase` is guaranteed 32-byte aligned (multiple of 2 ext_t from 256B alloc).
+    const ext_t* __restrict__ base = plane + warpInBase;
+    ext_t v0, v1, v2, v3;
+    loadExtPairLdg256(base + (lane << 1), v0, v1);
+    const ext_t f1_lo = alpha1.interpolateLinear(v1, v0);
+    loadExtPairLdg256(base + 64u + (lane << 1), v2, v3);
+    const ext_t f1_hi = alpha1.interpolateLinear(v3, v2);
+    const bool is_odd = (lane & 1u) != 0u;
+    const ext_t send = is_odd ? f1_lo : f1_hi;
+    const ext_t peer = shflXorExt(send, 1);
+    const ext_t u0 = is_odd ? peer : f1_lo;
+    const ext_t u1 = is_odd ? f1_hi : peer;
+    const ext_t folded = alpha2.interpolateLinear(u1, u0);
+    const int src = static_cast<int>(((lane & 15u) << 1) | (lane >> 4));
+    return shflExt(folded, src);
+#else
     ext_t f1_lo;
     {
         const ext_t a = ext_t::load(plane, warpInBase + lane);
@@ -151,6 +187,7 @@ static __device__ __forceinline__ ext_t twoRoundFoldExtPlaneShuffle(
     const ext_t folded = alpha2.interpolateLinear(u1, u0);
     const int src = static_cast<int>(((lane & 7u) << 2) | (lane >> 3));
     return shflExt(folded, src);
+#endif
 }
 
 static __device__ __forceinline__ CircuitValues twoRoundFoldQuad(

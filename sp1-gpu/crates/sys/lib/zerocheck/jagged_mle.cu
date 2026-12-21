@@ -30,6 +30,24 @@ __device__ __forceinline__ ext_t jm_load_ext_ldg(const ext_t* ptr, size_t idx) {
     out.value[3].val = v.w;
     return out;
 }
+
+#if __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ void
+jm_load_ext_pair_ldg256(const ext_t* __restrict__ ptr, size_t pair_idx, ext_t& a, ext_t& b) {
+    uint64_t q0, q1, q2, q3;
+    asm("ld.global.nc.v4.b64 {%0, %1, %2, %3}, [%4];"
+        : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3)
+        : "l"(ptr + (pair_idx << 1)));
+    a.value[0].val = static_cast<uint32_t>(q0);
+    a.value[1].val = static_cast<uint32_t>(q0 >> 32);
+    a.value[2].val = static_cast<uint32_t>(q1);
+    a.value[3].val = static_cast<uint32_t>(q1 >> 32);
+    b.value[0].val = static_cast<uint32_t>(q2);
+    b.value[1].val = static_cast<uint32_t>(q2 >> 32);
+    b.value[2].val = static_cast<uint32_t>(q3);
+    b.value[3].val = static_cast<uint32_t>(q3 >> 32);
+}
+#endif
 } // namespace
 
 template <typename F>
@@ -79,28 +97,38 @@ __global__ void fixLastVariableJagged(
         const size_t out_base = ((size_t)out_start << 1) - (size_t)in_start;
 
         if constexpr (sizeof(F) == sizeof(ext_t)) {
-            const uint32_t lane = threadIdx.x & 31u;
-            const uint32_t warp_off = threadIdx.x & ~31u;
-            const int dst_src_lane = (int)(((lane & 15u) << 1) | (lane >> 4));
             const ext_t* __restrict__ in_ptr = inputJaggedMle.denseData.data;
             ext_t* __restrict__ out_ptr = outputJaggedMle.denseData.data;
-
-            for (size_t base = g0 + warp_off; base < g1; base += blockDim.x) {
-                if (base + 32 <= g1) {
-                    const size_t in_base = base << 1;
-                    const ext_t a = jm_load_ext_ldg(in_ptr, in_base + lane);
-                    const ext_t b = jm_load_ext_ldg(in_ptr, in_base + 32 + lane);
-                    const ext_t peer = jm_shfl_xor_ext((lane & 1u) ? a : b, 1);
-                    const ext_t v0 = (lane & 1u) ? peer : a;
-                    const ext_t v1 = (lane & 1u) ? b : peer;
-                    const ext_t res = v0 + alpha * (v1 - v0);
-                    const ext_t out_val = jm_shfl_idx_ext(res, dst_src_lane);
-                    ext_t::store(out_ptr, out_base + base + lane, out_val);
-                } else {
-                    const size_t i = base + lane;
-                    if (i < g1) {
-                        inputJaggedMle.denseData.fixLastVariable(
-                            outputJaggedMle.denseData, out_base + i, i << 1, (i << 1) | 1, alpha);
+#if __CUDA_ARCH__ >= 1000
+            if ((reinterpret_cast<uintptr_t>(in_ptr) & 31u) == 0u) {
+                for (size_t i = g0 + threadIdx.x; i < g1; i += blockDim.x) {
+                    ext_t v0, v1;
+                    jm_load_ext_pair_ldg256(in_ptr, i, v0, v1);
+                    ext_t::store(out_ptr, out_base + i, v0 + alpha * (v1 - v0));
+                }
+            } else
+#endif
+            {
+                const uint32_t lane = threadIdx.x & 31u;
+                const uint32_t warp_off = threadIdx.x & ~31u;
+                const int dst_src_lane = (int)(((lane & 15u) << 1) | (lane >> 4));
+                for (size_t base = g0 + warp_off; base < g1; base += blockDim.x) {
+                    if (base + 32 <= g1) {
+                        const size_t in_base = base << 1;
+                        const ext_t a = jm_load_ext_ldg(in_ptr, in_base + lane);
+                        const ext_t b = jm_load_ext_ldg(in_ptr, in_base + 32 + lane);
+                        const ext_t peer = jm_shfl_xor_ext((lane & 1u) ? a : b, 1);
+                        const ext_t v0 = (lane & 1u) ? peer : a;
+                        const ext_t v1 = (lane & 1u) ? b : peer;
+                        const ext_t res = v0 + alpha * (v1 - v0);
+                        const ext_t out_val = jm_shfl_idx_ext(res, dst_src_lane);
+                        ext_t::store(out_ptr, out_base + base + lane, out_val);
+                    } else {
+                        const size_t i = base + lane;
+                        if (i < g1) {
+                            inputJaggedMle.denseData.fixLastVariable(
+                                outputJaggedMle.denseData, out_base + i, i << 1, (i << 1) | 1, alpha);
+                        }
                     }
                 }
             }
@@ -135,17 +163,30 @@ __global__ void fixLastVariableJagged(
         const int dst_src_lane = (int)(((lane & 15u) << 1) | (lane >> 4));
         const ext_t* __restrict__ in_ptr = inputJaggedMle.denseData.data;
         ext_t* __restrict__ out_ptr = outputJaggedMle.denseData.data;
+#if __CUDA_ARCH__ >= 1000
+        const bool aligned32 = (reinterpret_cast<uintptr_t>(in_ptr) & 31u) == 0u;
+#endif
 
         for (size_t base = g0 + warp_off; base < g1; base += blockDim.x) {
             if (base + 32 <= g1) {
-                const size_t in_base = base << 1;
-                const ext_t a = jm_load_ext_ldg(in_ptr, in_base + lane);
-                const ext_t b = jm_load_ext_ldg(in_ptr, in_base + 32 + lane);
-                const ext_t peer = jm_shfl_xor_ext((lane & 1u) ? a : b, 1);
-                const ext_t v0 = (lane & 1u) ? peer : a;
-                const ext_t v1 = (lane & 1u) ? b : peer;
-                const ext_t res = v0 + alpha * (v1 - v0);
-                const ext_t out_val = jm_shfl_idx_ext(res, dst_src_lane);
+                ext_t out_val;
+#if __CUDA_ARCH__ >= 1000
+                if (aligned32) {
+                    ext_t v0, v1;
+                    jm_load_ext_pair_ldg256(in_ptr, base + lane, v0, v1);
+                    out_val = v0 + alpha * (v1 - v0);
+                } else
+#endif
+                {
+                    const size_t in_base = base << 1;
+                    const ext_t a = jm_load_ext_ldg(in_ptr, in_base + lane);
+                    const ext_t b = jm_load_ext_ldg(in_ptr, in_base + 32 + lane);
+                    const ext_t peer = jm_shfl_xor_ext((lane & 1u) ? a : b, 1);
+                    const ext_t v0 = (lane & 1u) ? peer : a;
+                    const ext_t v1 = (lane & 1u) ? b : peer;
+                    const ext_t res = v0 + alpha * (v1 - v0);
+                    out_val = jm_shfl_idx_ext(res, dst_src_lane);
+                }
 
                 uint32_t w_in_start = 0u, w_in_end = 0u, w_out_start = 0u;
                 if (lane == 0u) {

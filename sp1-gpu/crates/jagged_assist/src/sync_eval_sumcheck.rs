@@ -382,7 +382,7 @@ where
             rho_out_ptr
         );
 
-        const BLOCK_X: u32 = 256;
+        const BLOCK_X: u32 = 512;
         // Single-block non-cooperative launch for <= 4096 columns avoids ~100 grid-wide
         // cooperative barriers and lets other shard streams run concurrently on the remaining SMs.
         let desired_blocks = if num_columns <= 4096 {

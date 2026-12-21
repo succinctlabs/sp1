@@ -120,10 +120,14 @@ pub async fn cuda_worker_builder_with_machine(
     let prover_permits = if cuda_pool_available_memory().unwrap_or(0) >= 16usize << 30 {
         // Gnark keeps its key on the device between requests, and cached recursion keys live in
         // the pool: count the pool's reusable pages and what is still free on the device. What a
-        // proof takes is an estimate, so an eighth of that stays out of the budget.
+        // proof takes is an estimate, so an eighth of that stays out of the budget (capped at 2 GiB
+        // on >= 28 GiB GPUs so cached normalize setups do not trigger a reserve cliff).
         ProverSemaphore::with_trace_budget(DEVICE_PERMITS, || {
+            static HIGH_VRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let high_vram =
+                *HIGH_VRAM.get_or_init(|| cuda_memory_info().is_ok_and(|(_, t)| t >= 28usize << 30));
             cuda_pool_available_memory().map_or(0, |available| {
-                let reserve = if available >= 26usize << 30 { 2usize << 30 } else { available / 8 };
+                let reserve = if high_vram { 3usize << 30 } else { available / 8 };
                 available.saturating_sub(reserve) / DEVICE_PERMITS as usize
             })
         })

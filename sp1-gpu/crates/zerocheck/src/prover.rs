@@ -2158,7 +2158,8 @@ where
     };
 
     // ---- Launch Sequential chunks (batched JIT native SSA kernels + any interpreter tiers) ----
-    let jit_pool_guard = if jit_launches.len() > 1 {
+    let total_jit_tiles: u32 = jit_launches.iter().map(|l| l.total_tiles).sum();
+    let jit_pool_guard = if jit_launches.len() > 1 && total_jit_tiles > 8 {
         Some(crate::jit::JitStreamPoolGuard::checkout())
     } else {
         None
@@ -2195,7 +2196,9 @@ where
                 jit_n_aux = pool.fan_out_begin(raw_stream, jit_launches.len(), launch_one);
             }
         } else {
-            launch_one(0, raw_stream);
+            for i in 0..jit_launches.len() {
+                launch_one(i, raw_stream);
+            }
         }
     }
     for t in 0..2 {
@@ -2648,7 +2651,8 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         .map_or(std::ptr::null_mut(), |t| t.as_mut_ptr());
 
     // ---- Launch bivariate Sequential chunks (batched JIT + any interpreter tiers) ----
-    let jit_pool_guard = if jit_launches.len() > 1 {
+    let total_jit_tiles: u32 = jit_launches.iter().map(|l| l.total_tiles).sum();
+    let jit_pool_guard = if jit_launches.len() > 1 && total_jit_tiles > 32 {
         Some(crate::jit::JitStreamPoolGuard::checkout())
     } else {
         None
@@ -2685,7 +2689,9 @@ pub(crate) fn evaluate_zerocheck_bivariate(
                 jit_n_aux = pool.fan_out_begin(raw_stream, jit_launches.len(), launch_one);
             }
         } else {
-            launch_one(0, raw_stream);
+            for i in 0..jit_launches.len() {
+                launch_one(i, raw_stream);
+            }
         }
     }
     for t in 0..2 {
@@ -4103,9 +4109,9 @@ mod host_geq_and_accum_tests {
         fix_geq_state_host, host_partial_lagrange, prefix_and_eq, reduce_accum_u64_to_ext,
         VirtualGeqStateC, ACCUM_BUCKETS, KB_MOD_U128,
     };
-    use slop_algebra::{AbstractExtensionField, AbstractField, Field, PrimeField32};
+    use slop_algebra::{AbstractExtensionField, AbstractField, PrimeField32};
     use slop_multilinear::Point;
-    use sp1_gpu_cudart::sys::runtime::{Ext, Felt};
+    use sp1_gpu_utils::{Ext, Felt};
 
     fn make_ext(a: u32, b: u32, c: u32, d: u32) -> Ext {
         Ext::from_base_slice(&[

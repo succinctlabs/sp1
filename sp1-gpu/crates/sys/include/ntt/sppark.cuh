@@ -1173,27 +1173,12 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
             for (uint32_t idx = 0; idx < IN_VEC; idx++) {
                 const uint32_t p = g_p_tid + (idx << 8);
                 const uint4 sv = in_vals[idx];
-                if constexpr (P_NZ == 1024u) {
-                    const uint2 tw = root4096_shoup_mod((p * s_rev) << r1_to_12);
-                    *reinterpret_cast<uint4*>(&s_work[g_smem_base + (idx << 11)]) = make_uint4(
-                        shoup_mul_u32(sv.x, tw),
-                        shoup_mul_u32(sv.y, tw),
-                        shoup_mul_u32(sv.z, tw),
-                        shoup_mul_u32(sv.w, tw));
-                } else {
-                    const fr_t tw = root4096_mod((p * s_rev) << r1_to_12);
-                    fr_t f0, f1, f2, f3;
-                    f0.val = sv.x;
-                    f1.val = sv.y;
-                    f2.val = sv.z;
-                    f3.val = sv.w;
-                    f0 *= tw;
-                    f1 *= tw;
-                    f2 *= tw;
-                    f3 *= tw;
-                    *reinterpret_cast<uint4*>(&s_work[g_smem_base + (idx << 11)]) =
-                        make_uint4(f0.val, f1.val, f2.val, f3.val);
-                }
+                const uint2 tw = root4096_shoup_mod((p * s_rev) << r1_to_12);
+                *reinterpret_cast<uint4*>(&s_work[g_smem_base + (idx << 11)]) = make_uint4(
+                    shoup_mul_u32(sv.x, tw),
+                    shoup_mul_u32(sv.y, tw),
+                    shoup_mul_u32(sv.z, tw),
+                    shoup_mul_u32(sv.w, tw));
             }
             __syncthreads();
         }
@@ -1307,50 +1292,50 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
                 }
             }
         } else {
-            // P_NZ == 512: Stage 0+1 (Radix-4, quarter = 128) — Montgomery fits <= 40 regs, STACK:0.
-            const fr_t J = root4096_pos(1024u);
+            // P_NZ == 512: Stage 0+1 (Radix-4, quarter = 128) using 3-IMAD Shoup.
 #pragma unroll
             for (uint32_t it = 0; it < 2u; it++) {
                 const uint32_t j = (sub_w << 6) + (it << 5) + lane;
-                const fr_t x0 = s_work[swiz(j, w_q)];
-                const fr_t x1 = s_work[swiz(j + 128u, w_q)];
-                const fr_t x2 = s_work[swiz(j + 256u, w_q)];
-                const fr_t x3 = s_work[swiz(j + 384u, w_q)];
-                const fr_t t0 = x0 + x2;
-                const fr_t t1 = x1 + x3;
-                const fr_t d0 = x0 - x2;
-                const fr_t d1 = (x1 - x3) * J;
-                const fr_t w1 = load_fr_ldg(&KB31_PACKED.r512_w1[j]);
-                const fr_t w2 = load_fr_ldg(&KB31_PACKED.r512_w2[j]);
-                const fr_t w3 = load_fr_ldg(&KB31_PACKED.r512_w3[j]);
-                s_work[swiz(j, w_q)] = t0 + t1;
-                s_work[swiz(j + 128u, w_q)] = (t0 - t1) * w2;
-                s_work[swiz(j + 256u, w_q)] = (d0 + d1) * w1;
-                s_work[swiz(j + 384u, w_q)] = (d0 - d1) * w3;
+                const uint32_t x0 = s_work[swiz(j, w_q)].val;
+                const uint32_t x1 = s_work[swiz(j + 128u, w_q)].val;
+                const uint32_t x2 = s_work[swiz(j + 256u, w_q)].val;
+                const uint32_t x3 = s_work[swiz(j + 384u, w_q)].val;
+                const uint32_t t0 = kb_add_c(x0, x2);
+                const uint32_t t1 = kb_add_c(x1, x3);
+                const uint32_t d0 = kb_sub_c(x0, x2);
+                const uint32_t d1 =
+                    shoup_mul_imm(x1 - x3 + MOD_C, W4096_1024_CANON, W4096_1024_WP);
+                const uint2 w1 = __ldg(&KB31_PACKED_SHOUP.r512_w1[j]);
+                const uint2 w2 = __ldg(&KB31_PACKED_SHOUP.r512_w2[j]);
+                const uint2 w3 = __ldg(&KB31_PACKED_SHOUP.r512_w3[j]);
+                s_work[swiz(j, w_q)].val = kb_add_c(t0, t1);
+                s_work[swiz(j + 128u, w_q)].val = shoup_mul_u32(t0 - t1 + MOD_C, w2);
+                s_work[swiz(j + 256u, w_q)].val = shoup_mul_u32(d0 + d1, w1);
+                s_work[swiz(j + 384u, w_q)].val = shoup_mul_u32(d0 - d1 + MOD_C, w3);
             }
             __syncthreads();
 
             // Stage 2+3 (quarter = 32) + Stages 4..8 fused completely in warp registers.
-            const fr_t w1_s2 = load_fr_ldg(&KB31_PACKED.r128_w1[lane]);
-            const fr_t w2_s2 = load_fr_ldg(&KB31_PACKED.r128_w2[lane]);
-            const fr_t w3_s2 = load_fr_ldg(&KB31_PACKED.r128_w3[lane]);
-            const fr_t tw16 = load_fr_ldg(&KB31_PACKED.tw16[lane & 15u]);
-            const fr_t tw8 = load_fr_ldg(&KB31_PACKED.tw8[lane & 7u]);
-            const fr_t tw4 = load_fr_ldg(&KB31_PACKED.tw4[lane & 3u]);
+            const uint2 tw16 = __ldg(&KB31_PACKED_SHOUP.tw16[lane & 15u]);
+            const uint2 tw8 = __ldg(&KB31_PACKED_SHOUP.tw8[lane & 7u]);
+            const uint2 tw4 = __ldg(&KB31_PACKED_SHOUP.tw4[lane & 3u]);
 
-            auto finish_c64_512 = [&](uint32_t c64, fr_t a, fr_t b) {
-                warp_dif_5_stages_pair_exch(a, b, lane, tw16, tw8, tw4);
+            auto finish_c64_512 = [&](uint32_t c64, uint32_t a, uint32_t b) {
+                warp_dif_5_stages_pair_exch_shoup(a, b, lane, tw16, tw8, tw4);
                 fr_t wc;
                 wc.val = __shfl_sync(
                     0xffffffffu, my_w_chunk.val, static_cast<int>((c64 << 1) | (lane >> 4)));
                 const fr_t wa = w_la_s * wc;
-                const fr_t wb = wa * w_bit4;
+                const fr_t wb = w_lb_s * wc;
+                fr_t af, bf;
+                af.val = a;
+                bf.val = b;
                 const uint32_t p_a = (c64 << 6) + (lane << 1);
-                s_work[swiz(p_a, w_q)] = a * wa;
-                s_work[swiz(p_a | 1u, w_q)] = b * wb;
+                s_work[swiz(p_a, w_q)] = af * wa;
+                s_work[swiz(p_a | 1u, w_q)] = bf * wb;
             };
 
-#pragma unroll
+#pragma unroll 1
             for (uint32_t b_loc = 0; b_loc < 2u; b_loc++) {
                 const uint32_t blk = (sub_w << 1) + b_loc;
                 if constexpr (MODE == 1) {
@@ -1359,19 +1344,27 @@ __global__ __launch_bounds__(512, (P_NZ == 1024u) ? 2 : 3) void zeroPaddedCosetN
                     }
                 }
                 const uint32_t i0 = (blk << 7) + lane;
-                const fr_t x0 = s_work[swiz(i0, w_q)];
-                const fr_t x1 = s_work[swiz(i0 + 32u, w_q)];
-                const fr_t x2 = s_work[swiz(i0 + 64u, w_q)];
-                const fr_t x3 = s_work[swiz(i0 + 96u, w_q)];
-                const fr_t t0 = x0 + x2;
-                const fr_t t1 = x1 + x3;
-                const fr_t d0 = x0 - x2;
-                const fr_t d1 = (x1 - x3) * J;
+                const uint32_t x0 = s_work[swiz(i0, w_q)].val;
+                const uint32_t x1 = s_work[swiz(i0 + 32u, w_q)].val;
+                const uint32_t x2 = s_work[swiz(i0 + 64u, w_q)].val;
+                const uint32_t x3 = s_work[swiz(i0 + 96u, w_q)].val;
+                const uint32_t t0 = kb_add_c(x0, x2);
+                const uint32_t t1 = kb_add_c(x1, x3);
+                const uint32_t d0 = kb_sub_c(x0, x2);
+                const uint32_t d1 =
+                    shoup_mul_imm(x1 - x3 + MOD_C, W4096_1024_CANON, W4096_1024_WP);
                 if (MODE != 1 || (c64_mask & (1u << (blk << 1))) != 0u) {
-                    finish_c64_512(blk << 1, t0 + t1, (t0 - t1) * w2_s2);
+                    const uint2 w2_s2 = __ldg(&KB31_PACKED_SHOUP.r128_w2[lane]);
+                    finish_c64_512(
+                        blk << 1, kb_add_c(t0, t1), shoup_mul_u32(t0 - t1 + MOD_C, w2_s2));
                 }
                 if (MODE != 1 || (c64_mask & (1u << ((blk << 1) | 1u))) != 0u) {
-                    finish_c64_512((blk << 1) | 1u, (d0 + d1) * w1_s2, (d0 - d1) * w3_s2);
+                    const uint2 w1_s2 = __ldg(&KB31_PACKED_SHOUP.r128_w1[lane]);
+                    const uint2 w3_s2 = __ldg(&KB31_PACKED_SHOUP.r128_w3[lane]);
+                    finish_c64_512(
+                        (blk << 1) | 1u,
+                        shoup_mul_u32(d0 + d1, w1_s2),
+                        shoup_mul_u32(d0 - d1 + MOD_C, w3_s2));
                 }
             }
         }
@@ -1471,8 +1464,6 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
         state[12].val = v3.x; state[13].val = v3.y; state[14].val = v3.z; state[15].val = v3.w;
     }
 
-    const fr_t J = root4096_pos(1024u);
-
 #pragma unroll 1
     for (uint32_t j = 0; j < chunk_polys; j += 8u) {
         if (j > 0u) {
@@ -1480,8 +1471,10 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
         }
         const uint32_t n = (chunk_polys - j < 8u) ? (chunk_polys - j) : 8u;
 
-        // Step 1: Coalesced uint4 load of up to 8 polynomials + split top DIF stage(s) into 512-pt.
+        // Step 1: Coalesced uint4 load of up to 8 polynomials + split top DIF stage(s) into 512-pt
+        // using 3-IMAD Shoup modular multiplication (KB31_PACKED_SHOUP.r2048_sub1/2/3).
         if constexpr (R2_VAL == 10u) {
+            const uint2* sw1 = KB31_PACKED_SHOUP.r2048_sub1 + (ltid << 2);
 #pragma unroll
             for (uint32_t pass = 0; pass < 2u; pass++) {
                 const uint32_t g = (pass << 2) + grp4;
@@ -1497,21 +1490,22 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
                     if (sub == 0u) {
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            out[c] = a[c] + b[c];
+                            out[c].val = kb_add_c(a[c].val, b[c].val);
                         }
                     } else {
-                        const uint4 w4 =
-                            __ldg(reinterpret_cast<const uint4*>(KB31_PACKED.r2048_sub1) + ltid);
-                        const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            out[c] = (a[c] - b[c]) * wf[c];
+                            out[c].val =
+                                shoup_mul_u32(a[c].val - b[c].val + MOD_C, __ldg(sw1 + c));
                         }
                     }
                     dst4[ltid] = *reinterpret_cast<const uint4*>(out);
                 }
             }
         } else {
+            const uint2* sw1 = KB31_PACKED_SHOUP.r2048_sub1 + (ltid << 2);
+            const uint2* sw2 = KB31_PACKED_SHOUP.r2048_sub2 + (ltid << 2);
+            const uint2* sw3 = KB31_PACKED_SHOUP.r2048_sub3 + (ltid << 2);
 #pragma unroll 1
             for (uint32_t pass = 0; pass < 2u; pass++) {
                 const uint32_t g = (pass << 2) + grp4;
@@ -1527,12 +1521,12 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
                     if (sub < 2u) {
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            a[c] = a[c] + x2[c];
+                            a[c].val = kb_add_c(a[c].val, x2[c].val);
                         }
                     } else {
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            a[c] = a[c] - x2[c];
+                            a[c].val = kb_sub_c(a[c].val, x2[c].val);
                         }
                     }
                     uint4 b4 = __ldg(src4 + 128u + ltid);
@@ -1542,35 +1536,27 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
                     if (sub == 0u) {
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            a[c] = a[c] + (b[c] + x3[c]);
+                            a[c].val = kb_add_c(a[c].val, kb_add_c(b[c].val, x3[c].val));
                         }
                     } else if (sub == 1u) {
-                        const uint4 w4 =
-                            __ldg(reinterpret_cast<const uint4*>(KB31_PACKED.r2048_sub1) + ltid);
-                        const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
-                            a[c] = (a[c] - (b[c] + x3[c])) * wf[c];
+                            const uint32_t t1 = kb_add_c(b[c].val, x3[c].val);
+                            a[c].val = shoup_mul_u32(a[c].val - t1 + MOD_C, __ldg(sw1 + c));
                         }
                     } else if (sub == 2u) {
-                        const uint4 w4 =
-                            __ldg(reinterpret_cast<const uint4*>(KB31_PACKED.r2048_sub2) + ltid);
-                        const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
                             const uint32_t d = shoup_mul_imm(
                                 b[c].val - x3[c].val + MOD_C, W4096_1024_CANON, W4096_1024_WP);
-                            a[c] = fr_t(kb_add_c(a[c].val, d)) * wf[c];
+                            a[c].val = shoup_mul_u32(a[c].val + d, __ldg(sw2 + c));
                         }
                     } else {
-                        const uint4 w4 =
-                            __ldg(reinterpret_cast<const uint4*>(KB31_PACKED.r2048_sub3) + ltid);
-                        const fr_t* wf = reinterpret_cast<const fr_t*>(&w4);
 #pragma unroll
                         for (int c = 0; c < 4; c++) {
                             const uint32_t d = shoup_mul_imm(
                                 b[c].val - x3[c].val + MOD_C, W4096_1024_CANON, W4096_1024_WP);
-                            a[c] = fr_t(kb_sub_c(a[c].val, d)) * wf[c];
+                            a[c].val = shoup_mul_u32(a[c].val - d + MOD_C, __ldg(sw3 + c));
                         }
                     }
                     dst4[ltid] = a4;
@@ -1581,9 +1567,9 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
 
         // Step 2: 512-pt DIF NTT Stages 0+1 (Radix-4, quarter = 128) using 3-IMAD Shoup.
         {
-            const uint2 w1 = __ldg(&KB31_PACKED_SHOUP.r1024_w1[ltid << 1]);
-            const uint2 w2 = __ldg(&KB31_PACKED_SHOUP.r1024_w2[ltid << 1]);
-            const uint2 w3 = __ldg(&KB31_PACKED_SHOUP.r1024_w3[ltid << 1]);
+            const uint2 w1 = __ldg(&KB31_PACKED_SHOUP.r512_w1[ltid]);
+            const uint2 w2 = __ldg(&KB31_PACKED_SHOUP.r512_w2[ltid]);
+            const uint2 w3 = __ldg(&KB31_PACKED_SHOUP.r512_w3[ltid]);
 #pragma unroll
             for (uint32_t pass = 0; pass < 2u; pass++) {
                 const uint32_t g = (pass << 2) + grp4;
@@ -1613,9 +1599,9 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
             const uint2 tw16 = __ldg(&KB31_PACKED_SHOUP.tw16[lane & 15u]);
             const uint2 tw8 = __ldg(&KB31_PACKED_SHOUP.tw8[lane & 7u]);
             const uint2 tw4 = __ldg(&KB31_PACKED_SHOUP.tw4[lane & 3u]);
-            const uint2 w2_l = __ldg(&KB31_PACKED_SHOUP.r64_w2[lane << 1]);
-            const uint2 w1_l = __ldg(&KB31_PACKED_SHOUP.r64_w1[lane << 1]);
-            const uint2 w3_l = __ldg(&KB31_PACKED_SHOUP.r64_w3[lane << 1]);
+            const uint2 w2_l = __ldg(&KB31_PACKED_SHOUP.r128_w2[lane]);
+            const uint2 w1_l = __ldg(&KB31_PACKED_SHOUP.r128_w1[lane]);
+            const uint2 w3_l = __ldg(&KB31_PACKED_SHOUP.r128_w3[lane]);
             for (uint32_t blk_idx = warp; blk_idx < (n << 2); blk_idx += 16u) {
                 const uint32_t g = blk_idx >> 2;
                 const uint32_t base = (blk_idx & 3u) << 7;
@@ -1672,48 +1658,49 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
         sp_out[2u * 512u] = make_uint4(state[8].val, state[9].val, state[10].val, state[11].val);
         sp_out[3u * 512u] = make_uint4(state[12].val, state[13].val, state[14].val, state[15].val);
     } else if (mid_stride_u4 != 0u) {
-        // Split bottom-5 Merkle: run only levels 0..1 in-block (512 -> 256 -> 128 digests),
-        // then write 128 lvl-2 digests to d_sponge4 so compress3LvlBottom5Kernel finishes
-        // levels 2..4 at 100% warp utilization (0 idle warps, 0 __syncthreads()).
+        // Split bottom-5 Merkle: run levels 0..1 in-block (512 -> 256 -> 128 digests) with
+        // bank-conflict-free sw(u) = u ^ ((u >> 3) & 7u), then write 128 lvl-2 digests to
+        // d_sponge4 so compress3LvlBottom5Kernel finishes levels 2..4 at 100% warp utilization.
+        auto sw = [](uint32_t u) -> uint32_t { return u ^ ((u >> 3) & 7u); };
         __syncthreads();
         uint4* s_dig4 = s_raw;
-        s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
-        s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+        s_dig4[sw(2u * tid + 0u)] =
+            make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+        s_dig4[sw(2u * tid + 1u)] =
+            make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
         __syncthreads();
 
-        // Level 0: 512 -> 256
-        if (tid < 256u) {
-            const uint4 a0 = s_dig4[4u * tid + 0u];
-            const uint4 a1 = s_dig4[4u * tid + 1u];
-            const uint4 b0 = s_dig4[4u * tid + 2u];
-            const uint4 b1 = s_dig4[4u * tid + 3u];
-            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
-            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
-            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
-            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline_digest(state);
-        }
-        __syncthreads();
-        if (tid < 256u) {
-            s_dig4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
-            s_dig4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
-        }
-        __syncthreads();
-
-        // Level 1: 256 -> 128, written directly to d_sponge4 (zero trailing __syncthreads()).
-        if (tid < 128u) {
-            const uint4 a0 = s_dig4[4u * tid + 0u];
-            const uint4 a1 = s_dig4[4u * tid + 1u];
-            const uint4 b0 = s_dig4[4u * tid + 2u];
-            const uint4 b1 = s_dig4[4u * tid + 3u];
-            state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
-            state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
-            state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
-            state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
-            Hasher_t::permute_inline_digest(state);
-            uint4* mid_out4 = d_sponge4 + static_cast<size_t>(blockIdx.x) * mid_stride_u4;
-            mid_out4[2u * tid + 0u] = make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
-            mid_out4[2u * tid + 1u] = make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+        // Levels 0..1: 512 -> 256 -> 128 in a single unrolled-1 loop to keep I-cache compact.
+#pragma unroll 1
+        for (int lvl = 0; lvl < 2; lvl++) {
+            const uint32_t half = 256u >> lvl;
+            if (tid < half) {
+                const uint4 a0 = s_dig4[sw(4u * tid + 0u)];
+                const uint4 a1 = s_dig4[sw(4u * tid + 1u)];
+                const uint4 b0 = s_dig4[sw(4u * tid + 2u)];
+                const uint4 b1 = s_dig4[sw(4u * tid + 3u)];
+                state[0].val = a0.x;  state[1].val = a0.y;  state[2].val = a0.z;  state[3].val = a0.w;
+                state[4].val = a1.x;  state[5].val = a1.y;  state[6].val = a1.z;  state[7].val = a1.w;
+                state[8].val = b0.x;  state[9].val = b0.y;  state[10].val = b0.z; state[11].val = b0.w;
+                state[12].val = b1.x; state[13].val = b1.y; state[14].val = b1.z; state[15].val = b1.w;
+                Hasher_t::permute_inline_digest(state);
+            }
+            if (lvl == 0) {
+                __syncthreads();
+                if (tid < 256u) {
+                    s_dig4[sw(2u * tid + 0u)] =
+                        make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                    s_dig4[sw(2u * tid + 1u)] =
+                        make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+                }
+                __syncthreads();
+            } else if (tid < 128u) {
+                uint4* mid_out4 = d_sponge4 + static_cast<size_t>(blockIdx.x) * mid_stride_u4;
+                mid_out4[2u * tid + 0u] =
+                    make_uint4(state[0].val, state[1].val, state[2].val, state[3].val);
+                mid_out4[2u * tid + 1u] =
+                    make_uint4(state[4].val, state[5].val, state[6].val, state[7].val);
+            }
         }
     } else {
         // Fallback: in-block 5-level Merkle compression when no scratch buffer is provided.
@@ -1755,10 +1742,12 @@ __global__ __launch_bounds__(512, 2) void fusedNttPass2LeafHashBottom5(
     }
 }
 
-// Full-occupancy 3-level Merkle compression (levels 2..4 of bottom-5):
-// Each thread independently compresses 8 consecutive lvl-2 digests into 1 stored digest
-// (7 permutations/thread, 100% lane utilization, zero __syncthreads(), zero spills).
-__global__ __launch_bounds__(256, 6) void compress3LvlBottom5Kernel(
+// 100%-coalesced, zero-bank-conflict, warp-cooperative 3-level Merkle compression
+// (levels 2..4 of bottom-5): each warp cooperatively compresses 256 lvl-2 digests
+// (= 2 Pass-2 blocks) into 32 stored digests with zero __syncthreads(), 100% lane
+// utilization on every level (7 full-warp perms / 32 stored digests), and coalesced
+// uint4 global loads/stores via sw(u) = u ^ ((u >> 3) & 7u).
+__global__ __launch_bounds__(128, 6) void compress3LvlBottom5Kernel(
     const uint4* __restrict__ d_mid4,
     kb31_t (*digests)[poseidon2_kb31_16::constants::DIGEST_WIDTH],
     uint32_t tree_height,
@@ -1766,74 +1755,99 @@ __global__ __launch_bounds__(256, 6) void compress3LvlBottom5Kernel(
     using HashParams = poseidon2_kb31_16::KoalaBear;
     using Hasher_t = poseidon2::StaticHasher<HashParams>;
 
-    // 4 uint4s (2 digests) per thread = 16 KiB/block -> 6 blocks/SM = 96 KiB (100% occ).
-    __shared__ uint4 s_tmp[1024];
+    // 4 warps * 256 uint4s = 1024 uint4s = 16 KiB/block -> 6 blocks/SM = 96 KiB.
+    __shared__ uint4 s_mem[1024];
 
     const uint32_t storedHeight = tree_height - 5u;
     const uint32_t num_stored = 1u << storedHeight;
-    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
-    if (idx >= num_stored) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const size_t w_idx = static_cast<size_t>(blockIdx.x) * 4u + warp_id;
+    if (w_idx * 32u >= num_stored) {
         return;
     }
 
-    const uint32_t tid = threadIdx.x;
-    const size_t src_blk = static_cast<size_t>(idx >> 4);
-    const uint32_t loc = idx & 15u;
-    const uint4* base = d_mid4 + src_blk * mid_stride_u4 + loc * 16u;
+    auto sw = [](uint32_t u) -> uint32_t { return u ^ ((u >> 3) & 7u); };
+
+    uint4* const s_warp = s_mem + static_cast<size_t>(warp_id) * 256u;
+    uint4* const s_in = s_warp;
+    uint4* const s_l3 = s_warp + 128u;
+    uint4* const s_l4 = s_warp + 192u;
+
+    auto store_digest = [&](uint4* dst, const kb31_t st[16]) {
+        dst[sw(2u * lane + 0u)] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
+        dst[sw(2u * lane + 1u)] = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
+    };
+
+    auto compress_smem_and_reg = [&](const uint4* s_left, kb31_t st[16]) {
+        const uint32_t src_l = (lane & 15u) << 1;
+        const uint32_t src_r = src_l | 1u;
+        uint32_t tmp_l[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t v = st[k].val;
+            tmp_l[k] = __shfl_sync(0xffffffffu, v, src_l);
+            st[8 + k].val = __shfl_sync(0xffffffffu, v, src_r);
+        }
+        __syncwarp();
+        if (lane < 16u) {
+            const uint4 a0 = s_left[sw(4u * lane + 0u)];
+            const uint4 a1 = s_left[sw(4u * lane + 1u)];
+            const uint4 b0 = s_left[sw(4u * lane + 2u)];
+            const uint4 b1 = s_left[sw(4u * lane + 3u)];
+            st[0].val = a0.x;  st[1].val = a0.y;  st[2].val = a0.z;  st[3].val = a0.w;
+            st[4].val = a1.x;  st[5].val = a1.y;  st[6].val = a1.z;  st[7].val = a1.w;
+            st[8].val = b0.x;  st[9].val = b0.y;  st[10].val = b0.z; st[11].val = b0.w;
+            st[12].val = b1.x; st[13].val = b1.y; st[14].val = b1.z; st[15].val = b1.w;
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                st[k].val = tmp_l[k];
+            }
+        }
+        Hasher_t::permute_inline_digest(st);
+    };
 
     kb31_t st[16];
 #pragma unroll 1
-    for (uint32_t half = 0u; half < 2u; ++half) {
-        const uint4* p = base + half * 8u;
-        const uint4 a0 = __ldg(p + 0);
-        const uint4 a1 = __ldg(p + 1);
-        const uint4 b0 = __ldg(p + 2);
-        const uint4 b1 = __ldg(p + 3);
-        st[0].val = a0.x;  st[1].val = a0.y;  st[2].val = a0.z;  st[3].val = a0.w;
-        st[4].val = a1.x;  st[5].val = a1.y;  st[6].val = a1.z;  st[7].val = a1.w;
-        st[8].val = b0.x;  st[9].val = b0.y;  st[10].val = b0.z; st[11].val = b0.w;
-        st[12].val = b1.x; st[13].val = b1.y; st[14].val = b1.z; st[15].val = b1.w;
-        Hasher_t::permute_inline_digest(st);
-        s_tmp[4u * tid + 0u] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
-        s_tmp[4u * tid + 1u] = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
-
-        const uint4 c0 = __ldg(p + 4);
-        const uint4 c1 = __ldg(p + 5);
-        const uint4 d0 = __ldg(p + 6);
-        const uint4 d1 = __ldg(p + 7);
-        st[0].val = c0.x;  st[1].val = c0.y;  st[2].val = c0.z;  st[3].val = c0.w;
-        st[4].val = c1.x;  st[5].val = c1.y;  st[6].val = c1.z;  st[7].val = c1.w;
-        st[8].val = d0.x;  st[9].val = d0.y;  st[10].val = d0.z; st[11].val = d0.w;
-        st[12].val = d1.x; st[13].val = d1.y; st[14].val = d1.z; st[15].val = d1.w;
-        Hasher_t::permute_inline_digest(st);
-
-        const uint4 l0 = s_tmp[4u * tid + 0u];
-        const uint4 l1 = s_tmp[4u * tid + 1u];
-        st[8] = st[0];  st[9] = st[1];  st[10] = st[2]; st[11] = st[3];
-        st[12] = st[4]; st[13] = st[5]; st[14] = st[6]; st[15] = st[7];
-        st[0].val = l0.x; st[1].val = l0.y; st[2].val = l0.z; st[3].val = l0.w;
-        st[4].val = l1.x; st[5].val = l1.y; st[6].val = l1.z; st[7].val = l1.w;
-        Hasher_t::permute_inline_digest(st);
-
-        if (half == 0u) {
-            s_tmp[4u * tid + 2u] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
-            s_tmp[4u * tid + 3u] = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        const uint4* const blk_base = d_mid4 + (w_idx * 2u + c) * mid_stride_u4;
+#pragma unroll 1
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
+            const uint4* p = blk_base + static_cast<size_t>(sub) * 128u;
+            s_in[sw(lane + 0u)] = __ldg(p + lane + 0u);
+            s_in[sw(lane + 32u)] = __ldg(p + lane + 32u);
+            s_in[sw(lane + 64u)] = __ldg(p + lane + 64u);
+            s_in[sw(lane + 96u)] = __ldg(p + lane + 96u);
+            __syncwarp();
+            const uint4 a0 = s_in[sw(4u * lane + 0u)];
+            const uint4 a1 = s_in[sw(4u * lane + 1u)];
+            const uint4 b0 = s_in[sw(4u * lane + 2u)];
+            const uint4 b1 = s_in[sw(4u * lane + 3u)];
+            st[0].val = a0.x;  st[1].val = a0.y;  st[2].val = a0.z;  st[3].val = a0.w;
+            st[4].val = a1.x;  st[5].val = a1.y;  st[6].val = a1.z;  st[7].val = a1.w;
+            st[8].val = b0.x;  st[9].val = b0.y;  st[10].val = b0.z; st[11].val = b0.w;
+            st[12].val = b1.x; st[13].val = b1.y; st[14].val = b1.z; st[15].val = b1.w;
+            Hasher_t::permute_inline_digest(st);
+            if (sub == 0u) {
+                store_digest(s_l3, st);
+            }
+        }
+        // Level 3: 64 -> 32 lvl-4 digests for this Pass-2 block.
+        compress_smem_and_reg(s_l3, st);
+        if (c == 0u) {
+            store_digest(s_l4, st);
         }
     }
 
-    // (L, R) -> final stored digest
-    const uint4 l0 = s_tmp[4u * tid + 2u];
-    const uint4 l1 = s_tmp[4u * tid + 3u];
-    st[8] = st[0];  st[9] = st[1];  st[10] = st[2]; st[11] = st[3];
-    st[12] = st[4]; st[13] = st[5]; st[14] = st[6]; st[15] = st[7];
-    st[0].val = l0.x; st[1].val = l0.y; st[2].val = l0.z; st[3].val = l0.w;
-    st[4].val = l1.x; st[5].val = l1.y; st[6].val = l1.z; st[7].val = l1.w;
-    Hasher_t::permute_inline_digest(st);
-
+    // Level 4: 64 -> 32 stored digests for this warp, then coalesced uint4 global store.
+    compress_smem_and_reg(s_l4, st);
+    store_digest(s_in, st);
+    __syncwarp();
     const size_t storedLeafBase = static_cast<size_t>(num_stored) - 1u;
-    uint4* out4 = reinterpret_cast<uint4*>(digests[storedLeafBase + idx]);
-    out4[0] = make_uint4(st[0].val, st[1].val, st[2].val, st[3].val);
-    out4[1] = make_uint4(st[4].val, st[5].val, st[6].val, st[7].val);
+    uint4* out_dst4 = reinterpret_cast<uint4*>(digests[storedLeafBase + w_idx * 32u]);
+    out_dst4[lane] = s_in[sw(lane)];
+    out_dst4[lane + 32u] = s_in[sw(lane + 32u)];
 }
 
 template __global__ void zeroPaddedCosetNttPass1<1u, 0>(
@@ -2967,8 +2981,8 @@ extern "C" rustCudaError_t batch_dft_and_merkle_bottom5(
             CUDA_OK(cudaGetLastError());
             if (is_last && mid_stride_u4 != 0u) {
                 const uint32_t num_stored = 1u << (lg_ext - 5u);
-                dim3 grid3((num_stored + 255u) / 256u, 1u, 1u);
-                dim3 block3(256u, 1u, 1u);
+                dim3 grid3((num_stored + 127u) / 128u, 1u, 1u);
+                dim3 block3(128u, 1u, 1u);
                 kb31_fast_ntt::compress3LvlBottom5Kernel<<<grid3, block3, 0, low_s>>>(
                     d_sponge4, digests, lg_ext, mid_stride_u4);
                 CUDA_OK(cudaGetLastError());
@@ -2986,8 +3000,8 @@ extern "C" rustCudaError_t batch_dft_and_merkle_bottom5(
             CUDA_OK(cudaGetLastError());
             if (is_last && mid_stride_u4 != 0u) {
                 const uint32_t num_stored = 1u << (lg_ext - 5u);
-                dim3 grid3((num_stored + 255u) / 256u, 1u, 1u);
-                dim3 block3(256u, 1u, 1u);
+                dim3 grid3((num_stored + 127u) / 128u, 1u, 1u);
+                dim3 block3(128u, 1u, 1u);
                 kb31_fast_ntt::compress3LvlBottom5Kernel<<<grid3, block3, 0, stream>>>(
                     d_sponge4, digests, lg_ext, mid_stride_u4);
                 CUDA_OK(cudaGetLastError());

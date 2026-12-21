@@ -1221,7 +1221,6 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
     const uint32_t oct_hi = (lane >> 3) & 1u;
     const int oct_src = static_cast<int>((oct_lane << 1) | oct_hi);
 
-    const ext_t baseDenomFast = useFast ? s_base_denom : ext_t::zero();
     const felt_t multConstSigned = isSend ? multConst : (felt_t::zero() - multConst);
     const uint32_t nVal = static_cast<uint32_t>(totalValTerms);
     const uint32_t nMult = static_cast<uint32_t>(numMultTerms);
@@ -1238,38 +1237,40 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
 
         if (useFast) {
             if (i < halfTraceHeight) {
-                ext_t denom0 = baseDenomFast;
-                ext_t denom1 = baseDenomFast;
+                ext_t denom0 = s_base_denom;
+                ext_t denom1 = denom0;
 
-                uint32_t t = 0u;
-                for (; t + 3u < nVal; t += 4u) {
+                if (nVal > 0u) {
                     uint64_t a0[4] = {0, 0, 0, 0};
                     uint64_t a1[4] = {0, 0, 0, 0};
+                    constexpr uint32_t KB_MOD_TG = 0x7f000001u;
+                    auto fold_hi = [](uint64_t x) -> uint64_t {
+                        uint32_t lo = static_cast<uint32_t>(x);
+                        uint32_t hi = static_cast<uint32_t>(x >> 32);
+                        hi = min(hi, hi - KB_MOD_TG);
+                        return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+                    };
+                    uint32_t t = 0u;
+                    for (; t + 1u < nVal; t += 2u) {
 #pragma unroll
-                    for (uint32_t u = 0u; u < 4u; u++) {
-                        const uint2 pair =
-                            __ldg(reinterpret_cast<const uint2*>(s_val_col[t + u]) + i);
-                        const ext_t cCoeff = s_val_coeff[t + u];
+                        for (uint32_t u = 0u; u < 2u; u++) {
+                            const uint2 pair =
+                                __ldg(reinterpret_cast<const uint2*>(s_val_col[t + u]) + i);
+                            const ext_t cCoeff = s_val_coeff[t + u];
+#pragma unroll
+                            for (int k = 0; k < 4; k++) {
+                                const uint32_t ck = cCoeff.value[k].val;
+                                mad_wide(a0[k], pair.x, ck, a0[k]);
+                                mad_wide(a1[k], pair.y, ck, a1[k]);
+                            }
+                        }
 #pragma unroll
                         for (int k = 0; k < 4; k++) {
-                            const uint32_t ck = cCoeff.value[k].val;
-                            mad_wide(a0[k], pair.x, ck, a0[k]);
-                            mad_wide(a1[k], pair.y, ck, a1[k]);
+                            a0[k] = fold_hi(a0[k]);
+                            a1[k] = fold_hi(a1[k]);
                         }
                     }
-#pragma unroll
-                    for (int k = 0; k < 4; k++) {
-                        felt_t r0, r1;
-                        r0.val = tg_monty_reduce_4p2(a0[k]);
-                        r1.val = tg_monty_reduce_4p2(a1[k]);
-                        denom0.value[k] += r0;
-                        denom1.value[k] += r1;
-                    }
-                }
-                if (t < nVal) {
-                    uint64_t a0[4] = {0, 0, 0, 0};
-                    uint64_t a1[4] = {0, 0, 0, 0};
-                    for (; t < nVal; t++) {
+                    if (t < nVal) {
                         const uint2 pair = __ldg(reinterpret_cast<const uint2*>(s_val_col[t]) + i);
                         const ext_t cCoeff = s_val_coeff[t];
 #pragma unroll
@@ -1279,51 +1280,52 @@ __global__ __launch_bounds__(256, 3) void populateFirstAndTransitionBatched(
                             mad_wide(a1[k], pair.y, ck, a1[k]);
                         }
                     }
+                    const ext_t bd = s_base_denom;
 #pragma unroll
                     for (int k = 0; k < 4; k++) {
                         felt_t r0, r1;
                         r0.val = tg_monty_reduce_4p2(a0[k]);
                         r1.val = tg_monty_reduce_4p2(a1[k]);
-                        denom0.value[k] += r0;
-                        denom1.value[k] += r1;
+                        denom0.value[k] = bd.value[k] + r0;
+                        denom1.value[k] = bd.value[k] + r1;
                     }
                 }
 
                 felt_t mult0 = multConstSigned;
                 felt_t mult1 = multConstSigned;
                 if (nMult > 0u) {
+                    uint64_t s0 = 0, s1 = 0;
+                    constexpr uint32_t KB_MOD_TG = 0x7f000001u;
+                    auto fold_hi = [](uint64_t x) -> uint64_t {
+                        uint32_t lo = static_cast<uint32_t>(x);
+                        uint32_t hi = static_cast<uint32_t>(x >> 32);
+                        hi = min(hi, hi - KB_MOD_TG);
+                        return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+                    };
                     uint32_t m = 0u;
-                    for (; m + 3u < nMult; m += 4u) {
-                        uint64_t s0 = 0, s1 = 0;
+                    for (; m + 1u < nMult; m += 2u) {
 #pragma unroll
-                        for (uint32_t u = 0u; u < 4u; u++) {
+                        for (uint32_t u = 0u; u < 2u; u++) {
                             const uint2 pair =
                                 __ldg(reinterpret_cast<const uint2*>(s_mult_col[m + u]) + i);
                             const uint32_t w = s_mult_weight[m + u].val;
                             mad_wide(s0, pair.x, w, s0);
                             mad_wide(s1, pair.y, w, s1);
                         }
-                        felt_t r0, r1;
-                        r0.val = tg_monty_reduce_4p2(s0);
-                        r1.val = tg_monty_reduce_4p2(s1);
-                        mult0 += r0;
-                        mult1 += r1;
+                        s0 = fold_hi(s0);
+                        s1 = fold_hi(s1);
                     }
                     if (m < nMult) {
-                        uint64_t s0 = 0, s1 = 0;
-                        for (; m < nMult; m++) {
-                            const uint2 pair =
-                                __ldg(reinterpret_cast<const uint2*>(s_mult_col[m]) + i);
-                            const uint32_t w = s_mult_weight[m].val;
-                            mad_wide(s0, pair.x, w, s0);
-                            mad_wide(s1, pair.y, w, s1);
-                        }
-                        felt_t r0, r1;
-                        r0.val = tg_monty_reduce_4p2(s0);
-                        r1.val = tg_monty_reduce_4p2(s1);
-                        mult0 += r0;
-                        mult1 += r1;
+                        const uint2 pair = __ldg(reinterpret_cast<const uint2*>(s_mult_col[m]) + i);
+                        const uint32_t w = s_mult_weight[m].val;
+                        mad_wide(s0, pair.x, w, s0);
+                        mad_wide(s1, pair.y, w, s1);
                     }
+                    felt_t r0, r1;
+                    r0.val = tg_monty_reduce_4p2(s0);
+                    r1.val = tg_monty_reduce_4p2(s1);
+                    mult0 += r0;
+                    mult1 += r1;
                 }
 
                 if (writeFirst) {
