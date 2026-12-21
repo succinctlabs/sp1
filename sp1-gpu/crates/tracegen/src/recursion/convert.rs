@@ -24,7 +24,7 @@ impl CudaTracegenAir<F> for ConvertChip {
             program,
             program.event_counts.ext_felt_conversion_events,
             |instruction| match instruction {
-                Instruction::ExtFelt(instr) => Some(*instr),
+                Instruction::ExtFelt(instr) => Some(**instr),
                 _ => None,
             },
         );
@@ -132,7 +132,7 @@ mod tests {
                 ConvertChip,
                 |rng| {
                     AnalyzedInstruction::new(
-                        Instruction::ExtFelt(ExtFeltInstr {
+                        Instruction::ExtFelt(Box::new(ExtFeltInstr {
                             addrs: [
                                 Address(rng.gen()),
                                 Address(rng.gen()),
@@ -142,7 +142,7 @@ mod tests {
                             ],
                             mults: [rng.gen(), rng.gen(), rng.gen(), rng.gen(), rng.gen()],
                             ext2felt: rng.gen(),
-                        }),
+                        })),
                         rng.gen(),
                     )
                 },
