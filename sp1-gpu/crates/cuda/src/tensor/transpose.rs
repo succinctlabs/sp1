@@ -36,7 +36,7 @@ where
 
         let block_dim = <TaskScope as DeviceTransposeKernel<T>>::transpose_block_dim();
         let grid_dim: Dim3 =
-            (dim_x.div_ceil(32), dim_y.div_ceil(32), dim_z.min(65_535).max(1)).into();
+            (dim_x.div_ceil(32), dim_y.div_ceil(32), dim_z.clamp(1, 65_535)).into();
         let args = args!(src.as_ptr(), dst_view.as_mut_ptr(), dim_x, dim_y, dim_z);
         unsafe {
             src.backend()

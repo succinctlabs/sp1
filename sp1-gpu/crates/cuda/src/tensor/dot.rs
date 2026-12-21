@@ -317,7 +317,8 @@ pub unsafe fn batched_evaluate_traces_base_ext(
         if max_chunks > 1 { base_ptr.add(pbase_start) } else { std::ptr::null() };
     let tasks_ptr = base_ptr.add(tasks_start);
 
-    let mut output = DeviceBuffer::<SP1ExtensionField>::with_capacity_in(active_cols, backend.clone());
+    let mut output =
+        DeviceBuffer::<SP1ExtensionField>::with_capacity_in(active_cols, backend.clone());
     output.set_len(active_cols);
 
     const BLOCK_SIZE: usize = 256;
@@ -349,8 +350,10 @@ pub unsafe fn batched_evaluate_traces_base_ext(
             )
             .unwrap();
     } else {
-        let mut partial =
-            DeviceBuffer::<SP1ExtensionField>::with_capacity_in(total_partial_slots, backend.clone());
+        let mut partial = DeviceBuffer::<SP1ExtensionField>::with_capacity_in(
+            total_partial_slots,
+            backend.clone(),
+        );
         partial.set_len(total_partial_slots);
         let args = args!(
             output.as_mut_ptr(),

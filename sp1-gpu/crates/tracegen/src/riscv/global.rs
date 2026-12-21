@@ -147,7 +147,7 @@ impl CudaTracegenAir<F> for GlobalChip {
 
             let block_dim = <TaskScope as DeviceTransposeKernel<F>>::transpose_block_dim();
             let grid_dim: Dim3 =
-                (dim_x.div_ceil(32), dim_y.div_ceil(32), dim_z.min(65_535).max(1)).into();
+                (dim_x.div_ceil(32), dim_y.div_ceil(32), dim_z.clamp(1, 65_535)).into();
             let args = args!(src_ptr, dst_mut_ptr, dim_x, dim_y, dim_z);
             unsafe {
                 scope
