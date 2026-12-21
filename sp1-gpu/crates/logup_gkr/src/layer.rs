@@ -18,15 +18,15 @@ pub struct JaggedGkrLayer<A: Backend = TaskScope> {
 /// The raw pointer equivalent of [`JaggedGkrLayer`] for use in cuda kernels.
 #[repr(C)]
 pub struct JaggedGkrLayerRaw {
-    layer: *const Ext,
-    height: usize,
+    pub(crate) layer: *const Ext,
+    pub(crate) height: usize,
 }
 
 /// The mutable raw pointer equivalent of [`JaggedGkrLayer`] for use in cuda kernels.
 #[repr(C)]
 pub struct JaggedGkrLayerMutRaw {
-    layer: *mut Ext,
-    height: usize,
+    pub(crate) layer: *mut Ext,
+    pub(crate) height: usize,
 }
 
 impl<A: Backend> JaggedGkrLayer<A> {

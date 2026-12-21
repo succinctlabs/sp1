@@ -49,6 +49,14 @@ pub trait AirProver<GC: IopCtx, SC: ShardContext<GC>>: 'static + Send + Sync + S
     /// Get the machine.
     fn machine(&self) -> &Machine<GC::F, SC::Air>;
 
+    /// Prepare an execution record for this prover's trace generator.
+    /// CPU provers materialize all dependencies here. A device prover may defer
+    /// lookup counting until the producer traces are available, but must finish
+    /// those counts before committing the lookup tables.
+    fn prepare_record(&self, record: &mut Record<GC, SC>) {
+        self.machine().generate_dependencies(std::iter::once(record), None);
+    }
+
     /// Setup from a verifying key.
     fn setup_from_vk(
         &self,

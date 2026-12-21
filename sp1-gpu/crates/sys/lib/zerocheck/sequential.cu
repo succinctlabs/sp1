@@ -234,67 +234,40 @@ __global__ void zerocheck_fused_sequential_bivariate(
     uint32_t rest_point_dim,
     ext_t* __restrict__ partials
 ) {
-    BlockDispatch disp = dispatch[blockIdx.x];
+    BlockDispatch disp = dispatch[blockIdx.x / BIVARIATE_NUM_NODES];
     ChunkStatic stc = chunk_static[disp.chunk_id];
     ChipLayout lay = chip_layouts[stc.chip_idx];
     const felt_t* consts = reinterpret_cast<const felt_t*>(stc.consts);
     const ext_t lambda = ext_t::load(powers_of_lambda, stc.chip_idx);
 
     K regs[MAX_REGS];
-    // One accumulator per grid node. Indexed by the (non-unrolled) node loop,
-    // so it lives in L1-cached local memory rather than bloating the register
-    // file on top of `regs[]`.
-    ext_t thread_acc[BIVARIATE_NUM_NODES];
-    for (int e = 0; e < BIVARIATE_NUM_NODES; e++) {
-        thread_acc[e] = ext_t::zero();
-    }
-
-    const uint32_t quad_limit = 1u << rest_point_dim;
-    const uint32_t quad_end = disp.row_offset + disp.n_rows;
-
-    for (uint32_t quad_idx = disp.row_offset + threadIdx.x;
-         quad_idx < quad_end;
-         quad_idx += blockDim.x)
-    {
-        // Rows at or above the eq range contribute nothing (their true
-        // contribution is zero); skip the bytecode entirely.
-        if (quad_idx >= quad_limit) {
-            continue;
-        }
-        const ext_t w = ext_t::load(partial_lagrange, quad_idx) * lambda;
-        // Heights are even, so only rows 2 and 3 of the chip's last
-        // quadruple can be missing; uniform across the block except at the
-        // chip's boundary quad.
-        const bool full_quad = ((quad_idx << 2) | 3u) < lay.height;
-
-        for (int e = 0; e < BIVARIATE_NUM_NODES; e++) {
-            const BivariateNode node = bivariate_node(e);
-            ext_t acc = run_chunk_bytecode(
-                stc, consts, public_values, powers_of_alpha, regs, [&](LeafRef leaf) {
-                    size_t base = (leaf.source == LEAF_SOURCE_MAIN_LOCAL)
-                                      ? lay.main_ptr
-                                      : lay.preprocessed_ptr;
-                    return interp_load_quad(
-                        trace_data, base, leaf.col, lay.height, quad_idx, full_quad, node);
-                });
-
-            thread_acc[e] += acc * w;
-        }
-    }
-
+    const uint32_t quad_idx = disp.row_offset + threadIdx.x;
+    const bool active = threadIdx.x < disp.n_rows && quad_idx < (1u << rest_point_dim);
+    const bool full_quad = ((quad_idx << 2) | 3u) < lay.height;
+    const ext_t w = active ? ext_t::load(partial_lagrange, quad_idx) * lambda : ext_t::zero();
     extern __shared__ unsigned char smem[];
     ext_t* shared = reinterpret_cast<ext_t*>(smem);
-
     auto block = cg::this_thread_block();
     auto tile_warp = cg::tiled_partition<32>(block);
 
-    for (int e = 0; e < BIVARIATE_NUM_NODES; e++) {
-        ext_t block_sum = partialBlockReduce(block, tile_warp, thread_acc[e], shared);
-        if (threadIdx.x == 0) {
-            ext_t::store(partials, blockIdx.x * BIVARIATE_NUM_NODES + (uint32_t)e, block_sum);
-        }
-        block.sync();
+    // Adjacent blocks evaluate the nodes of one row tile, preserving cache locality.
+    const int e = blockIdx.x % BIVARIATE_NUM_NODES;
+    ext_t acc = ext_t::zero();
+    const BivariateNode node = bivariate_node(e);
+    if (active) {
+        acc = w * run_chunk_bytecode(
+            stc, consts, public_values, powers_of_alpha, regs, [&](LeafRef leaf) {
+                size_t base = (leaf.source == LEAF_SOURCE_MAIN_LOCAL)
+                                  ? lay.main_ptr : lay.preprocessed_ptr;
+                return interp_load_quad(
+                    trace_data, base, leaf.col, lay.height, quad_idx, full_quad, node);
+            });
     }
+    ext_t block_sum = partialBlockReduce(block, tile_warp, acc, shared);
+    if (threadIdx.x == 0) {
+        ext_t::store(partials, blockIdx.x, block_sum);
+    }
+
 }
 
 } // namespace

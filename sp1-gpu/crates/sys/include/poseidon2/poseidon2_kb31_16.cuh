@@ -111,43 +111,134 @@ class KoalaBear {
     static constexpr pF_t* MAT_INTERNAL_DIAG_M1 = constants::MAT_INTERNAL_DIAG_M1;
     static constexpr pF_t MONTY_INVERSE = constants::MONTY_INVERSE;
 
-    __device__ static void internalLinearLayer(F_t state[WIDTH], pF_t*, F_t) {
-        // Poseidon2 internal linear layer, matching Plonky3's DiffusionMatrixKoalaBear. With the
-        // state held in Montgomery form (state[i].val), the internal diagonal
-        // D = [-2, 2^0, 2^1, ..., 2^13, 2^15] is applied via shifts plus a single Montgomery
-        // reduction per lane, instead of a full Montgomery multiply per element:
-        //   state[i] = monty_reduce(full_sum + (state[i].val << SHIFT[i-1]))   for i >= 1
-        //   state[0] = monty_reduce(part_sum + (-state[0]).val)
-        // where full_sum = Σ state[i].val (< 16*p < 2^35) and part_sum = full_sum - state[0].val.
-        uint64_t sum64 = 0;
-        for (int i = 0; i < WIDTH; i++) {
-            sum64 += static_cast<uint64_t>(state[i].val);
-        }
-        static const uint32_t SH[WIDTH - 1] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15};
-        uint32_t v0 = state[0].val;
-        uint32_t neg0 = v0 == 0 ? 0 : (kb31_t::MOD - v0);
-        uint64_t s0 = (sum64 - static_cast<uint64_t>(v0)) + static_cast<uint64_t>(neg0);
+    __device__ __forceinline__ static uint32_t reduce_lt_36mod(uint64_t x) {
+        // MOD = 2^31 - 2^24 + 1 => 2^31 == 2^24 - 1 = 0x00ffffff (mod MOD).
+        // For x < 36 * MOD, hi = x >> 31 <= 35, so lo + hi * 0x00ffffff < 2 * MOD < 2^32.
+        const uint32_t lo = static_cast<uint32_t>(x) & 0x7fffffffu;
+        const uint32_t hi = static_cast<uint32_t>(x >> 31);
+        const uint32_t r = lo + hi * 0x00ffffffu;
+        return r >= kb31_t::MOD ? (r - kb31_t::MOD) : r;
+    }
+
+    // Montgomery reduction without final_sub: returns th = (x + red*MOD) >> 32.
+    // For x <= 32784 * (MOD + 17000), th <= MOD + 16264 < MOD + 17000 < 2^31.
+    __device__ __forceinline__ static uint32_t monty_reduce_unreduced(uint64_t x) {
+        constexpr uint32_t MONTY_M = 0x7effffffu; // -MOD^{-1} mod 2^32 (= MOD - 2)
+        uint32_t tl, th, red;
+        unpack(tl, th, x);
+        mul_lo(red, tl, MONTY_M);
+        mad_lo_cc(tl, red, kb31_t::MOD, tl);
+        madc_hi(th, red, kb31_t::MOD, th);
+        return th;
+    }
+
+    // Fast x^3 for KoalaBear (x < MOD): skips final_sub on x^2 since x^2 < 1.5*MOD =>
+    // (x^2 * x) * R^{-1} < 1.75*MOD < 2*MOD, so a single final_sub at the end is exact.
+    __device__ __forceinline__ static F_t sbox3(F_t x) {
+        uint64_t sq;
+        mul_wide(sq, x.val, x.val);
+        const uint32_t x2 = monty_reduce_unreduced(sq);
+        uint64_t cu;
+        mul_wide(cu, x2, x.val);
+        return F_t(kb31_t::monty_reduce(cu));
+    }
+
+    // Internal linear layer keeping lanes 1..15 in [0, MOD + 16264] without final_sub across
+    // all 20 internal rounds (fixed point since 2*(MOD+17000) < 2^32 and 32784*(MOD+17000)/2^32 <= 16264).
+    // Lane 0 is kept strictly < MOD for the next round's add_rc + sbox3.
+    __device__ static void internalLinearLayerLazy(F_t state[WIDTH]) {
+        uint64_t sum64 = static_cast<uint64_t>(state[0].val + state[1].val);
+        sum64 += static_cast<uint64_t>(state[2].val + state[3].val);
+        sum64 += static_cast<uint64_t>(state[4].val + state[5].val);
+        sum64 += static_cast<uint64_t>(state[6].val + state[7].val);
+        sum64 += static_cast<uint64_t>(state[8].val + state[9].val);
+        sum64 += static_cast<uint64_t>(state[10].val + state[11].val);
+        sum64 += static_cast<uint64_t>(state[12].val + state[13].val);
+        sum64 += static_cast<uint64_t>(state[14].val + state[15].val);
+
+        static constexpr uint32_t MUL_SH[WIDTH - 1] = {
+            1u << 0,  1u << 1,  1u << 2,  1u << 3,  1u << 4,  1u << 5,  1u << 6,  1u << 7,
+            1u << 8,  1u << 9,  1u << 10, 1u << 11, 1u << 12, 1u << 13, 1u << 15};
+        const uint32_t v0 = state[0].val;
+        const uint64_t s0 = sum64 + static_cast<uint64_t>(2u * kb31_t::MOD - (v0 << 1));
         state[0].val = kb31_t::monty_reduce(s0);
 #pragma unroll
         for (int i = 1; i < WIDTH; i++) {
-            uint64_t si = sum64 + (static_cast<uint64_t>(state[i].val) << SH[i - 1]);
-            state[i].val = kb31_t::monty_reduce(si);
+            uint64_t si;
+            mad_wide(si, state[i].val, MUL_SH[i - 1], sum64);
+            state[i].val = monty_reduce_unreduced(si);
         }
     }
 
+    __device__ static void finalizeLazyState(F_t state[WIDTH]) {
+#pragma unroll
+        for (int i = 1; i < WIDTH; i++) {
+            if (state[i].val >= kb31_t::MOD) {
+                state[i].val -= kb31_t::MOD;
+            }
+        }
+    }
+
+    __device__ static void internalLinearLayer(F_t state[WIDTH], pF_t*, F_t) {
+        internalLinearLayerLazy(state);
+        finalizeLazyState(state);
+    }
+
     __device__ static void externalLinearLayer(F_t state[WIDTH]) {
+        uint64_t y[WIDTH];
+#pragma unroll
         for (int i = 0; i < WIDTH; i += 4) {
-            mdsLightPermutation4x4(state + i);
+            const uint32_t s0 = state[i + 0].val;
+            const uint32_t s1 = state[i + 1].val;
+            const uint32_t s2 = state[i + 2].val;
+            const uint32_t s3 = state[i + 3].val;
+            const uint32_t t01 = s0 + s1;
+            const uint32_t t23 = s2 + s3;
+            const uint64_t t0123 = static_cast<uint64_t>(t01) + static_cast<uint64_t>(t23);
+            const uint64_t t01123 = t0123 + static_cast<uint64_t>(s1);
+            const uint64_t t01233 = t0123 + static_cast<uint64_t>(s3);
+            y[i + 0] = t01123 + static_cast<uint64_t>(t01);
+            y[i + 1] = t01123 + static_cast<uint64_t>(s2 << 1);
+            y[i + 2] = t01233 + static_cast<uint64_t>(t23);
+            y[i + 3] = t01233 + static_cast<uint64_t>(s0 << 1);
         }
-        F_t sums[4] = {state[0], state[1], state[2], state[3]};
-        for (int i = 4; i < WIDTH; i += 4) {
-            sums[0] += state[i];
-            sums[1] += state[i + 1];
-            sums[2] += state[i + 2];
-            sums[3] += state[i + 3];
+        uint64_t sums[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            sums[k] = y[k] + y[k + 4] + y[k + 8] + y[k + 12];
         }
+#pragma unroll
         for (int i = 0; i < WIDTH; i++) {
-            state[i] += sums[i & 3];
+            state[i].val = reduce_lt_36mod(y[i] + sums[i & 3]);
+        }
+    }
+
+    __device__ static void externalLinearLayerAddRc(F_t state[WIDTH], pF_t rc[WIDTH]) {
+        uint64_t y[WIDTH];
+#pragma unroll
+        for (int i = 0; i < WIDTH; i += 4) {
+            const uint32_t s0 = state[i + 0].val;
+            const uint32_t s1 = state[i + 1].val;
+            const uint32_t s2 = state[i + 2].val;
+            const uint32_t s3 = state[i + 3].val;
+            const uint32_t t01 = s0 + s1;
+            const uint32_t t23 = s2 + s3;
+            const uint64_t t0123 = static_cast<uint64_t>(t01) + static_cast<uint64_t>(t23);
+            const uint64_t t01123 = t0123 + static_cast<uint64_t>(s1);
+            const uint64_t t01233 = t0123 + static_cast<uint64_t>(s3);
+            y[i + 0] = t01123 + static_cast<uint64_t>(t01);
+            y[i + 1] = t01123 + static_cast<uint64_t>(s2 << 1);
+            y[i + 2] = t01233 + static_cast<uint64_t>(t23);
+            y[i + 3] = t01233 + static_cast<uint64_t>(s0 << 1);
+        }
+        uint64_t sums[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            sums[k] = y[k] + y[k + 4] + y[k + 8] + y[k + 12];
+        }
+#pragma unroll
+        for (int i = 0; i < WIDTH; i++) {
+            state[i].val = reduce_lt_36mod(y[i] + sums[i & 3] + static_cast<uint64_t>(rc[i].val));
         }
     }
 

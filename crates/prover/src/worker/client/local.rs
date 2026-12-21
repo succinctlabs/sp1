@@ -336,6 +336,20 @@ pub mod test_utils {
     use rand::Rng;
 
     use super::*;
+    use crate::worker::{
+        client::{AttemptId, Stamp},
+        ProofData,
+    };
+
+    pub(crate) fn stamped(proof_data: &ProofData, attempt: u64) -> Vec<u8> {
+        Stamp::Running(AttemptId(attempt)).encode(&bincode::serialize(proof_data).unwrap()).unwrap()
+    }
+
+    pub(crate) fn completion(proof_data: &ProofData, attempt: u64) -> Vec<u8> {
+        Stamp::Completed(AttemptId(attempt))
+            .encode(&bincode::serialize(proof_data).unwrap())
+            .unwrap()
+    }
 
     pub fn mock_worker_client(
         mut random_interval: HashMap<TaskType, Range<Duration>>,

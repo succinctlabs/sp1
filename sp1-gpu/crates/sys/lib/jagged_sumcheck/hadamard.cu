@@ -89,8 +89,8 @@ __global__ void hadamardFixLastVariableAndSumAsPoly(
         } else {
             baseOneValue = F::load(base_input, startingIdx + 1);
         }
-        // Compute value = zeroValue * (1 - alpha) + oneValue * alpha
-        EF baseValue = alpha * baseOneValue + (F::one() - alpha) * baseZeroValue;
+        // Compute value = zeroValue + alpha * (oneValue - zeroValue)
+        EF baseValue = EF(baseZeroValue) + alpha * (baseOneValue - baseZeroValue);
         EF::store(base_output, i, baseValue);
 
         EF extZeroValue = EF::load(ext_input, startingIdx);
@@ -101,8 +101,8 @@ __global__ void hadamardFixLastVariableAndSumAsPoly(
             extOneValue = EF::load(ext_input, startingIdx + 1);
         }
 
-        // Compute value = zeroValue * (1 - alpha) + oneValue * alpha
-        EF extValue = alpha * extOneValue + (EF::one() - alpha) * extZeroValue;
+        // Compute value = zeroValue + alpha * (oneValue - zeroValue)
+        EF extValue = extZeroValue + alpha * (extOneValue - extZeroValue);
         EF::store(ext_output, i, extValue);
 
         EF prevBaseValue = tile.shfl(baseValue, 0);

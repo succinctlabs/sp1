@@ -14,6 +14,7 @@ tokio-blocked = ["dep:tokio-blocked", "dep:tracing-subscriber"]
 [dependencies]
 # sp1-gpu
 sp1-gpu-cudart = { workspace = true }
+sp1-gpu-challenger = { workspace = true }
 sp1-gpu-utils = { workspace = true }
 sp1-gpu-jagged-tracegen = { workspace = true }
 sp1-gpu-zerocheck = { workspace = true }

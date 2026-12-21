@@ -130,14 +130,18 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for SyscallChip<M> {
                         0
                     };
 
-                let mut blu = Vec::new();
-                blu.add_u8_range_checks(&[event.syscall_id as u8, trap_code]);
-                blu.add_u16_range_checks(&[(event.arg1 & 0xFFFF) as u16]);
-                if !M::IS_TRUSTED {
-                    blu.add_u16_range_checks(&[((event.arg1 >> 16) & 0xFFFF) as u16]);
+                if !input.byte_lookups_deferred {
+                    let mut blu = Vec::new();
+                    blu.add_u8_range_checks(&[event.syscall_id as u8, trap_code]);
+                    blu.add_u16_range_checks(&[(event.arg1 & 0xFFFF) as u16]);
+                    if !M::IS_TRUSTED {
+                        blu.add_u16_range_checks(&[((event.arg1 >> 16) & 0xFFFF) as u16]);
+                    }
+
+                    output.add_byte_lookup_events(blu);
                 }
 
-                let global_event = GlobalInteractionEvent {
+                GlobalInteractionEvent {
                     message: [
                         (event.clk >> 24) as u32,
                         (event.clk & 0xFFFFFF) as u32,
@@ -150,9 +154,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for SyscallChip<M> {
                     ],
                     is_receive: self.shard_kind == SyscallShardKind::Precompile,
                     kind: InteractionKind::Syscall as u8,
-                };
-                output.add_byte_lookup_events(blu);
-                global_event
+                }
             })
             .collect_vec();
         output.global_interaction_events.extend(events);

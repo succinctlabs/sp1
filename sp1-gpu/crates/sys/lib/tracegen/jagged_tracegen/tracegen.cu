@@ -113,3 +113,81 @@ extern "C" void* generate_start_indices() { return (void*)generateStartIndices; 
 extern "C" void* fill_buffer() { return (void*)fillBuffer; }
 extern "C" void* count_and_add_kernel() { return (void*)countAndAddKernel; }
 extern "C" void* sum_to_trace_kernel() { return (void*)sumToTraceKernel; }
+
+// AIR-derived affine byte/range sends. Each block handles one interaction and a row tile.
+// Shard-private buffers, zeroed once, are shared by all producer launches on one stream.
+__device__ uint32_t
+lookupExpr(const felt_t* trace, size_t rows, size_t row, const uint32_t* words, uint32_t offset) {
+    felt_t value = felt_t::from_canonical_u32(words[offset]);
+    uint32_t terms = words[offset + 1];
+    for (uint32_t i = 0; i < terms; ++i) {
+        uint32_t col = words[offset + 2 + i * 2];
+        value +=
+            trace[size_t(col) * rows + row] * felt_t::from_canonical_u32(words[offset + 3 + i * 2]);
+    }
+    return value.as_canonical_u32();
+}
+__global__ void traceLookupCount(
+    const felt_t* trace,
+    size_t rows,
+    const uint32_t* words,
+    const uint32_t* offsets,
+    uint32_t* hist,
+    uint32_t replicas) {
+    constexpr size_t bins = 8 * 65536;
+    auto ex = offsets + blockIdx.y * 5;
+    auto counters = hist + (blockIdx.x % replicas) * bins;
+    for (size_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+         row += gridDim.x * blockDim.x) {
+        uint32_t mult = lookupExpr(trace, rows, row, words, ex[4]);
+        if (mult == 0)
+            continue;
+        uint32_t op = lookupExpr(trace, rows, row, words, ex[0]);
+        uint32_t b = lookupExpr(trace, rows, row, words, ex[2]);
+        uint32_t c = lookupExpr(trace, rows, row, words, ex[3]);
+        uint32_t bin;
+        if (op == 6) {
+            uint32_t a = lookupExpr(trace, rows, row, words, ex[1]);
+            if (!(b <= 16 && a < (1u << b) && c == 0))
+                asm("trap;");
+            bin = 6 * 65536 + (1u << b) + a;
+        } else {
+            if (!(op < 6 && b < 256 && c < 256))
+                asm("trap;");
+            bin = op * 65536 + b * 256 + c;
+        }
+        // Equal-bin lanes aggregate before the atomic. This handles concentrated inputs
+        // without changing arbitrary AIR multiplicities.
+        unsigned mask = __activemask();
+        unsigned peers = __match_any_sync(mask, bin);
+        // Use separate checked atomics if a warp reduction could overflow u32.
+        if (__reduce_max_sync(peers, mult) > 0xffffffffu / 32) {
+            uint32_t old = atomicAdd(counters + bin, mult);
+            if (old > 0xffffffffu - mult)
+                asm("trap;");
+        } else {
+            uint32_t sum = __reduce_add_sync(peers, mult);
+            if ((threadIdx.x & 31) == (__ffs(peers) - 1)) {
+                uint32_t old = atomicAdd(counters + bin, sum);
+                if (old > 0xffffffffu - sum)
+                    asm("trap;");
+            }
+        }
+    }
+}
+__global__ void
+traceLookupFinalize(const uint32_t* counters, felt_t* byte, felt_t* range, uint32_t replicas) {
+    constexpr size_t bins = 8 * 65536;
+    for (size_t bin = blockIdx.x * blockDim.x + threadIdx.x; bin < bins;
+         bin += gridDim.x * blockDim.x) {
+        uint64_t sum = 0;
+        for (uint32_t r = 0; r < replicas; ++r)
+            sum += counters[size_t(r) * bins + bin];
+        felt_t* destination = bin < 6 * 65536 ? byte + bin : range + bin - 6 * 65536;
+        if (sum + destination->as_canonical_u32() >= 2130706433ull)
+            asm("trap;");
+        *destination += felt_t::from_canonical_u32(static_cast<uint32_t>(sum));
+    }
+}
+extern "C" void* trace_lookup_count() { return (void*)traceLookupCount; }
+extern "C" void* trace_lookup_finalize() { return (void*)traceLookupFinalize; }

@@ -14,6 +14,7 @@ use sp1_hypercube::{
 };
 use std::{
     borrow::Borrow,
+    io::{Cursor, Read},
     iter::once,
     mem::take,
     sync::{Arc, Mutex},
@@ -148,9 +149,31 @@ pub struct ExecutionRecord {
     pub exit_code: u32,
     /// Use optimized `generate_dependencies` for global chip.
     pub global_dependencies_opt: bool,
+    /// Producer byte/range lookups are counted from GPU traces before commitment.
+    /// Structural and public-value dependencies have already been prepared.
+    /// Persist this marker with replay records so their lookup ownership is unambiguous.
+    /// Bincode records predating this field must use [`Self::from_replay_bytes`].
+    #[serde(default)]
+    pub byte_lookups_deferred: bool,
 }
 
 impl ExecutionRecord {
+    /// Deserialize a standalone bincode replay record, including the layout before lookup deferral.
+    ///
+    /// Legacy records end at `global_dependencies_opt`. Bincode does not apply serde defaults
+    /// at EOF, so supply one trailing `false` byte for the missing `byte_lookups_deferred` field.
+    /// Current records consume their own marker and leave this byte unread. This avoids copying
+    /// or deserializing the potentially large record twice. Other layout changes (including
+    /// different feature flags) are not migrated.
+    pub fn from_replay_bytes(bytes: &[u8]) -> bincode::Result<Self> {
+        let mut reader = Cursor::new(bytes).chain(&[0u8][..]);
+        let record = bincode::deserialize_from(&mut reader)?;
+        if reader.get_ref().0.position() != bytes.len() as u64 {
+            return Err(bincode::ErrorKind::Custom("trailing bytes in replay record".into()).into());
+        }
+        Ok(record)
+    }
+
     /// Create a new [`ExecutionRecord`].
     #[must_use]
     pub fn new(

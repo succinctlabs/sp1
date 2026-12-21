@@ -289,6 +289,10 @@ func vadd(acc, a dvec, n int) { check(C.sp1_fr_add(acc.p, a.p, C.uint64_t(n), ni
 
 func vsub(acc, a dvec, n int) { check(C.sp1_fr_sub(acc.p, a.p, C.uint64_t(n), nil), "sub") }
 
+func axpySource(acc dvec, src *nttSrc, coeff fr.Element, n int) {
+	check(C.sp1_axpy_source(acc.p, src, cfr(&coeff), C.uint64_t(n), nil), "axpy source")
+}
+
 func axpy(acc, x dvec, s fr.Element, n int) {
 	check(C.sp1_fr_axpy(acc.p, x.p, cfr(&s), C.uint64_t(n), nil), "axpy")
 }

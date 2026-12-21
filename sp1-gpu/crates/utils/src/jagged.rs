@@ -63,17 +63,17 @@ pub trait DenseDataMut<A: Backend>: DenseData<A> {
 /// The raw pointer equivalent of [`JaggedMle`] for use in cuda kernels.
 #[repr(C)]
 pub struct JaggedMleRaw<D: DenseData<A>, A: Backend> {
-    col_index: *const u32,
-    start_indices: *const u32,
-    dense_data: D::DenseDataRaw,
+    pub col_index: *const u32,
+    pub start_indices: *const u32,
+    pub dense_data: D::DenseDataRaw,
 }
 
 /// The mutable raw pointer equivalent of [`JaggedMle`] for use in cuda kernels.
 #[repr(C)]
 pub struct JaggedMleMutRaw<D: DenseDataMut<A>, A: Backend> {
-    col_index: *mut u32,
-    start_indices: *mut u32,
-    dense_data: D::DenseDataMutRaw,
+    pub col_index: *mut u32,
+    pub start_indices: *mut u32,
+    pub dense_data: D::DenseDataMutRaw,
 }
 
 impl<D: DenseData<A>, A: Backend> JaggedMle<D, A> {

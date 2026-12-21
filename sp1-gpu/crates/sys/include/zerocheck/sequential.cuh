@@ -139,8 +139,8 @@ extern "C" void* zerocheck_fused_sequential_ext_256_kernel();
 extern "C" void* zerocheck_fused_sequential_ext_512_kernel();
 extern "C" void* zerocheck_fused_sequential_ext_1024_kernel();
 
-// Bivariate (fused first-two-rounds) variants: eval nodes on blockIdx.z
-// (12 nodes), quadruple row consumption, output stride 12. Round 0 only —
+// Bivariate variants: twelve adjacent blocks evaluate the nodes of each row tile;
+// output stride is twelve and each thread consumes a quadruple. Round 0 only —
 // base-field trace, so no ext instantiations. See zerocheck/bivariate.cuh.
 extern "C" void* zerocheck_fused_sequential_bivariate_kb_32_kernel();
 extern "C" void* zerocheck_fused_sequential_bivariate_kb_64_kernel();
