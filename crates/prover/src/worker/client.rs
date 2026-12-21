@@ -6,13 +6,15 @@ use std::{
     task::Poll,
 };
 
+use bincode::Options;
 use futures::{prelude::*, stream::FuturesOrdered};
 use hashbrown::{HashMap, HashSet};
 use mti::prelude::{MagicTypeIdExt, V7};
 use opentelemetry::Context;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sp1_prover_types::{
-    Artifact, ArtifactClient, ArtifactType, ProofRequestStatus, TaskStatus, TaskType,
+    Artifact, ArtifactClient, ArtifactType, InMemoryArtifactClient, ProofRequestStatus, TaskStatus,
+    TaskType,
 };
 use thiserror::Error;
 use tokio::{
@@ -24,7 +26,7 @@ mod local;
 
 pub use local::*;
 
-use crate::worker::{ProveShardTaskRequest, TaskError};
+use crate::worker::{DeferredEvents, ProveShardTaskRequest, TaskError};
 
 pub trait WorkerClient: Send + Sync + Clone + 'static {
     fn submit_task(
@@ -53,8 +55,8 @@ pub trait WorkerClient: Send + Sync + Clone + 'static {
         proof_id: ProofId,
     ) -> impl Future<Output = anyhow::Result<SubscriberBuilder<Self>>> + Send;
 
-    /// Subscribe to the message stream for a task. The returned receiver's stream
-    /// ends when the producer task completes or fails.
+    /// The stream ends when the coordinator closes it. A retry under the same task id sends on
+    /// the same stream, so one stream can carry messages from several attempts.
     fn subscribe_task_messages(
         &self,
         task_id: &TaskId,
@@ -89,6 +91,38 @@ pub trait WorkerClient: Send + Sync + Clone + 'static {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct AttemptId(u64);
+
+impl AttemptId {
+    pub(crate) fn random() -> Self {
+        Self(rand::random())
+    }
+}
+
+// Stamps go on the wire, so the variants and their order must stay fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Stamp {
+    Running(AttemptId),
+    // The message under this stamp replays one that the attempt already sent.
+    Completed(AttemptId),
+}
+
+impl Stamp {
+    pub(crate) fn encode(self, message: &[u8]) -> bincode::Result<Vec<u8>> {
+        let mut payload = message.to_vec();
+        bincode::serialize_into(&mut payload, &self)?;
+        Ok(payload)
+    }
+}
+
+pub(crate) enum Received<T> {
+    // The attempt is `None` when the sender predates stamps.
+    Message { message: T, attempt: Option<AttemptId> },
+    // The marker's message replays one that the attempt already sent, so it is dropped here.
+    Completed(AttemptId),
+}
+
 /// Wrapper around an mpsc::UnboundedReceiver<Vec<u8>> that deserializes the payload as `T`.
 pub struct MessageReceiver<T: DeserializeOwned> {
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -102,8 +136,34 @@ impl<T: DeserializeOwned> MessageReceiver<T> {
 
     /// Receive and deserialize the next message, returning `None` when the channel is closed.
     pub async fn recv(&mut self) -> Option<T> {
-        let bytes = self.rx.recv().await?;
-        Some(bincode::deserialize(&bytes).expect("failed to deserialize message channel payload"))
+        loop {
+            let received = self
+                .recv_stamped()
+                .await
+                .expect("failed to deserialize message channel payload")?;
+            if let Received::Message { message, .. } = received {
+                return Some(message);
+            }
+        }
+    }
+
+    pub(crate) async fn recv_stamped(&mut self) -> bincode::Result<Option<Received<T>>> {
+        let Some(bytes) = self.rx.recv().await else {
+            return Ok(None);
+        };
+        // Both shapes must use every byte. Otherwise a message whose stamp fails to decode
+        // would read as unstamped.
+        let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+        if let Ok((message, stamp)) = options.deserialize::<(T, Stamp)>(&bytes) {
+            return Ok(Some(match stamp {
+                Stamp::Running(attempt) => Received::Message { message, attempt: Some(attempt) },
+                Stamp::Completed(attempt) => Received::Completed(attempt),
+            }));
+        }
+        // A sender that predates stamps sends only a bare `T`.
+        options
+            .deserialize(&bytes)
+            .map(|message| Some(Received::Message { message, attempt: None }))
     }
 }
 
@@ -403,30 +463,34 @@ struct TrivialMessageChannel {
 
 /// A trivial client that can be used for testing.
 #[derive(Clone)]
-pub struct TrivialWorkerClient {
+pub struct TrivialWorkerClient<A = InMemoryArtifactClient> {
     inner: Arc<Mutex<HashSet<TaskId>>>,
     task_sender: mpsc::Sender<(TaskType, RawTaskRequest)>,
     task_channels: Arc<Mutex<HashMap<TaskId, TrivialMessageChannel>>>,
+    artifact_client: A,
 }
 
-impl TrivialWorkerClient {
-    pub fn new<A: ArtifactClient>(task_capacity: usize, artifact_client: A) -> Self {
+impl<A: ArtifactClient> TrivialWorkerClient<A> {
+    pub fn new(task_capacity: usize, artifact_client: A) -> Self {
         let (task_sender, mut task_receiver) =
             mpsc::channel::<(TaskType, RawTaskRequest)>(task_capacity);
 
-        tokio::task::spawn(async move {
-            while let Some((kind, task)) = task_receiver.recv().await {
-                match kind {
-                    TaskType::ProveShard => {
-                        let request = ProveShardTaskRequest::from_raw(task).unwrap();
-                        // remove the record artifact from the client
-                        artifact_client
-                            .delete(&request.record, ArtifactType::UnspecifiedArtifactType)
-                            .await
-                            .unwrap();
+        tokio::task::spawn({
+            let artifact_client = artifact_client.clone();
+            async move {
+                while let Some((kind, task)) = task_receiver.recv().await {
+                    match kind {
+                        TaskType::ProveShard => {
+                            let request = ProveShardTaskRequest::from_raw(task).unwrap();
+                            // remove the record artifact from the client
+                            artifact_client
+                                .delete(&request.record, ArtifactType::UnspecifiedArtifactType)
+                                .await
+                                .unwrap();
+                        }
+                        TaskType::MarkerDeferredRecord => {}
+                        _ => unimplemented!("task type not supported"),
                     }
-                    TaskType::MarkerDeferredRecord => {}
-                    _ => unimplemented!("task type not supported"),
                 }
             }
         });
@@ -435,14 +499,31 @@ impl TrivialWorkerClient {
             inner: Arc::new(Mutex::new(HashSet::new())),
             task_sender,
             task_channels: Arc::new(Mutex::new(HashMap::new())),
+            artifact_client,
         }
     }
 }
 
-impl WorkerClient for TrivialWorkerClient {
+impl<A: ArtifactClient> WorkerClient for TrivialWorkerClient<A> {
     async fn submit_task(&self, kind: TaskType, task: RawTaskRequest) -> anyhow::Result<TaskId> {
         let task_id = TaskId::new("task".create_type_id::<V7>().to_string());
-        self.inner.lock().unwrap().insert(task_id.clone());
+        match kind {
+            // A marker succeeds once its shard's deferred events are uploaded. This client proves
+            // nothing, so it uploads empty events when the shard is submitted.
+            TaskType::MarkerDeferredRecord => {}
+            TaskType::ProveShard => {
+                let request = ProveShardTaskRequest::from_raw(task.clone())?;
+                if let Some(deferred_output) = &request.deferred_output {
+                    self.artifact_client.upload(deferred_output, DeferredEvents::empty()).await?;
+                    let marker = TaskId::new(request.deferred_marker_task.to_id());
+                    self.inner.lock().unwrap().insert(marker);
+                }
+                self.inner.lock().unwrap().insert(task_id.clone());
+            }
+            _ => {
+                self.inner.lock().unwrap().insert(task_id.clone());
+            }
+        }
         self.task_sender.send((kind, task)).await.unwrap();
         Ok(task_id)
     }
@@ -521,9 +602,11 @@ mod tests {
     use std::time::Duration;
 
     use mti::prelude::{MagicTypeIdExt, V7};
+    use sp1_hypercube::air::ShardRange;
     use sp1_prover_types::{ArtifactClient, InMemoryArtifactClient};
 
     use super::*;
+    use crate::worker::ProofData;
 
     /// A simnple test worker consisting a single thread that runs a single counter.
     ///
@@ -759,6 +842,65 @@ mod tests {
         let value: usize = artifact_client.download(&output).await.unwrap();
         println!("value: {}", value);
         assert!(value <= 10);
+    }
+
+    fn proof_data(task_id: &str) -> ProofData {
+        ProofData {
+            task_id: TaskId::new(task_id),
+            range: ShardRange::precompile(),
+            proof: Artifact::from(task_id.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unstamped_payload_has_no_stamp() {
+        let proof_data = proof_data("t1");
+        let payload = bincode::serialize(&proof_data).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(payload.clone()).unwrap();
+
+        let received = MessageReceiver::<ProofData>::new(rx).recv_stamped().await.unwrap().unwrap();
+
+        let Received::Message { message, attempt } = received else {
+            panic!("an unstamped payload was read as a completion marker");
+        };
+        assert_eq!(bincode::serialize(&message).unwrap(), payload);
+        assert_eq!(attempt, None);
+    }
+
+    #[tokio::test]
+    async fn a_garbled_stamp_is_not_read_as_unstamped() {
+        let proof_data = proof_data("t1");
+        let mut payload = bincode::serialize(&proof_data).unwrap();
+        payload.extend_from_slice(&[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(payload).unwrap();
+
+        assert!(MessageReceiver::<ProofData>::new(rx).recv_stamped().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stamp_with_extra_bytes_is_rejected() {
+        let mut payload = test_utils::completion(&proof_data("t1"), 1);
+        payload.push(0);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(payload).unwrap();
+
+        assert!(MessageReceiver::<ProofData>::new(rx).recv_stamped().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn recv_skips_completion_markers() {
+        let proof_data = proof_data("t1");
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(test_utils::stamped(&proof_data, 1)).unwrap();
+        tx.send(test_utils::completion(&proof_data, 1)).unwrap();
+        drop(tx);
+
+        let mut receiver = MessageReceiver::<ProofData>::new(rx);
+
+        assert_eq!(receiver.recv().await.map(|p| p.task_id), Some(TaskId::new("t1")));
+        assert!(receiver.recv().await.is_none());
     }
 
     /// `recover_if_complete`: a failed task is recovered to success only when all

@@ -130,53 +130,47 @@ __global__ void k_ratio(Fr* z, const Fr* values, const uint32_t* wires, const ui
   }
 }
 
-// Evaluate the six unblinded PLONK polynomials with the same Lagrange weights.
-// A product tree gives all denominators in a tile with one field inversion.
+// Evaluate the six unblinded PLONK polynomials with the same Lagrange weights. A thread takes
+// EVAL_CHUNK consecutive nodes at a time, whose denominators it inverts together.
 constexpr int EVAL_TILE = 128;
+constexpr int EVAL_CHUNK = 32;
 __global__ void k_lagrange_openings(Fr* partial, const Fr* values, const uint32_t* wires,
                                     const uint32_t* sigma, const Fr* qcp, uint64_t n, const Fr* tab,
                                     Fr u, Fr u2, Fr zeta, Fr scale) {
-  __shared__ Fr tree[2 * EVAL_TILE];
+  __shared__ Fr tree[EVAL_TILE];
   const int lane = threadIdx.x;
+  const uint64_t stride = (uint64_t)gridDim.x * EVAL_TILE * EVAL_CHUNK;
   Fr sums[6] = {};
-  for (uint64_t base = (uint64_t)blockIdx.x * EVAL_TILE; base < n; base += (uint64_t)gridDim.x * EVAL_TILE) {
-    uint64_t i = base + lane;
-    Fr w = pow_tab(tab, i % n);
-    Fr weight;
-    if (scale.is_zero()) {
-      // zeta is itself a node of the interpolation domain.
-      weight = w == zeta ? Fr::one() : Fr::zero();
-    } else {
-      tree[EVAL_TILE + lane] = i < n ? zeta - w : Fr::one();
-      for (int width = EVAL_TILE / 2; width; width /= 2) {
-        __syncthreads();
-        if (lane < width) tree[width + lane] = tree[2 * (width + lane)] * tree[2 * (width + lane) + 1];
-      }
-      if (lane == 0) tree[1] = tree[1].inverse();
-      for (int width = 1; width < EVAL_TILE; width *= 2) {
-        __syncthreads();
-        if (lane < width) {
-          int child = 2 * (width + lane);
-          Fr left = tree[child], right = tree[child + 1], parent = tree[width + lane];
-          tree[child] = parent * right;
-          tree[child + 1] = parent * left;
-        }
-      }
-      __syncthreads();
-      weight = scale * w * tree[EVAL_TILE + lane];
+  for (uint64_t base = ((uint64_t)blockIdx.x * EVAL_TILE + lane) * EVAL_CHUNK; base < n; base += stride) {
+    int len = (int)min((uint64_t)EVAL_CHUNK, n - base);
+    Fr w[EVAL_CHUNK], pre[EVAL_CHUNK];
+    Fr run = Fr::one();
+    for (int e = 0; e < len; e++) {
+      w[e] = pow_tab(tab, base + e);
+      pre[e] = run;
+      // Only when zeta is itself a node of the domain, which leaves scale at zero, is a factor zero.
+      if (!scale.is_zero()) run = run * (zeta - w[e]);
     }
-    if (i < n) {
+    Fr inv = scale.is_zero() ? Fr::zero() : run.inverse();
+    for (int e = len - 1; e >= 0; e--) {
+      uint64_t i = base + e;
+      Fr weight;
+      if (scale.is_zero()) {
+        weight = w[e] == zeta ? Fr::one() : Fr::zero();
+      } else {
+        weight = inv * pre[e] * w[e];
+        inv = inv * (zeta - w[e]);
+      }
 #pragma unroll
       for (int j = 0; j < 3; j++) sums[j] = sums[j] + weight * values[wires[(uint64_t)j * n + i]];
 #pragma unroll
       for (int j = 0; j < 2; j++) sums[j + 3] = sums[j + 3] + weight * id_value(sigma[(uint64_t)j * n + i], n, tab, u, u2);
       if (!qcp[i].is_zero()) sums[5] = sums[5] + weight;
     }
-    __syncthreads();
   }
 #pragma unroll
   for (int j = 0; j < 6; j++) {
-    tree[lane] = sums[j];
+    tree[lane] = scale.is_zero() ? sums[j] : sums[j] * scale;
     for (int stride = EVAL_TILE / 2; stride; stride /= 2) {
       __syncthreads();
       if (lane < stride) tree[lane] = tree[lane] + tree[lane + stride];
@@ -377,7 +371,7 @@ int sp1_plonk_lagrange_openings(sp1_fr* out, const void* values, const uint32_t*
                                 const void* qcp, uint64_t n, const void* tab, const sp1_fr* u, const sp1_fr* u2,
                                 const sp1_fr* zeta, const sp1_fr* scale, void* stream) {
   auto s = st(stream);
-  int count = (int)std::min<uint64_t>((n + EVAL_TILE - 1) / EVAL_TILE, 8192);
+  int count = (int)std::min<uint64_t>((n + EVAL_TILE * EVAL_CHUNK - 1) / (EVAL_TILE * EVAL_CHUNK), 8192);
   Fr* scratch;
   auto status = cudaMallocAsync(&scratch, (6 * count + 6) * sizeof(Fr), s);
   if (status != cudaSuccess) return (int)status;

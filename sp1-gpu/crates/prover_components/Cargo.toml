@@ -43,6 +43,9 @@ serde = { workspace = true }
 clap = { version = "4.5.7", features = ["derive"] }
 
 [dev-dependencies]
+test-artifacts = { workspace = true }
+tokio = { workspace = true }
+bincode = "1.3"
 slop-algebra = { workspace = true }
 slop-jagged = { workspace = true }
 

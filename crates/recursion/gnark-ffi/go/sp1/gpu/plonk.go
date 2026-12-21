@@ -611,16 +611,18 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	mzh.Neg(&zhZeta)
 	axpy(z, hz, mzh, np2)
 	hz.free()
+	// The other terms add up in Lagrange form, for one transform instead of seven.
 	acc := alloc(n)
-	p.sCanonical(d, acc, 2)
-	vscale(acc, c.s1, n)
+	memset0(acc, n*fr.Bytes)
+	axpySource(acc, srcSigma(d.sigma.at(2*n, 4), d.tabW, p.u, p.u2), c.s1, n)
 	// ql, qr, qm, qo and the circuit's qk, without the public inputs.
 	for i, coeff := range []fr.Element{lZeta, rZeta, c.rl, oZeta, one} {
-		p.selectorCanonical(d, tmp, i, nil)
-		axpy(acc, tmp, coeff, n)
+		axpySource(acc, srcExpand(d.selTab[i], d.sel[i]), coeff, n)
 	}
-	p.sparseCanonical(d, tmp, d.piPos, piVals)
+	memset0(tmp, n*fr.Bytes)
+	scatter(tmp, d.piPos, piVals)
 	axpy(acc, tmp, qcpZeta, n)
+	p.lagrangeCanonical(d, acc, nil)
 	bitrev(acc, p.logN)
 	vadd(z, acc, n)
 	acc.free()
@@ -652,19 +654,17 @@ func (p *PlonkProver) prove(d *device, wWitness fr.Vector) (*plonk_bn254.Proof, 
 	tmp, acc = alloc(n), alloc(n)
 	memset0(acc, n*fr.Bytes)
 	for i, b := range [][]fr.Element{bp.l, bp.r, bp.o} {
-		p.lroCanonical(d, tmp, i)
-		axpy(acc, tmp, g, n)
+		axpySource(acc, srcGather(d.values, d.wires.at(i*n, 4)), g, n)
 		p.addBlindingTerms(z, n, g, b)
 		g.Mul(&g, &foldGamma)
 	}
-	p.sCanonical(d, tmp, 0)
+	for i := range 2 {
+		axpySource(acc, srcSigma(d.sigma.at(i*n, 4), d.tabW, p.u, p.u2), g, n)
+		g.Mul(&g, &foldGamma)
+	}
+	p.qcpLagrange(d, tmp)
 	axpy(acc, tmp, g, n)
-	g.Mul(&g, &foldGamma)
-	p.sCanonical(d, tmp, 1)
-	axpy(acc, tmp, g, n)
-	g.Mul(&g, &foldGamma)
-	p.qcpCanonical(d, tmp)
-	axpy(acc, tmp, g, n)
+	p.lagrangeCanonical(d, acc, nil)
 	bitrev(acc, p.logN)
 	vadd(z, acc, n)
 	tmp.free()

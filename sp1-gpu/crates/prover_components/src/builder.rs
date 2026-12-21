@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use sp1_core_machine::riscv::RiscvAir;
-use sp1_gpu_cudart::{cuda_memory_info, TaskScope};
+use sp1_gpu_cudart::{cuda_memory_info, cuda_pool_available_memory, TaskScope};
 
 use sp1_core_executor::{SP1CoreOpts, ELEMENT_THRESHOLD};
 use sp1_gpu_shard_prover::CudaShardProver;
@@ -106,8 +106,20 @@ pub async fn cuda_worker_builder_with_machine(
     scope: TaskScope,
     machine: Machine<SP1Field, RiscvAir<SP1Field>>,
 ) -> SP1WorkerBuilder<SP1CudaProverComponents> {
-    // Create a prover permits, assuming a single proof happens at a time.
-    let prover_permits = ProverSemaphore::new(1);
+    // A permit is a small part of a recursion proof: with coarser ones, what rounding gives each
+    // proof adds up to a proof less that runs next to a core shard.
+    const DEVICE_PERMITS: u32 = 96;
+    let prover_permits = if cuda_memory_info().unwrap().0 >= 16usize << 30 {
+        // Gnark keeps its key on the device between requests, and cached recursion keys live in
+        // the pool: count the pool's reusable pages and what is still free on the device. What a
+        // proof takes is an estimate, so an eighth of that stays out of the budget.
+        ProverSemaphore::with_trace_budget(DEVICE_PERMITS, || {
+            cuda_pool_available_memory()
+                .map_or(0, |available| (available - available / 8) / DEVICE_PERMITS as usize)
+        })
+    } else {
+        ProverSemaphore::new(1)
+    };
 
     // Get the core options.
     let opts = local_gpu_opts();

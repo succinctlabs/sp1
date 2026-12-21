@@ -1,4 +1,5 @@
-use crate::runtime::KernelPtr;
+use crate::runtime::{CudaRustError, CudaStreamHandle, KernelPtr};
+use std::ffi::c_void;
 
 extern "C" {
     pub fn jagged_koala_bear_extension_populate() -> KernelPtr;
@@ -15,4 +16,16 @@ extern "C" {
     pub fn transition_kernel() -> KernelPtr;
 
     pub fn fixLastVariable_kernel() -> KernelPtr;
+
+    pub fn fused_jagged_eval_sumcheck_kernel_duplex() -> KernelPtr;
+
+    pub fn fused_jagged_eval_sumcheck_kernel_multi_field_32() -> KernelPtr;
+
+    pub fn launch_fused_jagged_eval_sumcheck_coop(
+        kernel_ptr: KernelPtr,
+        desired_blocks: u32,
+        block_x: u32,
+        kernel_args: *mut *mut c_void,
+        stream: CudaStreamHandle,
+    ) -> CudaRustError;
 }
