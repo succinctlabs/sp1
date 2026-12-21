@@ -3,6 +3,7 @@ mod block;
 pub mod instruction;
 mod memory;
 mod opcode;
+mod poseidon2_avx512;
 mod program;
 mod public_values;
 mod record;
@@ -410,7 +411,7 @@ where
         witness_stream: Option<&mut VecDeque<Block<F>>>,
         analyzed_instruction: &AnalyzedInstruction<F>,
     ) -> Result<(), RuntimeError<F, EF>> {
-        let ExecEnv { memory, perm, debug_stdout } = state.env;
+        let ExecEnv { memory, perm, debug_stdout, use_avx512_p2 } = state.env;
         let instruction = &analyzed_instruction.inner;
         let offset = analyzed_instruction.offset;
 
@@ -502,7 +503,8 @@ where
                 }
                 MemAccessKind::Write => memory.mw_unchecked(addr, val),
             },
-            Instruction::ExtFelt(ExtFeltInstr { addrs, mults: _, ext2felt }) => {
+            Instruction::ExtFelt(ref instr) => {
+                let ExtFeltInstr { addrs, mults: _, ext2felt } = *instr.as_ref();
                 if ext2felt {
                     let in_val = memory.mr_unchecked(addrs[0]).val;
                     for (addr, value) in addrs[1..].iter().zip_eq(in_val.0) {
@@ -528,7 +530,11 @@ where
                 let Poseidon2Instr { addrs: Poseidon2Io { input, output }, mults: _ } =
                     instr.as_ref();
                 let in_vals = std::array::from_fn(|i| memory.mr_unchecked(input[i]).val[0]);
-                let perm_output = perm.permute(in_vals);
+                let perm_output = if use_avx512_p2 {
+                    poseidon2_avx512::permute_generic(in_vals)
+                } else {
+                    perm.permute(in_vals)
+                };
 
                 perm_output.iter().zip(output).for_each(|(&val, addr)| {
                     memory.mw_unchecked(*addr, Block::from(val));
@@ -554,7 +560,13 @@ where
                     }
                 }
                 if *external {
-                    external_linear_layer_mut(&mut state);
+                    if use_avx512_p2 {
+                        poseidon2_avx512::external_linear_generic(&mut state);
+                    } else {
+                        external_linear_layer_mut(&mut state);
+                    }
+                } else if use_avx512_p2 {
+                    poseidon2_avx512::internal_linear_generic(&mut state);
                 } else {
                     internal_linear_layer_mut(&mut state);
                 }
@@ -613,17 +625,12 @@ where
                     in2,
                 });
             }
-            Instruction::HintBits(HintBitsInstr { ref output_addrs_mults, input_addr }) => {
+            Instruction::HintBits(ref instr) => {
+                let HintBitsInstr { ref output_addrs_mults, input_addr } = *instr.as_ref();
                 let num = memory.mr_unchecked(input_addr).val[0].as_canonical_u32();
-                // Decompose the num into LE bits.
-                let bits = (0..output_addrs_mults.len())
-                    .map(|i| Block::from(F::from_canonical_u32((num >> i) & 1)))
-                    .collect::<Vec<_>>();
-
-                // Write the bits to the array at dst.
-                for (i, (bit, &(addr, _mult))) in
-                    bits.into_iter().zip(output_addrs_mults).enumerate()
-                {
+                // Decompose the num into LE bits and write directly without allocating a Vec.
+                for (i, &(addr, _mult)) in output_addrs_mults.iter().enumerate() {
+                    let bit = Block::from(F::from_canonical_u32((num >> i) & 1));
                     memory.mw_unchecked(addr, bit);
 
                     // Write the event to the record.
@@ -677,34 +684,35 @@ where
                     field_acc_mults: _,
                 } = instr.as_ref();
                 let zero = memory.mr_unchecked(*zero).val[0];
-                let one = memory.mr_unchecked(*one).val.ext::<EF>();
-                let x1_f = x1.iter().map(|addr| memory.mr_unchecked(*addr).val[0]).collect_vec();
-                let x2_ef =
-                    x2.iter().map(|addr| memory.mr_unchecked(*addr).val.ext::<EF>()).collect_vec();
-
+                let one_block = memory.mr_unchecked(*one).val;
                 let mut acc = EF::one();
                 let mut field_acc = F::zero();
-                for m in 0..x1_f.len() {
-                    let product = EF::from_base(x1_f[m]) * x2_ef[m];
-                    let lagrange_term = EF::one() - x1_f[m] - x2_ef[m] + product + product;
-                    let new_field_acc = x1_f[m] + field_acc * F::from_canonical_u32(2);
+                let two = F::from_canonical_u32(2);
+                for m in 0..x1.len() {
+                    let x1_m = memory.mr_unchecked(x1[m]).val[0];
+                    let x2_block = memory.mr_unchecked(x2[m]).val;
+                    let x2_m = x2_block.ext::<EF>();
+                    let product = EF::from_base(x1_m) * x2_m;
+                    let lagrange_term = EF::one() - x1_m - x2_m + product + product;
+                    let new_field_acc = x1_m + field_acc * two;
                     let new_acc = acc * lagrange_term;
+                    let new_acc_block = Block::from(new_acc.as_base_slice());
 
                     UnsafeCell::raw_get(record.prefix_sum_checks_events[offset + m].as_ptr())
                         .write(PrefixSumChecksEvent {
                             zero,
-                            one: Block::from(one.as_base_slice()),
-                            x1: x1_f[m],
-                            x2: Block::from(x2_ef[m].as_base_slice()),
+                            one: one_block,
+                            x1: x1_m,
+                            x2: x2_block,
                             acc: Block::from(acc.as_base_slice()),
-                            new_acc: Block::from(new_acc.as_base_slice()),
+                            new_acc: new_acc_block,
                             field_acc,
                             new_field_acc,
                         });
 
                     acc = new_acc;
                     field_acc = new_field_acc;
-                    memory.mw_unchecked(accs[m], Block::from(acc.as_base_slice()));
+                    memory.mw_unchecked(accs[m], new_acc_block);
                     memory.mw_unchecked(field_accs[m], Block::from(field_acc));
                 }
             }
@@ -733,7 +741,8 @@ where
                 }
             }
             .map_err(RuntimeError::DebugPrint)?,
-            Instruction::HintExt2Felts(HintExt2FeltsInstr { output_addrs_mults, input_addr }) => {
+            Instruction::HintExt2Felts(ref instr) => {
+                let HintExt2FeltsInstr { output_addrs_mults, input_addr } = *instr.as_ref();
                 let fs = memory.mr_unchecked(input_addr).val;
                 // Write the bits to the array at dst.
                 for (i, (f, (addr, _mult))) in fs.into_iter().zip(output_addrs_mults).enumerate() {
@@ -766,7 +775,7 @@ where
             Instruction::DebugBacktrace(ref backtrace) => {
                 cfg_if! {
                     if #[cfg(feature = "debug")] {
-                        state.last_trace = Some(backtrace.clone());
+                        state.last_trace = Some(backtrace.as_ref().clone());
                     } else {
                         // Ignore.
                         let _ = backtrace;
@@ -835,12 +844,15 @@ where
 
     /// Run the program.
     pub fn run(&mut self) -> Result<(), RuntimeError<F, EF>> {
+        let perm = self.perm.as_ref().unwrap();
+        let use_avx512_p2 = poseidon2_avx512::detect_and_verify(perm);
         let record = unsafe {
             Self::execute_raw(
                 &ExecEnv {
                     memory: &self.memory,
-                    perm: self.perm.as_ref().unwrap(),
+                    perm,
                     debug_stdout: &Mutex::new(&mut self.debug_stdout),
+                    use_avx512_p2,
                 },
                 &self.program,
                 Some(&mut self.witness_stream),
@@ -915,18 +927,20 @@ struct ExecEnv<'a, 'b, F, Diffusion> {
     pub memory: &'a MemVec<F>,
     pub perm: &'a Perm<F, Diffusion>,
     pub debug_stdout: &'a Mutex<dyn Write + Send + 'b>,
+    pub use_avx512_p2: bool,
 }
 
 impl<F, Diffusion> Clone for ExecEnv<'_, '_, F, Diffusion> {
     fn clone(&self) -> Self {
-        let Self { memory, perm, debug_stdout } = self;
-        Self { memory, perm, debug_stdout }
+        let Self { memory, perm, debug_stdout, use_avx512_p2 } = *self;
+        Self { memory, perm, debug_stdout, use_avx512_p2 }
     }
 
     fn clone_from(&mut self, source: &Self) {
-        let Self { memory, perm, debug_stdout } = self;
+        let Self { memory, perm, debug_stdout, use_avx512_p2 } = self;
         memory.clone_from(&source.memory);
         perm.clone_from(&source.perm);
         debug_stdout.clone_from(&source.debug_stdout);
+        *use_avx512_p2 = source.use_avx512_p2;
     }
 }

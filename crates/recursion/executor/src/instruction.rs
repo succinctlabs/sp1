@@ -16,16 +16,16 @@ pub enum Instruction<F> {
     Poseidon2(Box<Poseidon2Instr<F>>),
     Poseidon2LinearLayer(Box<Poseidon2LinearLayerInstr<F>>),
     Poseidon2SBox(Poseidon2SBoxInstr<F>),
-    ExtFelt(ExtFeltInstr<F>),
+    ExtFelt(Box<ExtFeltInstr<F>>),
     Select(SelectInstr<F>),
-    HintBits(HintBitsInstr<F>),
+    HintBits(Box<HintBitsInstr<F>>),
     HintAddCurve(Box<HintAddCurveInstr<F>>),
     PrefixSumChecks(Box<PrefixSumChecksInstr<F>>),
     Print(PrintInstr<F>),
-    HintExt2Felts(HintExt2FeltsInstr<F>),
+    HintExt2Felts(Box<HintExt2FeltsInstr<F>>),
     CommitPublicValues(Box<CommitPublicValuesInstr<F>>),
     Hint(HintInstr<F>),
-    DebugBacktrace(Backtrace),
+    DebugBacktrace(Box<Backtrace>),
 }
 
 impl<F: Copy> Instruction<F> {
@@ -43,7 +43,8 @@ impl<F: Copy> Instruction<F> {
                 (svec![in1, in2], svec![out])
             }
             Instruction::Mem(MemInstr { addrs: MemIo { inner }, .. }) => (svec![], svec![inner]),
-            Instruction::ExtFelt(ExtFeltInstr { addrs, ext2felt, .. }) => {
+            Instruction::ExtFelt(ref instr) => {
+                let ExtFeltInstr { addrs, ext2felt, .. } = *instr.as_ref();
                 if ext2felt {
                     (svec![addrs[0]], svec![addrs[1], addrs[2], addrs[3], addrs[4]])
                 } else {
@@ -69,7 +70,8 @@ impl<F: Copy> Instruction<F> {
                 addrs: SelectIo { bit, out1, out2, in1, in2 },
                 ..
             }) => (svec![bit, in1, in2], svec![out1, out2]),
-            Instruction::HintBits(HintBitsInstr { ref output_addrs_mults, input_addr }) => {
+            Instruction::HintBits(ref instr) => {
+                let HintBitsInstr { ref output_addrs_mults, input_addr } = *instr.as_ref();
                 (svec![input_addr], output_addrs_mults.iter().map(|(a, _)| *a).collect())
             }
             Instruction::HintAddCurve(ref instr) => {
@@ -105,7 +107,8 @@ impl<F: Copy> Instruction<F> {
                 )
             }
             Instruction::Print(_) | Instruction::DebugBacktrace(_) => Default::default(),
-            Instruction::HintExt2Felts(HintExt2FeltsInstr { output_addrs_mults, input_addr }) => {
+            Instruction::HintExt2Felts(ref instr) => {
+                let HintExt2FeltsInstr { output_addrs_mults, input_addr } = *instr.as_ref();
                 (svec![input_addr], output_addrs_mults.iter().map(|(a, _)| *a).collect())
             }
             Instruction::CommitPublicValues(ref instr) => {
