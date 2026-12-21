@@ -3,7 +3,6 @@
 package gpu
 
 import (
-	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -57,23 +56,23 @@ type levelSolver struct {
 	nbWorkers int
 	order     []uint32
 	tasks     []uint32
-	windows   []window
+	// Task t starts when the waits[t] tasks that it reads from are solved. The tasks that read from it are
+	// later[from[t]:from[t+1]], and rank[t] is the cost of the longest chain of tasks that starts with it.
+	waits []int32
+	from  []uint32
+	later []uint32
+	rank  []uint64
 
-	// next holds the end of the running window's tasks above the first of them that no goroutine has
-	// taken, and left counts those that are not solved.
-	next     atomic.Uint64
-	left     atomic.Int64
-	finished chan struct{}
-	failed   atomic.Bool
-	errMu    sync.Mutex
-	err      error
-}
-
-// window is a run of levels cut into tasks that read none of each other's wires. Goroutines take its
-// tasks in any order and wait for each other only at its end.
-type window struct {
-	// end is the task after its last one, and helpers the number of workers that it wakes.
-	end, helpers uint32
+	// waiting counts for each task the tasks that it still waits for, and left the tasks that are
+	// not solved. ready is a heap of the tasks that wait for none, the highest rank first.
+	waiting []atomic.Int32
+	left    atomic.Int64
+	mu      sync.Mutex
+	idle    sync.Cond
+	ready   []uint32
+	failed  atomic.Bool
+	errMu   sync.Mutex
+	err     error
 }
 
 const (
@@ -95,15 +94,15 @@ const (
 	r1cIndexMask = r1cSolves - 1
 
 	// Rough costs in nanoseconds, used to cut the levels into windows and a window into tasks. A window
-	// costs windowCost beyond its instructions: its workers sleep until it starts. It gets tasksPerWorker
-	// tasks for each worker, so that workers that come late or lose their core leave work to the others,
-	// and no task below minTaskCost, which costs more to hand to a worker than it saves.
+	// costs windowCost beyond its instructions: its tasks start with their inputs uncached. It gets
+	// tasksPerWorker tasks for each worker, so that workers that come late or lose their core leave work
+	// to the others, and no task below minTaskCost, which costs more to hand to a worker than it saves.
 	gateCost       = 70
 	r1cCost        = 90
 	termCost       = 9
 	hintCost       = 500
 	hintOutCost    = 20
-	windowCost     = 100_000
+	windowCost     = 25_000
 	minTaskCost    = 25_000
 	tasksPerWorker = 16
 	// The levels are planned in blocks of this cost, next to each other. No window spans two blocks.
@@ -506,20 +505,8 @@ func (s *levelSolver) schedule() {
 			for i := max(first[l], uint32(lo)); i < min(first[l+1], uint32(hi)); i++ {
 				code := s.Levels[l][i-first[l]]
 				sum += s.cost(code)
-				switch {
-				case code&hintCode != 0:
-					h := &s.mappings[code&^hintCode]
-					for w := h.OutputRange.Start; w < h.OutputRange.End; w++ {
-						producer[w] = i + 1
-					}
-				case s.terms != nil:
-					if code&r1cSolves != 0 {
-						producer[s.term(int(s.termStart[code&r1cIndexMask+1])-1)>>(2+s.cBits)] = i + 1
-					}
-				default:
-					if kind := code >> gateKindShift & 3; kind != gateCheck {
-						producer[s.wires[int(kind-1)*s.n+int(code&gateRowMask)]] = i + 1
-					}
+				for w, end := s.solves(code); w < end; w++ {
+					producer[w] = i + 1
 				}
 			}
 			atomic.AddUint64(&levelCost[l], sum)
@@ -539,8 +526,9 @@ func (s *levelSolver) schedule() {
 	s.order = make([]uint32, first[nbLevels])
 	workers := uint64(s.nbWorkers)
 	type plan struct {
-		tasks   []uint32
-		windows []window
+		// ends holds the number of tasks of the block up to the end of each of its windows.
+		tasks, ends []uint32
+		costs       []uint64
 	}
 	type merge struct {
 		child uint32
@@ -592,23 +580,17 @@ func (s *levelSolver) schedule() {
 						link[i] = ^0
 					}
 				}
-				// The largest tasks come first: they are taken first, and they decide when the
-				// window ends.
-				byCost := make([]int, len(costs))
-				for t := range byCost {
-					byCost[t] = t
-				}
-				slices.SortStableFunc(byCost, func(a, b int) int { return cmp.Compare(costs[b], costs[a]) })
 				count := make([]uint32, len(costs))
 				for _, t := range link[start:end] {
 					count[^t]++
 				}
 				next, at := make([]uint32, len(costs)), lo+start
-				for _, t := range byCost {
+				for t := range costs {
 					p.tasks = append(p.tasks, at)
 					next[t] = at
 					at += count[t]
 				}
+				p.costs = append(p.costs, costs...)
 				// pending[t] is one more than the level of the divisions that task t has pending.
 				pending := make([]int, len(costs))
 				for l := from; l < to; l++ {
@@ -634,7 +616,7 @@ func (s *levelSolver) schedule() {
 						next[t]++
 					}
 				}
-				p.windows = append(p.windows, window{uint32(len(p.tasks)), uint32(min(len(costs), s.nbWorkers) - 1)})
+				p.ends = append(p.ends, uint32(len(p.tasks)))
 			}
 
 			from, total, largest := blocks[b], uint64(0), uint64(0)
@@ -645,25 +627,7 @@ func (s *levelSolver) schedule() {
 				sum, top, grown := uint64(0), uint64(0), largest
 				merged = merged[:0]
 				for k, code := range s.Levels[l] {
-					wires = wires[:0]
-					switch {
-					case code&hintCode != 0:
-						for _, expr := range s.mappings[code&^hintCode].Inputs {
-							for _, t := range expr {
-								if !t.IsConstant() {
-									wires = append(wires, t.VID)
-								}
-							}
-						}
-					case s.terms != nil:
-						n := code & r1cIndexMask
-						for j := s.termStart[n]; j < s.termStart[n+1]; j++ {
-							wires = append(wires, uint32(s.term(int(j))>>(2+s.cBits)))
-						}
-					default:
-						j := int(code & gateRowMask)
-						wires = append(wires, s.wires[j], s.wires[s.n+j], s.wires[2*s.n+j])
-					}
+					wires = s.names(code, wires[:0])
 					root, c := first[l]-lo+uint32(k), s.cost(code)
 					link[root] = -int64(c)
 					sum, top = sum+c, max(top, c)
@@ -709,15 +673,129 @@ func (s *levelSolver) schedule() {
 			pack(from, blocks[b+1], total)
 		}
 	})
+	// window[t] is the first task of the window of task t.
+	var window []uint32
 	for _, p := range plans {
 		base := uint32(len(s.tasks))
-		s.tasks = append(s.tasks, p.tasks...)
-		for _, w := range p.windows {
-			s.windows = append(s.windows, window{base + w.end, w.helpers})
+		s.tasks, s.rank = append(s.tasks, p.tasks...), append(s.rank, p.costs...)
+		start := base
+		for _, end := range p.ends {
+			for range base + end - start {
+				window = append(window, start)
+			}
+			start = base + end
 		}
 	}
+	nbTasks := len(s.tasks)
 	s.tasks = append(s.tasks, first[nbLevels])
 	s.Levels = nil
+
+	// producer[w] becomes one more than the task that solves wire w. before[t] are the tasks that task t
+	// waits for: those of earlier windows that solve a wire that it names. Its own window holds none.
+	parallelRanges(nbTasks, 1, func(lo, hi int) {
+		for t := lo; t < hi; t++ {
+			for _, code := range s.order[s.tasks[t]:s.tasks[t+1]] {
+				for w, end := s.solves(code); w < end; w++ {
+					producer[w] = uint32(t) + 1
+				}
+			}
+		}
+	})
+	before := make([][]uint32, nbTasks)
+	parallelRanges(nbTasks, 1, func(lo, hi int) {
+		// seen[p] is one more than the last task that was found to wait for task p.
+		seen := make([]uint32, nbTasks)
+		var wires []uint32
+		for t := lo; t < hi; t++ {
+			if s.nbWorkers == 1 {
+				// Without workers the tasks are the blocks, which are solved in order.
+				if t > 0 {
+					before[t] = []uint32{uint32(t) - 1}
+				}
+				continue
+			}
+			for _, code := range s.order[s.tasks[t]:s.tasks[t+1]] {
+				wires = s.names(code, wires[:0])
+				for _, wire := range wires {
+					if p := producer[wire]; p != 0 && p <= window[t] && seen[p-1] != uint32(t)+1 {
+						seen[p-1] = uint32(t) + 1
+						before[t] = append(before[t], p-1)
+					}
+				}
+			}
+		}
+	})
+	s.waits, s.from = make([]int32, nbTasks), make([]uint32, nbTasks+1)
+	for t, tasks := range before {
+		s.waits[t] = int32(len(tasks))
+		for _, p := range tasks {
+			s.from[p+1]++
+		}
+	}
+	for t := range nbTasks {
+		s.from[t+1] += s.from[t]
+	}
+	s.later = make([]uint32, s.from[nbTasks])
+	next := slices.Clone(s.from)
+	for t, tasks := range before {
+		for _, p := range tasks {
+			s.later[next[p]] = uint32(t)
+			next[p]++
+		}
+	}
+	for t := nbTasks - 1; t >= 0; t-- {
+		var longest uint64
+		for _, u := range s.later[s.from[t]:s.from[t+1]] {
+			longest = max(longest, s.rank[u])
+		}
+		s.rank[t] += longest
+	}
+	s.waiting = make([]atomic.Int32, nbTasks)
+	s.idle.L = &s.mu
+}
+
+// solves returns the wires that the instruction solves, as a range.
+func (s *levelSolver) solves(code uint32) (uint32, uint32) {
+	switch {
+	case code&hintCode != 0:
+		h := &s.mappings[code&^hintCode]
+		return h.OutputRange.Start, h.OutputRange.End
+	case s.terms != nil:
+		if code&r1cSolves == 0 {
+			return 0, 0
+		}
+		wire := uint32(s.term(int(s.termStart[code&r1cIndexMask+1])-1) >> (2 + s.cBits))
+		return wire, wire + 1
+	}
+	kind := code >> gateKindShift & 3
+	if kind == gateCheck {
+		return 0, 0
+	}
+	wire := s.wires[int(kind-1)*s.n+int(code&gateRowMask)]
+	return wire, wire + 1
+}
+
+// names appends the wires of the instruction to wires: those that it reads and the one that it solves.
+func (s *levelSolver) names(code uint32, wires []uint32) []uint32 {
+	switch {
+	case code&hintCode != 0:
+		for _, expr := range s.mappings[code&^hintCode].Inputs {
+			for _, t := range expr {
+				if !t.IsConstant() {
+					wires = append(wires, t.VID)
+				}
+			}
+		}
+	case s.terms != nil:
+		n := code & r1cIndexMask
+		for j := s.termStart[n]; j < s.termStart[n+1]; j++ {
+			wires = append(wires, uint32(s.term(int(j))>>(2+s.cBits)))
+		}
+	default:
+		j := int(code & gateRowMask)
+		wires = append(wires, s.wires[j], s.wires[s.n+j], s.wires[2*s.n+j])
+	}
+	return wires
 }
 
 // cost estimates the nanoseconds that an instruction takes.
@@ -799,76 +877,112 @@ func (s *levelSolver) free() {
 	s.values, s.mapped = nil, nil
 }
 
-// run solves the windows in order. The main goroutine wakes the workers of a window, takes tasks next
-// to them, and sleeps until the last task is solved. No goroutine polls.
+// run solves the tasks, each one after the tasks that it reads from. The main goroutine and the
+// workers take the ready task of the highest rank and sleep when none is ready. No goroutine polls.
 func (s *levelSolver) run() error {
 	s.err = nil
 	s.failed.Store(false)
-	s.finished = make(chan struct{}, 1)
-	wake := make([]chan struct{}, s.nbWorkers-1)
+	s.ready = s.ready[:0]
+	for t, n := range s.waits {
+		s.waiting[t].Store(n)
+		if n == 0 {
+			s.push(uint32(t))
+		}
+	}
+	s.left.Store(int64(len(s.waits)))
 	var wg sync.WaitGroup
-	for w := range wake {
-		wake[w] = make(chan struct{}, 1)
+	for range s.nbWorkers - 1 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			var scratch scratch
-			for range wake[w] {
-				s.runTasks(&scratch)
-			}
+			s.work()
 		}()
 	}
-	defer func() {
-		for _, c := range wake {
-			close(c)
-		}
-		wg.Wait()
-	}()
-
-	var scratch scratch
-	first := uint32(0)
-	for _, w := range s.windows {
-		if w.helpers == 0 {
-			s.runTask(first, &scratch)
-		} else {
-			s.left.Store(int64(w.end - first))
-			s.next.Store(uint64(w.end)<<32 | uint64(first))
-			for _, c := range wake[:w.helpers] {
-				// A worker that still holds a token has yet to look for tasks.
-				select {
-				case c <- struct{}{}:
-				default:
-				}
-			}
-			s.runTasks(&scratch)
-			<-s.finished
-		}
-		if s.failed.Load() {
-			s.errMu.Lock()
-			defer s.errMu.Unlock()
-			return s.err
-		}
-		first = w.end
+	s.work()
+	wg.Wait()
+	if s.failed.Load() {
+		s.errMu.Lock()
+		defer s.errMu.Unlock()
+		return s.err
 	}
 	return nil
 }
 
-// runTasks takes tasks of the running window until none is left. The goroutine that solves the last
-// one tells the main goroutine.
-func (s *levelSolver) runTasks(scratch *scratch) {
+// work solves ready tasks until none is left, going on with one that it made ready: its inputs are cached.
+func (s *levelSolver) work() {
+	var scratch scratch
+	var made []uint32
 	for {
-		seen := s.next.Load()
-		if uint32(seen) == uint32(seen>>32) {
+		s.mu.Lock()
+		for len(s.ready) == 0 && s.left.Load() != 0 {
+			s.idle.Wait()
+		}
+		n := len(s.ready) - 1
+		if n < 0 {
+			s.mu.Unlock()
 			return
 		}
-		if !s.next.CompareAndSwap(seen, seen+1) {
-			continue
+		t, last := s.ready[0], s.ready[n]
+		s.ready = s.ready[:n]
+		for i := 0; n > 0; {
+			child := 2*i + 1
+			if child+1 < n && s.rank[s.ready[child+1]] > s.rank[s.ready[child]] {
+				child++
+			}
+			if child >= n || s.rank[s.ready[child]] <= s.rank[last] {
+				s.ready[i] = last
+				break
+			}
+			s.ready[i] = s.ready[child]
+			i = child
 		}
-		s.runTask(uint32(seen), scratch)
-		if s.left.Add(-1) == 0 {
-			s.finished <- struct{}{}
+		s.mu.Unlock()
+
+		for more := true; more; {
+			s.runTask(t, &scratch)
+			made = made[:0]
+			for _, u := range s.later[s.from[t]:s.from[t+1]] {
+				if s.waiting[u].Add(-1) == 0 {
+					made = append(made, u)
+				}
+			}
+			if more = len(made) > 0; more {
+				best := 0
+				for k, u := range made {
+					if s.rank[u] > s.rank[made[best]] {
+						best = k
+					}
+				}
+				t, made[best] = made[best], made[len(made)-1]
+				made = made[:len(made)-1]
+			}
+			// The lock keeps a goroutine that found nothing from sleeping through the wake-up.
+			solved := s.left.Add(-1) == 0
+			if len(made) > 0 || solved {
+				s.mu.Lock()
+				for _, u := range made {
+					s.push(u)
+				}
+				s.mu.Unlock()
+			}
+			if solved {
+				s.idle.Broadcast()
+			}
+			for range made {
+				s.idle.Signal()
+			}
 		}
 	}
+}
+
+func (s *levelSolver) push(t uint32) {
+	i := len(s.ready)
+	s.ready = append(s.ready, t)
+	for i > 0 && s.rank[s.ready[(i-1)/2]] < s.rank[t] {
+		s.ready[i] = s.ready[(i-1)/2]
+		i = (i - 1) / 2
+	}
+	s.ready[i] = t
 }
 
 // runTask solves the instructions of task t, unless the proof has failed.
