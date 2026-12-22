@@ -199,6 +199,8 @@ impl SP1LocalNode {
                     elf_artifact.clone(),
                     stdin_artifact.clone(),
                     mode_artifact,
+                    // `ControllerInputs` reads the cycle limit from inputs[3] and the nonce from inputs[4]
+                    Artifact(String::new()),
                     proof_nonce_artifact.clone(),
                 ],
                 outputs: vec![output_artifact.clone()],
