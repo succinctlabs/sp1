@@ -12,9 +12,11 @@ use crate::{
 /// The correctness of this value is checked in the test `test_maximum_padding`.
 pub const MAXIMUM_PADDING_AREA: u64 = 1 << 18;
 
-/// The maximum trace area from a single cycle.
+/// The maximum trace area from a single cycle. An ML-DSA MAC can touch
+/// 481 words in addition to the first cycle's 32 register records. Each
+/// local record can contribute two 348-column Global rows.
 /// The correctness of this value is checked in the test `test_maximum_cycle`.
-pub const MAXIMUM_CYCLE_AREA: u64 = 1 << 18;
+pub const MAXIMUM_CYCLE_AREA: u64 = 384 * 1024;
 
 /// The maximum trace area from the `syscall_halt` function.
 pub const HALT_AREA: u64 = 1 << 18;
@@ -145,30 +147,22 @@ impl<M: ExecutionMode> ShapeChecker<M> {
 
     #[inline]
     pub fn increment_count(&mut self, riscv_air_id: RiscvAirId) {
-        self.heights[riscv_air_id] += 1;
-        self.max_height = self.max_height.max(self.heights[riscv_air_id]);
-        self.trace_area += self.costs[riscv_air_id];
+        self.add_rows(riscv_air_id, 1);
+    }
+
+    #[inline]
+    fn add_rows(&mut self, air: RiscvAirId, rows: u64) {
+        self.heights[air] += rows;
+        self.max_height = self.max_height.max(self.heights[air]);
+        self.trace_area += rows * self.costs[air];
     }
 
     #[inline]
     pub fn handle_retained_syscall(&mut self, syscall_code: SyscallCode) {
-        let syscall_air_id = if M::PAGE_PROTECTION_ENABLED {
-            syscall_code.as_air_id_user().unwrap()
-        } else {
-            syscall_code.as_air_id().unwrap()
-        };
-
-        let rows_per_event = syscall_code.rows_per_event() as u64;
-        self.heights[syscall_air_id] += rows_per_event;
-
-        self.trace_area += rows_per_event * self.costs[syscall_air_id];
-        self.max_height = self.max_height.max(self.heights[syscall_air_id]);
-
-        // Currently, all precompiles with `rows_per_event > 1` have the respective control chip.
-        if rows_per_event > 1 {
-            self.trace_area += self.costs[syscall_air_id
-                .control_air_id(M::PAGE_PROTECTION_ENABLED)
-                .expect("Controls AIRs are found for each precompile with rows_per_event > 1")];
+        let air = syscall_code.as_air_id_flag(M::PAGE_PROTECTION_ENABLED).unwrap();
+        self.add_rows(air, syscall_code.rows_per_event() as u64);
+        if let Some(control) = air.control_air_id(M::PAGE_PROTECTION_ENABLED) {
+            self.add_rows(control, control.rows_per_event() as u64);
         }
     }
 
@@ -203,10 +197,12 @@ impl<M: ExecutionMode> ShapeChecker<M> {
         }
 
         if syscall_sent {
-            // Increment if the syscall is retained
-            self.trace_area += self.costs[RiscvAirId::SyscallCore];
-            self.heights[RiscvAirId::SyscallCore] += 1;
-            self.max_height = self.max_height.max(self.heights[RiscvAirId::SyscallCore]);
+            // The core sends the syscall to a separate precompile shard.
+            self.increment_count(if M::PAGE_PROTECTION_ENABLED {
+                RiscvAirId::SyscallCoreUser
+            } else {
+                RiscvAirId::SyscallCore
+            });
         }
     }
 

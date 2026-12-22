@@ -1,6 +1,9 @@
 pub mod edwards;
 pub mod fptower;
 pub mod keccak256;
+mod ml_dsa;
+pub mod ml_dsa_mac;
+pub mod ml_dsa_ntt;
 pub mod mprotect;
 pub mod poseidon2;
 pub mod sha256;

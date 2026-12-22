@@ -344,6 +344,18 @@ pub enum RiscvAirId {
     /// The trap memory chip.
     #[subenum(CoreAirId)]
     TrapMem = 121,
+    /// ML-DSA NTT butterflies.
+    MlDsaNtt = 122,
+    /// ML-DSA NTT memory and twiddle table.
+    MlDsaNttControl = 123,
+    /// ML-DSA NTT controller with page protection.
+    MlDsaNttControlUser = 124,
+    /// ML-DSA multiply-accumulate.
+    MlDsaMac = 125,
+    /// ML-DSA matrix sampling.
+    MlDsaSample = 126,
+    /// ML-DSA matrix sampling with page protection.
+    MlDsaSampleUser = 127,
 }
 
 impl RiscvAirId {
@@ -451,6 +463,8 @@ impl RiscvAirId {
                 | RiscvAirId::Secp256r1AddAssign
                 | RiscvAirId::Secp256r1DoubleAssign
                 | RiscvAirId::KeccakPermute
+                | RiscvAirId::MlDsaNtt
+                | RiscvAirId::MlDsaMac
                 | RiscvAirId::Bn254AddAssign
                 | RiscvAirId::Bn254DoubleAssign
                 | RiscvAirId::Bls12381AddAssign
@@ -475,6 +489,9 @@ impl RiscvAirId {
             Self::ShaCompress => 80,
             Self::ShaExtend => 48,
             Self::KeccakPermute => 24,
+            Self::MlDsaNtt => 256,
+            Self::MlDsaSample | Self::MlDsaSampleUser => 32,
+            Self::MlDsaMac | Self::MlDsaNttControl | Self::MlDsaNttControlUser => 128,
             _ => 1,
         }
     }
@@ -487,6 +504,8 @@ impl RiscvAirId {
                 RiscvAirId::ShaCompress => Some(RiscvAirId::ShaCompressControlUser),
                 RiscvAirId::ShaExtend => Some(RiscvAirId::ShaExtendControlUser),
                 RiscvAirId::KeccakPermute => Some(RiscvAirId::KeccakPermuteControlUser),
+                RiscvAirId::MlDsaNtt => Some(RiscvAirId::MlDsaNttControlUser),
+                RiscvAirId::MlDsaMac => Some(RiscvAirId::MlDsaSampleUser),
                 _ => None,
             };
         }
@@ -494,6 +513,8 @@ impl RiscvAirId {
             RiscvAirId::ShaCompress => Some(RiscvAirId::ShaCompressControl),
             RiscvAirId::ShaExtend => Some(RiscvAirId::ShaExtendControl),
             RiscvAirId::KeccakPermute => Some(RiscvAirId::KeccakPermuteControl),
+            RiscvAirId::MlDsaNtt => Some(RiscvAirId::MlDsaNttControl),
+            RiscvAirId::MlDsaMac => Some(RiscvAirId::MlDsaSample),
             _ => None,
         }
     }

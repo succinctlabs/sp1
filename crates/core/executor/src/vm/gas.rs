@@ -258,8 +258,19 @@ impl ReportGenerator {
         self.system_chips_counts[RiscvAirId::InstructionFetch] += 1;
     }
 
+    // Include the multi-row ML-DSA controllers in both trace and complexity costs.
+    fn count_ml_dsa_control(&mut self, air: RiscvAirId) {
+        if matches!(air, RiscvAirId::MlDsaNtt | RiscvAirId::MlDsaMac) {
+            let control = air.control_air_id(self.enable_untrusted_programs).unwrap();
+            self.system_chips_counts[control] += control.rows_per_event() as u64;
+        }
+    }
+
     #[inline]
     pub fn handle_retained_syscall(&mut self, syscall_code: SyscallCode) {
+        if let Some(syscall_air_id) = syscall_code.as_air_id() {
+            self.count_ml_dsa_control(syscall_air_id);
+        }
         self.syscall_counts[syscall_code] += syscall_code.rows_per_event() as u64;
     }
 
@@ -349,6 +360,9 @@ impl ReportGenerator {
     #[inline]
     pub fn syscall_sent(&mut self, syscall_code: SyscallCode) {
         self.syscall_sent = true;
+        if let Some(syscall_air_id) = syscall_code.as_air_id() {
+            self.count_ml_dsa_control(syscall_air_id);
+        }
         self.deferred_syscall_counts[syscall_code] += syscall_code.rows_per_event() as u64;
     }
 }

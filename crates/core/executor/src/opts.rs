@@ -1,6 +1,6 @@
 use crate::{
     cost_and_height_per_syscall, rv64im_costs, utils::trunc_32, RetainedEventsPreset, RiscvAirId,
-    SyscallCode, BYTE_NUM_ROWS, RANGE_NUM_ROWS,
+    SyscallCode, BYTE_NUM_ROWS, MAXIMUM_PADDING_AREA, RANGE_NUM_ROWS,
 };
 use enum_map::EnumMap;
 use serde::{Deserialize, Serialize};
@@ -145,6 +145,7 @@ impl Default for SP1CoreOpts {
         retained_events_presets.insert(RetainedEventsPreset::Sha256);
         retained_events_presets.insert(RetainedEventsPreset::Poseidon2);
         retained_events_presets.insert(RetainedEventsPreset::U256Ops);
+        retained_events_presets.insert(RetainedEventsPreset::MlDsa);
 
         Self {
             minimal_trace_chunk_threshold,
@@ -211,10 +212,22 @@ impl SplitOpts {
 
             let (cost_per_syscall, max_height_per_syscall) =
                 cost_and_height_per_syscall(syscall_code, &costs, page_protect_allowed);
-            let element_threshold = trunc_32(available_trace_area as usize / cost_per_syscall);
-            let height_threshold = trunc_32(max_height as usize / max_height_per_syscall);
+            // Full groups of 32 calls already align every AIR to a multiple of 32 rows.
+            let by_area = available_trace_area as usize / cost_per_syscall;
+            let by_height = max_height as usize / max_height_per_syscall;
+            let aligned = trunc_32(by_area.min(by_height));
+            if aligned != 0 {
+                return aligned;
+            }
 
-            element_threshold.min(height_threshold)
+            // A small shard may fit only a few large calls (e.g. ML-DSA MAC).
+            // Reserve padding explicitly so we can split at a nonzero, unaligned count.
+            let by_area = available_trace_area.saturating_sub(MAXIMUM_PADDING_AREA) as usize
+                / cost_per_syscall;
+            let by_height = trunc_32(max_height as usize) / max_height_per_syscall;
+            let limit = by_area.min(by_height);
+            assert!(limit > 0, "shard limits too small for one padded {syscall_code:?} event");
+            limit
         });
 
         let cost_per_memory = costs[&RiscvAirId::MemoryGlobalInit] + costs[&RiscvAirId::Global];

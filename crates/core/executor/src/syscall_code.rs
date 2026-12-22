@@ -192,6 +192,12 @@ pub enum SyscallCode {
 
     /// Executes the `DELETE_PROFILER_SYMBOLS` syscall (debug).
     DELETE_PROFILER_SYMBOLS = 0x00_00_00_42,
+
+    /// In-place ML-DSA NTT or inverse NTT of 256 canonical coefficients.
+    ML_DSA_NTT = 0x00_00_01_3A,
+
+    /// Sample ML-DSA matrix coefficients and accumulate their products.
+    ML_DSA_MAC = 0x00_00_01_37,
 }
 
 impl SyscallCode {
@@ -243,6 +249,8 @@ impl SyscallCode {
             #[allow(clippy::mistyped_literal_suffixes)]
             0x00_00_01_32 => SyscallCode::MPROTECT,
             0x00_00_01_33 => SyscallCode::POSEIDON2,
+            0x00_00_01_3A => SyscallCode::ML_DSA_NTT,
+            0x00_00_01_37 => SyscallCode::ML_DSA_MAC,
             #[allow(clippy::mistyped_literal_suffixes)]
             0x00_00_01_34 => SyscallCode::SIG_RETURN,
             0x00_00_00_35 => SyscallCode::HINT_MPROTECT_FLUSH,
@@ -359,6 +367,8 @@ impl SyscallCode {
                 RiscvAirId::Uint256Ops
             }
             SyscallCode::MPROTECT => RiscvAirId::Mprotect,
+            SyscallCode::ML_DSA_NTT => RiscvAirId::MlDsaNtt,
+            SyscallCode::ML_DSA_MAC => RiscvAirId::MlDsaMac,
             SyscallCode::POSEIDON2 => RiscvAirId::Poseidon2,
             SyscallCode::SIG_RETURN => RiscvAirId::SigReturn,
             SyscallCode::HINT_MPROTECT_FLUSH
@@ -420,6 +430,8 @@ impl SyscallCode {
             }
             SyscallCode::MPROTECT => RiscvAirId::Mprotect,
             SyscallCode::SIG_RETURN => RiscvAirId::SigReturn,
+            SyscallCode::ML_DSA_NTT => RiscvAirId::MlDsaNtt,
+            SyscallCode::ML_DSA_MAC => RiscvAirId::MlDsaMac,
             SyscallCode::POSEIDON2 => RiscvAirId::Poseidon2User,
             SyscallCode::HINT_MPROTECT_FLUSH
             | SyscallCode::DUMP_ELF
@@ -490,6 +502,8 @@ impl SyscallCode {
             SyscallCode::UINT256_ADD_CARRY | SyscallCode::UINT256_MUL_CARRY => 20,
             SyscallCode::U256XU2048_MUL => 72,
             SyscallCode::MPROTECT => 0,
+            SyscallCode::ML_DSA_NTT => 128,
+            SyscallCode::ML_DSA_MAC => 481,
             SyscallCode::POSEIDON2 => 8,
             _ => 0,
         }
@@ -538,7 +552,8 @@ impl SyscallCode {
             SyscallCode::UINT256_ADD_CARRY | SyscallCode::UINT256_MUL_CARRY => 5 * 2,
             SyscallCode::U256XU2048_MUL => 4 * 2,
             SyscallCode::MPROTECT => 1,
-            SyscallCode::POSEIDON2 => 2,
+            SyscallCode::POSEIDON2 | SyscallCode::ML_DSA_NTT => 2,
+            SyscallCode::ML_DSA_MAC => 1,
             _ => 0,
         }
     }

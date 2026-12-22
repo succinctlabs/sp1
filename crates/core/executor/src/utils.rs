@@ -119,36 +119,33 @@ pub fn cost_and_height_per_syscall(
     costs: &HashMap<RiscvAirId, usize>,
     page_protect: bool,
 ) -> (usize, usize) {
-    let air_id = if page_protect {
-        syscall_code.as_air_id_user().unwrap()
-    } else {
-        syscall_code.as_air_id().unwrap()
-    };
+    let air_id = syscall_code.as_air_id_flag(page_protect).unwrap();
 
     let rows_per_event = syscall_code.rows_per_event();
-    let mut cost_per_syscall = 0;
+    let mut cost_per_syscall = rows_per_event * costs[&air_id];
     let mut max_height_per_syscall = rows_per_event;
 
-    cost_per_syscall += rows_per_event * costs[&air_id];
-    if rows_per_event > 1 {
-        let control_air_id = air_id.control_air_id(page_protect).unwrap();
-        cost_per_syscall += costs[&control_air_id];
+    if let Some(control_air_id) = air_id.control_air_id(page_protect) {
+        let rows = control_air_id.rows_per_event();
+        cost_per_syscall += rows * costs[&control_air_id];
+        max_height_per_syscall = max_height_per_syscall.max(rows);
     }
 
     let touched_addresses = syscall_code.touched_addresses();
     cost_per_syscall += touched_addresses * costs[&RiscvAirId::MemoryLocal];
-    cost_per_syscall += 2 * touched_addresses * costs[&RiscvAirId::Global];
-    cost_per_syscall += costs[&RiscvAirId::SyscallPrecompile];
-    cost_per_syscall += costs[&RiscvAirId::Global];
-    max_height_per_syscall = max_height_per_syscall.max(2 * touched_addresses + 1);
 
+    // One syscall receive and two global interactions per local memory or page record.
+    let mut global_rows = 1 + 2 * touched_addresses;
     if page_protect {
         let touched_pages = syscall_code.touched_pages();
+        cost_per_syscall += costs[&RiscvAirId::SyscallPrecompileUser];
         cost_per_syscall += touched_pages * costs[&RiscvAirId::PageProtLocal];
-        cost_per_syscall += 2 * touched_pages * costs[&RiscvAirId::Global];
-        max_height_per_syscall =
-            max_height_per_syscall.max(2 * touched_addresses + 2 * touched_pages + 1);
+        global_rows += 2 * touched_pages;
+    } else {
+        cost_per_syscall += costs[&RiscvAirId::SyscallPrecompile];
     }
+    cost_per_syscall += global_rows * costs[&RiscvAirId::Global];
+    max_height_per_syscall = max_height_per_syscall.max(global_rows);
 
     (cost_per_syscall, max_height_per_syscall)
 }
