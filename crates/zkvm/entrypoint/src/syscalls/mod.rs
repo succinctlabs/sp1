@@ -8,6 +8,7 @@ mod halt;
 mod io;
 mod keccak_permute;
 mod memory;
+mod ml_dsa_ntt;
 mod mprotect;
 #[cfg(feature = "lib")]
 mod poseidon2;
@@ -36,6 +37,7 @@ pub use keccak_permute::*;
 #[cfg(target_os = "zkvm")]
 pub use memory::*;
 
+pub use ml_dsa_ntt::*;
 pub use mprotect::*;
 #[cfg(feature = "lib")]
 pub use poseidon2::*;
@@ -183,6 +185,12 @@ pub const MPROTECT: u32 = 0x00_00_01_32;
 
 /// Executes the `POSEIDON2` permutation syscall.
 pub const POSEIDON2: u32 = 0x00_00_01_33;
+
+/// Executes an ML-DSA forward or inverse NTT.
+pub const ML_DSA_NTT: u32 = 0x00_00_01_3A;
+
+/// Executes a fused ML-DSA sample and multiply-accumulate.
+pub const ML_DSA_MAC: u32 = 0x00_00_01_37;
 
 /// Executes the `SIG_RETURN` syscall.
 #[allow(clippy::mistyped_literal_suffixes)]

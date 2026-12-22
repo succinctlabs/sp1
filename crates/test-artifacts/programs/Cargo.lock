@@ -1690,6 +1690,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa-test"
+version = "1.1.0"
+dependencies = [
+ "sp1-zkvm",
+]
+
+[[package]]
 name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

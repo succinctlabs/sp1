@@ -145,6 +145,7 @@ impl Default for SP1CoreOpts {
         retained_events_presets.insert(RetainedEventsPreset::Sha256);
         retained_events_presets.insert(RetainedEventsPreset::Poseidon2);
         retained_events_presets.insert(RetainedEventsPreset::U256Ops);
+        retained_events_presets.insert(RetainedEventsPreset::MlDsa);
 
         Self {
             minimal_trace_chunk_threshold,
@@ -214,7 +215,9 @@ impl SplitOpts {
             let element_threshold = trunc_32(available_trace_area as usize / cost_per_syscall);
             let height_threshold = trunc_32(max_height as usize / max_height_per_syscall);
 
-            element_threshold.min(height_threshold)
+            let n = element_threshold.min(height_threshold);
+            assert!(n >= 32, "shard limits too small for 32 {syscall_code:?} events");
+            n
         });
 
         let cost_per_memory = costs[&RiscvAirId::MemoryGlobalInit] + costs[&RiscvAirId::Global];

@@ -258,8 +258,18 @@ impl ReportGenerator {
         self.system_chips_counts[RiscvAirId::InstructionFetch] += 1;
     }
 
+    fn count_controller_rows(&mut self, syscall_code: SyscallCode) {
+        if let Some(control) = syscall_code
+            .as_air_id_flag(self.enable_untrusted_programs)
+            .and_then(|air| air.control_air_id(self.enable_untrusted_programs))
+        {
+            self.system_chips_counts[control] += control.rows_per_event() as u64;
+        }
+    }
+
     #[inline]
     pub fn handle_retained_syscall(&mut self, syscall_code: SyscallCode) {
+        self.count_controller_rows(syscall_code);
         self.syscall_counts[syscall_code] += syscall_code.rows_per_event() as u64;
     }
 
@@ -349,6 +359,7 @@ impl ReportGenerator {
     #[inline]
     pub fn syscall_sent(&mut self, syscall_code: SyscallCode) {
         self.syscall_sent = true;
+        self.count_controller_rows(syscall_code);
         self.deferred_syscall_counts[syscall_code] += syscall_code.rows_per_event() as u64;
     }
 }

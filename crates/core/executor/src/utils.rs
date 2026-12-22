@@ -130,24 +130,26 @@ pub fn cost_and_height_per_syscall(
     let mut max_height_per_syscall = rows_per_event;
 
     cost_per_syscall += rows_per_event * costs[&air_id];
-    if rows_per_event > 1 {
-        let control_air_id = air_id.control_air_id(page_protect).unwrap();
-        cost_per_syscall += costs[&control_air_id];
+    if let Some(control) = air_id.control_air_id(page_protect) {
+        // The main AIR already bounds the controller's height.
+        cost_per_syscall += control.rows_per_event() * costs[&control];
     }
 
     let touched_addresses = syscall_code.touched_addresses();
     cost_per_syscall += touched_addresses * costs[&RiscvAirId::MemoryLocal];
     cost_per_syscall += 2 * touched_addresses * costs[&RiscvAirId::Global];
-    cost_per_syscall += costs[&RiscvAirId::SyscallPrecompile];
     cost_per_syscall += costs[&RiscvAirId::Global];
     max_height_per_syscall = max_height_per_syscall.max(2 * touched_addresses + 1);
 
     if page_protect {
+        cost_per_syscall += costs[&RiscvAirId::SyscallPrecompileUser];
         let touched_pages = syscall_code.touched_pages();
         cost_per_syscall += touched_pages * costs[&RiscvAirId::PageProtLocal];
         cost_per_syscall += 2 * touched_pages * costs[&RiscvAirId::Global];
         max_height_per_syscall =
             max_height_per_syscall.max(2 * touched_addresses + 2 * touched_pages + 1);
+    } else {
+        cost_per_syscall += costs[&RiscvAirId::SyscallPrecompile];
     }
 
     (cost_per_syscall, max_height_per_syscall)

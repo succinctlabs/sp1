@@ -26,6 +26,8 @@ pub const ED_DECOMPRESS_ELF: Elf = include_elf!("ed-decompress-test");
 
 pub const KECCAK_PERMUTE_ELF: Elf = include_elf!("keccak-permute-test");
 
+pub const ML_DSA_ELF: Elf = include_elf!("ml-dsa-test");
+
 pub const KECCAK256_ELF: Elf = include_elf!("keccak256-test");
 
 pub const SECP256K1_ADD_ELF: Elf = include_elf!("secp256k1-add-test");

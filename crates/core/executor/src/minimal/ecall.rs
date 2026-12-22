@@ -7,6 +7,7 @@ use super::{
         edwards::{edwards_add, edwards_decompress_syscall},
         fptower::{fp2_addsub_syscall, fp2_mul_syscall, fp_op_syscall},
         keccak::keccak_permute,
+        ml_dsa_ntt::{ml_dsa_mac, ml_dsa_ntt},
         mprotect::{mprotect_flush_syscall, mprotect_syscall},
         poseidon2::poseidon2,
         sha256::{sha256_compress, sha256_extend},
@@ -165,6 +166,8 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
         SyscallCode::UINT256_MUL_CARRY | SyscallCode::UINT256_ADD_CARRY => unsafe {
             uint256_ops(ctx, arg1, arg2)
         },
+        SyscallCode::ML_DSA_MAC => ml_dsa_mac(ctx, arg1, arg2),
+        SyscallCode::ML_DSA_NTT => ml_dsa_ntt(ctx, arg1, arg2),
         SyscallCode::POSEIDON2 => unsafe { poseidon2(ctx, arg1, arg2) },
         SyscallCode::HALT => {
             ctx.set_exit_code(arg1 as u32);
