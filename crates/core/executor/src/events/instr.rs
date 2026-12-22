@@ -214,7 +214,7 @@ impl UTypeEvent {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(clk: u64, pc: u64, opcode: Opcode, a: u64, b: u64, c: u64, op_a_0: bool) -> Self {
-        Self { clk, pc, opcode, a, b, c, op_a_0 }
+        Self { clk, pc, a, b, c, opcode, op_a_0 }
     }
 }
 

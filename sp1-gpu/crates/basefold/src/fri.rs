@@ -1248,7 +1248,7 @@ where
                             .tcs_prover
                             .enqueue_compress_multi_to_top(&mut tree)
                             .map_err(BasefoldProverError::CommitPhaseError)?;
-                        debug_assert!(fused_top >= 1 && fused_top <= 10);
+                        debug_assert!((1..=10).contains(&fused_top));
                         let start_layer = fused_top - 1;
                         let block_dim = if start_layer >= 7 {
                             256usize

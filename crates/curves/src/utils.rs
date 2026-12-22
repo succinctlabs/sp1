@@ -213,7 +213,7 @@ fn mod_inv_odd_fixed<const N: usize>(a: &BigUint, modulus: &BigUint) -> Option<B
 pub fn fast_mod_inv(a: &BigUint, modulus: &BigUint) -> BigUint {
     let bits = modulus.bits();
     let is_odd = modulus.iter_u64_digits().next().is_some_and(|w| (w & 1) == 1);
-    if is_odd && bits >= 2 && bits <= 384 {
+    if is_odd && (2..=384).contains(&bits) {
         let reduced;
         let a_ref = if a >= modulus {
             reduced = a % modulus;

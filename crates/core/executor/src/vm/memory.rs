@@ -30,7 +30,7 @@ impl CompressedMemory {
         }
     }
 
-    /// Clear all set bits in O(active_pages) without reallocating the 2 MiB index table.
+    /// Clear all set bits in `O(active_pages)` without reallocating the 2 MiB index table.
     #[inline]
     pub fn clear(&mut self) {
         for &upper in &self.active_pages {
@@ -163,7 +163,7 @@ impl CompressedPages {
         }
     }
 
-    /// Clear all set bits in O(active_pages) without reallocating the index table.
+    /// Clear all set bits in `O(active_pages)` without reallocating the index table.
     #[inline]
     pub fn clear(&mut self) {
         for &upper in &self.active_pages {

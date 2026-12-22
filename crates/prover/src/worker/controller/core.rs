@@ -177,7 +177,7 @@ pub enum TraceData {
     /// In-memory-only fast path carrying a materialized [`sp1_jit::TraceChunk`] directly
     /// without bincode round-tripping. Never emitted on remote/serialized transports.
     #[serde(skip)]
-    CoreChunk(sp1_jit::TraceChunk),
+    CoreChunk(Box<sp1_jit::TraceChunk>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

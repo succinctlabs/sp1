@@ -348,7 +348,7 @@ where
             let trace_chunk = await_blocking(move || chunk.to_trace_chunk())
                 .await
                 .map_err(|e| TaskError::Fatal(anyhow::anyhow!("chunk copy panicked: {e}")))?;
-            TraceData::CoreChunk(trace_chunk)
+            TraceData::CoreChunk(Box::new(trace_chunk))
         } else {
             let chunk_bytes = await_blocking(|| bincode::serialize(&chunk))
                 .await

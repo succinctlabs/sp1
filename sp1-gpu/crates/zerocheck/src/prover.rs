@@ -2051,8 +2051,7 @@ where
             }
             if let Some(res) = machine_jit.resolve_shard_batches(&chip_reqs) {
                 let n_batches = res.batch_kernels.len();
-                let mut per_batch: Vec<Vec<(u32, u32, u32, u32, u32)>> =
-                    (0..n_batches).map(|_| Vec::new()).collect();
+                let mut per_batch = vec![Vec::<(u32, u32, u32, u32, u32)>::new(); n_batches];
                 for (chip_idx, locs) in res.handled_chips {
                     let row_count = chip_row_counts[chip_idx as usize];
                     let tile_rows = crate::jit::adaptive_uni_tile_rows(row_count);
@@ -2136,7 +2135,7 @@ where
         if n_pairs == 0 {
             None
         } else {
-            let n_blocks = n_pairs.div_ceil(1024).min(256).max(1);
+            let n_blocks = n_pairs.div_ceil(1024).clamp(1, 256);
             Some((*n_elems, n_blocks))
         }
     });
@@ -2560,8 +2559,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
         }
         if let Some(res) = machine_jit.resolve_shard_batches(&chip_reqs) {
             let n_batches = res.batch_kernels.len();
-            let mut per_batch: Vec<Vec<(u32, u32, u32, u32, u32, u32)>> =
-                (0..n_batches).map(|_| Vec::new()).collect();
+            let mut per_batch = vec![Vec::<(u32, u32, u32, u32, u32, u32)>::new(); n_batches];
             for (chip_idx, locs) in res.handled_chips {
                 let (chip_height, quad_count) = chip_heights[chip_idx as usize];
                 let tile_quads = crate::jit::adaptive_biv_tile_quads(quad_count);
@@ -2911,7 +2909,7 @@ where
                 unsafe {
                     gkr_out.set_len(n_out as usize);
                     const BS: u32 = 256;
-                    let n_blocks = n_out.div_ceil(BS).min(1024).max(1);
+                    let n_blocks = n_out.div_ceil(BS).clamp(1, 1024);
                     let args = args!(gkr_in.as_ptr(), gkr_out.as_mut_ptr(), n_elems, point);
                     scope
                         .launch_kernel(
@@ -3011,7 +3009,7 @@ pub(crate) fn zerocheck_fix_last_two_variables<'b>(
                 unsafe {
                     gkr_out.assume_init();
                     const BS: u32 = 256;
-                    let n_blocks = n_quads.div_ceil(BS).min(1024).max(1);
+                    let n_blocks = n_quads.div_ceil(BS).clamp(1, 1024);
                     let args =
                         args!(gkr_in.as_ptr(), gkr_out.as_mut_ptr(), n_quads, alpha_1, alpha_2);
                     scope_in
@@ -3281,7 +3279,7 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
                 [spec.asserts_off as usize..spec.asserts_off as usize + spec.n_asserts as usize];
             let mut sum = [Ext::zero(); 3];
 
-            for row_idx in row_start..row_end {
+            for (row_idx, &eq) in (row_start..row_end).zip(&pl[row_start..row_end]) {
                 let row2 = row_idx << 1;
                 for instr in instrs {
                     let op = instr.opcode;
@@ -3340,7 +3338,6 @@ fn run_zerocheck_cpu_tail<C: FieldChallenger<Felt>>(
                     acc1 += alpha * r[1];
                     acc2 += alpha * r[2];
                 }
-                let eq = pl[row_idx];
                 sum[0] += acc0 * eq;
                 sum[1] += acc1 * eq;
                 sum[2] += acc2 * eq;

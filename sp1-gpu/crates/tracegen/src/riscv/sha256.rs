@@ -334,7 +334,7 @@ mod tests {
                     }
                 }
                 assert_matches_cpu(&ShaExtendChip, &record, &scope).await;
-                assert_matches_cpu(&ShaCompressChip::default(), &record, &scope).await;
+                assert_matches_cpu(&ShaCompressChip, &record, &scope).await;
             }
         })
         .await

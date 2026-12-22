@@ -436,6 +436,7 @@ where
                             (record, Some(deferred_record), false)
                         }
                         TraceData::CoreChunk(chunk) => {
+                            let chunk = *chunk;
                             tracing::debug!(
                                 "tracing chunk at clk range: {}..{}",
                                 chunk.clk_start,

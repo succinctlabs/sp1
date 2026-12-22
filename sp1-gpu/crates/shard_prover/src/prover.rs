@@ -1352,6 +1352,8 @@ mod tests {
                     machine_bytecode,
                     last_setup: Default::default(),
                     program_setups: Default::default(),
+                    seen_programs: Default::default(),
+                    setup_cache_copy_lock: Default::default(),
                     max_program_setups: 0,
                     max_log_row_count: CORE_MAX_LOG_ROW_COUNT,
                     basefold_prover,

@@ -162,6 +162,7 @@ fn push_factored_hi(packed: &mut Vec<Ext>, z_hi: &[Ext]) {
 /// - Pass 1 (`row = 4*r4 + k`): `eq_hi_p1(r4 >> 7) * eq_mid128[r4 & 127] * eq2[k]`
 /// - Pass 2 (`row = 16*r16 + 4*k + m`): `eq_hi_p2(r16 >> 6) * eq_mid64[r16 & 63] * eq_next2[k] * eq2[m]`
 /// - Pass 3 (`row = 16*r16 + m`): `eq_hi_p2(r16 >> 6) * eq_mid64[r16 & 63] * (eq_next2 * eq2)[m]`
+///
 /// where `eq_hi_*(h) = tbl[h & 63] * tbl[64 + (h >> 6)]`.
 struct FactoredEqRow {
     buf: Buffer<Ext, TaskScope>,
@@ -1445,8 +1446,7 @@ where
 
     let total_rem = num_variables as usize - start_round;
     if p.guts().sizes()[1] > JAGGED_FUSED_MAX_LEN
-        && total_rem >= 2
-        && total_rem <= JAGGED_FUSED_MAX_ROUNDS
+        && (2..=JAGGED_FUSED_MAX_ROUNDS).contains(&total_rem)
     {
         if let Some(duplex) =
             (challenger as &mut dyn Any).downcast_mut::<KoalaBearDuplexChallenger>()
@@ -1971,9 +1971,8 @@ mod tests {
                 let mut claim = Ext::zero();
                 let mut idx = 0usize;
                 for (c, &rows) in col_row_counts.iter().enumerate() {
-                    for r in 0..rows {
-                        claim +=
-                            Ext::from_base(dense_host[idx]) * eq_z_col_host[c] * eq_z_row_host[r];
+                    for &eq_row in &eq_z_row_host[..rows] {
+                        claim += Ext::from_base(dense_host[idx]) * eq_z_col_host[c] * eq_row;
                         idx += 1;
                     }
                 }
@@ -2106,9 +2105,8 @@ mod tests {
                 let mut claim = Ext::zero();
                 let mut idx = 0usize;
                 for (c, &rows) in col_row_counts.iter().enumerate() {
-                    for r in 0..rows {
-                        claim +=
-                            Ext::from_base(dense_host[idx]) * eq_z_col_host[c] * eq_z_row_host[r];
+                    for &eq_row in &eq_z_row_host[..rows] {
+                        claim += Ext::from_base(dense_host[idx]) * eq_z_col_host[c] * eq_row;
                         idx += 1;
                     }
                 }

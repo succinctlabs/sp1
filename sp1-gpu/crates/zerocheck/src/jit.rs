@@ -823,10 +823,7 @@ impl MachineJit {
         // ---- Slow path: assign any pending chips, then compile/load outside the lock ----
         let (cc_major, cc_minor) = current_device_cc(api)?;
 
-        let (chip_locs, batches_to_load): (
-            Vec<(u32, Arc<[ChipGroupLoc]>)>,
-            Vec<(usize, Arc<LazyBatchModule>)>,
-        ) = {
+        let (chip_locs, batches_to_load) = {
             let mut state = self.state.write().unwrap();
 
             // Assign whole families, so that batches and their cache keys do not depend on which
@@ -2224,8 +2221,8 @@ fn plan_ssa_chunk(ssa: &SsaChunk, ext_mode: bool) -> (Vec<EmitStep>, i32) {
     }
 
     // Emit any remaining live Leaves that had direct assertions and no compute consumers.
-    for id in 0..n {
-        if is_leaf(id) && leaf_ver[id] == 0 {
+    for (id, &ver) in leaf_ver.iter().enumerate() {
+        if is_leaf(id) && ver == 0 {
             steps.push(EmitStep::LoadLeaf { id, ver: 1, emit_asserts: true });
             peak_regs = peak_regs.max(live_compute_regs + leaf_weight);
         }

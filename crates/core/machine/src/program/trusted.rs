@@ -139,8 +139,7 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
 
         let base = input.program.pc_base;
         let instructions = input.program.instructions.len();
-        let mut counts = vec![0u32; instructions];
-        let atomic_counts = AtomicU32::from_mut_slice(&mut counts);
+        let counts: Vec<AtomicU32> = (0..instructions).map(|_| AtomicU32::new(0)).collect();
         let instr_len = instructions as u64;
 
         #[inline(always)]
@@ -200,7 +199,7 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
 
         macro_rules! count_events {
             ($($field:ident),+ $(,)?) => {
-                $(count_slice(&input.$field, |event| event.0.pc, base, instr_len, atomic_counts);)+
+                $(count_slice(&input.$field, |event| event.0.pc, base, instr_len, &counts);)+
             };
         }
         count_events!(
@@ -238,7 +237,8 @@ impl<F: PrimeField32> MachineAir<F> for ProgramChip {
         let zero = F::zero();
         buffer[..instructions].par_chunks_mut(16384).zip(counts.par_chunks(16384)).for_each(
             |(rows, cnts)| {
-                for (row, &count) in rows.iter_mut().zip(cnts.iter()) {
+                for (row, count) in rows.iter_mut().zip(cnts.iter()) {
+                    let count = count.load(Ordering::Relaxed);
                     row.write(if count == 0 { zero } else { F::from_canonical_u32(count) });
                 }
             },

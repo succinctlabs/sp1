@@ -61,7 +61,7 @@ pub struct ProverPermit {
     /// The underlying permit.
     permit: OwnedSemaphorePermit,
     /// The turn of a large workspace on the device, which it gives up with its permit.
-    _turn: Option<OwnedSemaphorePermit>,
+    turn: Option<OwnedSemaphorePermit>,
     proof: Counted,
     /// The span for the permit lifetime.
     span: Span,
@@ -112,7 +112,7 @@ impl ProverPermit {
             }
         }
         if target <= device.permits / 3 {
-            self._turn = None;
+            drop(self.turn.take());
         }
     }
 }
@@ -237,7 +237,7 @@ impl ProverSemaphore {
         let permit = self.device.sem.clone().acquire_many_owned(n).await?;
         drop(self.slot);
         let time = tokio::time::Instant::now();
-        Ok(ProverPermit { permit, _turn: turn, proof, span, time })
+        Ok(ProverPermit { permit, turn, proof, span, time })
     }
 }
 

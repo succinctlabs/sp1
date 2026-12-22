@@ -926,7 +926,7 @@ mod tests {
             ((cur_ts >> 24) - 1) << 24 | (rng.gen::<u64>() & 0xFF_FFFF)
         } else {
             let low = cur_ts & 0xFF_FFFF;
-            let delta = 1 + (rng.gen::<u64>() % low.min(5000).max(1));
+            let delta = 1 + (rng.gen::<u64>() % low.clamp(1, 5000));
             cur_ts - delta
         };
         sp1_core_executor::events::RegisterAccessRecord::from_memory_record(MemoryRecordEnum::Read(
@@ -950,7 +950,7 @@ mod tests {
             ((cur_ts >> 24) - 1) << 24 | (rng.gen::<u64>() & 0xFF_FFFF)
         } else {
             let low = cur_ts & 0xFF_FFFF;
-            let delta = 1 + (rng.gen::<u64>() % low.min(5000).max(1));
+            let delta = 1 + (rng.gen::<u64>() % low.clamp(1, 5000));
             cur_ts - delta
         };
         sp1_core_executor::events::RegisterAccessRecord::from_memory_record(
@@ -977,7 +977,7 @@ mod tests {
             (((cur_ts >> 24) - hi_delta) << 24) | (rng.gen::<u64>() & 0xFF_FFFF)
         } else {
             let low = cur_ts & 0xFF_FFFF;
-            let delta = 1 + (rng.gen::<u64>() % low.min(50000).max(1));
+            let delta = 1 + (rng.gen::<u64>() % low.clamp(1, 50000));
             cur_ts - delta
         };
         if is_write {
