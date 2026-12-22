@@ -1185,16 +1185,17 @@ mod tests {
 
         #[cfg(not(feature = "mprotect"))]
         {
-            assert_eq!(
-                unique_count,
-                reference.len(),
-                "with mprotect OFF, unique shape count ({}) must exactly equal main's vk_map \
-                 entry count ({}). Mismatch means RiscvAir::machine() or chip_clusters construction \
-                 differs from main. Distinct cluster/kind labels: {}",
-                unique_count,
-                reference.len(),
-                label_counts.len()
-            );
+            // The frozen VK map predates the ML-DSA core extension and deferred cluster.
+            // The maximal core cluster changes its contents without adding a cluster.
+            let mut added = machine.shape().clone();
+            added.chip_clusters.retain(|cluster| {
+                cluster.iter().any(|chip| chip.name() == "MlDsaNtt")
+                    && !cluster.iter().any(|chip| chip.name() == "Bls12381FpOpAssign")
+            });
+            assert_eq!(added.chip_clusters.len(), 2);
+            // Compose, deferred proof and shrink shapes are already in the map.
+            let added_count = num_input_shapes(&added, DEFAULT_ARITY) - (DEFAULT_ARITY + 2);
+            assert_eq!(unique_count, reference.len() + added_count);
         }
 
         #[cfg(feature = "mprotect")]

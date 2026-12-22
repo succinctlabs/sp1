@@ -2,11 +2,11 @@
   "shape": {
     "heights": {
       "BaseAlu": 599264,
-      "ExtAlu": 1036320,
+      "ExtAlu": 1064128,
       "MemoryConst": 492480,
-      "MemoryVar": 663648,
+      "MemoryVar": 663904,
       "Poseidon2WideDeg3": 158432,
-      "PrefixSumChecks": 280576,
+      "PrefixSumChecks": 299424,
       "PublicValues": 16,
       "Select": 1087840
     },

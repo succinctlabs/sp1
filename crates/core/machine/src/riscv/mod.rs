@@ -62,6 +62,8 @@ pub(crate) mod riscv_chips {
             precompiles::{
                 edwards::{EdAddAssignChip, EdDecompressChip},
                 keccak256::{KeccakPermuteChip, KeccakPermuteControlChip},
+                ml_dsa_mac::{MlDsaMacChip, MlDsaSampleChip},
+                ml_dsa_ntt::{MlDsaNttChip, MlDsaNttControlChip},
                 mprotect::MProtectChip,
                 poseidon2::Poseidon2Chip,
                 sha256::{
@@ -284,6 +286,18 @@ pub enum RiscvAir<F: PrimeField32> {
     KeccakPControl(KeccakPermuteControlChip<SupervisorMode>),
     /// A controller for the Keccak permutation (user mode).
     KeccakPControlUser(KeccakPermuteControlChip<UserMode>),
+    /// The shared forward and inverse ML-DSA butterfly relation.
+    MlDsaNtt(MlDsaNttChip),
+    /// The ML-DSA transform controller.
+    MlDsaNttControl(MlDsaNttControlChip<SupervisorMode>),
+    /// The ML-DSA transform controller with page protection.
+    MlDsaNttControlUser(MlDsaNttControlChip<UserMode>),
+    /// Two ML-DSA multiply-adds per row.
+    MlDsaMac(MlDsaMacChip),
+    /// ML-DSA sampler and syscall controller.
+    MlDsaSample(MlDsaSampleChip<SupervisorMode>),
+    /// ML-DSA sampler with page protection.
+    MlDsaSampleUser(MlDsaSampleChip<UserMode>),
     /// A precompile for addition on the Elliptic curve bn254.
     Bn254Add(WeierstrassAddAssignChip<SwCurve<Bn254Parameters>, SupervisorMode>),
     /// A precompile for addition on the Elliptic curve bn254 (user mode).
@@ -406,6 +420,12 @@ impl<F: PrimeField32> RiscvAir<F> {
             RiscvAir::KeccakP(KeccakPermuteChip::new()),
             RiscvAir::KeccakPControl(KeccakPermuteControlChip::<SupervisorMode>::new()),
             RiscvAir::KeccakPControlUser(KeccakPermuteControlChip::<UserMode>::new()),
+            RiscvAir::MlDsaNtt(MlDsaNttChip),
+            RiscvAir::MlDsaNttControl(MlDsaNttControlChip::new()),
+            RiscvAir::MlDsaNttControlUser(MlDsaNttControlChip::new()),
+            RiscvAir::MlDsaMac(MlDsaMacChip),
+            RiscvAir::MlDsaSample(MlDsaSampleChip::new()),
+            RiscvAir::MlDsaSampleUser(MlDsaSampleChip::new()),
             RiscvAir::Bn254Add(
                 WeierstrassAddAssignChip::<SwCurve<Bn254Parameters>, SupervisorMode>::new(),
             ),
@@ -577,6 +597,9 @@ impl<F: PrimeField32> RiscvAir<F> {
             [Secp256r1Add].as_slice(),
             [Secp256r1Double].as_slice(),
             [KeccakP, KeccakPControl].as_slice(),
+            // One deferred cluster covers either syscall, including a shard
+            // that uses only one of them.
+            [MlDsaNtt, MlDsaNttControl, MlDsaMac, MlDsaSample].as_slice(),
             [Bn254Add].as_slice(),
             [Bn254Double].as_slice(),
             [Bls12381Add].as_slice(),
@@ -605,6 +628,9 @@ impl<F: PrimeField32> RiscvAir<F> {
             [Secp256r1AddUser].as_slice(),
             [Secp256r1DoubleUser].as_slice(),
             [KeccakP, KeccakPControlUser].as_slice(),
+            // One deferred cluster covers either syscall, including a shard
+            // that uses only one of them.
+            [MlDsaNtt, MlDsaNttControlUser, MlDsaMac, MlDsaSampleUser].as_slice(),
             [Bn254AddUser].as_slice(),
             [Bn254DoubleUser].as_slice(),
             [Bls12381AddUser].as_slice(),
@@ -721,6 +747,7 @@ impl<F: PrimeField32> RiscvAir<F> {
             [Bn254Fp].as_slice(),
             [Sha256Extend, Sha256ExtendControl, Sha256Compress, Sha256CompressControl].as_slice(),
             [Uint256Ops].as_slice(),
+            [MlDsaNtt, MlDsaNttControl, MlDsaMac, MlDsaSample].as_slice(),
             [Poseidon2].as_slice(),
         ];
 
@@ -733,6 +760,7 @@ impl<F: PrimeField32> RiscvAir<F> {
             [Sha256Extend, Sha256ExtendControlUser, Sha256Compress, Sha256CompressControlUser]
                 .as_slice(),
             [Uint256OpsUser].as_slice(),
+            [MlDsaNtt, MlDsaNttControlUser, MlDsaMac, MlDsaSampleUser].as_slice(),
             [Poseidon2User].as_slice(),
         ];
 
@@ -973,6 +1001,18 @@ impl<F: PrimeField32> RiscvAir<F> {
             secp256r1_double_assign_user.cost(),
         );
         chips.push(secp256r1_double_assign_user);
+
+        for chip in [
+            Chip::new(RiscvAir::MlDsaNtt(MlDsaNttChip)),
+            Chip::new(RiscvAir::MlDsaMac(MlDsaMacChip)),
+            Chip::new(RiscvAir::MlDsaSample(MlDsaSampleChip::new())),
+            Chip::new(RiscvAir::MlDsaSampleUser(MlDsaSampleChip::new())),
+            Chip::new(RiscvAir::MlDsaNttControl(MlDsaNttControlChip::new())),
+            Chip::new(RiscvAir::MlDsaNttControlUser(MlDsaNttControlChip::new())),
+        ] {
+            costs.insert(chip.name().to_string(), chip.cost());
+            chips.push(chip);
+        }
 
         let keccak_permute = Chip::new(RiscvAir::KeccakP(KeccakPermuteChip::new()));
         costs.insert(keccak_permute.name().to_string(), keccak_permute.cost());
@@ -1680,6 +1720,8 @@ impl From<RiscvAirDiscriminants> for RiscvAirId {
             RiscvAirDiscriminants::Secp256r1Double => RiscvAirId::Secp256r1DoubleAssign,
             RiscvAirDiscriminants::Secp256r1DoubleUser => RiscvAirId::Secp256r1DoubleAssignUser,
             RiscvAirDiscriminants::KeccakP => RiscvAirId::KeccakPermute,
+            RiscvAirDiscriminants::MlDsaNtt => RiscvAirId::MlDsaNtt,
+            RiscvAirDiscriminants::MlDsaMac => RiscvAirId::MlDsaMac,
             RiscvAirDiscriminants::Bn254Add => RiscvAirId::Bn254AddAssign,
             RiscvAirDiscriminants::Bn254AddUser => RiscvAirId::Bn254AddAssignUser,
             RiscvAirDiscriminants::Bn254Double => RiscvAirId::Bn254DoubleAssign,
@@ -1709,7 +1751,11 @@ impl From<RiscvAirDiscriminants> for RiscvAirId {
             RiscvAirDiscriminants::Sha256CompressControl => RiscvAirId::ShaCompressControl,
             RiscvAirDiscriminants::Sha256CompressControlUser => RiscvAirId::ShaCompressControlUser,
             RiscvAirDiscriminants::KeccakPControl => RiscvAirId::KeccakPermuteControl,
+            RiscvAirDiscriminants::MlDsaNttControl => RiscvAirId::MlDsaNttControl,
+            RiscvAirDiscriminants::MlDsaSample => RiscvAirId::MlDsaSample,
             RiscvAirDiscriminants::KeccakPControlUser => RiscvAirId::KeccakPermuteControlUser,
+            RiscvAirDiscriminants::MlDsaNttControlUser => RiscvAirId::MlDsaNttControlUser,
+            RiscvAirDiscriminants::MlDsaSampleUser => RiscvAirId::MlDsaSampleUser,
             RiscvAirDiscriminants::Mprotect => RiscvAirId::Mprotect,
             RiscvAirDiscriminants::SigReturn => RiscvAirId::SigReturn,
             RiscvAirDiscriminants::Poseidon2 => RiscvAirId::Poseidon2,

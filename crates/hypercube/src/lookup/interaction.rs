@@ -77,6 +77,19 @@ pub enum InteractionKind {
 
     /// Interaction with the `PageProtGlobalFinalize` chip.
     PageProtGlobalFinalizeControl = 21,
+
+    /// An ML-DSA coefficient at a given node and offset.
+    NttCoefficient = 22,
+
+    /// Continuation of a polynomial memory access.
+    NttControl = 23,
+
+    /// An ML-DSA root of unity and its butterfly stride.
+    NttTwiddle = 24,
+    /// An accepted matrix coefficient.
+    MlDsaValue = 26,
+    /// ML-DSA sampling and product row order.
+    MlDsaStream = 25,
 }
 
 impl InteractionKind {
@@ -93,6 +106,11 @@ impl InteractionKind {
             InteractionKind::ShaExtend,
             InteractionKind::ShaCompress,
             InteractionKind::Keccak,
+            InteractionKind::MlDsaValue,
+            InteractionKind::MlDsaStream,
+            InteractionKind::NttTwiddle,
+            InteractionKind::NttControl,
+            InteractionKind::NttCoefficient,
             InteractionKind::GlobalAccumulation,
             InteractionKind::MemoryGlobalInitControl,
             InteractionKind::MemoryGlobalFinalizeControl,
@@ -120,6 +138,11 @@ impl InteractionKind {
 
             InteractionKind::ShaCompress => 25,
             InteractionKind::Keccak => 106,
+            InteractionKind::MlDsaValue => 4,
+            InteractionKind::MlDsaStream => 8,
+            InteractionKind::NttTwiddle => 5,
+            InteractionKind::NttControl => 7,
+            InteractionKind::NttCoefficient => 5,
             InteractionKind::GlobalAccumulation => {
                 1 + 2 * crate::global_extension::GLOBAL_EXT_DEGREE
             }
@@ -230,6 +253,11 @@ impl Display for InteractionKind {
             InteractionKind::ShaExtend => write!(f, "ShaExtend"),
             InteractionKind::ShaCompress => write!(f, "ShaCompress"),
             InteractionKind::Keccak => write!(f, "Keccak"),
+            InteractionKind::MlDsaValue => write!(f, "MlDsaValue"),
+            InteractionKind::MlDsaStream => write!(f, "MlDsaStream"),
+            InteractionKind::NttTwiddle => write!(f, "NttTwiddle"),
+            InteractionKind::NttControl => write!(f, "NttControl"),
+            InteractionKind::NttCoefficient => write!(f, "NttCoefficient"),
             InteractionKind::GlobalAccumulation => write!(f, "GlobalAccumulation"),
             InteractionKind::MemoryGlobalInitControl => write!(f, "MemoryGlobalInitControl"),
             InteractionKind::MemoryGlobalFinalizeControl => {

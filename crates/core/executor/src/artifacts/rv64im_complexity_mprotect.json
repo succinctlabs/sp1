@@ -1,4 +1,10 @@
 {
+  "MlDsaMac": 34,
+  "MlDsaNtt": 21,
+  "MlDsaNttControl": 57,
+  "MlDsaNttControlUser": 97,
+  "MlDsaSample": 63,
+  "MlDsaSampleUser": 103,
   "Poseidon2User": 538,
   "SyscallInstrs": 94,
   "Bn254AddAssignUser": 1001,

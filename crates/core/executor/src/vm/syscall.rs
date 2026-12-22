@@ -26,6 +26,7 @@ mod commit;
 mod deferred;
 mod halt;
 mod hint;
+mod ml_dsa_ntt;
 mod mprotect;
 mod poseidon2;
 mod precompiles;
@@ -400,6 +401,8 @@ pub(crate) fn sp1_ecall_handler<'a, M: ExecutionMode, RT: SyscallRuntime<'a, M>>
         }
         SyscallCode::MPROTECT => Ok(mprotect::mprotect(rt, code, args1, args2)),
         SyscallCode::SIG_RETURN => Ok(sig_return::sig_return(rt, code, args1, args2)),
+        SyscallCode::ML_DSA_MAC => ml_dsa_ntt::ml_dsa_mac(rt, code, args1, args2),
+        SyscallCode::ML_DSA_NTT => ml_dsa_ntt::ml_dsa_ntt(rt, code, args1, args2),
         SyscallCode::POSEIDON2 => poseidon2::poseidon2(rt, code, args1, args2),
         SyscallCode::VERIFY_SP1_PROOF
         | SyscallCode::WRITE
