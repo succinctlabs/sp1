@@ -6,6 +6,7 @@ use sp1_gpu_utils::{Ext, Felt};
 pub mod grid;
 pub mod primitives;
 pub mod prover;
+pub(crate) mod ptx_jit;
 
 pub(crate) fn challenger_update<C>(
     input_poly: &UnivariatePolynomial<Ext>,

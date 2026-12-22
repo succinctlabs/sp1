@@ -1,16 +1,11 @@
 // Per-chip geq correction + per-round VirtualGeq state update.
 //
-// See `geq_corrections.cuh` for the full algorithm description. The math is
-// an exact algebraic rearrangement of the per-row subtraction that used to
-// live in `sequential.cu`, so the result is bit-identical modulo summation
-// order (and since ext_t add is commutative + associative, even that
-// doesn't matter).
+// See `geq_corrections.cuh` for the full algorithm description.
 
 #include "zerocheck/geq_corrections.cuh"
 #include "zerocheck/bivariate.cuh"
 #include "zerocheck/sequential.cuh"
 #include "config.cuh"
-#include "sum_and_reduce/reduce.cuh"
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -19,12 +14,12 @@ namespace cg = cooperative_groups;
 
 namespace {
 
+__device__ __forceinline__ bool is_ext_zero(const ext_t& x) {
+    return (x.value[0].val | x.value[1].val | x.value[2].val | x.value[3].val) == 0u;
+}
+
 // ============================================================================
 // fix_geq_state — apply `VirtualGeq::fix_last_variable(alpha)` per chip.
-//
-// One thread per chip. Reads state[chip_idx], computes the new threshold and
-// eq_coefficient via the closed-form recurrence, writes the result back.
-// Matches `slop_multilinear::VirtualGeq::fix_last_variable` bit-for-bit.
 // ============================================================================
 __global__ void zerocheck_fix_geq_state(
     VirtualGeqState* __restrict__ state,
@@ -36,17 +31,10 @@ __global__ void zerocheck_fix_geq_state(
         return;
     }
     VirtualGeqState s = state[chip_idx];
-    // Host `VirtualGeq::fix_last_variable` panics on `num_vars == 0`; do
-    // the same here so divergence between host and device semantics fails
-    // loudly rather than silently mutating threshold/eq_coefficient on
-    // exhausted state. See review bug #5.
     if (s.num_vars == 0u) {
         __trap();
     }
     uint32_t new_threshold = s.threshold >> 1;
-    // The host-side formula:
-    //   new_eq = (1 - alpha) * eq_coef           if threshold is even
-    //   new_eq = alpha * (eq_coef + geq_coef) - geq_coef   if threshold is odd
     ext_t new_eq;
     if ((s.threshold & 1u) == 0u) {
         new_eq = (ext_t::one() - alpha) * s.eq_coefficient;
@@ -60,6 +48,12 @@ __global__ void zerocheck_fix_geq_state(
 
 // ============================================================================
 // geq_corrections — per-chip closed-form correction summed in one kernel.
+//
+// Rows with `row_idx < (threshold >> 1)` have both `2*row_idx` and `2*row_idx+1`
+// strictly below `threshold`, contributing zero. Rows with `row_idx > (threshold >> 1)`
+// have both strictly above `threshold`, contributing `lagr * geq_coefficient` to
+// both `A_z` and `A_o`. We sum only `row_idx > start_row` (branchless, no mul
+// inside loop) and add the single boundary row `start_row` on thread 0.
 // ============================================================================
 __global__ void zerocheck_geq_corrections(
     const uint32_t* __restrict__ geq_chip_indices,
@@ -72,65 +66,68 @@ __global__ void zerocheck_geq_corrections(
     uint32_t rest_point_dim,
     ext_t* __restrict__ partials  // 3 slots per geq chip, laid out as [idx][e]
 ) {
-    // The launcher sizes `gridDim.x` exactly to `n_geq_chips`, so
-    // `out_idx < n_geq_chips` always. Kept as a parameter for symmetry
-    // with the data buffers; not bounds-checked here.
     (void)n_geq_chips;
     const uint32_t out_idx = blockIdx.x;
     const uint32_t chip_idx = geq_chip_indices[out_idx];
-    const VirtualGeqState s = geq_state[chip_idx];
     const ext_t pad_adj = ext_t::load(chip_pad_adj, chip_idx);
+    if (is_ext_zero(pad_adj)) {
+        if (threadIdx.x < 3u) {
+            ext_t::store(partials, out_idx * 3u + threadIdx.x, ext_t::zero());
+        }
+        return;
+    }
+
+    const VirtualGeqState s = geq_state[chip_idx];
     const ext_t lambda = ext_t::load(powers_of_lambda, chip_idx);
     const ChipLayout lay = chip_layouts[chip_idx];
 
-    // Effective row span for this chip in this round.
     const uint32_t row_limit = 1u << rest_point_dim;
     const uint32_t chip_row_count = lay.height / 2u;
     const uint32_t in_limit = chip_row_count < row_limit ? chip_row_count : row_limit;
+    const uint32_t start_row = s.threshold >> 1;
 
-    // Sum eq[row_idx] over rows where the (z|o)_idx > threshold, with the
-    // (geq_coef + eq_coef) boost when the index hits the threshold and the
-    // implicit `+ geq_coef` for indices > threshold. We carry geq_coef
-    // through symbolically so the math works even if a future change
-    // introduces non-unit geq_coef.
-    ext_t thread_z = ext_t::zero();
-    ext_t thread_o = ext_t::zero();
-    for (uint32_t row_idx = threadIdx.x; row_idx < in_limit; row_idx += blockDim.x) {
-        ext_t lagr = ext_t::load(partial_lagrange, row_idx);
-        uint32_t z_idx = row_idx << 1;
-        uint32_t o_idx = z_idx | 1u;
-        if (z_idx > s.threshold) {
-            thread_z += lagr * s.geq_coefficient;
-        } else if (z_idx == s.threshold) {
-            thread_z += lagr * (s.geq_coefficient + s.eq_coefficient);
-        }
-        if (o_idx > s.threshold) {
-            thread_o += lagr * s.geq_coefficient;
-        } else if (o_idx == s.threshold) {
-            thread_o += lagr * (s.geq_coefficient + s.eq_coefficient);
-        }
+    ext_t thread_both = ext_t::zero();
+    for (uint32_t row_idx = start_row + 1u + threadIdx.x; row_idx < in_limit;
+         row_idx += blockDim.x) {
+        thread_both += ext_t::load(partial_lagrange, row_idx);
     }
 
-    extern __shared__ unsigned char smem[];
-    ext_t* shared = reinterpret_cast<ext_t*>(smem);
+    __shared__ ext_t s_warp[8];  // supports blockDim.x <= 256
     auto block = cg::this_thread_block();
     auto tile = cg::tiled_partition<32>(block);
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nwarps = blockDim.x >> 5;
 
-    ext_t A_z = partialBlockReduce(block, tile, thread_z, shared);
-    block.sync();
-    ext_t A_o = partialBlockReduce(block, tile, thread_o, shared);
+    ext_t w_sum = cg::reduce(tile, thread_both, cg::plus<ext_t>());
+    if (lane == 0) {
+        s_warp[warp_id] = w_sum;
+    }
+    __syncthreads();
 
     if (threadIdx.x == 0) {
-        // S(e) = A_z + ep·(A_o − A_z) for ep ∈ {0, 2, 4}. Add doublings
-        // (same diff trick as elsewhere) avoid felt-by-ext mults.
+        ext_t S_both = ext_t::zero();
+        for (int w = 0; w < nwarps; w++) {
+            S_both += s_warp[w];
+        }
+        ext_t A_z = S_both * s.geq_coefficient;
+        ext_t A_o = A_z;
+        if (start_row < in_limit) {
+            ext_t lagr = ext_t::load(partial_lagrange, start_row);
+            if ((s.threshold & 1u) == 0u) {
+                A_z += lagr * (s.geq_coefficient + s.eq_coefficient);
+                A_o += lagr * s.geq_coefficient;
+            } else {
+                A_o += lagr * (s.geq_coefficient + s.eq_coefficient);
+            }
+        }
+
         ext_t diff = A_o - A_z;
         ext_t d2 = diff + diff;
         ext_t S0 = A_z;
         ext_t S1 = A_z + d2;
-        ext_t S2 = A_z + d2 + d2;
+        ext_t S2 = S1 + d2;
 
-        // Each chip subtracts `λ · pad_adj · S(e)` from totals[e]. Host
-        // aggregation ADDS our slots, so we write the negation.
         ext_t coeff = lambda * pad_adj;
         const uint32_t base = out_idx * 3u;
         ext_t::store(partials, base + 0u, ext_t::zero() - coeff * S0);
@@ -140,19 +137,9 @@ __global__ void zerocheck_geq_corrections(
 }
 
 // ============================================================================
-// geq_corrections_bivariate — the padded-row correction for the fused
-// first-two-rounds evaluation.
+// geq_corrections_bivariate — padded-row correction for fused rounds 0-1.
 //
-// Rows are consumed in quadruples; the geq indicator restricted to a
-// quadruple is bilinear in the last two variables, so its eq-weighted sum is
-// determined by the four corner sums
-//   A_c = Σ_quad eq[quad] · g(4·quad + c),   c = 2X + Y ∈ {0, 1, 2, 3},
-// where `g(idx)` is the VirtualGeq vector value (0 below the threshold,
-// eq+geq at it, geq above it). Thread 0 bilinearly extends the corner sums
-// to the 12 non-boolean grid nodes and writes `−λ · pad_adj · S(node)`,
-// aligned with the constraint kernel's node order. The boolean corners get
-// NO correction: there the padded rows' constraint values are not summed by
-// any kernel, and the two cancel exactly.
+// Same threshold-skip optimization over quadruples (`start_quad = threshold >> 2`).
 // ============================================================================
 __global__ void zerocheck_geq_corrections_bivariate(
     const uint32_t* __restrict__ geq_chip_indices,
@@ -168,57 +155,75 @@ __global__ void zerocheck_geq_corrections_bivariate(
     (void)n_geq_chips;
     const uint32_t out_idx = blockIdx.x;
     const uint32_t chip_idx = geq_chip_indices[out_idx];
-    const VirtualGeqState s = geq_state[chip_idx];
     const ext_t pad_adj = ext_t::load(chip_pad_adj, chip_idx);
+    if (is_ext_zero(pad_adj)) {
+        if (threadIdx.x < (uint32_t)BIVARIATE_NUM_NODES) {
+            ext_t::store(
+                partials, out_idx * (uint32_t)BIVARIATE_NUM_NODES + threadIdx.x, ext_t::zero());
+        }
+        return;
+    }
+
+    const VirtualGeqState s = geq_state[chip_idx];
     const ext_t lambda = ext_t::load(powers_of_lambda, chip_idx);
     const ChipLayout lay = chip_layouts[chip_idx];
 
-    // Effective quadruple span for this chip — must match the constraint
-    // kernel's dispatch (ceil(height / 4) quadruples). Fully virtual
-    // quadruples beyond it cancel identically and are summed by neither.
     const uint32_t quad_limit = 1u << rest_point_dim;
     const uint32_t chip_quad_count = (lay.height + 3u) / 4u;
     const uint32_t in_limit = chip_quad_count < quad_limit ? chip_quad_count : quad_limit;
+    const uint32_t start_quad = s.threshold >> 2;
 
-    ext_t t00 = ext_t::zero();
-    ext_t t01 = ext_t::zero();
-    ext_t t10 = ext_t::zero();
-    ext_t t11 = ext_t::zero();
-    for (uint32_t quad_idx = threadIdx.x; quad_idx < in_limit; quad_idx += blockDim.x) {
-        ext_t lagr = ext_t::load(partial_lagrange, quad_idx);
-        const uint32_t base_idx = quad_idx << 2;
-#pragma unroll
-        for (uint32_t c = 0; c < 4u; c++) {
-            const uint32_t idx = base_idx | c;
-            ext_t contrib = ext_t::zero();
-            if (idx > s.threshold) {
-                contrib = lagr * s.geq_coefficient;
-            } else if (idx == s.threshold) {
-                contrib = lagr * (s.geq_coefficient + s.eq_coefficient);
-            }
-            switch (c) {
-            case 0: t00 += contrib; break;
-            case 1: t01 += contrib; break;
-            case 2: t10 += contrib; break;
-            default: t11 += contrib; break;
-            }
-        }
+    ext_t thread_all = ext_t::zero();
+    for (uint32_t quad_idx = start_quad + 1u + threadIdx.x; quad_idx < in_limit;
+         quad_idx += blockDim.x) {
+        thread_all += ext_t::load(partial_lagrange, quad_idx);
     }
 
-    extern __shared__ unsigned char smem[];
-    ext_t* shared = reinterpret_cast<ext_t*>(smem);
+    __shared__ ext_t s_warp[8];  // supports blockDim.x <= 256
     auto block = cg::this_thread_block();
     auto tile = cg::tiled_partition<32>(block);
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nwarps = blockDim.x >> 5;
 
-    ext_t a00 = partialBlockReduce(block, tile, t00, shared);
-    block.sync();
-    ext_t a01 = partialBlockReduce(block, tile, t01, shared);
-    block.sync();
-    ext_t a10 = partialBlockReduce(block, tile, t10, shared);
-    block.sync();
-    ext_t a11 = partialBlockReduce(block, tile, t11, shared);
+    ext_t w_sum = cg::reduce(tile, thread_all, cg::plus<ext_t>());
+    if (lane == 0) {
+        s_warp[warp_id] = w_sum;
+    }
+    __syncthreads();
 
     if (threadIdx.x == 0) {
+        ext_t S_all = ext_t::zero();
+        for (int w = 0; w < nwarps; w++) {
+            S_all += s_warp[w];
+        }
+        ext_t base_sum = S_all * s.geq_coefficient;
+        ext_t a00 = base_sum;
+        ext_t a01 = base_sum;
+        ext_t a10 = base_sum;
+        ext_t a11 = base_sum;
+        if (start_quad < in_limit) {
+            ext_t lagr = ext_t::load(partial_lagrange, start_quad);
+            const uint32_t rem = s.threshold & 3u;
+            const ext_t eq_plus_geq = lagr * (s.geq_coefficient + s.eq_coefficient);
+            const ext_t geq_only = lagr * s.geq_coefficient;
+            if (rem == 0u) {
+                a00 += eq_plus_geq;
+                a01 += geq_only;
+                a10 += geq_only;
+                a11 += geq_only;
+            } else if (rem == 1u) {
+                a01 += eq_plus_geq;
+                a10 += geq_only;
+                a11 += geq_only;
+            } else if (rem == 2u) {
+                a10 += eq_plus_geq;
+                a11 += geq_only;
+            } else {
+                a11 += eq_plus_geq;
+            }
+        }
+
         const ext_t coeff = lambda * pad_adj;
         const ext_t ax = a10 - a00;
         const ext_t ay = a01 - a00;

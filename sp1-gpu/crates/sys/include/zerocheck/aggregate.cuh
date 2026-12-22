@@ -25,3 +25,9 @@ extern "C" void* zerocheck_aggregate_partials_kernel();
 // `total_slots / stride` groups of `stride` slots into `totals[0..stride]`.
 // Launched with gridDim.x == stride; `total_slots` must be a multiple of it.
 extern "C" void* zerocheck_aggregate_partials_strided_kernel();
+
+// Halves a partial-Lagrange evaluation table by summing adjacent pairs:
+//   dst[i] = src[2*i] + src[2*i + 1]
+// Equivalent to dropping the last coordinate of the point without rebuilding
+// the table or uploading the shortened point from host.
+extern "C" void* zerocheck_fold_partial_lagrange_kernel();

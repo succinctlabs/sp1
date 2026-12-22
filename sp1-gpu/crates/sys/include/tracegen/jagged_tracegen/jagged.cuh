@@ -104,7 +104,11 @@ struct JaggedMle {
     // `h.div_ceil(4)*2` metadata recurrence applied twice) and the output
     // colIndex entries the padded pairs need.
     __forceinline__ __device__ void fixLastTwoVariablesTwoPadding(
-        JaggedMle<OutputDenseData>& output, size_t q, ext_t alpha_1, ext_t alpha_2) const {
+        JaggedMle<OutputDenseData>& output,
+        size_t q,
+        ext_t alpha_1,
+        ext_t alpha_2,
+        ext_t alpha_12) const {
         size_t pairIdx = q << 1;
         size_t colIdx = this->colIndex[pairIdx];
         size_t startIdx = this->startIndices[colIdx];
@@ -122,7 +126,7 @@ struct JaggedMle {
         size_t outStartElems = output.startIndices[colIdx] << 1;
         size_t restrictedIndex = outStartElems + quadRow;
         this->denseData.fixLastTwoVariables(
-            output.denseData, restrictedIndex, pairIdx << 1, alpha_1, alpha_2);
+            output.denseData, restrictedIndex, pairIdx << 1, alpha_1, alpha_2, alpha_12);
 
         // Mirrors the single fold's rule: the writer completing an output
         // pair records its column. `outStartElems` is even, so the parity of
