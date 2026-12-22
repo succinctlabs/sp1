@@ -101,7 +101,7 @@ impl RiscvTranspiler for TranspilerBackend {
 
             // We dont have a control flow insruction so we need to bump the pc first.
             if self.may_early_exit {
-                self.exit_if_trace_exceeds(self.max_trace_size);
+                self.exit_if_trace_exceeds();
             }
         }
 
@@ -121,7 +121,13 @@ impl RiscvTranspiler for TranspilerBackend {
 
         debug_assert!(code.size() > 0, "Got empty x86 code buffer");
 
-        JitFunction::new(code, self.jump_table, self.memory_size, self.pc_start)
+        JitFunction::new(
+            code,
+            self.jump_table,
+            self.memory_size,
+            self.pc_start,
+            self.max_trace_size,
+        )
     }
 
     fn call_extern_fn(&mut self, fn_ptr: ExternFn) {

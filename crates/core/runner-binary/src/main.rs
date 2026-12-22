@@ -101,7 +101,15 @@ fn main() {
                 ring: producer.clone(),
             }));
 
-            while compiled.pc != HALT_PC {
+            for chunk_index in 0u32.. {
+                if compiled.pc == HALT_PC {
+                    break;
+                }
+                if let Some(max_chunk_cycles) = input.max_chunk_cycles {
+                    let shift = ramp_shift(chunk_index);
+                    compiled.max_mem_reads = input.max_trace_size.unwrap() >> shift;
+                    compiled.max_chunk_cycles = max_chunk_cycles >> shift;
+                }
                 let mut guard = producer.acquire();
                 let ptr = guard.deref_mut().as_mut_ptr();
                 unsafe {
@@ -143,5 +151,15 @@ fn main() {
             }
             Ok(None) | Err(_) => break,
         }
+    }
+}
+
+/// Small first chunks give the prover its first shards early.
+#[cfg(sp1_use_native_executor)]
+fn ramp_shift(chunk_index: u32) -> u32 {
+    match chunk_index {
+        0..4 => 4,
+        4..8 => 3,
+        _ => 0,
     }
 }

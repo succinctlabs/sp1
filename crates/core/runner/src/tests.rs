@@ -1,8 +1,9 @@
 use crate::MinimalExecutorRunner;
 use sp1_core_executor::{ExecutionError, OutputConsumers, Program, DEFAULT_MEMORY_LIMIT};
 use sp1_core_machine::{io::SP1Stdin, utils::setup_logger};
+use sp1_jit::MinimalTrace;
 use std::sync::Arc;
-use test_artifacts::{KECCAK256_ELF, MEMORY_TESTER_ELF, PANIC_ELF};
+use test_artifacts::{KECCAK256_ELF, MEMORY_TESTER_ELF, PANIC_ELF, TENDERMINT_BENCHMARK_ELF};
 use tokio::sync::watch;
 
 fn run(runner: &mut MinimalExecutorRunner) -> Option<ExecutionError> {
@@ -33,6 +34,33 @@ fn test_guest_stderr_forwarding() {
     let stderr = stderr_rx.borrow().clone();
     assert!(stderr.contains("panicked at panic/src/main.rs:9:5"), "stderr: {stderr}");
     assert!(stderr.contains("assertion `left == right` failed"), "stderr: {stderr}");
+}
+
+#[test]
+fn test_max_chunk_cycles_only_moves_chunk_boundaries() {
+    let program = Arc::new(Program::from(&TENDERMINT_BENCHMARK_ELF).expect("parse program"));
+    let runner = || {
+        MinimalExecutorRunner::new(program.clone(), false, Some(1 << 24), DEFAULT_MEMORY_LIMIT, 1)
+    };
+    let mut whole = runner();
+    assert_eq!(run(&mut whole), None);
+
+    let max_chunk_cycles = 100_000;
+    let mut capped = runner().with_max_chunk_cycles(max_chunk_cycles);
+    let (mut clk, mut global_clk) = (1, 0);
+    let mut chunk_cycles = Vec::new();
+    while let Some(chunk) = capped.try_execute_chunk().expect("execute chunk") {
+        assert_eq!(chunk.clk_start(), clk);
+        chunk_cycles.push(chunk.global_clk_end() - global_clk);
+        (clk, global_clk) = (chunk.clk_end(), chunk.global_clk_end());
+    }
+
+    const LONGEST_BASIC_BLOCK: u64 = 10_000;
+    assert!(chunk_cycles[0] <= max_chunk_cycles / 16 + LONGEST_BASIC_BLOCK);
+    assert!(chunk_cycles.iter().all(|&c| c <= max_chunk_cycles + LONGEST_BASIC_BLOCK));
+    assert_eq!(capped.global_clk(), whole.global_clk());
+    assert_eq!(capped.public_values_stream(), whole.public_values_stream());
+    assert_eq!(capped.public_value_digest(), whole.public_value_digest());
 }
 
 #[test]

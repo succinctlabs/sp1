@@ -9,6 +9,7 @@ use slop_futures::pipeline::{Pipeline, TaskJoinError};
 use sp1_core_executor::{
     events::{MemoryInitializeFinalizeEvent, MemoryRecord, PageProtInitializeFinalizeEvent},
     CoreVM, ExecutionError, Program, SP1CoreOpts, SyscallCode, UnsafeMemory,
+    MINIMAL_TRACE_CHUNK_CYCLES,
 };
 use sp1_core_executor_runner::MinimalExecutorRunner;
 use sp1_core_machine::{executor::ExecutionOutput, io::SP1Stdin, riscv::RiscvAir};
@@ -340,6 +341,7 @@ where
                 opts.memory_limit,
                 opts.trace_chunk_slots,
             )
+            .with_max_chunk_cycles(MINIMAL_TRACE_CHUNK_CYCLES)
         };
         join_set.spawn_blocking({
             let program = program.clone();

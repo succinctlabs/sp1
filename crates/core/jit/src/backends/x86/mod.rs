@@ -92,6 +92,15 @@ const CLK_OFFSET: i32 = offset_of!(JitContext, clk) as i32;
 /// The offset of the global clk in the JitContext.
 const GLOBAL_CLK_OFFSET: i32 = offset_of!(JitContext, global_clk) as i32;
 
+/// The offset of `is_unconstrained` in the JitContext.
+const IS_UNCONSTRAINED_OFFSET: i32 = offset_of!(JitContext, is_unconstrained) as i32;
+
+/// The offset of `max_mem_reads` in the JitContext.
+const MAX_MEM_READS_OFFSET: i32 = offset_of!(JitContext, max_mem_reads) as i32;
+
+/// The offset of `max_global_clk` in the JitContext.
+const MAX_GLOBAL_CLK_OFFSET: i32 = offset_of!(JitContext, max_global_clk) as i32;
+
 /// The offset of the memory pointer in the JitContext.
 const MEMORY_PTR_OFFSET: i32 = offset_of!(JitContext, memory) as i32;
 
@@ -239,8 +248,6 @@ impl TraceCollector for TranspilerBackend {
 
     /// Write the value at [rs1 + imm] into the trace buffer.
     fn trace_mem_value(&mut self, rs1: RiscRegister, imm: u64) {
-        const IS_UNCONSTRAINED_OFFSET: i32 = offset_of!(JitContext, is_unconstrained) as i32;
-
         // Load the value, assumed to be of a memory read, into TEMP_A.
         self.emit_risc_operand_load(rs1.into(), TEMP_A);
 
@@ -343,16 +350,32 @@ impl TranspilerBackend {
         self.max_trace_size > 0
     }
 
-    fn exit_if_trace_exceeds(&mut self, max_trace_size: u64) {
+    /// Ends the chunk at a branch, whose target must already be in the context's pc.
+    fn exit_if_cycles_exceed(&mut self) {
+        if !self.tracing() {
+            return;
+        }
+
+        // The unconstrained context does not survive a chunk boundary.
+        dynasm! {
+            self;
+            .arch x64;
+
+            cmp Rq(GLOBAL_CLK), [Rq(CONTEXT) + MAX_GLOBAL_CLK_OFFSET];
+            jb >done;
+            cmp QWORD [Rq(CONTEXT) + IS_UNCONSTRAINED_OFFSET], 0;
+            je ->exit;
+
+            done:
+        }
+    }
+
+    fn exit_if_trace_exceeds(&mut self) {
         // For now, only tracing can trigger early exit
         if !self.tracing() {
             return;
         }
 
-        let threshold_mem_reads = max_trace_size;
-
-        // Load threshold
-        do_load_imm_var!(self, TEMP_B, threshold_mem_reads);
         dynasm! {
             self;
             .arch x64;
@@ -360,7 +383,7 @@ impl TranspilerBackend {
             // ------------------------------------
             // 3. Check if num_mem_reads >= 90% of max_mem_reads
             // ------------------------------------
-            cmp r8, Rq(TEMP_B);  // Compare num_mem_reads with threshold
+            cmp r8, [Rq(CONTEXT) + MAX_MEM_READS_OFFSET];
 
             // ------------------------------------
             // 4. If num_mem_reads >= threshold, set PC and return
@@ -893,7 +916,7 @@ impl TranspilerBackend {
     fn end_jalr(&mut self, jump_target: Option<u64>) {
         self.branch_generated = true;
         if self.may_early_exit {
-            self.exit_if_trace_exceeds(self.max_trace_size);
+            self.exit_if_trace_exceeds();
         }
 
         if let Some(target_pc) = jump_target {
@@ -931,7 +954,9 @@ impl TranspilerBackend {
         // If we have a control flow instruction that may early exit, we need to check if the
         // trace size has been exceeded.
         if self.may_early_exit {
-            self.exit_if_trace_exceeds(self.max_trace_size);
+            self.exit_if_trace_exceeds();
+        } else {
+            self.exit_if_cycles_exceed();
         }
 
         let mut handled = false;

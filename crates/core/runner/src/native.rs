@@ -86,6 +86,7 @@ impl MinimalExecutorRunner {
             program,
             is_debug,
             max_trace_size,
+            max_chunk_cycles: None,
             input: VecDeque::new(),
             shm_slot_size,
             id,
@@ -104,6 +105,13 @@ impl MinimalExecutorRunner {
             global_clk: 0,
             clk: 0,
         }
+    }
+
+    /// Cap the cycles per trace chunk, and start each run with smaller chunks.
+    #[must_use]
+    pub fn with_max_chunk_cycles(mut self, max_chunk_cycles: u64) -> Self {
+        self.input.max_chunk_cycles = Some(max_chunk_cycles);
+        self
     }
 
     /// Redirect guest output to the configured channels.

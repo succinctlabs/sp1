@@ -386,6 +386,10 @@ pub struct JitContext {
     pub(crate) memory_fd: RawFd,
     /// The unconstrained context, this is used to create the COW memory at runtime.
     pub(crate) maybe_unconstrained: Option<UnconstrainedCtx>,
+    /// The number of memory reads that ends the current trace chunk.
+    pub(crate) max_mem_reads: u64,
+    /// The global clk that ends the current trace chunk at the next branch.
+    pub(crate) max_global_clk: u64,
     /// Whether the JIT is tracing.
     pub(crate) tracing: bool,
     /// Whether the JIT is sending debug state every instruction.

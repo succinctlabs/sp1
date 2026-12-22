@@ -7,6 +7,8 @@ pub struct Input {
     pub program: Arc<Program>,
     pub is_debug: bool,
     pub max_trace_size: Option<u64>,
+    /// Caps the cycles per chunk, and starts each run with smaller chunks.
+    pub max_chunk_cycles: Option<u64>,
     pub input: VecDeque<Vec<u8>>,
     pub shm_slot_size: usize,
     pub id: String,

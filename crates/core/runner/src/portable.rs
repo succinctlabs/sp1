@@ -45,6 +45,12 @@ impl MinimalExecutorRunner {
         }
     }
 
+    /// Ignored by the portable executor, which only cuts chunks by memory entries.
+    #[must_use]
+    pub fn with_max_chunk_cycles(self, _max_chunk_cycles: u64) -> Self {
+        self
+    }
+
     /// Redirect guest output to the configured channels.
     pub fn set_output_consumers(&mut self, consumers: OutputConsumers) {
         self.output_consumers = consumers;

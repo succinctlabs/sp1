@@ -226,6 +226,12 @@ pub struct JitFunction<M> {
     /// The public value digest words emitted by `COMMIT` syscalls.
     pub public_value_digest: [u32; context::PUBLIC_VALUE_DIGEST_WORDS],
 
+    /// The maximum number of memory reads in the next trace chunk.
+    pub max_mem_reads: u64,
+
+    /// The number of cycles after which the next trace chunk ends at a branch.
+    pub max_chunk_cycles: u64,
+
     pub debug_sender: Option<mpsc::SyncSender<Option<debug::State>>>,
 }
 
@@ -238,6 +244,7 @@ impl<M: JitMemory> JitFunction<M> {
         jump_table: Vec<usize>,
         memory_size: usize,
         pc_start: u64,
+        max_mem_reads: u64,
     ) -> std::io::Result<Self> {
         // Adjust the jump table to be absolute addresses.
         let buf_ptr = code.as_ptr();
@@ -262,6 +269,8 @@ impl<M: JitMemory> JitFunction<M> {
             debug_sender: None,
             exit_code: 0,
             public_value_digest: [0; context::PUBLIC_VALUE_DIGEST_WORDS],
+            max_mem_reads,
+            max_chunk_cycles: u64::MAX,
         })
     }
 
@@ -350,6 +359,8 @@ impl<M: JitMemory> JitFunction<M> {
             clk: self.clk,
             global_clk: self.global_clk,
             is_unconstrained: 0,
+            max_mem_reads: self.max_mem_reads,
+            max_global_clk: self.global_clk.saturating_add(self.max_chunk_cycles),
             tracing,
             debug_sender: self.debug_sender.clone(),
             exit_code: self.exit_code,

@@ -20,6 +20,9 @@ pub const DEFAULT_FULL_SIZE_SHARDS: bool = false;
 /// [`DEFAULT_TRACE_CHUNK_SLOTS`] slots in the SHM ring buffer, this caps the
 /// trace-ring shared memory at ~5 × 256 MiB × 10/9 ≈ 1.43 GiB.
 pub const MINIMAL_TRACE_CHUNK_THRESHOLD: u64 = 16_777_216;
+/// The maximum cycles in a minimal trace chunk, so that programs with few memory accesses are
+/// also split into chunks that can be spliced in parallel.
+pub const MINIMAL_TRACE_CHUNK_CYCLES: u64 = 1 << 26;
 /// The size of a minimal trace chunk used **for gas estimation**, in memory entries.
 ///
 /// Gas estimation treats each trace chunk as a shard for memory-boundary accounting: the
