@@ -64,7 +64,9 @@ pub mod tests {
     use sp1_gpu_utils::{Ext, Felt, JaggedTraceMle, TestGC, TraceDenseData, TraceOffset};
 
     use super::primitives::evaluate_jagged_columns;
-    use super::prover::{compile_chips, upload_compiled_bytecode, zerocheck, CompiledChip};
+    use super::prover::{
+        compile_chips, upload_compiled_bytecode, zerocheck, CompiledChip, MachineBytecode,
+    };
     use sp1_gpu_air::ir::ChunkBudget;
 
     use core::{borrow::Borrow, mem::size_of};
@@ -1798,8 +1800,7 @@ pub mod tests {
 
             // Prove the shard cluster against a given machine bytecode and
             // verify; returns the wall time of the `zerocheck` call.
-            let run = |machine_compiled: Vec<CompiledChip>| {
-                let mb = Arc::new(upload_compiled_bytecode(machine_compiled, &t));
+            let run = |mb: &Arc<MachineBytecode>| {
                 let mut challenger_prover = challenger.clone();
                 let batching_challenge = challenger_prover.sample_ext_element();
                 let gkr_opening_batch_randomness = challenger_prover.sample_ext_element();
@@ -1807,7 +1808,7 @@ pub mod tests {
                 let start = std::time::Instant::now();
                 let (opened_values, zerocheck_proof) = zerocheck(
                     chips,
-                    &mb,
+                    mb,
                     trace_mle.as_ref(),
                     batching_challenge,
                     gkr_opening_batch_randomness,
@@ -1831,8 +1832,13 @@ pub mod tests {
                 elapsed
             };
 
-            let t_small = run(base_compiled);
-            let t_5000 = run(padded);
+            // The first proof of a machine may load JIT modules.
+            let warm_run = |machine_compiled: Vec<CompiledChip>| {
+                let mb = Arc::new(upload_compiled_bytecode(machine_compiled, &t));
+                run(&mb).min(run(&mb))
+            };
+            let t_small = warm_run(base_compiled);
+            let t_5000 = warm_run(padded);
             println!(
                 "  zerocheck: {}-chip machine = {:?}, 5000-chip machine = {:?}",
                 real_n, t_small, t_5000,

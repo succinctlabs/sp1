@@ -84,6 +84,8 @@ pub(crate) struct CompiledChip {
     pub main_width: u32,
     pub prep_width: u32,
     pub chunks: Vec<CompiledChunk>,
+    /// Chips of the same family share JIT modules.
+    pub family: u32,
 }
 
 /// Index of the synthesized GKR chunk inside `chunks`. Used by the launcher
@@ -200,6 +202,7 @@ where
             main_width,
             prep_width,
             chunks: compiled_chunks,
+            family: i as u32,
         }
     };
     let compile = &compile;
@@ -762,15 +765,27 @@ unsafe impl Sync for MachineBytecode {}
 
 /// Compile + upload the entire machine's bytecode once. Call at prover
 /// construction; the result is reused for every shard and every cluster.
+/// Chips that are in the same `clusters` form a family.
 pub fn upload_machine_bytecode<A>(
     chips: &BTreeSet<Chip<Felt, A>>,
+    clusters: &[BTreeSet<Chip<Felt, A>>],
     budget: ChunkBudget,
     scope: &TaskScope,
 ) -> MachineBytecode
 where
     A: MachineAir<Felt> + for<'a> Air<DagBuilder<'a>>,
 {
-    upload_compiled_bytecode(compile_chips(chips, budget), scope)
+    let mut compiled = compile_chips(chips, budget);
+    let mut families: Vec<Vec<bool>> = Vec::new();
+    for (chip, compiled_chip) in chips.iter().zip(&mut compiled) {
+        let membership: Vec<bool> = clusters.iter().map(|c| c.contains(chip)).collect();
+        let family = families.iter().position(|m| *m == membership).unwrap_or_else(|| {
+            families.push(membership);
+            families.len() - 1
+        });
+        compiled_chip.family = family as u32;
+    }
+    upload_compiled_bytecode(compiled, scope)
 }
 
 /// Flatten + upload an already-compiled set of chips. Split out of
@@ -901,7 +916,8 @@ pub(crate) fn upload_compiled_bytecode(
             )
         })
         .collect();
-    let machine_jit = crate::jit::prepare_machine_jit(compiled);
+    let families = compiled.iter().map(|c| c.family).collect();
+    let machine_jit = crate::jit::prepare_machine_jit(compiled, families);
 
     let mut device_chips = Vec::with_capacity(chip_meta.len());
     let mut chip_index = BTreeMap::new();

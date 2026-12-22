@@ -37,7 +37,7 @@ use sp1_hypercube::{
     Machine, MachineVerifyingKey, ShardProof, UntrustedConfig,
 };
 use sp1_hypercube::{SP1PcsProof, ShardContextImpl};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::iter::once;
 use std::vec;
 use std::{
@@ -93,10 +93,15 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
         // Compile + upload the whole machine's zerocheck bytecode once.
         // It's machine-stable, so every shard reuses this single upload.
         let machine_bytecode = {
-            let chip_set: BTreeSet<_> = machine.chips().iter().cloned().collect();
+            let machine = machine.clone();
             let backend = backend.clone();
             let mut upload = UploadThread(Some(std::thread::spawn(move || {
-                Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
+                Arc::new(upload_machine_bytecode(
+                    &machine.chips().iter().cloned().collect(),
+                    &machine.shape().chip_clusters,
+                    ChunkBudget::recommended(),
+                    &backend,
+                ))
             })));
             LazyLock::new(Box::new(move || upload.0.take().unwrap().join().unwrap()) as Box<_>)
         };
@@ -1332,9 +1337,12 @@ mod tests {
             }
 
             let machine_bytecode = {
-                let chip_set: BTreeSet<_> = machine.chips().iter().cloned().collect();
-                let bytecode =
-                    upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &scope);
+                let bytecode = upload_machine_bytecode(
+                    &machine.chips().iter().cloned().collect(),
+                    &machine.shape().chip_clusters,
+                    ChunkBudget::recommended(),
+                    &scope,
+                );
                 LazyLock::new(Box::new(move || Arc::new(bytecode)) as Box<_>)
             };
             let shard_prover_inner: CudaShardProverInner<TestGC, TestProverComponentsImpl> =

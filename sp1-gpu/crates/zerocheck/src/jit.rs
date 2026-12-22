@@ -548,9 +548,8 @@ pub(crate) unsafe fn launch_jit_biv_batch(
 // Multi-Chip Greedy Disjoint Batch Cover + Disk Cache Orchestrator
 // ============================================================================
 
-/// Bounds concurrent NVRTC compilations across threads/machines so cold compile stays fast
-/// while keeping peak compiler host RAM strictly within the 16 GiB budget.
-const MAX_CONCURRENT_NVRTC: usize = 2;
+/// Bounds the host RAM and the cores that background compilation takes from the prover.
+const MAX_CONCURRENT_NVRTC: usize = 1;
 
 struct NvrtcSemaphore {
     active: Mutex<usize>,
@@ -612,83 +611,73 @@ struct LazyBatchModule {
 }
 
 impl LazyBatchModule {
-    /// Compile (or load from disk cache) the CUBIN/PTX bytes for this batch module.
-    /// Safe to invoke from background worker threads without an active CUDA context.
-    /// Returns `true` if NVRTC actually ran (cache miss).
-    fn prepare_bin(&self, api: &CudaJitApi, cc_major: i32, cc_minor: i32) -> bool {
-        let mut ran_nvrtc = false;
-        let _ = self.prepared_bin.get_or_init(|| {
-            let Some(pending) = self.pending.lock().unwrap().take() else {
-                return Mutex::new(None);
-            };
-            let group_slices: Vec<&[(ChunkBytecode, SsaChunk, usize)]> =
-                pending.groups.iter().map(|g| g.as_slice()).collect();
-            let source = generate_module_cuda_source(
-                &group_slices,
+    /// Read the CUBIN from the disk cache, or compile it on a background thread.
+    fn request(self: &Arc<Self>, api: &'static CudaJitApi, cc_major: i32, cc_minor: i32) {
+        // Held until the cache was read, so that no caller misses a cached module.
+        let mut pending = self.pending.lock().unwrap();
+        let Some(data) = pending.take() else {
+            return;
+        };
+        let group_slices: Vec<&[(ChunkBytecode, SsaChunk, usize)]> =
+            data.groups.iter().map(|g| g.as_slice()).collect();
+        let source =
+            generate_module_cuda_source(&group_slices, self.uni_min_blocks, self.biv_min_blocks);
+
+        let cache_dir = cache_directory();
+        let (h1, h2) = fnv1a_128(CACHE_VERSION, cc_major, cc_minor, &source);
+        if std::env::var("SP1_GPU_ZEROCHECK_JIT_STATS").is_ok_and(|v| v == "1") {
+            tracing::info!(
+                "zerocheck JIT batch={} hash={:016x}{:016x} uni_mb={} biv_mb={} src_bytes={}",
+                self.label,
+                h1,
+                h2,
                 self.uni_min_blocks,
                 self.biv_min_blocks,
+                source.len()
             );
-            drop(pending);
-
-            let cache_dir = cache_directory();
-            let (h1, h2) = fnv1a_128(CACHE_VERSION, cc_major, cc_minor, &source);
-            if std::env::var("SP1_GPU_ZEROCHECK_JIT_STATS").is_ok_and(|v| v == "1") {
-                tracing::info!(
-                    "zerocheck JIT batch={} hash={:016x}{:016x} uni_mb={} biv_mb={} src_bytes={}",
-                    self.label,
-                    h1,
-                    h2,
-                    self.uni_min_blocks,
-                    self.biv_min_blocks,
-                    source.len()
-                );
-            }
-            let cache_path = cache_dir.as_ref().map(|dir| {
-                dir.join(format!("{CACHE_VERSION}_sm{cc_major}{cc_minor}_{h1:016x}{h2:016x}.bin"))
-            });
-
-            let bin = if let Some(cached) = cache_path.as_ref().and_then(|p| std::fs::read(p).ok())
-            {
-                drop(source);
-                Some(cached)
-            } else {
-                ran_nvrtc = true;
-                let _permit = nvrtc_sem().acquire();
-                let b =
-                    if let Some(cached) = cache_path.as_ref().and_then(|p| std::fs::read(p).ok()) {
-                        Some(cached)
-                    } else {
-                        let t0 = std::time::Instant::now();
-                        let compiled = compile_nvrtc(api, &self.label, &source, cc_major, cc_minor);
-                        if let (Some(bytes), Some(path)) = (&compiled, &cache_path) {
-                            if let Some(dir) = &cache_dir {
-                                let _ = std::fs::create_dir_all(dir);
-                            }
-                            write_cache_atomic(path, bytes);
-                            if std::env::var("SP1_GPU_ZEROCHECK_TIMING").is_ok() {
-                                tracing::info!(
-                                    "zerocheck JIT: compiled batch {} (uni={}, biv={}) in {:?}",
-                                    self.label,
-                                    self.uni_min_blocks,
-                                    self.biv_min_blocks,
-                                    t0.elapsed()
-                                );
-                            }
-                        }
-                        compiled
-                    };
-                drop(source);
-                b
-            };
-            Mutex::new(bin)
+        }
+        let cache_path = cache_dir.as_ref().map(|dir| {
+            dir.join(format!("{CACHE_VERSION}_sm{cc_major}{cc_minor}_{h1:016x}{h2:016x}.bin"))
         });
-        ran_nvrtc
+
+        if let Some(cached) = cache_path.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            let _ = self.prepared_bin.set(Mutex::new(Some(cached)));
+            return;
+        }
+
+        let batch = Arc::clone(self);
+        std::thread::spawn(move || {
+            let _permit = nvrtc_sem().acquire();
+            let t0 = std::time::Instant::now();
+            let compiled = compile_nvrtc(api, &batch.label, &source, cc_major, cc_minor);
+            if let (Some(bytes), Some(dir), Some(path)) = (&compiled, &cache_dir, &cache_path) {
+                let _ = std::fs::create_dir_all(dir);
+                write_cache_atomic(path, bytes);
+                if std::env::var("SP1_GPU_ZEROCHECK_TIMING").is_ok() {
+                    tracing::info!(
+                        "zerocheck JIT: compiled batch {} (uni={}, biv={}) in {:?}",
+                        batch.label,
+                        batch.uni_min_blocks,
+                        batch.biv_min_blocks,
+                        t0.elapsed()
+                    );
+                }
+            }
+            let _ = batch.prepared_bin.set(Mutex::new(compiled));
+        });
     }
 
-    /// Load the `CUmodule` on the calling CUDA thread (at most once) and return its kernels.
-    fn get_or_load(&self, api: &CudaJitApi, cc_major: i32, cc_minor: i32) -> Option<BatchKernels> {
+    /// Whether [`Self::request`] or [`Self::get_or_load`] has work to do.
+    fn needs_progress(&self) -> bool {
+        self.loaded.get().is_none()
+            && (self.prepared_bin.get().is_some() || self.pending.lock().unwrap().is_some())
+    }
+
+    /// Load the `CUmodule` on the calling CUDA thread (at most once) and return its kernels, or
+    /// `None` while it still compiles.
+    fn get_or_load(&self, api: &CudaJitApi) -> Option<BatchKernels> {
+        self.prepared_bin.get()?;
         let loaded = self.loaded.get_or_init(|| {
-            self.prepare_bin(api, cc_major, cc_minor);
             let bin = self.prepared_bin.get()?.lock().unwrap().take()?;
             let mut module: CuModule = std::ptr::null_mut();
             let rc = unsafe { (api.cu_module_load_data)(&mut module, bin.as_ptr().cast()) };
@@ -746,14 +735,15 @@ struct MachineJitState {
 
 /// Machine-wide lazy multi-chip batch JIT manager.
 ///
-/// Uses a **Greedy Disjoint Batch Cover**:
-/// - Unused chips (e.g. uninvoked precompiles) are never compiled.
-/// - Every active chip is assigned to batch modules **at most once**, packing all newly seen
-///   active chips' fused groups together by `(uni_min_blocks, biv_min_blocks)` register tier into
-///   shared `zc_uni_ext_batch` / `zc_biv_kb_batch` modules.
-/// - Hot-path lookups acquire only a shared `RwLock::read` with zero NVRTC/CUDA-load locking.
+/// - Families of chips no shard uses (e.g. uninvoked precompiles) are never compiled.
+/// - The first shard with a chip of a family assigns the whole family to batch modules, packing the
+///   chips' fused groups together by `(uni_min_blocks, biv_min_blocks)` register tier into shared
+///   `zc_uni_ext_batch` / `zc_biv_kb_batch` modules.
+/// - Shards use the interpreter for the chips whose modules still compile.
 pub(crate) struct MachineJit {
     state: RwLock<MachineJitState>,
+    /// The family of each chip.
+    families: Vec<u32>,
 }
 
 /// Resolved batch-module assignment for a shard's active chips.
@@ -770,9 +760,9 @@ impl MachineJit {
     /// Resolve batch modules for a shard's active chips.
     ///
     /// - `chips`: slice of `(shard_chip_idx, machine_chip_idx, allow_compile)`.
-    ///   Chips with `allow_compile == true` trigger greedy disjoint batch assignment & compilation
-    ///   if they have not yet been assigned; chips with `allow_compile == false` are included only
-    ///   if already assigned and loaded.
+    ///   Chips with `allow_compile == true` trigger batch assignment & background compilation of
+    ///   their family if it has not yet been assigned; chips with `allow_compile == false` are
+    ///   included only if already assigned and loaded.
     pub(crate) fn resolve_shard_batches(
         &self,
         chips: &[(u32, u32, bool)],
@@ -792,7 +782,7 @@ impl MachineJit {
                     }
                     ChipJitSlot::Assigned(locs) => {
                         for loc in locs.iter() {
-                            if state.batches[loc.batch_id].get_loaded_fast().is_none() {
+                            if state.batches[loc.batch_id].needs_progress() {
                                 needs_slow = true;
                                 break;
                             }
@@ -839,24 +829,22 @@ impl MachineJit {
         ) = {
             let mut state = self.state.write().unwrap();
 
-            // Collect newly active pending chips in deterministic `machine_chip_idx` order so
-            // batch groupings and on-disk CUBIN cache keys stay stable across runs.
-            let mut pending_m_indices: Vec<usize> = chips
+            // Assign whole families, so that batches and their cache keys do not depend on which
+            // shard comes first.
+            let mut pending_families: Vec<u32> = chips
                 .iter()
-                .filter_map(|&(_, m_idx, allow_compile)| {
-                    if allow_compile
+                .filter(|&&(_, m_idx, allow_compile)| {
+                    allow_compile
                         && matches!(state.chips[m_idx as usize], ChipJitSlot::Pending(_, _))
-                    {
-                        Some(m_idx as usize)
-                    } else {
-                        None
-                    }
                 })
+                .map(|&(_, m_idx, _)| self.families[m_idx as usize])
                 .collect();
-            pending_m_indices.sort_unstable();
-            pending_m_indices.dedup();
+            pending_families.sort_unstable();
+            pending_families.dedup();
 
-            if !pending_m_indices.is_empty() {
+            for family in pending_families {
+                let pending_m_indices: Vec<usize> =
+                    (0..self.families.len()).filter(|&i| self.families[i] == family).collect();
                 struct PendingGroupSpec {
                     m_idx: usize,
                     chip_name: String,
@@ -1037,54 +1025,20 @@ impl MachineJit {
             (chip_locs, batches_to_load)
         };
 
-        // Parallel NVRTC compile / disk cache read for any uncompiled batches (no CUDA context needed).
-        let uncompiled: Vec<&Arc<LazyBatchModule>> = batches_to_load
-            .iter()
-            .filter_map(|(_, b)| (b.prepared_bin.get().is_none()).then_some(b))
-            .collect();
-        let compiled_any = std::sync::atomic::AtomicBool::new(false);
-        if uncompiled.len() > 1 {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let workers = uncompiled.len().min(MAX_CONCURRENT_NVRTC);
-            let uncompiled_ref = &uncompiled;
-            let next_ref = &next;
-            let compiled_any_ref = &compiled_any;
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(move || loop {
-                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= uncompiled_ref.len() {
-                            break;
-                        }
-                        if uncompiled_ref[idx].prepare_bin(api, cc_major, cc_minor) {
-                            compiled_any_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    });
-                }
-            });
-        } else if let Some(b) = uncompiled.first() {
-            if b.prepare_bin(api, cc_major, cc_minor) {
-                compiled_any.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::thread::scope(|s| {
+            for (_, batch) in batches_to_load.iter().filter(|(_, b)| b.needs_progress()) {
+                s.spawn(move || batch.request(api, cc_major, cc_minor));
             }
-        }
-        #[cfg(target_os = "linux")]
-        if compiled_any.load(std::sync::atomic::Ordering::Relaxed) {
-            extern "C" {
-                fn malloc_trim(pad: usize) -> c_int;
-            }
-            unsafe {
-                let _ = malloc_trim(0);
-            }
-        }
+        });
 
         // Load CUmodules on the calling CUDA thread.
         let max_batch_id = batches_to_load.iter().map(|&(id, _)| id + 1).max().unwrap_or(0);
         let mut batch_kernels: Vec<Option<BatchKernels>> = vec![None; max_batch_id];
         for (batch_id, batch) in &batches_to_load {
-            batch_kernels[*batch_id] = batch.get_or_load(api, cc_major, cc_minor);
+            batch_kernels[*batch_id] = batch.get_or_load(api);
         }
 
-        // Only mark a chip as JIT-handled if EVERY batch containing one of its groups loaded cleanly.
+        // Only mark a chip as JIT-handled if EVERY batch containing one of its groups is loaded.
         let handled_chips: Vec<(u32, Arc<[ChipGroupLoc]>)> = chip_locs
             .into_iter()
             .filter(|(_, locs)| {
@@ -1100,7 +1054,10 @@ impl MachineJit {
 /// [`ChunkBytecode`]s without extra cloning.
 ///
 /// Returns `None` if `SP1_GPU_ZEROCHECK_NO_JIT` is set or `libcuda`/`libnvrtc` are unavailable.
-pub(crate) fn prepare_machine_jit(compiled: Vec<CompiledChip>) -> Option<Arc<MachineJit>> {
+pub(crate) fn prepare_machine_jit(
+    compiled: Vec<CompiledChip>,
+    families: Vec<u32>,
+) -> Option<Arc<MachineJit>> {
     let jit_enabled = std::env::var("SP1_GPU_ZEROCHECK_NO_JIT").is_err() && jit_api().is_some();
     if !jit_enabled {
         return None;
@@ -1127,6 +1084,7 @@ pub(crate) fn prepare_machine_jit(compiled: Vec<CompiledChip>) -> Option<Arc<Mac
 
     Some(Arc::new(MachineJit {
         state: RwLock::new(MachineJitState { chips, batches: Vec::new() }),
+        families,
     }))
 }
 

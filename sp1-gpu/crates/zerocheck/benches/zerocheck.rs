@@ -35,8 +35,12 @@ fn run_zerocheck<R: Rng>(
     let chips = &cluster;
 
     // Compile + upload the machine's v2 bytecode once.
-    let machine_bytecode =
-        Arc::new(upload_machine_bytecode(chips, ChunkBudget::recommended(), scope));
+    let machine_bytecode = Arc::new(upload_machine_bytecode(
+        chips,
+        std::slice::from_ref(chips),
+        ChunkBudget::recommended(),
+        scope,
+    ));
 
     let trace_mle = Arc::new(device_mle);
 
