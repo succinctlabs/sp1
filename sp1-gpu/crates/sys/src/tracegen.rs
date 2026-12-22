@@ -17,6 +17,8 @@ extern "C" {
     pub fn riscv_mul_generate_trace_kernel() -> KernelPtr;
     pub fn riscv_shift_left_generate_trace_kernel() -> KernelPtr;
     pub fn riscv_shift_right_generate_trace_kernel() -> KernelPtr;
+    pub fn riscv_sha_extend_generate_trace_kernel() -> KernelPtr;
+    pub fn riscv_sha_compress_generate_trace_kernel() -> KernelPtr;
     pub fn recursion_base_alu_generate_preprocessed_trace_koala_bear_kernel() -> KernelPtr;
     pub fn recursion_base_alu_generate_trace_koala_bear_kernel() -> KernelPtr;
     pub fn recursion_ext_alu_generate_preprocessed_trace_koala_bear_kernel() -> KernelPtr;

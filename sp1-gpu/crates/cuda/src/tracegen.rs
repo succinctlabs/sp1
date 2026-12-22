@@ -89,6 +89,21 @@ unsafe impl TracegenRiscvCoreOpsKernel<SP1Field> for TaskScope {
 }
 
 /// # Safety
+pub unsafe trait TracegenRiscvSha256Kernel<F> {
+    fn tracegen_riscv_sha_extend_kernel() -> KernelPtr;
+    fn tracegen_riscv_sha_compress_kernel() -> KernelPtr;
+}
+
+unsafe impl TracegenRiscvSha256Kernel<SP1Field> for TaskScope {
+    fn tracegen_riscv_sha_extend_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_sha_extend_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_sha_compress_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_sha_compress_generate_trace_kernel() }
+    }
+}
+
+/// # Safety
 pub unsafe trait TracegenRecursionMemVarKernel<F> {
     fn tracegen_recursion_mem_var_kernel() -> KernelPtr;
 }

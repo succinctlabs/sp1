@@ -12,5 +12,6 @@ add_library(tracegen_objs OBJECT
     riscv/core_ops.cu
     riscv/global.cu
     riscv/keccak_permute.cu
+    riscv/sha256.cu
 )
 target_link_libraries(tracegen_objs PRIVATE sp1_gpu_common)

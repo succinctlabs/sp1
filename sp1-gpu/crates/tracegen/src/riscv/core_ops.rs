@@ -332,7 +332,7 @@ fn pack_mem_ts_imm16(mem_prev_ts: u64, imm: u64) -> u64 {
 }
 
 #[inline(always)]
-fn pack_events_into<E: Sync, P: Copy + Send>(
+pub(super) fn pack_events_into<E: Sync, P: Copy + Send>(
     events: &[E],
     dst: &mut [core::mem::MaybeUninit<F>],
     f: impl Fn(&E) -> P + Sync + Send,
@@ -364,7 +364,7 @@ fn pack_events_into<E: Sync, P: Copy + Send>(
 }
 
 #[inline]
-unsafe fn launch_packed_kernel(
+pub(super) unsafe fn launch_packed_kernel(
     dst_ptr: usize,
     height: usize,
     events_device_ptr: *const u8,

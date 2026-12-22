@@ -1,6 +1,7 @@
 mod core_ops;
 mod global;
 mod keccak_permute;
+mod sha256;
 
 use slop_alloc::mem::CopyError;
 use sp1_core_machine::riscv::RiscvAir;
@@ -17,7 +18,7 @@ macro_rules! match_packed_chip {
             Addi, AddiUser, Add, AddUser, Sub, SubUser, Addw, AddwUser, Mul, MulUser, Lt, LtUser,
             Bitwise, BitwiseUser, ShiftLeft, ShiftLeftUser, ShiftRight, ShiftRightUser, Branch,
             BranchUser, LoadDouble, LoadDoubleUser, StoreDouble, StoreDoubleUser, LoadByte,
-            LoadByteUser, StoreByte, StoreByteUser
+            LoadByteUser, StoreByte, StoreByteUser, Sha256Extend, Sha256Compress
         )
     };
     (@arms $air:expr, $chip:ident => $body:expr, _ => $default:expr, $($variant:ident),*) => {
