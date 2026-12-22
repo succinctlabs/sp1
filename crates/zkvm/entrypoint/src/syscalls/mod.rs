@@ -191,6 +191,9 @@ pub const SIG_RETURN: u32 = 0x00_00_01_34;
 /// Executes the `HINT_MPROTECT_FLUSH` syscall.
 pub const HINT_MPROTECT_FLUSH: u32 = 0x00_00_00_35;
 
+/// Executes `KECCAK_PERMUTE_12`.
+pub const KECCAK_PERMUTE_12: u32 = 0x00_00_01_36;
+
 /// Executes the `DUMP_ELF` syscall.
 pub const DUMP_ELF: u32 = 0x00_00_00_40;
 
