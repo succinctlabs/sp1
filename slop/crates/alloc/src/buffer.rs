@@ -58,6 +58,35 @@ use std::{
 /// - `length` <= `capacity`
 /// - The first `length` values are properly initialized
 /// - The capacity remains fixed for the lifetime of the buffer (except for `CpuBackend`)
+///
+/// # Cloning and thread safety
+///
+/// `Clone` copies the elements byte for byte, so it fails to compile for a `T` with drop glue. A
+/// buffer is `Send` / `Sync` only when `T` is. These do not compile (see issue #3042):
+///
+/// ```compile_fail,E0080
+/// let buffer = slop_alloc::Buffer::<String>::with_capacity(1);
+/// let _ = buffer.clone();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<slop_alloc::Buffer<std::rc::Rc<u32>>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<slop_alloc::Buffer<std::cell::Cell<u32>>>();
+/// ```
+///
+/// Plain data keeps all three:
+///
+/// ```
+/// fn assert_send_sync<T: Send + Sync>() {}
+/// assert_send_sync::<slop_alloc::Buffer<u32>>();
+/// let buffer = slop_alloc::Buffer::<u32>::from(vec![1, 2, 3]);
+/// assert_eq!(buffer.clone().into_vec(), vec![1, 2, 3]);
+/// ```
 #[derive(Debug)]
 #[repr(C)]
 pub struct Buffer<T, A: Backend = CpuBackend> {
@@ -65,8 +94,10 @@ pub struct Buffer<T, A: Backend = CpuBackend> {
     len: usize,
 }
 
-unsafe impl<T, A: Backend> Send for Buffer<T, A> {}
-unsafe impl<T, A: Backend> Sync for Buffer<T, A> {}
+// SAFETY: a `Buffer` owns its elements, so it may move to or be shared across threads only when
+// `T` allows it, as with `Vec<T>`.
+unsafe impl<T: Send, A: Backend> Send for Buffer<T, A> {}
+unsafe impl<T: Sync, A: Backend> Sync for Buffer<T, A> {}
 
 impl<T, A> Buffer<T, A>
 where
@@ -1227,6 +1258,12 @@ impl<T, A: Backend> Clone for Buffer<T, A> {
     /// ```
     #[inline]
     fn clone(&self) -> Self {
+        // `clone` copies the elements byte for byte. For a `T` that owns a resource (for example
+        // `String`) that duplicates ownership and leads to a double free, so reject such `T` at
+        // compile time.
+        // ponytail: a `T: Copy` bound is stricter, but it needs a manual `Clone` on ~30 generic
+        // wrappers (Tensor, Mle, Point, ...). Switch to the bound if maintainers prefer that.
+        const { assert!(!std::mem::needs_drop::<T>(), "Buffer::clone needs a T without drop glue") };
         let mut cloned = Self::with_capacity_in(self.len(), self.allocator().clone());
         let layout = Layout::array::<T>(self.len()).unwrap();
         unsafe {
