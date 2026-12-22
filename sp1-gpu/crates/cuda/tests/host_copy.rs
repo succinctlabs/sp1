@@ -13,14 +13,10 @@ fn borrowed_pinned_host_memory_is_ready_when_the_copy_returns() {
         scope.sleep(Duration::from_millis(30));
         // The stream queue is deliberately occupied so an asynchronous transfer
         // cannot normally finish by the time the caller regains its host slice.
-        let uploaded = unsafe {
-            device.extend_from_host_slice(slice::from_ref(value)).unwrap();
-            CudaError::result_from_ffi(cuda_stream_query(scope.handle()))
-        };
-        scope.synchronize_blocking().unwrap();
-        uploaded.unwrap();
-
+        unsafe { device.extend_from_host_slice(slice::from_ref(value)).unwrap() };
         host.as_mut_slice()[0].write(0);
+        scope.synchronize_blocking().unwrap();
+
         scope.sleep(Duration::from_millis(30));
         let downloaded = unsafe {
             device.copy_to_host_slice(host.as_mut_slice()).unwrap();

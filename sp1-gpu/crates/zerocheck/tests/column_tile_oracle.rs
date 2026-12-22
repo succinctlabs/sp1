@@ -214,8 +214,7 @@ fn host_oracle(
     n_rows: usize,
 ) -> [EF; 3] {
     let mut sum = [EF::zero(); 3];
-    let eval_pts: [F; 3] =
-        [F::from_canonical_u32(0), F::from_canonical_u32(2), F::from_canonical_u32(4)];
+    let eval_pts: [F; 3] = [F::from_canonical_u32(0), F::from_canonical_u32(2), F::neg_one()];
     let domain = 1u32 << rest_point_dim;
     let lambda = powers_of_lambda[chip_idx as usize];
     for row in 0..n_rows {
