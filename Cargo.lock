@@ -4806,8 +4806,7 @@ dependencies = [
 [[package]]
 name = "p3-challenger"
 version = "0.4.3-succinct"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6a908924d43e4cfb93fb41c8346cac211b70314385a9037e9241f5b7f3eaf77"
+source = "git+https://github.com/bergkvist/Plonky3?branch=min%2Fupdate-multi-field#9fd442ad3bcf6ddef07f297bdd1a99dd72cd2ada"
 dependencies = [
  "p3-field",
  "p3-maybe-rayon",
@@ -4847,8 +4846,7 @@ dependencies = [
 [[package]]
 name = "p3-field"
 version = "0.4.3-succinct"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dc75969ca3ac847f43e632ab979d59ff7a68f9eac8dbf8edcbba47fc2e1d3aa"
+source = "git+https://github.com/bergkvist/Plonky3?branch=min%2Fupdate-multi-field#9fd442ad3bcf6ddef07f297bdd1a99dd72cd2ada"
 dependencies = [
  "itertools 0.12.1",
  "num-bigint 0.4.6",
@@ -4937,8 +4935,7 @@ dependencies = [
 [[package]]
 name = "p3-maybe-rayon"
 version = "0.4.3-succinct"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0641952b42da45e1dfa2d4a2a3163e330f944ad9740942f35026c0a71a605f1"
+source = "git+https://github.com/bergkvist/Plonky3?branch=min%2Fupdate-multi-field#9fd442ad3bcf6ddef07f297bdd1a99dd72cd2ada"
 dependencies = [
  "rayon",
 ]
@@ -4992,8 +4989,7 @@ dependencies = [
 [[package]]
 name = "p3-symmetric"
 version = "0.4.3-succinct"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9047ce85c086a9b3f118e10078f10636f7bfeed5da871a04da0b61400af8793a"
+source = "git+https://github.com/bergkvist/Plonky3?branch=min%2Fupdate-multi-field#9fd442ad3bcf6ddef07f297bdd1a99dd72cd2ada"
 dependencies = [
  "itertools 0.12.1",
  "p3-field",
@@ -5022,8 +5018,7 @@ dependencies = [
 [[package]]
 name = "p3-util"
 version = "0.4.3-succinct"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cff962f8eaa5f36e0447cee7c241f6b4b475fadf3ee61f154327a26bb4e009ba"
+source = "git+https://github.com/bergkvist/Plonky3?branch=min%2Fupdate-multi-field#9fd442ad3bcf6ddef07f297bdd1a99dd72cd2ada"
 dependencies = [
  "serde",
 ]

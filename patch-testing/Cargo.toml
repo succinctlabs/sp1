@@ -134,4 +134,10 @@ substrate-bn = "0.6.0"
 syn = "2.0"
 
 [patch.crates-io]
+p3-challenger = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-field = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-maybe-rayon = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-symmetric = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-util = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+
 sp1-lib = { path = "../crates/zkvm/lib" }

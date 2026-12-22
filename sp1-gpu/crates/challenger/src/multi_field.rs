@@ -24,13 +24,18 @@ impl<
     for MultiField32Challenger<F, PF, CpuBackend>
 {
     fn from(challenger: slop_challenger::MultiField32Challenger<F, PF, P, WIDTH, RATE>) -> Self {
+        // The CUDA kernel has fixed-size KoalaBear/BLS12-381 buffers.
+        // Check the layout on the host, including in release builds.
+        assert_eq!((WIDTH, RATE), (3, 2));
+        assert_eq!((challenger.num_duplex_elms, challenger.num_f_elms), (8, 7));
+        assert_eq!((size_of::<F>(), size_of::<PF>()), (4, 32));
         let mut input_buffer = challenger.input_buffer;
         let input_buffer_size = input_buffer.len();
-        assert!(input_buffer_size <= RATE * challenger.num_duplex_elms);
+        assert!(input_buffer_size < RATE * challenger.num_duplex_elms);
         input_buffer.resize(WIDTH * challenger.num_duplex_elms, F::zero());
         let mut output_buffer = challenger.output_buffer;
         let output_buffer_size = output_buffer.len();
-        assert!(output_buffer_size <= WIDTH * challenger.num_f_elms);
+        assert!(output_buffer_size <= RATE * challenger.num_f_elms);
         output_buffer.resize(WIDTH * challenger.num_f_elms, F::zero());
         let sponge_state = challenger.sponge_state;
 

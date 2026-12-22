@@ -98,6 +98,10 @@ where
     PF: PrimeField + Field + Send + Sync,
     P: CryptographicPermutation<[PF; WIDTH]> + Send + Sync,
 {
+    assert!(bits < usize::BITS as usize && (1u64 << bits) < F::ORDER_U64);
+    if bits == 0 {
+        return F::zero();
+    }
     let cpu_challenger: MultiField32Challenger<F, PF, _> = challenger.clone().into();
 
     let mut result = DeviceBuffer::with_capacity_in(1, scope.clone());
@@ -149,8 +153,12 @@ mod tests {
 
         sp1_gpu_cudart::run_sync_in_place(|scope| {
             let mut challenger = SP1OuterGlobalContext::default_challenger();
-            for bits in [0, 8, 16, 1, 16] {
-                challenger.observe(SP1Field::from_canonical_usize(bits));
+            // Include witnesses that finish a packed word, start the next
+            // word, or trigger an immediate full-rate duplex.
+            for (count, bits) in [(0, 0), (1, 8), (7, 16), (8, 1), (15, 16)] {
+                for i in 0..count {
+                    challenger.observe(SP1Field::from_canonical_usize(i + 1));
+                }
                 let mut verifier = challenger.clone();
                 let witness =
                     grind_multi_field32_challenger_on_device(&mut challenger, bits, &scope);
