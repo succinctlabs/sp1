@@ -422,7 +422,6 @@ dependencies = [
  "bls12_381",
  "color-eyre",
  "group",
- "rand 0.8.5",
  "sp1-build",
  "sp1-core-executor",
  "sp1-lib",
@@ -4671,6 +4670,7 @@ version = "6.10.0"
 dependencies = [
  "itertools 0.14.0",
  "p3-merkle-tree",
+ "rayon",
  "serde",
  "slop-algebra",
  "slop-alloc",
@@ -5350,6 +5350,7 @@ dependencies = [
 name = "sp1-test"
 version = "1.1.0"
 dependencies = [
+ "bincode",
  "color-eyre",
  "console-subscriber",
  "lazy_static",

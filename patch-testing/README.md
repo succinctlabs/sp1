@@ -4,6 +4,37 @@ Run `bash ./fetch-patch-deps.sh` from this directory to fetch the pinned patch c
 
 The secp256k1 native references are separate Cargo projects under `secp256k1/native`. They compare exact original crate versions with the same patch commits used by the guests. Their lockfiles are checked in and their build outputs stay under Cargo's build directory. They do not need local patch checkouts.
 
+## Compare guest cycles
+
+The [cycle workflow](../.github/workflows/patch-testing-cycles.yml) benchmarks the PR head, reruns its tests with a fresh seed, then checks out and benchmarks the base. Each revision installs its own `succinct` toolchain. Both benchmarks use the same fixed seed.
+
+The job summary compares completed benchmarks. The `patch-testing-results` artifact contains the measurements and lists commit SHAs and compiler versions in `toolchains.txt`. If the base fails, the job fails and the artifact still contains the completed head measurements.
+
+To check repeatability, run these commands from `patch-testing/` with the SP1 toolchain installed.
+
+```bash
+results=$(mktemp -d) &&
+  SP1_PATCH_BENCH="$results/old.json" cargo test --release -- --test-threads=1 &&
+  SP1_PATCH_BENCH="$results/new.json" cargo test --release -- --test-threads=1 &&
+  OLD_CYCLE_STATS="$results/old.json" NEW_CYCLE_STATS="$results/new.json" cargo run --release --bin compare-results
+```
+
+Use a fresh output file for each run. Each measurement records the seed and SHA-256 hashes of the serialized guest input and ELF. The table shows the change in cycles and percent only for matching inputs with a nonzero baseline. `Input unknown` means a revision did not record the input hash.
+
+## Replay a randomized correctness test
+
+CI logs the seed before running the randomized head tests. If they fail, CI still compares the completed benchmarks and uploads the measurements before marking the job as failed.
+
+To replay a run, check out the same commit and use the same toolchain. From `patch-testing/`, run the command from the job log. This example uses seed `42`.
+
+```bash
+env -u SP1_PATCH_BENCH SP1_PATCH_TEST_SEED=42 cargo test --release -- --test-threads=1
+```
+
+Set only one of `SP1_PATCH_TEST_SEED` and `SP1_PATCH_BENCH`. With neither set, tests use fresh entropy. In randomized tests, call `sp1_test::test_rng()` once per test and pass the RNG to helpers.
+
+## Add a patch test
+
 Patch tests are done by creating a bin per test case, which is then used to autogenerate a harness to run as regular tests.
 
 A single package (a member of a workspace) can contain multiple bins, and you can name the bins in the Cargo.toml.

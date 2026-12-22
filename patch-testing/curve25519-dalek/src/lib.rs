@@ -1,3 +1,6 @@
+#[cfg(test)]
+use rand::Rng;
+
 #[sp1_test::sp1_test("curve25519_decompress", syscalls = [ED_DECOMPRESS])]
 fn test_decompressed_expected_value(
     stdin: &mut sp1_sdk::SP1Stdin,
@@ -8,13 +11,18 @@ fn test_decompressed_expected_value(
     use rand::distributions::WeightedIndex;
     use sp1_test::DEFAULT_CORPUS_COUNT;
 
-    let dist = rand::distributions::WeightedIndex::new([9_usize, 1]).unwrap();
+    let mut rng = sp1_test::test_rng();
+    let dist = WeightedIndex::new([9_usize, 1]).unwrap();
 
     /// Flips a bit in the compressed point with probability 0.1.
     ///
     /// Returns true if a bit was flipped. With probability .5 this is not a valid compressed point.
-    fn bork_point(compressed: &mut CompressedEdwardsY, dist: &WeightedIndex<usize>) -> bool {
-        if dist.sample(&mut rand::thread_rng()) == 1 {
+    fn bork_point(
+        compressed: &mut CompressedEdwardsY,
+        dist: &WeightedIndex<usize>,
+        rng: &mut impl Rng,
+    ) -> bool {
+        if dist.sample(rng) == 1 {
             let bit = 1 << 2;
             compressed.0[0] ^= bit;
 
@@ -29,11 +37,11 @@ fn test_decompressed_expected_value(
 
     let mut decompress_outputs = Vec::new();
     while decompress_outputs.len() < how_many_points {
-        let rand_scalar = curve25519_dalek::scalar::Scalar::random(&mut rand::thread_rng());
+        let rand_scalar = curve25519_dalek::scalar::Scalar::random(&mut rng);
         let rand_point = EdwardsPoint::mul_base(&rand_scalar);
         let mut compressed = rand_point.compress();
 
-        if bork_point(&mut compressed, &dist) {
+        if bork_point(&mut compressed, &dist, &mut rng) {
             // if point has been borked lets just make it cant be decompressed.
             if compressed.decompress().is_some() {
                 continue;
@@ -41,6 +49,13 @@ fn test_decompressed_expected_value(
 
             decompress_outputs.push(None);
         } else {
+            // Use the invalid y = 2 encoding only if every random sample was valid.
+            if decompress_outputs.len() + 1 == how_many_points
+                && decompress_outputs.iter().all(Option::is_some)
+            {
+                compressed = CompressedEdwardsY([0; 32]);
+                compressed.0[0] = 2;
+            }
             decompress_outputs.push(compressed.decompress());
         }
 
@@ -112,16 +127,17 @@ fn test_decompressed_noncanonical(
 fn test_ed25519_verify(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use ed25519_dalek::Signer;
 
+    let mut rng = sp1_test::test_rng();
     let how_many_signatures = sp1_test::DEFAULT_CORPUS_COUNT as usize;
     stdin.write(&how_many_signatures);
 
     for _ in 0..how_many_signatures {
-        let msg_len = rand::random::<usize>().min(1000);
+        let msg_len = rng.gen::<usize>().min(1000);
 
         println!("Generating a message of length {}", msg_len);
 
-        let msg = (0..msg_len).map(|_| rand::random::<u8>()).collect::<Vec<u8>>();
-        let sk = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
+        let msg = (0..msg_len).map(|_| rng.gen::<u8>()).collect::<Vec<u8>>();
+        let sk = ed25519_dalek::SigningKey::generate(&mut rng);
 
         let sig = sk.sign(&msg);
 
@@ -140,15 +156,16 @@ fn test_add_then_multiply(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk:
     use curve25519_dalek::edwards::CompressedEdwardsY;
     use curve25519_dalek::scalar::Scalar;
 
+    let mut rng = sp1_test::test_rng();
     let times = 100u16;
     stdin.write(&{ times });
 
     let mut result_vec = Vec::with_capacity(times as usize);
 
     for _ in 0..times {
-        let bytes1 = rand::random::<[u8; 32]>();
-        let bytes2 = rand::random::<[u8; 32]>();
-        let scalar = rand::random::<[u8; 32]>();
+        let bytes1 = rng.gen::<[u8; 32]>();
+        let bytes2 = rng.gen::<[u8; 32]>();
+        let scalar = rng.gen::<[u8; 32]>();
         stdin.write(&bytes1);
         stdin.write(&bytes2);
         stdin.write(&scalar);

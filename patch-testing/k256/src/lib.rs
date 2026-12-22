@@ -1,23 +1,23 @@
 #[cfg(test)]
 use ecdsa_core::signature::SignerMut;
+#[cfg(test)]
+use rand::Rng;
 
 #[sp1_test::sp1_test("k256_verify", gpu, prove)]
 pub fn test_verify_rand_lte_100(
     stdin: &mut sp1_sdk::SP1Stdin,
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
-    use k256::{
-        ecdsa::{signature::Verifier, SigningKey},
-        elliptic_curve::rand_core::OsRng,
-    };
+    use k256::ecdsa::{signature::Verifier, SigningKey};
 
+    let mut rng = sp1_test::test_rng();
     let times = 100_u8;
     stdin.write(&times);
 
     for _ in 0..times {
-        let signing_key = SigningKey::random(&mut OsRng);
+        let signing_key = SigningKey::random(&mut rng);
         let vkey = signing_key.verifying_key();
 
-        let message = rand::random::<[u8; 32]>();
+        let message = rng.gen::<[u8; 32]>();
         let (sig, _) = signing_key.sign_recoverable(&message).unwrap();
 
         assert!(vkey.verify(&message, &sig).is_ok());
@@ -36,21 +36,19 @@ pub fn test_verify_rand_lte_100(
 pub fn test_recover_rand_lte_100(
     stdin: &mut sp1_sdk::SP1Stdin,
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
-    use k256::{
-        ecdsa::{SigningKey, VerifyingKey},
-        elliptic_curve::rand_core::OsRng,
-    };
+    use k256::ecdsa::{SigningKey, VerifyingKey};
 
+    let mut rng = sp1_test::test_rng();
     let times = 100_u8;
     stdin.write(&(times as u16));
 
     let mut vkeys = Vec::with_capacity(times as usize);
     for _ in 0..times {
-        let signing_key = SigningKey::random(&mut OsRng);
+        let signing_key = SigningKey::random(&mut rng);
         let vkey = *signing_key.verifying_key();
         vkeys.push(vkey);
 
-        let message = rand::random::<[u8; 32]>();
+        let message = rng.gen::<[u8; 32]>();
         let (sig, recid) = signing_key.sign_prehash_recoverable(&message).unwrap();
 
         assert_eq!(vkey, VerifyingKey::recover_from_prehash(&message, &sig, recid).unwrap());
@@ -74,6 +72,7 @@ pub fn test_recover_high_hash_high_recid(
     use ecdsa_core::RecoveryId;
     use k256::{ecdsa::Signature, ecdsa::VerifyingKey};
 
+    let mut rng = sp1_test::test_rng();
     let times = 100_u8;
     stdin.write(&times);
 
@@ -82,18 +81,18 @@ pub fn test_recover_high_hash_high_recid(
     for idx in 0..times {
         let mut signature_bytes = [0u8; 64];
         for i in 16..64 {
-            signature_bytes[i] = rand::random::<u8>();
+            signature_bytes[i] = rng.gen::<u8>();
         }
-        signature_bytes[15] = rand::random::<u8>() % 2;
-        let mut message = rand::random::<[u8; 32]>();
+        signature_bytes[15] = rng.gen::<u8>() % 2;
+        let mut message = rng.gen::<[u8; 32]>();
         for i in 0..15 {
             message[i] = 255;
         }
         message[15] = 254;
-        let recid_byte = rand::random::<u8>() % 4;
+        let recid_byte = rng.gen::<u8>() % 4;
         if recid_byte < 2 {
             for i in 0..16 {
-                signature_bytes[i] = rand::random::<u8>();
+                signature_bytes[i] = rng.gen::<u8>();
             }
         }
         let recid = RecoveryId::from_byte(recid_byte).unwrap();
@@ -183,21 +182,19 @@ pub fn test_recover_pubkey_infinity(
 
 #[sp1_test::sp1_test("k256_schnorr_verify", gpu, prove)]
 pub fn test_schnorr_verify(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
-    use k256::{
-        elliptic_curve::rand_core::OsRng,
-        schnorr::{
-            signature::{SignerMut, Verifier},
-            SigningKey,
-        },
+    use k256::schnorr::{
+        signature::{SignerMut, Verifier},
+        SigningKey,
     };
 
+    let mut rng = sp1_test::test_rng();
     let times = 100_u8;
     stdin.write(&times);
 
     for _ in 0..times {
-        let mut signing_key = SigningKey::random(&mut OsRng);
+        let mut signing_key = SigningKey::random(&mut rng);
 
-        let message = rand::random::<[u8; 32]>();
+        let message = rng.gen::<[u8; 32]>();
         let sig = signing_key.sign(&message);
         let vkey = signing_key.verifying_key();
 
