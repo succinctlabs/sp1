@@ -16,7 +16,7 @@ use slop_multilinear::{Evaluations, MleEval};
 use slop_sumcheck::PartialSumcheckProof;
 
 use sp1_hypercube::{
-    air::MachineAir, septic_digest::SepticDigest, GenericVerifierPublicValuesConstraintFolder,
+    air::MachineAir, global_digest::GlobalDigest, GenericVerifierPublicValuesConstraintFolder,
     LogupGkrProof, Machine, ShardOpenedValues, UntrustedConfig,
 };
 use sp1_primitives::{SP1ExtensionField, SP1Field};
@@ -47,7 +47,7 @@ pub struct ShardProofVariable<C: CircuitConfig, SC: SP1FieldConfigVariable<C> + 
 pub struct MachineVerifyingKeyVariable<C: CircuitConfig, SC: SP1FieldConfigVariable<C>> {
     pub pc_start: [Felt<SP1Field>; 3],
     /// The starting global digest of the program, after incorporating the initial memory.
-    pub initial_global_cumulative_sum: SepticDigest<Felt<SP1Field>>,
+    pub initial_global_cumulative_sum: GlobalDigest<Felt<SP1Field>>,
     /// The preprocessed commitments.
     pub preprocessed_commit: SC::DigestVariable,
     /// Metadata on configuration regarding untrusted programs.
@@ -66,9 +66,16 @@ where
         SC::DigestVariable: IntoIterator<Item = Felt<SP1Field>>,
     {
         #[cfg(not(feature = "mprotect"))]
-        let num_inputs = DIGEST_SIZE + 3 + 14 + 1;
+        let num_inputs =
+            DIGEST_SIZE + 3 + 2 * sp1_hypercube::global_extension::GLOBAL_EXT_DEGREE + 1;
         #[cfg(feature = "mprotect")]
-        let num_inputs = DIGEST_SIZE + 3 + 14 + 1 + 1 + 9 + 6;
+        let num_inputs = DIGEST_SIZE
+            + 3
+            + 2 * sp1_hypercube::global_extension::GLOBAL_EXT_DEGREE
+            + 1
+            + 1
+            + 9
+            + 6;
         let mut inputs = Vec::with_capacity(num_inputs);
         inputs.extend(self.preprocessed_commit);
         inputs.extend(self.pc_start);

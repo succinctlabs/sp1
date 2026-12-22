@@ -30,8 +30,8 @@ use sp1_gpu_zerocheck::prover::{upload_machine_bytecode, zerocheck, MachineBytec
 use sp1_hypercube::prover::ZerocheckAir;
 use sp1_hypercube::{
     air::{MachineAir, MachineProgram},
+    global_digest::GlobalDigest,
     prover::{AirProver, PreprocessedData, ProverPermit, ProverSemaphore, ProvingKey},
-    septic_digest::SepticDigest,
     Machine, MachineVerifyingKey, ShardProof, UntrustedConfig,
 };
 use sp1_hypercube::{SP1PcsProof, ShardContextImpl};
@@ -445,7 +445,7 @@ enum ShardSetup<GC: IopCtx, P> {
     Program {
         program: Arc<P>,
         pc_start: [GC::F; 3],
-        initial_global_cumulative_sum: SepticDigest<GC::F>,
+        initial_global_cumulative_sum: GlobalDigest<GC::F>,
         untrusted_config: UntrustedConfig<GC::F>,
         keep: bool,
     },
