@@ -149,10 +149,8 @@ pub async fn cuda_worker_builder_with_machine(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(2)
         .max(1);
-    // With Global, KeccakPermute, and the top 8 RISC-V core chips generated directly on GPU using
-    // compact 48B/56B packed events, sizing each pinned buffer to half of core_trace_allocation
-    // (~540 MiB x 2) prevents core shards from overflowing into chunked 2 MiB pageable H2D staging.
-    let core_host_buffer_elems = core_trace_allocation(&opts) / 2;
+    // The packed events of a core shard take less than a third of its trace.
+    let core_host_buffer_elems = core_trace_allocation(&opts) / 3;
     let core_buffers = trace_buffers(core_host_buffer_elems, core_trace_buffers);
     let core_prover = Arc::new(new_cuda_prover_with_buffers(
         &core_verifier,
@@ -212,13 +210,13 @@ pub async fn cuda_worker_builder_with_machine(
 
             // A shard gives its record up when it gets the device, and its worker stays with it
             // until its normalize proof. More workers than records keep the device busy while
-            // keeping host memory strictly under 16 GiB.
+            // keeping host memory strictly under 14 GiB.
             let core = &mut config.prover_config.core_prover_config;
             if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
                 core.num_core_workers = 16;
             }
             if std::env::var_os("SP1_WORKER_NUM_RECORD_SLOTS").is_none() {
-                core.num_record_slots = 6;
+                core.num_record_slots = 5;
             }
             if std::env::var_os("SP1_WORKER_NORMALIZE_PROGRAM_CACHE_SIZE").is_none() {
                 core.normalize_program_cache_size = 48;
