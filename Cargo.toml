@@ -106,6 +106,15 @@ exclude = [
 ]
 resolver = "2"
 
+# Keep Berg's challenger and its workspace dependencies on one revision
+# until the next release so that all consumers share the same traits.
+[patch.crates-io]
+p3-challenger = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-field = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-maybe-rayon = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-symmetric = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-util = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+
 [profile.release]
 opt-level = 3
 
