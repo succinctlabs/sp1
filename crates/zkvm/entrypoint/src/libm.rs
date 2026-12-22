@@ -249,13 +249,17 @@ pub extern "C" fn fmodf(x: f32, y: f32) -> f32 {
 }
 
 #[no_mangle]
-pub fn frexp(x: f64) -> (f64, i32) {
-    libm::frexp(x)
+pub unsafe extern "C" fn frexp(x: f64, exp: *mut i32) -> f64 {
+    let (m, e) = libm::frexp(x);
+    *exp = e;
+    m
 }
 
 #[no_mangle]
-pub fn frexpf(x: f32) -> (f32, i32) {
-    libm::frexpf(x)
+pub unsafe extern "C" fn frexpf(x: f32, exp: *mut i32) -> f32 {
+    let (m, e) = libm::frexpf(x);
+    *exp = e;
+    m
 }
 
 #[no_mangle]
@@ -324,18 +328,22 @@ pub extern "C" fn lgamma(x: f64) -> f64 {
 }
 
 #[no_mangle]
-pub fn lgamma_r(x: f64) -> (f64, i32) {
-    libm::lgamma_r(x)
+pub unsafe extern "C" fn lgamma_r(x: f64, sign: *mut i32) -> f64 {
+    let (y, s) = libm::lgamma_r(x);
+    *sign = s;
+    y
 }
 
 #[no_mangle]
-pub fn lgammaf(x: f32) -> f32 {
+pub extern "C" fn lgammaf(x: f32) -> f32 {
     libm::lgammaf(x)
 }
 
 #[no_mangle]
-pub fn lgammaf_r(x: f32) -> (f32, i32) {
-    libm::lgammaf_r(x)
+pub unsafe extern "C" fn lgammaf_r(x: f32, sign: *mut i32) -> f32 {
+    let (y, s) = libm::lgammaf_r(x);
+    *sign = s;
+    y
 }
 
 #[no_mangle]
@@ -379,13 +387,17 @@ pub extern "C" fn logf(x: f32) -> f32 {
 }
 
 #[no_mangle]
-pub fn modf(x: f64) -> (f64, f64) {
-    libm::modf(x)
+pub unsafe extern "C" fn modf(x: f64, iptr: *mut f64) -> f64 {
+    let (frac, int) = libm::modf(x);
+    *iptr = int;
+    frac
 }
 
 #[no_mangle]
-pub fn modff(x: f32) -> (f32, f32) {
-    libm::modff(x)
+pub unsafe extern "C" fn modff(x: f32, iptr: *mut f32) -> f32 {
+    let (frac, int) = libm::modff(x);
+    *iptr = int;
+    frac
 }
 
 #[no_mangle]
@@ -419,13 +431,17 @@ pub extern "C" fn remainderf(x: f32, y: f32) -> f32 {
 }
 
 #[no_mangle]
-pub fn remquo(x: f64, y: f64) -> (f64, i32) {
-    libm::remquo(x, y)
+pub unsafe extern "C" fn remquo(x: f64, y: f64, quo: *mut i32) -> f64 {
+    let (r, q) = libm::remquo(x, y);
+    *quo = q;
+    r
 }
 
 #[no_mangle]
-pub fn remquof(x: f32, y: f32) -> (f32, i32) {
-    libm::remquof(x, y)
+pub unsafe extern "C" fn remquof(x: f32, y: f32, quo: *mut i32) -> f32 {
+    let (r, q) = libm::remquof(x, y);
+    *quo = q;
+    r
 }
 
 #[no_mangle]
@@ -454,13 +470,13 @@ pub extern "C" fn sin(x: f64) -> f64 {
 }
 
 #[no_mangle]
-pub fn sincos(x: f64) -> (f64, f64) {
-    libm::sincos(x)
+pub unsafe extern "C" fn sincos(x: f64, sin: *mut f64, cos: *mut f64) {
+    (*sin, *cos) = libm::sincos(x);
 }
 
 #[no_mangle]
-pub fn sincosf(x: f32) -> (f32, f32) {
-    libm::sincosf(x)
+pub unsafe extern "C" fn sincosf(x: f32, sin: *mut f32, cos: *mut f32) {
+    (*sin, *cos) = libm::sincosf(x);
 }
 
 #[no_mangle]
