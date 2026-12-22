@@ -282,9 +282,7 @@ where
                         (1usize << stored_height) / stored_per_block,
                         2048usize * warps_per_block,
                     )
-                } else if width == 8
-                    && K::leaf_hash_compress_bottom5_w8_256_kernel().is_some()
-                {
+                } else if width == 8 && K::leaf_hash_compress_bottom5_w8_256_kernel().is_some() {
                     // 256 leaves -> 8 stored digests per warp, 3 KiB dynamic SMEM per warp.
                     let warps_per_block = 2usize;
                     let stored_per_block = 8usize * warps_per_block;

@@ -7775,6 +7775,7 @@ version = "6.10.0"
 dependencies = [
  "bincode",
  "clap",
+ "rayon",
  "sha2 0.10.9 (registry+https://github.com/rust-lang/crates.io-index)",
  "sp1-core-executor",
  "sp1-core-machine",
@@ -7911,6 +7912,7 @@ dependencies = [
  "criterion",
  "itertools 0.14.0",
  "rand 0.8.6",
+ "rayon",
  "serial_test",
  "slop-air",
  "slop-algebra 6.10.0",

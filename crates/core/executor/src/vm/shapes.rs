@@ -72,7 +72,8 @@ impl<M: ExecutionMode> ShapeChecker<M> {
         let preprocessed_trace_area = program_len.next_multiple_of(32) * costs[RiscvAirId::Program]
             + BYTE_NUM_ROWS * costs[RiscvAirId::Byte]
             + RANGE_NUM_ROWS * costs[RiscvAirId::Range];
-        let initial_trace_area = preprocessed_trace_area + MAXIMUM_PADDING_AREA + MAXIMUM_CYCLE_AREA;
+        let initial_trace_area =
+            preprocessed_trace_area + MAXIMUM_PADDING_AREA + MAXIMUM_CYCLE_AREA;
 
         Self {
             _mode: PhantomData,

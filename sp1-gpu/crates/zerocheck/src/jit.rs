@@ -2291,15 +2291,15 @@ fn kb_shoup_params(c_mont: u32) -> (u32, u32) {
 fn kb_mul_const_expr(x: &str, c_mont: u32) -> String {
     match c_mont {
         0x0000_0000 => "0u".to_string(),
-        0x01ff_fffe => x.to_string(),                                      // 1
-        0x03ff_fffc => format!("kb_double({x})"),                          // 2
-        0x05ff_fffa => format!("kb_mul3({x})"),                            // 3
-        0x07ff_fff8 => format!("kb_double(kb_double({x}))"),               // 4
-        0x0fff_fff0 => format!("kb_double(kb_double(kb_double({x})))"),    // 8
-        0x7d00_0003 => format!("kb_neg({x})"),                             // -1
-        0x7b00_0005 => format!("kb_neg(kb_double({x}))"),                  // -2
-        0x7900_0007 => format!("kb_neg(kb_mul3({x}))"),                    // -3
-        0x7700_0009 => format!("kb_neg(kb_double(kb_double({x})))"),       // -4
+        0x01ff_fffe => x.to_string(),                        // 1
+        0x03ff_fffc => format!("kb_double({x})"),            // 2
+        0x05ff_fffa => format!("kb_mul3({x})"),              // 3
+        0x07ff_fff8 => format!("kb_double(kb_double({x}))"), // 4
+        0x0fff_fff0 => format!("kb_double(kb_double(kb_double({x})))"), // 8
+        0x7d00_0003 => format!("kb_neg({x})"),               // -1
+        0x7b00_0005 => format!("kb_neg(kb_double({x}))"),    // -2
+        0x7900_0007 => format!("kb_neg(kb_mul3({x}))"),      // -3
+        0x7700_0009 => format!("kb_neg(kb_double(kb_double({x})))"), // -4
         _ => {
             let (c_canon, wp) = kb_shoup_params(c_mont);
             format!("kb_shoup_mul({x}, 0x{c_canon:08x}u, 0x{wp:08x}u)")
@@ -2583,10 +2583,8 @@ __device__ {qual} Ext4 zc_uni_group_{group_idx}(
                                     let _ = writeln!(out, "{inner}Ext4 v{id} = {expr};");
                                 }
                                 (false, false) => {
-                                    let _ = writeln!(
-                                        out,
-                                        "{inner}Ext4 v{id} = ext_mul({ea}, {eb});"
-                                    );
+                                    let _ =
+                                        writeln!(out, "{inner}Ext4 v{id} = ext_mul({ea}, {eb});");
                                 }
                             }
                         }

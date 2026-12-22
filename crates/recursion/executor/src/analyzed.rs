@@ -135,4 +135,3 @@ mod tests {
         assert_eq!(std::mem::size_of::<AnalyzedInstruction<u32>>(), 40);
     }
 }
-

@@ -430,7 +430,8 @@ fn finish_async_layer_chain(ctx: ChainFinishCtx<'_>, ws: &mut FusedTailWorkspace
     let cur_alpha_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).hdr.cur_alpha) };
     let prev_alpha_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).hdr.prev_alpha) };
     let lambda_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).hdr.lambda) };
-    let row_pt_ptr = unsafe { (std::ptr::addr_of!((*chain_ptr).hdr.eval_point) as *const Ext).add(k) };
+    let row_pt_ptr =
+        unsafe { (std::ptr::addr_of!((*chain_ptr).hdr.eval_point) as *const Ext).add(k) };
 
     // 2b. Two-round folds on ping-pong `JaggedGkrLayer` buffers (`cur_d -> cur_d - 2`).
     let mut ping_is_a = true;
@@ -744,7 +745,8 @@ fn enqueue_async_layer_chain<D: DenseData<TaskScope>>(
     let cur_alpha_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).hdr.cur_alpha) };
     let prev_alpha_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).hdr.prev_alpha) };
     let lambda_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).hdr.lambda) };
-    let row_pt_ptr = unsafe { (std::ptr::addr_of!((*chain_ptr).hdr.eval_point) as *const Ext).add(k) };
+    let row_pt_ptr =
+        unsafe { (std::ptr::addr_of!((*chain_ptr).hdr.eval_point) as *const Ext).add(k) };
 
     // 1. Two-round lookahead on input layer (rounds 0 & 1) with SMEM-factored eq_row.
     let num_quads = in_height >> 1;
@@ -978,9 +980,7 @@ struct VirtualFirstLaunchData {
     k: usize,
 }
 
-fn prepare_virtual_first_launch(
-    input_data: &GkrInputData<'_>,
-) -> Option<VirtualFirstLaunchData> {
+fn prepare_virtual_first_launch(input_data: &GkrInputData<'_>) -> Option<VirtualFirstLaunchData> {
     if !can_use_virtual_first_layer(input_data) {
         return None;
     }
@@ -1049,7 +1049,8 @@ fn enqueue_virtual_first_layer_chain(
     let cur_alpha_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).hdr.cur_alpha) };
     let prev_alpha_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).hdr.prev_alpha) };
     let lambda_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).hdr.lambda) };
-    let row_pt_ptr = unsafe { (std::ptr::addr_of!((*chain_ptr).hdr.eval_point) as *const Ext).add(k) };
+    let row_pt_ptr =
+        unsafe { (std::ptr::addr_of!((*chain_ptr).hdr.eval_point) as *const Ext).add(k) };
 
     let grid_dim_10 = (vf.total_sum_tiles as usize).clamp(1, max_gkr_blocks_3_per_sm());
     unsafe {
@@ -1316,8 +1317,9 @@ fn readback_single_layer_chain(
     total_vars: usize,
     duplex: &mut KoalaBearDuplexChallenger,
 ) -> (PartialSumcheckProof<Ext>, Vec<Ext>) {
-    let hdr_bytes =
-        unsafe { copy_prefix_to_host_vec(&ws.chain_state, std::mem::size_of::<AsyncGkrChainHeaderC>()) };
+    let hdr_bytes = unsafe {
+        copy_prefix_to_host_vec(&ws.chain_state, std::mem::size_of::<AsyncGkrChainHeaderC>())
+    };
     let out_bytes = unsafe {
         copy_prefix_to_host_vec(&ws.chain_outputs, std::mem::size_of::<AsyncGkrLayerOutputC>())
     };
@@ -1670,20 +1672,19 @@ pub(crate) fn try_prove_chained_gkr_circuit<C: FieldChallenger<Felt> + 'static>(
     let eq_int_ptr = unsafe { std::ptr::addr_of!((*chain_ptr).eq_int) as *const Ext };
     let out_base_ptr = ws.chain_outputs.as_mut_ptr() as *mut AsyncGkrLayerOutputC;
 
-    let mut cached_meta: Vec<Option<CachedDepthMeta>> =
-        (0..=max_mat_d).map(|_| None).collect();
+    let mut cached_meta: Vec<Option<CachedDepthMeta>> = (0..=max_mat_d).map(|_| None).collect();
 
     for (idx, &kind) in plan.iter().enumerate() {
         let layer_out_ptr = unsafe { out_base_ptr.add(idx) };
         let has_next_layer = idx + 1 < num_layers;
-        let next_layer_out_ptr =
-            if has_next_layer { unsafe { out_base_ptr.add(idx + 1) } } else { std::ptr::null_mut() };
-        let next_needs_eq_int = has_next_layer && plan[idx + 1].needs_device_eq_int();
-        let flags = ChainTransitionFlags {
-            do_observe_evals: true,
-            has_next_layer,
-            next_needs_eq_int,
+        let next_layer_out_ptr = if has_next_layer {
+            unsafe { out_base_ptr.add(idx + 1) }
+        } else {
+            std::ptr::null_mut()
         };
+        let next_needs_eq_int = has_next_layer && plan[idx + 1].needs_device_eq_int();
+        let flags =
+            ChainTransitionFlags { do_observe_evals: true, has_next_layer, next_needs_eq_int };
 
         match kind {
             PlannedLayerKind::FusedFresh { d, height } => {
@@ -1854,11 +1855,12 @@ pub(crate) fn try_prove_chained_gkr_circuit<C: FieldChallenger<Felt> + 'static>(
     let stride = std::mem::size_of::<AsyncGkrLayerOutputC>();
     for (idx, &kind) in plan.iter().enumerate() {
         let out: AsyncGkrLayerOutputC = unsafe {
-            std::ptr::read_unaligned(out_bytes.as_ptr().add(idx * stride) as *const AsyncGkrLayerOutputC)
+            std::ptr::read_unaligned(
+                out_bytes.as_ptr().add(idx * stride) as *const AsyncGkrLayerOutputC
+            )
         };
         let (sumcheck_proof, openings) = decode_layer_output(&out, kind.d() + first_k);
-        let [numerator_0, numerator_1, denominator_0, denominator_1] =
-            openings.try_into().unwrap();
+        let [numerator_0, numerator_1, denominator_0, denominator_1] = openings.try_into().unwrap();
         round_proofs.push(LogupGkrRoundProof {
             numerator_0,
             numerator_1,

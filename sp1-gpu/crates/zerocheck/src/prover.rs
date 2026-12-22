@@ -1607,10 +1607,7 @@ where
         == n_prep_padding
         && data.dense_data.main_padding_heights.len() == n_main_padding
     {
-        (
-            data.dense_data.prep_padding_heights.clone(),
-            data.dense_data.main_padding_heights.clone(),
-        )
+        (data.dense_data.prep_padding_heights.clone(), data.dense_data.main_padding_heights.clone())
     } else {
         let column_heights: Vec<u32> = unsafe { data.0.column_heights.copy_into_host_vec() };
         debug_assert_eq!(
@@ -1737,9 +1734,15 @@ fn compute_geq_corrections_uni(
         let sum_from_t = p_lim - p_t;
         let sum_after_t = sum_from_t - eq_t;
         let (az, ao) = if (s.threshold & 1) == 0 {
-            (sum_from_t * s.geq_coefficient + eq_t * s.eq_coefficient, sum_from_t * s.geq_coefficient)
+            (
+                sum_from_t * s.geq_coefficient + eq_t * s.eq_coefficient,
+                sum_from_t * s.geq_coefficient,
+            )
         } else {
-            (sum_after_t * s.geq_coefficient, sum_from_t * s.geq_coefficient + eq_t * s.eq_coefficient)
+            (
+                sum_after_t * s.geq_coefficient,
+                sum_from_t * s.geq_coefficient + eq_t * s.eq_coefficient,
+            )
         };
         let s0 = az;
         let s1 = (ao + ao) - az;
@@ -2357,7 +2360,8 @@ where
     if need_accum_u64 {
         let accum_host: Vec<u64> =
             unsafe { poly.cached_accum_u64.as_ref().unwrap().copy_into_host_vec() };
-        let gpu_totals = reduce_accum_u64_to_ext::<NUM_EVAL_POINT>(&accum_host[..UNI_ACCUM_U64_LEN]);
+        let gpu_totals =
+            reduce_accum_u64_to_ext::<NUM_EVAL_POINT>(&accum_host[..UNI_ACCUM_U64_LEN]);
         for e in 0..NUM_EVAL_POINT {
             totals[e] += gpu_totals[e];
         }
@@ -2665,9 +2669,7 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     } else {
         None
     };
-    let node_partials_ptr = node_partials
-        .as_mut()
-        .map_or(std::ptr::null_mut(), |t| t.as_mut_ptr());
+    let node_partials_ptr = node_partials.as_mut().map_or(std::ptr::null_mut(), |t| t.as_mut_ptr());
 
     // ---- Launch bivariate Sequential chunks (batched JIT + any interpreter tiers) ----
     let total_jit_tiles: u32 = jit_launches.iter().map(|l| l.total_tiles).sum();
@@ -2825,9 +2827,8 @@ pub(crate) fn evaluate_zerocheck_bivariate(
     for e in 0..NUM_NODES {
         node_totals[e] += gpu_node_totals[e];
     }
-    let corner = reduce_accum_u64_to_ext::<NUM_CORNERS>(
-        &accum_host[BIV_NODE_U64_LEN..BIV_TOTAL_U64_LEN],
-    );
+    let corner =
+        reduce_accum_u64_to_ext::<NUM_CORNERS>(&accum_host[BIV_NODE_U64_LEN..BIV_TOTAL_U64_LEN]);
 
     // ---- Assemble the grid ----
     //
@@ -3620,8 +3621,7 @@ where
             for chip in chips.iter() {
                 let w = chip.width();
                 if w > 0 {
-                    let h =
-                        (dense.main_table_index.get(chip.name()).unwrap().poly_size as u32) / 2;
+                    let h = (dense.main_table_index.get(chip.name()).unwrap().poly_size as u32) / 2;
                     heights.resize(heights.len() + w, h);
                 }
             }
@@ -4161,7 +4161,8 @@ mod host_geq_and_accum_tests {
                             % (KB_MOD_U128 as u64)) as u32;
                         let f = Felt::from_canonical_u32(x);
                         limbs[k] += f;
-                        let raw_mont = ((f.as_canonical_u32() as u128 * R_MOD_P) % KB_MOD_U128) as u64;
+                        let raw_mont =
+                            ((f.as_canonical_u32() as u128 * R_MOD_P) % KB_MOD_U128) as u64;
                         bucket_sum += raw_mont;
                     }
                     accum[b * (N * 4) + e * 4 + k] = bucket_sum;
@@ -4209,16 +4210,48 @@ mod host_geq_and_accum_tests {
 
         // Cover even/odd thresholds, t == 0, t >= in_limit, height < 2*row_limit, non-multiple-of-4 height.
         let mut states = vec![
-            VirtualGeqStateC { threshold: 0, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: make_ext(2, 3, 4, 5) },
-            VirtualGeqStateC { threshold: 1, num_vars: 6, geq_coefficient: make_ext(7, 0, 1, 2), eq_coefficient: make_ext(5, 6, 7, 8) },
-            VirtualGeqStateC { threshold: 9, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: make_ext(9, 1, 2, 3) },
-            VirtualGeqStateC { threshold: 10, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: make_ext(4, 5, 6, 7) },
-            VirtualGeqStateC { threshold: 11, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: make_ext(8, 9, 10, 11) },
-            VirtualGeqStateC { threshold: 40, num_vars: 6, geq_coefficient: Ext::one(), eq_coefficient: Ext::zero() },
+            VirtualGeqStateC {
+                threshold: 0,
+                num_vars: 6,
+                geq_coefficient: Ext::one(),
+                eq_coefficient: make_ext(2, 3, 4, 5),
+            },
+            VirtualGeqStateC {
+                threshold: 1,
+                num_vars: 6,
+                geq_coefficient: make_ext(7, 0, 1, 2),
+                eq_coefficient: make_ext(5, 6, 7, 8),
+            },
+            VirtualGeqStateC {
+                threshold: 9,
+                num_vars: 6,
+                geq_coefficient: Ext::one(),
+                eq_coefficient: make_ext(9, 1, 2, 3),
+            },
+            VirtualGeqStateC {
+                threshold: 10,
+                num_vars: 6,
+                geq_coefficient: Ext::one(),
+                eq_coefficient: make_ext(4, 5, 6, 7),
+            },
+            VirtualGeqStateC {
+                threshold: 11,
+                num_vars: 6,
+                geq_coefficient: Ext::one(),
+                eq_coefficient: make_ext(8, 9, 10, 11),
+            },
+            VirtualGeqStateC {
+                threshold: 40,
+                num_vars: 6,
+                geq_coefficient: Ext::one(),
+                eq_coefficient: Ext::zero(),
+            },
         ];
         let heights = [20u32, 18, 22, 32, 14, 16];
-        let pad_adj: Vec<Ext> = (0..states.len()).map(|i| make_ext(10 + i as u32, 20, 30, 40)).collect();
-        let lambdas: Vec<Ext> = (0..states.len()).map(|i| make_ext(100 + i as u32, 200, 300, 400)).collect();
+        let pad_adj: Vec<Ext> =
+            (0..states.len()).map(|i| make_ext(10 + i as u32, 20, 30, 40)).collect();
+        let lambdas: Vec<Ext> =
+            (0..states.len()).map(|i| make_ext(100 + i as u32, 200, 300, 400)).collect();
         let indices: Vec<u32> = (0..states.len() as u32).collect();
 
         // Check bivariate before any fold.
@@ -4231,9 +4264,18 @@ mod host_geq_and_accum_tests {
             &rest,
         );
         const NODES: [(u8, u8); 12] = [
-            (0, 2), (0, 3), (1, 2), (1, 3),
-            (2, 0), (2, 1), (2, 2), (2, 3),
-            (3, 0), (3, 1), (3, 2), (3, 3),
+            (0, 2),
+            (0, 3),
+            (1, 2),
+            (1, 3),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+            (2, 3),
+            (3, 0),
+            (3, 1),
+            (3, 2),
+            (3, 3),
         ];
         let mut ref_biv = [Ext::zero(); 12];
         for &ci_u32 in &indices {
@@ -4303,4 +4345,3 @@ mod host_geq_and_accum_tests {
         }
     }
 }
-

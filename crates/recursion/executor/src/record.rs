@@ -11,9 +11,8 @@ use slop_algebra::{AbstractField, Field, PrimeField32};
 use sp1_hypercube::{air::SP1AirBuilder, InteractionKind, MachineRecord, PROOF_MAX_NUM_PVS};
 
 use crate::{
-    instruction::HintInstr,
-    public_values::RecursionPublicValues,
-    ExtFeltEvent, Instruction, Poseidon2LinearLayerEvent, Poseidon2SBoxEvent, PrefixSumChecksEvent,
+    instruction::HintInstr, public_values::RecursionPublicValues, ExtFeltEvent, Instruction,
+    Poseidon2LinearLayerEvent, Poseidon2SBoxEvent, PrefixSumChecksEvent,
 };
 
 use super::{
@@ -237,9 +236,7 @@ impl<F> AddAssign<&Instruction<F>> for RecursionAirEventCount {
             Instruction::Hint(HintInstr { output_addrs_mults }) => {
                 self.mem_var_events += output_addrs_mults.len()
             }
-            Instruction::HintBits(instr) => {
-                self.mem_var_events += instr.output_addrs_mults.len()
-            }
+            Instruction::HintBits(instr) => self.mem_var_events += instr.output_addrs_mults.len(),
             Instruction::HintExt2Felts(instr) => {
                 self.mem_var_events += instr.output_addrs_mults.len()
             }

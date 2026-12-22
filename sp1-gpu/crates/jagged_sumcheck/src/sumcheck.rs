@@ -6,10 +6,11 @@ use sp1_gpu_cudart::{
     sys::kernels::{
         jagged_fold_eq_z_row_2, jagged_four_round_fix_and_sum,
         jagged_four_round_fix_and_two_round_sum, jagged_four_round_sum_as_poly_factored,
-        jagged_short_blocks_after_two, jagged_step_two_round_duplex, jagged_sumcheck_fused_tail_duplex,
-        jagged_sumcheck_fused_tail_duplex_from_state, jagged_two_round_fix_and_sum,
-        jagged_two_round_sum_after_two, jagged_two_round_sum_after_two_factored,
-        jagged_two_round_sum_as_poly, jagged_two_round_sum_as_poly_factored,
+        jagged_short_blocks_after_two, jagged_step_two_round_duplex,
+        jagged_sumcheck_fused_tail_duplex, jagged_sumcheck_fused_tail_duplex_from_state,
+        jagged_two_round_fix_and_sum, jagged_two_round_sum_after_two,
+        jagged_two_round_sum_after_two_factored, jagged_two_round_sum_as_poly,
+        jagged_two_round_sum_as_poly_factored,
         mle_fix_last_variable_koala_bear_ext_ext_zero_padding,
         padded_hadamard_fix1_and_two_round_sum_dev_alpha,
         padded_hadamard_fix2_and_two_round_sum_dev_alpha, padded_hadamard_fix_and_sum,
@@ -1186,9 +1187,8 @@ fn finish_from_four_round_duplex(
     }
 
     let host_bytes = unsafe { out_bytes.copy_into_host_vec() };
-    let out: JaggedFusedTailOutputC = unsafe {
-        std::ptr::read_unaligned(host_bytes.as_ptr() as *const JaggedFusedTailOutputC)
-    };
+    let out: JaggedFusedTailOutputC =
+        unsafe { std::ptr::read_unaligned(host_bytes.as_ptr() as *const JaggedFusedTailOutputC) };
     if prefix_snapshot != 0 || snapshot_round >= 0 {
         unsafe {
             stacked_evals.set_len(out.snapshot_len as usize);
@@ -1520,8 +1520,13 @@ where
                     )
                     .unwrap();
                     let num_blocks_u32 = grid_x as u32;
-                    let step_args =
-                        args!(partials.as_ptr(), num_blocks_u32, round_offset, d_state_ptr, out_ptr);
+                    let step_args = args!(
+                        partials.as_ptr(),
+                        num_blocks_u32,
+                        round_offset,
+                        d_state_ptr,
+                        out_ptr
+                    );
                     task.launch_kernel(
                         jagged_step_two_round_duplex(),
                         1usize,
@@ -1688,12 +1693,14 @@ where
             let rem_rounds = num_variables as usize - sc_round;
             let prefix_snapshot: u32 =
                 if !stacked_snapshotted && log_stacking_height + 1 == sc_round { 1 } else { 0 };
-            let snapshot_round: i32 =
-                if !stacked_snapshotted && prefix_snapshot == 0 && log_stacking_height >= sc_round {
-                    (log_stacking_height - sc_round) as i32
-                } else {
-                    -1
-                };
+            let snapshot_round: i32 = if !stacked_snapshotted
+                && prefix_snapshot == 0
+                && log_stacking_height >= sc_round
+            {
+                (log_stacking_height - sc_round) as i32
+            } else {
+                -1
+            };
             let stacked_ptr = if prefix_snapshot != 0 || snapshot_round >= 0 {
                 stacked_evals.as_mut_ptr()
             } else {
@@ -2131,10 +2138,7 @@ mod tests {
                 assert_eq!(proof_opt.point_and_eval, proof_ref.point_and_eval);
                 assert_eq!(evals_opt, evals_ref);
                 assert_eq!(stacked_opt.to_host().unwrap(), stacked_ref.to_host().unwrap());
-                assert_eq!(
-                    ch_opt.sample_ext_element::<Ext>(),
-                    ch_ref.sample_ext_element::<Ext>()
-                );
+                assert_eq!(ch_opt.sample_ext_element::<Ext>(), ch_ref.sample_ext_element::<Ext>());
             }
         })
         .unwrap();

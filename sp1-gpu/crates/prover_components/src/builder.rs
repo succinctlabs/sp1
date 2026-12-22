@@ -124,8 +124,8 @@ pub async fn cuda_worker_builder_with_machine(
         // on >= 28 GiB GPUs so cached normalize setups do not trigger a reserve cliff).
         ProverSemaphore::with_trace_budget(DEVICE_PERMITS, || {
             static HIGH_VRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let high_vram =
-                *HIGH_VRAM.get_or_init(|| cuda_memory_info().is_ok_and(|(_, t)| t >= 28usize << 30));
+            let high_vram = *HIGH_VRAM
+                .get_or_init(|| cuda_memory_info().is_ok_and(|(_, t)| t >= 28usize << 30));
             cuda_pool_available_memory().map_or(0, |available| {
                 let reserve = if high_vram { 3usize << 30 } else { available / 8 };
                 available.saturating_sub(reserve) / DEVICE_PERMITS as usize

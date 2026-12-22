@@ -340,11 +340,8 @@ fn launch_fri_transpose_and_hash_bottom5<D: Copy + Send + Sync + 'static>(
     let out_log_h = out_half_h.ilog2() as usize;
     let stored_height = out_log_h - MERKLE_TRUNCATED_LEVELS;
     let mut leaves = Tensor::<Felt, TaskScope>::with_sizes_in([8, out_half_h], scope.clone());
-    let mut tree = MerkleTree::<D, TaskScope>::uninit_truncated(
-        out_log_h,
-        stored_height,
-        scope.clone(),
-    );
+    let mut tree =
+        MerkleTree::<D, TaskScope>::uninit_truncated(out_log_h, stored_height, scope.clone());
     unsafe {
         leaves.assume_init();
         tree.assume_init();
@@ -394,11 +391,8 @@ fn launch_fri_fold_and_hash_bottom5_dev_beta<D: Copy + Send + Sync + 'static>(
     let out_log_h = (log_in_half_h - 1) as usize;
     let stored_height = out_log_h - MERKLE_TRUNCATED_LEVELS;
     let mut leaves_out = Tensor::<Felt, TaskScope>::with_sizes_in([8, out_half_h], scope.clone());
-    let mut tree = MerkleTree::<D, TaskScope>::uninit_truncated(
-        out_log_h,
-        stored_height,
-        scope.clone(),
-    );
+    let mut tree =
+        MerkleTree::<D, TaskScope>::uninit_truncated(out_log_h, stored_height, scope.clone());
     unsafe {
         leaves_out.assume_init();
         tree.assume_init();
@@ -1084,7 +1078,8 @@ where
             // Zero-sync async BaseFold FRI path: chains all large rounds + Merkle commits +
             // warp-16 duplex steps + dev-beta folds directly into `basefoldFusedFriTailDuplexFromState`
             // with ONE host sync at the very end of the commit phase.
-            let final_log_h = (output_codeword_size.ilog2() as usize).saturating_sub(num_rounds - 1);
+            let final_log_h =
+                (output_codeword_size.ilog2() as usize).saturating_sub(num_rounds - 1);
             let async_inv_coords = if can_fuse_tail_type
                 && !starts_in_tail
                 && num_rounds <= FRI_ASYNC_MAX_ROUNDS
@@ -1120,11 +1115,8 @@ where
                 unsafe {
                     let block_dim = 256usize;
                     let grid_dim = output_codeword_size.div_ceil(block_dim);
-                    let args = args!(
-                        codeword_batch.as_ptr(),
-                        leaves.as_mut_ptr(),
-                        output_codeword_size
-                    );
+                    let args =
+                        args!(codeword_batch.as_ptr(), leaves.as_mut_ptr(), output_codeword_size);
                     leaves.assume_init();
                     scope
                         .launch_kernel(
@@ -1145,43 +1137,274 @@ where
                     .downcast_mut::<KoalaBearDuplexChallenger>()
                     .unwrap();
                 let (hasher, _) = SP1GlobalContext::default_hasher_and_compressor();
-                        let init_header = FriAsyncHeader {
-                            challenger: PackedDuplexState::from_challenger(duplex_ch),
-                            _pad: [0, 0],
-                            claim: current_batched_eval_claim,
-                        };
-                        let mut state_dev =
-                            Buffer::<FriAsyncState, TaskScope>::with_capacity_in(1, scope.clone());
-                        let mut block_sums_buf =
-                            Buffer::<Ext, TaskScope>::with_capacity_in(128, scope.clone());
-                        unsafe {
-                            state_dev.assume_init();
-                            block_sums_buf.assume_init();
+                let init_header = FriAsyncHeader {
+                    challenger: PackedDuplexState::from_challenger(duplex_ch),
+                    _pad: [0, 0],
+                    claim: current_batched_eval_claim,
+                };
+                let mut state_dev =
+                    Buffer::<FriAsyncState, TaskScope>::with_capacity_in(1, scope.clone());
+                let mut block_sums_buf =
+                    Buffer::<Ext, TaskScope>::with_capacity_in(128, scope.clone());
+                unsafe {
+                    state_dev.assume_init();
+                    block_sums_buf.assume_init();
+                }
+                let state_ptr = state_dev.as_mut_ptr();
+                let cur_beta_ptr = unsafe { std::ptr::addr_of!((*state_ptr).cur_beta) };
+                let cur_half_beta_ptr = unsafe { std::ptr::addr_of!((*state_ptr).cur_half_beta) };
+
+                let mut cur_grid_dim =
+                    enqueue_dot_even_ext_into(&current_mle, &current_eq, &mut block_sums_buf);
+                let mut large_trees: Vec<(MerkleTree<GC::Digest, TaskScope>, usize)> = Vec::new();
+                let mut tail_leaves: Vec<Tensor<Felt, TaskScope>> = Vec::new();
+                let mut tail_trees: Vec<(MerkleTree<GC::Digest, TaskScope>, usize)> = Vec::new();
+
+                for round_idx in 0..num_rounds {
+                    let rem_rounds = num_rounds - round_idx;
+                    let in_half_h = current_leaves.sizes()[1];
+                    let eq_len = current_eq.total_len();
+                    let init_log_h = in_half_h.ilog2() as usize;
+                    if rem_rounds <= FRI_TAIL_MAX_ROUNDS
+                        && in_half_h <= FRI_TAIL_MAX_LEAVES_H
+                        && eq_len <= FRI_TAIL_MAX_EQ_LEN
+                        && init_log_h < MIN_TRUNCATED_HEIGHT
+                    {
+                        tail_leaves.reserve(rem_rounds);
+                        tail_leaves.push(current_leaves);
+                        for r in 1..rem_rounds {
+                            let mut t = Tensor::<Felt, TaskScope>::with_sizes_in(
+                                [8, in_half_h >> r],
+                                scope.clone(),
+                            );
+                            unsafe {
+                                t.assume_init();
+                            }
+                            tail_leaves.push(t);
                         }
-                        let state_ptr = state_dev.as_mut_ptr();
-                        let cur_beta_ptr = unsafe { std::ptr::addr_of!((*state_ptr).cur_beta) };
-                        let cur_half_beta_ptr =
-                            unsafe { std::ptr::addr_of!((*state_ptr).cur_half_beta) };
+                        tail_trees.reserve(rem_rounds);
+                        for r in 0..rem_rounds {
+                            let log_h_r = init_log_h - r;
+                            let mut tree =
+                                MerkleTree::<GC::Digest, TaskScope>::uninit(log_h_r, scope.clone());
+                            unsafe {
+                                tree.assume_init();
+                            }
+                            tail_trees.push((tree, log_h_r));
+                        }
 
-                        let mut cur_grid_dim =
-                            enqueue_dot_even_ext_into(&current_mle, &current_eq, &mut block_sums_buf);
-                        let mut large_trees: Vec<(MerkleTree<GC::Digest, TaskScope>, usize)> =
-                            Vec::new();
-                        let mut tail_leaves: Vec<Tensor<Felt, TaskScope>> = Vec::new();
-                        let mut tail_trees: Vec<(MerkleTree<GC::Digest, TaskScope>, usize)> =
-                            Vec::new();
+                        let mut bufs = FriTailRoundBufs {
+                            leaves_ptrs: [std::ptr::null_mut(); FRI_TAIL_MAX_ROUNDS],
+                            digests_ptrs: [std::ptr::null_mut(); FRI_TAIL_MAX_ROUNDS],
+                            inv_last_coords: [Ext::zero(); FRI_TAIL_MAX_ROUNDS],
+                            meta_hashes: [[Felt::zero(); 8]; FRI_TAIL_MAX_ROUNDS],
+                        };
+                        for r in 0..rem_rounds {
+                            bufs.leaves_ptrs[r] = tail_leaves[r].as_mut_ptr();
+                            bufs.digests_ptrs[r] =
+                                tail_trees[r].0.digests.as_mut_ptr() as *mut Felt;
+                            bufs.inv_last_coords[r] = inv_coords_all[round_idx + r];
+                            bufs.meta_hashes[r] = hasher.hash_iter([
+                                Felt::from_canonical_usize(init_log_h - r),
+                                Felt::from_canonical_usize(8),
+                            ]);
+                        }
+                        unsafe {
+                            let init_eq_len_u32 = eq_len as u32;
+                            let init_log_h_u32 = init_log_h as u32;
+                            let num_rounds_u32 = rem_rounds as u32;
+                            let round_offset_u32 = round_idx as u32;
+                            let args = args!(
+                                bufs,
+                                current_mle.as_ptr(),
+                                current_eq.as_ptr(),
+                                init_eq_len_u32,
+                                init_log_h_u32,
+                                num_rounds_u32,
+                                round_offset_u32,
+                                state_ptr
+                            );
+                            scope
+                                .launch_kernel(
+                                    basefold_fused_fri_tail_duplex_from_state_kernel(),
+                                    1usize,
+                                    512usize,
+                                    &args,
+                                    0,
+                                )
+                                .unwrap();
+                        }
+                        break;
+                    }
 
-                        for round_idx in 0..num_rounds {
-                            let rem_rounds = num_rounds - round_idx;
-                            let in_half_h = current_leaves.sizes()[1];
-                            let eq_len = current_eq.total_len();
-                            let init_log_h = in_half_h.ilog2() as usize;
-                            if rem_rounds <= FRI_TAIL_MAX_ROUNDS
-                                && in_half_h <= FRI_TAIL_MAX_LEAVES_H
-                                && eq_len <= FRI_TAIL_MAX_EQ_LEN
-                                && init_log_h < MIN_TRUNCATED_HEIGHT
+                    let meta_hash = FriMetaHash {
+                        h: hasher.hash_iter([
+                            Felt::from_canonical_usize(init_log_h),
+                            Felt::from_canonical_usize(8),
+                        ]),
+                    };
+                    let tree = if let Some(mut tree) = prehashed_tree.take() {
+                        let fused_top = self
+                            .tcs_prover
+                            .enqueue_compress_multi_to_top(&mut tree)
+                            .map_err(BasefoldProverError::CommitPhaseError)?;
+                        debug_assert!(fused_top >= 1 && fused_top <= 10);
+                        let start_layer = fused_top - 1;
+                        let block_dim = if start_layer >= 7 {
+                            256usize
+                        } else if start_layer >= 2 {
+                            128usize
+                        } else {
+                            32usize << start_layer
+                        };
+                        unsafe {
+                            let start_layer_u32 = start_layer as u32;
+                            let num_blocks_u32 = cur_grid_dim as u32;
+                            let round_idx_u32 = round_idx as u32;
+                            let args = args!(
+                                tree.digests.as_mut_ptr(),
+                                start_layer_u32,
+                                block_sums_buf.as_ptr(),
+                                num_blocks_u32,
+                                inv_coords_all[round_idx],
+                                meta_hash,
+                                round_idx_u32,
+                                init_header,
+                                state_ptr
+                            );
+                            scope
+                                .launch_kernel(
+                                    basefold_fri_compress_top_and_step_duplex_kernel(),
+                                    1usize,
+                                    block_dim,
+                                    &args,
+                                    0,
+                                )
+                                .unwrap();
+                        }
+                        tree
+                    } else {
+                        let tree = self
+                            .tcs_prover
+                            .enqueue_commit_tensors(&current_leaves)
+                            .map_err(BasefoldProverError::CommitPhaseError)?;
+                        unsafe {
+                            let num_blocks_u32 = cur_grid_dim as u32;
+                            let round_idx_u32 = round_idx as u32;
+                            let raw_root_ptr = tree.digests.as_ptr() as *const Felt;
+                            let args = args!(
+                                block_sums_buf.as_ptr(),
+                                num_blocks_u32,
+                                raw_root_ptr,
+                                inv_coords_all[round_idx],
+                                meta_hash,
+                                round_idx_u32,
+                                init_header,
+                                state_ptr
+                            );
+                            scope
+                                .launch_kernel(
+                                    basefold_fri_step_duplex_kernel(),
+                                    1usize,
+                                    128usize,
+                                    &args,
+                                    0,
+                                )
+                                .unwrap();
+                        }
+                        tree
+                    };
+                    large_trees.push((tree, init_log_h));
+
+                    let (next_mle, next_eq, next_grid_dim) =
+                        enqueue_fold_mle_eq_and_dot_even_dev_beta_into(
+                            &current_mle,
+                            &current_eq,
+                            cur_beta_ptr,
+                            &mut block_sums_buf,
+                        );
+                    let next_leaves = if round_idx + 1 < num_rounds
+                        && MERKLE_TRUNCATED_LEVELS == 5
+                        && init_log_h > MIN_TRUNCATED_HEIGHT
+                    {
+                        let (leaves_out, next_tree) = launch_fri_fold_and_hash_bottom5_dev_beta::<
+                            GC::Digest,
+                        >(
+                            &current_leaves, cur_half_beta_ptr
+                        );
+                        prehashed_tree = Some(next_tree);
+                        leaves_out
+                    } else {
+                        fold_leaves_to_leaves_dev_beta(&current_leaves, cur_half_beta_ptr)
+                    };
+                    commit_phase_values.push(current_leaves);
+                    current_mle = next_mle;
+                    current_eq = next_eq;
+                    cur_grid_dim = next_grid_dim;
+                    current_leaves = next_leaves;
+                }
+
+                let state = unsafe { state_dev.copy_into_host_vec() }[0];
+                state.challenger.write_back(duplex_ch);
+                let large_count = large_trees.len();
+                for (r, (tree_r, log_h_r)) in large_trees.into_iter().enumerate() {
+                    univariate_messages.push([state.uni_zero[r], state.uni_one[r]]);
+                    let comp_root: GC::Digest =
+                        unsafe { std::mem::transmute_copy(&state.fri_commitments[r]) };
+                    let raw_root: GC::Digest =
+                        unsafe { std::mem::transmute_copy(&state.raw_roots[r]) };
+                    fri_commitments.push(comp_root);
+                    commit_phase_data.push((tree_r, raw_root, log_h_r, 8));
+                }
+                for (t_idx, (leaves_r, (tree_r, log_h_r))) in
+                    tail_leaves.into_iter().zip(tail_trees).enumerate()
+                {
+                    let r = large_count + t_idx;
+                    univariate_messages.push([state.uni_zero[r], state.uni_one[r]]);
+                    let comp_root: GC::Digest =
+                        unsafe { std::mem::transmute_copy(&state.fri_commitments[r]) };
+                    let raw_root: GC::Digest =
+                        unsafe { std::mem::transmute_copy(&state.raw_roots[r]) };
+                    fri_commitments.push(comp_root);
+                    commit_phase_data.push((tree_r, raw_root, log_h_r, 8));
+                    commit_phase_values.push(leaves_r);
+                }
+                state.final_poly
+            } else {
+                let mut pending_zero_sums = if starts_in_tail {
+                    None
+                } else {
+                    Some(enqueue_dot_even_ext(&current_mle, &current_eq))
+                };
+
+                let mut final_poly_opt = None;
+                for round_idx in 0..num_rounds {
+                    let rem_rounds = num_rounds - round_idx;
+                    let in_half_h = current_leaves.sizes()[1];
+                    let eq_len = current_eq.total_len();
+                    let init_log_h = in_half_h.ilog2() as usize;
+                    if can_fuse_tail_type
+                        && rem_rounds <= FRI_TAIL_MAX_ROUNDS
+                        && in_half_h <= FRI_TAIL_MAX_LEAVES_H
+                        && eq_len <= FRI_TAIL_MAX_EQ_LEN
+                        && init_log_h < MIN_TRUNCATED_HEIGHT
+                        && current_leaves.sizes()[0] == 8
+                    {
+                        let mut tmp_point = eval_point.clone();
+                        let inv_coords_opt: Option<Vec<Ext>> = (0..rem_rounds)
+                            .map(|_| tmp_point.remove_last_coordinate().try_inverse())
+                            .collect();
+                        if let (Some(inv_coords), Some(duplex_ch)) = (
+                            inv_coords_opt,
+                            (challenger as &mut dyn Any)
+                                .downcast_mut::<KoalaBearDuplexChallenger>(),
+                        ) {
+                            if duplex_ch.input_buffer.len() < 8
+                                && duplex_ch.output_buffer.len() <= 8
                             {
-                                tail_leaves.reserve(rem_rounds);
+                                drop(pending_zero_sums.take());
+                                let mut tail_leaves: Vec<Tensor<Felt, TaskScope>> =
+                                    Vec::with_capacity(rem_rounds);
                                 tail_leaves.push(current_leaves);
                                 for r in 1..rem_rounds {
                                     let mut t = Tensor::<Felt, TaskScope>::with_sizes_in(
@@ -1193,19 +1416,20 @@ where
                                     }
                                     tail_leaves.push(t);
                                 }
-                                tail_trees.reserve(rem_rounds);
+                                let mut tail_trees: Vec<MerkleTree<GC::Digest, TaskScope>> =
+                                    Vec::with_capacity(rem_rounds);
                                 for r in 0..rem_rounds {
-                                    let log_h_r = init_log_h - r;
                                     let mut tree = MerkleTree::<GC::Digest, TaskScope>::uninit(
-                                        log_h_r,
+                                        init_log_h - r,
                                         scope.clone(),
                                     );
                                     unsafe {
                                         tree.assume_init();
                                     }
-                                    tail_trees.push((tree, log_h_r));
+                                    tail_trees.push(tree);
                                 }
 
+                                let (hasher, _) = SP1GlobalContext::default_hasher_and_compressor();
                                 let mut bufs = FriTailRoundBufs {
                                     leaves_ptrs: [std::ptr::null_mut(); FRI_TAIL_MAX_ROUNDS],
                                     digests_ptrs: [std::ptr::null_mut(); FRI_TAIL_MAX_ROUNDS],
@@ -1215,18 +1439,25 @@ where
                                 for r in 0..rem_rounds {
                                     bufs.leaves_ptrs[r] = tail_leaves[r].as_mut_ptr();
                                     bufs.digests_ptrs[r] =
-                                        tail_trees[r].0.digests.as_mut_ptr() as *mut Felt;
-                                    bufs.inv_last_coords[r] = inv_coords_all[round_idx + r];
+                                        tail_trees[r].digests.as_mut_ptr() as *mut Felt;
+                                    bufs.inv_last_coords[r] = inv_coords[r];
                                     bufs.meta_hashes[r] = hasher.hash_iter([
                                         Felt::from_canonical_usize(init_log_h - r),
                                         Felt::from_canonical_usize(8),
                                     ]);
                                 }
+
+                                let init_ch = PackedDuplexState::from_challenger(duplex_ch);
+                                let mut out_dev =
+                                    Buffer::<FriTailOutput, TaskScope>::with_capacity_in(
+                                        1,
+                                        scope.clone(),
+                                    );
                                 unsafe {
+                                    out_dev.assume_init();
                                     let init_eq_len_u32 = eq_len as u32;
                                     let init_log_h_u32 = init_log_h as u32;
                                     let num_rounds_u32 = rem_rounds as u32;
-                                    let round_offset_u32 = round_idx as u32;
                                     let args = args!(
                                         bufs,
                                         current_mle.as_ptr(),
@@ -1234,12 +1465,13 @@ where
                                         init_eq_len_u32,
                                         init_log_h_u32,
                                         num_rounds_u32,
-                                        round_offset_u32,
-                                        state_ptr
+                                        current_batched_eval_claim,
+                                        init_ch,
+                                        out_dev.as_mut_ptr()
                                     );
                                     scope
                                         .launch_kernel(
-                                            basefold_fused_fri_tail_duplex_from_state_kernel(),
+                                            basefold_fused_fri_tail_duplex_kernel(),
                                             1usize,
                                             512usize,
                                             &args,
@@ -1247,311 +1479,71 @@ where
                                         )
                                         .unwrap();
                                 }
+                                let out = unsafe { out_dev.copy_into_host_vec() }[0];
+                                out.challenger.write_back(duplex_ch);
+                                for (r, (leaves_r, tree_r)) in
+                                    tail_leaves.into_iter().zip(tail_trees).enumerate()
+                                {
+                                    univariate_messages.push([out.uni_zero[r], out.uni_one[r]]);
+                                    let comp_root: GC::Digest = unsafe {
+                                        std::mem::transmute_copy(&out.fri_commitments[r])
+                                    };
+                                    let raw_root: GC::Digest =
+                                        unsafe { std::mem::transmute_copy(&out.raw_roots[r]) };
+                                    fri_commitments.push(comp_root);
+                                    commit_phase_data.push((tree_r, raw_root, init_log_h - r, 8));
+                                    commit_phase_values.push(leaves_r);
+                                }
+                                final_poly_opt = Some(out.final_poly);
                                 break;
                             }
-
-                            let meta_hash = FriMetaHash {
-                                h: hasher.hash_iter([
-                                    Felt::from_canonical_usize(init_log_h),
-                                    Felt::from_canonical_usize(8),
-                                ]),
-                            };
-                            let tree = if let Some(mut tree) = prehashed_tree.take() {
-                                let fused_top = self
-                                    .tcs_prover
-                                    .enqueue_compress_multi_to_top(&mut tree)
-                                    .map_err(BasefoldProverError::CommitPhaseError)?;
-                                debug_assert!(fused_top >= 1 && fused_top <= 10);
-                                let start_layer = fused_top - 1;
-                                let block_dim = if start_layer >= 7 {
-                                    256usize
-                                } else if start_layer >= 2 {
-                                    128usize
-                                } else {
-                                    32usize << start_layer
-                                };
-                                unsafe {
-                                    let start_layer_u32 = start_layer as u32;
-                                    let num_blocks_u32 = cur_grid_dim as u32;
-                                    let round_idx_u32 = round_idx as u32;
-                                    let args = args!(
-                                        tree.digests.as_mut_ptr(),
-                                        start_layer_u32,
-                                        block_sums_buf.as_ptr(),
-                                        num_blocks_u32,
-                                        inv_coords_all[round_idx],
-                                        meta_hash,
-                                        round_idx_u32,
-                                        init_header,
-                                        state_ptr
-                                    );
-                                    scope
-                                        .launch_kernel(
-                                            basefold_fri_compress_top_and_step_duplex_kernel(),
-                                            1usize,
-                                            block_dim,
-                                            &args,
-                                            0,
-                                        )
-                                        .unwrap();
-                                }
-                                tree
-                            } else {
-                                let tree = self
-                                    .tcs_prover
-                                    .enqueue_commit_tensors(&current_leaves)
-                                    .map_err(BasefoldProverError::CommitPhaseError)?;
-                                unsafe {
-                                    let num_blocks_u32 = cur_grid_dim as u32;
-                                    let round_idx_u32 = round_idx as u32;
-                                    let raw_root_ptr = tree.digests.as_ptr() as *const Felt;
-                                    let args = args!(
-                                        block_sums_buf.as_ptr(),
-                                        num_blocks_u32,
-                                        raw_root_ptr,
-                                        inv_coords_all[round_idx],
-                                        meta_hash,
-                                        round_idx_u32,
-                                        init_header,
-                                        state_ptr
-                                    );
-                                    scope
-                                        .launch_kernel(
-                                            basefold_fri_step_duplex_kernel(),
-                                            1usize,
-                                            128usize,
-                                            &args,
-                                            0,
-                                        )
-                                        .unwrap();
-                                }
-                                tree
-                            };
-                            large_trees.push((tree, init_log_h));
-
-                            let (next_mle, next_eq, next_grid_dim) =
-                                enqueue_fold_mle_eq_and_dot_even_dev_beta_into(
-                                    &current_mle,
-                                    &current_eq,
-                                    cur_beta_ptr,
-                                    &mut block_sums_buf,
-                                );
-                            let next_leaves = if round_idx + 1 < num_rounds
-                                && MERKLE_TRUNCATED_LEVELS == 5
-                                && init_log_h > MIN_TRUNCATED_HEIGHT
-                            {
-                                let (leaves_out, next_tree) =
-                                    launch_fri_fold_and_hash_bottom5_dev_beta::<GC::Digest>(
-                                        &current_leaves,
-                                        cur_half_beta_ptr,
-                                    );
-                                prehashed_tree = Some(next_tree);
-                                leaves_out
-                            } else {
-                                fold_leaves_to_leaves_dev_beta(&current_leaves, cur_half_beta_ptr)
-                            };
-                            commit_phase_values.push(current_leaves);
-                            current_mle = next_mle;
-                            current_eq = next_eq;
-                            cur_grid_dim = next_grid_dim;
-                            current_leaves = next_leaves;
-                        }
-
-                        let state = unsafe { state_dev.copy_into_host_vec() }[0];
-                        state.challenger.write_back(duplex_ch);
-                        let large_count = large_trees.len();
-                        for (r, (tree_r, log_h_r)) in large_trees.into_iter().enumerate() {
-                            univariate_messages.push([state.uni_zero[r], state.uni_one[r]]);
-                            let comp_root: GC::Digest =
-                                unsafe { std::mem::transmute_copy(&state.fri_commitments[r]) };
-                            let raw_root: GC::Digest =
-                                unsafe { std::mem::transmute_copy(&state.raw_roots[r]) };
-                            fri_commitments.push(comp_root);
-                            commit_phase_data.push((tree_r, raw_root, log_h_r, 8));
-                        }
-                        for (t_idx, (leaves_r, (tree_r, log_h_r))) in
-                            tail_leaves.into_iter().zip(tail_trees).enumerate()
-                        {
-                            let r = large_count + t_idx;
-                            univariate_messages.push([state.uni_zero[r], state.uni_one[r]]);
-                            let comp_root: GC::Digest =
-                                unsafe { std::mem::transmute_copy(&state.fri_commitments[r]) };
-                            let raw_root: GC::Digest =
-                                unsafe { std::mem::transmute_copy(&state.raw_roots[r]) };
-                            fri_commitments.push(comp_root);
-                            commit_phase_data.push((tree_r, raw_root, log_h_r, 8));
-                            commit_phase_values.push(leaves_r);
-                        }
-                        state.final_poly
-            } else {
-            let mut pending_zero_sums = if starts_in_tail {
-                None
-            } else {
-                Some(enqueue_dot_even_ext(&current_mle, &current_eq))
-            };
-
-            let mut final_poly_opt = None;
-            for round_idx in 0..num_rounds {
-                let rem_rounds = num_rounds - round_idx;
-                let in_half_h = current_leaves.sizes()[1];
-                let eq_len = current_eq.total_len();
-                let init_log_h = in_half_h.ilog2() as usize;
-                if can_fuse_tail_type
-                    && rem_rounds <= FRI_TAIL_MAX_ROUNDS
-                    && in_half_h <= FRI_TAIL_MAX_LEAVES_H
-                    && eq_len <= FRI_TAIL_MAX_EQ_LEN
-                    && init_log_h < MIN_TRUNCATED_HEIGHT
-                    && current_leaves.sizes()[0] == 8
-                {
-                    let mut tmp_point = eval_point.clone();
-                    let inv_coords_opt: Option<Vec<Ext>> = (0..rem_rounds)
-                        .map(|_| tmp_point.remove_last_coordinate().try_inverse())
-                        .collect();
-                    if let (Some(inv_coords), Some(duplex_ch)) = (
-                        inv_coords_opt,
-                        (challenger as &mut dyn Any).downcast_mut::<KoalaBearDuplexChallenger>(),
-                    ) {
-                        if duplex_ch.input_buffer.len() < 8 && duplex_ch.output_buffer.len() <= 8 {
-                            drop(pending_zero_sums.take());
-                            let mut tail_leaves: Vec<Tensor<Felt, TaskScope>> =
-                                Vec::with_capacity(rem_rounds);
-                            tail_leaves.push(current_leaves);
-                            for r in 1..rem_rounds {
-                                let mut t = Tensor::<Felt, TaskScope>::with_sizes_in(
-                                    [8, in_half_h >> r],
-                                    scope.clone(),
-                                );
-                                unsafe {
-                                    t.assume_init();
-                                }
-                                tail_leaves.push(t);
-                            }
-                            let mut tail_trees: Vec<MerkleTree<GC::Digest, TaskScope>> =
-                                Vec::with_capacity(rem_rounds);
-                            for r in 0..rem_rounds {
-                                let mut tree = MerkleTree::<GC::Digest, TaskScope>::uninit(
-                                    init_log_h - r,
-                                    scope.clone(),
-                                );
-                                unsafe {
-                                    tree.assume_init();
-                                }
-                                tail_trees.push(tree);
-                            }
-
-                            let (hasher, _) = SP1GlobalContext::default_hasher_and_compressor();
-                            let mut bufs = FriTailRoundBufs {
-                                leaves_ptrs: [std::ptr::null_mut(); FRI_TAIL_MAX_ROUNDS],
-                                digests_ptrs: [std::ptr::null_mut(); FRI_TAIL_MAX_ROUNDS],
-                                inv_last_coords: [Ext::zero(); FRI_TAIL_MAX_ROUNDS],
-                                meta_hashes: [[Felt::zero(); 8]; FRI_TAIL_MAX_ROUNDS],
-                            };
-                            for r in 0..rem_rounds {
-                                bufs.leaves_ptrs[r] = tail_leaves[r].as_mut_ptr();
-                                bufs.digests_ptrs[r] =
-                                    tail_trees[r].digests.as_mut_ptr() as *mut Felt;
-                                bufs.inv_last_coords[r] = inv_coords[r];
-                                bufs.meta_hashes[r] = hasher.hash_iter([
-                                    Felt::from_canonical_usize(init_log_h - r),
-                                    Felt::from_canonical_usize(8),
-                                ]);
-                            }
-
-                            let init_ch = PackedDuplexState::from_challenger(duplex_ch);
-                            let mut out_dev = Buffer::<FriTailOutput, TaskScope>::with_capacity_in(
-                                1,
-                                scope.clone(),
-                            );
-                            unsafe {
-                                out_dev.assume_init();
-                                let init_eq_len_u32 = eq_len as u32;
-                                let init_log_h_u32 = init_log_h as u32;
-                                let num_rounds_u32 = rem_rounds as u32;
-                                let args = args!(
-                                    bufs,
-                                    current_mle.as_ptr(),
-                                    current_eq.as_ptr(),
-                                    init_eq_len_u32,
-                                    init_log_h_u32,
-                                    num_rounds_u32,
-                                    current_batched_eval_claim,
-                                    init_ch,
-                                    out_dev.as_mut_ptr()
-                                );
-                                scope
-                                    .launch_kernel(
-                                        basefold_fused_fri_tail_duplex_kernel(),
-                                        1usize,
-                                        512usize,
-                                        &args,
-                                        0,
-                                    )
-                                    .unwrap();
-                            }
-                            let out = unsafe { out_dev.copy_into_host_vec() }[0];
-                            out.challenger.write_back(duplex_ch);
-                            for (r, (leaves_r, tree_r)) in
-                                tail_leaves.into_iter().zip(tail_trees).enumerate()
-                            {
-                                univariate_messages.push([out.uni_zero[r], out.uni_one[r]]);
-                                let comp_root: GC::Digest =
-                                    unsafe { std::mem::transmute_copy(&out.fri_commitments[r]) };
-                                let raw_root: GC::Digest =
-                                    unsafe { std::mem::transmute_copy(&out.raw_roots[r]) };
-                                fri_commitments.push(comp_root);
-                                commit_phase_data.push((tree_r, raw_root, init_log_h - r, 8));
-                                commit_phase_values.push(leaves_r);
-                            }
-                            final_poly_opt = Some(out.final_poly);
-                            break;
                         }
                     }
+
+                    let last_coord = eval_point.remove_last_coordinate();
+                    let cur_zero_sums = pending_zero_sums
+                        .take()
+                        .unwrap_or_else(|| enqueue_dot_even_ext(&current_mle, &current_eq));
+
+                    // Commit current_leaves first so its root readback serves as the single GPU sync
+                    // for both the Merkle commitment and cur_zero_sums.
+                    let (commitment, round_prover_data) = self
+                        .tcs_prover
+                        .commit_tensors(&current_leaves)
+                        .map_err(BasefoldProverError::CommitPhaseError)?;
+
+                    let zero_val: GC::EF =
+                        unsafe { cur_zero_sums.copy_into_host_vec() }.into_iter().sum();
+                    let one_val = (current_batched_eval_claim - zero_val) / last_coord + zero_val;
+                    let uni_poly = [zero_val, one_val];
+                    univariate_messages.push(uni_poly);
+
+                    // Observe univariate message first, then commitment, matching exact transcript order.
+                    uni_poly.iter().for_each(|elem| challenger.observe_ext_element(*elem));
+                    CanObserve::<GC::Digest>::observe(challenger, commitment);
+
+                    let beta: GC::EF = challenger.sample_ext_element();
+                    fri_commitments.push(commitment);
+                    commit_phase_data.push(round_prover_data);
+                    current_batched_eval_claim = zero_val + beta * one_val;
+
+                    if round_idx + 1 < num_rounds {
+                        let (next_mle, next_eq, next_zero_sums) =
+                            enqueue_fold_mle_eq_and_dot_even(&current_mle, &current_eq, beta);
+                        let next_leaves = fold_leaves_to_leaves(&current_leaves, beta);
+                        commit_phase_values.push(current_leaves);
+                        current_mle = next_mle;
+                        current_eq = next_eq;
+                        pending_zero_sums = Some(next_zero_sums);
+                        current_leaves = next_leaves;
+                    } else {
+                        let fp = fold_leaves_final(&current_leaves, beta);
+                        commit_phase_values.push(current_leaves);
+                        final_poly_opt = Some(fp);
+                        break;
+                    }
                 }
-
-                let last_coord = eval_point.remove_last_coordinate();
-                let cur_zero_sums = pending_zero_sums
-                    .take()
-                    .unwrap_or_else(|| enqueue_dot_even_ext(&current_mle, &current_eq));
-
-                // Commit current_leaves first so its root readback serves as the single GPU sync
-                // for both the Merkle commitment and cur_zero_sums.
-                let (commitment, round_prover_data) = self
-                    .tcs_prover
-                    .commit_tensors(&current_leaves)
-                    .map_err(BasefoldProverError::CommitPhaseError)?;
-
-                let zero_val: GC::EF =
-                    unsafe { cur_zero_sums.copy_into_host_vec() }.into_iter().sum();
-                let one_val = (current_batched_eval_claim - zero_val) / last_coord + zero_val;
-                let uni_poly = [zero_val, one_val];
-                univariate_messages.push(uni_poly);
-
-                // Observe univariate message first, then commitment, matching exact transcript order.
-                uni_poly.iter().for_each(|elem| challenger.observe_ext_element(*elem));
-                CanObserve::<GC::Digest>::observe(challenger, commitment);
-
-                let beta: GC::EF = challenger.sample_ext_element();
-                fri_commitments.push(commitment);
-                commit_phase_data.push(round_prover_data);
-                current_batched_eval_claim = zero_val + beta * one_val;
-
-                if round_idx + 1 < num_rounds {
-                    let (next_mle, next_eq, next_zero_sums) =
-                        enqueue_fold_mle_eq_and_dot_even(&current_mle, &current_eq, beta);
-                    let next_leaves = fold_leaves_to_leaves(&current_leaves, beta);
-                    commit_phase_values.push(current_leaves);
-                    current_mle = next_mle;
-                    current_eq = next_eq;
-                    pending_zero_sums = Some(next_zero_sums);
-                    current_leaves = next_leaves;
-                } else {
-                    let fp = fold_leaves_final(&current_leaves, beta);
-                    commit_phase_values.push(current_leaves);
-                    final_poly_opt = Some(fp);
-                    break;
-                }
-            }
-            final_poly_opt.unwrap()
+                final_poly_opt.unwrap()
             }
         };
 
@@ -1658,8 +1650,7 @@ where
             && num_fri_layers > 0
             && num_fri_layers <= FRI_ASYNC_MAX_ROUNDS
             && commit_phase_values.iter().zip(commit_phase_data.iter()).all(|(l, d)| {
-                l.sizes()[0] == 8
-                    && (d.0.truncated_levels() == 0 || d.0.truncated_levels() == 5)
+                l.sizes()[0] == 8 && (d.0.truncated_levels() == 0 || d.0.truncated_levels() == 5)
             });
 
         if can_batch_fri_queries {
@@ -1690,13 +1681,8 @@ where
                 let num_queries_u32 = num_queries as u32;
                 let openings_ptr = all_openings_dev.as_mut_ptr() as *mut Felt;
                 let paths_ptr = all_paths_dev.as_mut_ptr() as *mut [Felt; 8];
-                let args = args!(
-                    qbufs,
-                    indices_device.as_ptr(),
-                    num_queries_u32,
-                    openings_ptr,
-                    paths_ptr
-                );
+                let args =
+                    args!(qbufs, indices_device.as_ptr(), num_queries_u32, openings_ptr, paths_ptr);
                 scope
                     .launch_kernel(
                         basefold_batch_fri_query_openings_and_paths_kernel(),
