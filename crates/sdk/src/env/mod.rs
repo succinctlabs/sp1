@@ -210,7 +210,7 @@ mod tests {
 
     /// Regression: `EnvProver::Mock(...)` must delegate `verify` to the inner `MockProver`
     /// for Plonk and Groth16 proofs. Before the dispatch fix, the trait default routed mock
-    /// proofs through the real verifier and failed parsing the formatted BN254 vkey hash
+    /// proofs through the real verifier and failed parsing the formatted vkey hash
     /// string with `invalid digit found in string`.
     #[tokio::test]
     async fn test_envprover_mock_verifies_plonk_and_groth16() {

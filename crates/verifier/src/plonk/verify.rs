@@ -1,10 +1,10 @@
 use alloc::{string::ToString, vec, vec::Vec};
-use bn::{arith::U256, AffineG1, Fr};
+use bls12_381::{G1Affine as AffineG1, Scalar as Fr};
 use core::hash::Hasher;
 
 use crate::{
     constants::PLONK_CLAIMED_VALUES_COUNT,
-    error::Error,
+    converter::{be_bytes_to_fr_mod_order, fr_to_be_bytes},
     plonk::{kzg::BatchOpeningProof, transcript::Transcript},
 };
 
@@ -96,14 +96,12 @@ pub(crate) fn verify_plonk_algebraic(
 
     // Compute zh_zeta = ζⁿ - 1
     let one = Fr::one();
-    let n = U256::from(vk.size as u64);
-    let n =
-        Fr::from_slice(&n.to_bytes_be()).map_err(|e| PlonkError::GeneralError(Error::Field(e)))?;
-    let zeta_power_n = zeta.pow(n);
+    let zeta_power_n = zeta.pow_vartime(&[vk.size as u64, 0, 0, 0]);
     let zh_zeta = zeta_power_n - one;
 
     // Compute Lagrange polynomial at ζ: L₁(ζ) = (ζⁿ - 1) / (n * (ζ - 1))
-    let mut lagrange_one = (zeta - one).inverse().ok_or(PlonkError::InverseNotFound)?;
+    let mut lagrange_one =
+        Option::<Fr>::from((zeta - one).invert()).ok_or(PlonkError::InverseNotFound)?;
     lagrange_one *= zh_zeta;
     lagrange_one *= vk.size_inv;
 
@@ -116,7 +114,7 @@ pub(crate) fn verify_plonk_algebraic(
     for _ in 0..public_inputs.len() {
         let mut temp = zeta;
         temp -= accw;
-        if temp.is_zero() {
+        if temp == Fr::zero() {
             return Err(PlonkError::InverseNotFound);
         }
         dens.push(temp);
@@ -146,21 +144,16 @@ pub(crate) fn verify_plonk_algebraic(
         hash_to_field.write(&g1_to_bytes(&proof.bsb22_commitments[i])?);
         let hash_bts = hash_to_field.sum()?;
         hash_to_field.reset();
-        let hashed_cmt = Fr::from_bytes_be_mod_order(&hash_bts)
-            .map_err(|_| Error::FailedToGetFrFromRandomBytes)?;
+        let hashed_cmt = be_bytes_to_fr_mod_order(&hash_bts)?;
 
-        let exponent =
-            U256::from((vk.nb_public_variables + vk.commitment_constraint_indexes[i]) as u64);
-        let exponent = Fr::new(exponent).ok_or(PlonkError::BeyondTheModulus)?;
-        let w_pow_i = vk.generator.pow(exponent);
+        let exponent = (vk.nb_public_variables + vk.commitment_constraint_indexes[i]) as u64;
+        let w_pow_i = vk.generator.pow_vartime(&[exponent, 0, 0, 0]);
         let mut den = zeta;
         den -= w_pow_i;
-        if den.is_zero() {
-            return Err(PlonkError::InverseNotFound);
-        }
+        let den_inv = Option::<Fr>::from(den.invert()).ok_or(PlonkError::InverseNotFound)?;
         let mut lagrange = zh_zeta;
         lagrange *= w_pow_i;
-        lagrange /= den;
+        lagrange *= den_inv;
         lagrange *= vk.size_inv;
 
         xi_li = lagrange;
@@ -234,12 +227,8 @@ pub(crate) fn verify_plonk_algebraic(
     let rl = l * r;
 
     // Compute powers of zeta
-    let n_plus_two = U256::from(vk.size as u64 + 2);
-    let n_plus_two = Fr::from_slice(&n_plus_two.to_bytes_be())
-        .map_err(|e| PlonkError::GeneralError(Error::Field(e)))?;
-
     // -ζⁿ⁺²*(ζⁿ-1)
-    let mut zeta_n_plus_two_zh = zeta.pow(n_plus_two);
+    let mut zeta_n_plus_two_zh = zeta.pow_vartime(&[vk.size as u64 + 2, 0, 0, 0]);
     // -ζ²⁽ⁿ⁺²⁾*(ζⁿ-1)
     let mut zeta_n_plus_two_square_zh = zeta_n_plus_two_zh * zeta_n_plus_two_zh;
     zeta_n_plus_two_zh *= zh_zeta;
@@ -281,7 +270,7 @@ pub(crate) fn verify_plonk_algebraic(
     // Compute the linearized polynomial digest:
     // α²*L₁(ζ)*[Z] + _s1*[s3]+_s2*[Z] + l(ζ)*[Ql] + l(ζ)r(ζ)*[Qm] + r(ζ)*[Qr] + o(ζ)*[Qo] + [Qk] +
     // ∑ᵢQcp_(ζ)[Pi_i] - Z_{H}(ζ)*(([H₀] + ζᵐ⁺²*[H₁] + ζ²⁽ᵐ⁺²⁾*[H₂])
-    let linearized_polynomial_digest = AffineG1::msm(&points, &scalars);
+    let linearized_polynomial_digest = kzg::msm(&points, &scalars);
 
     // Prepare digests for folding
     let mut digests_to_fold = vec![AffineG1::default(); vk.qcp.len() + 6];
@@ -303,7 +292,7 @@ pub(crate) fn verify_plonk_algebraic(
         digests_to_fold,
         &batch_opening_proof,
         &zeta,
-        Some(zu.into_u256().to_bytes_be().to_vec()),
+        Some(fr_to_be_bytes(&zu).to_vec()),
         &mut fs,
     )?;
 
@@ -352,7 +341,7 @@ fn bind_public_data(
     }
 
     for public_input in public_inputs.iter() {
-        transcript.bind(challenge, &public_input.into_u256().to_bytes_be())?;
+        transcript.bind(challenge, &fr_to_be_bytes(public_input))?;
     }
 
     Ok(())
@@ -375,8 +364,7 @@ fn derive_randomness(
     }
 
     let b = transcript.compute_challenge(challenge)?;
-    let x = Fr::from_bytes_be_mod_order(b.as_slice())
-        .map_err(|e| PlonkError::GeneralError(Error::Field(e)))?;
+    let x = be_bytes_to_fr_mod_order(b.as_slice())?;
     Ok(x)
 }
 
@@ -396,20 +384,20 @@ fn batch_inversion(v: &mut [Fr]) {
 fn batch_inversion_and_mul(v: &mut [Fr], coeff: &Fr) {
     let mut prod = Vec::with_capacity(v.len());
     let mut tmp = Fr::one();
-    for f in v.iter().filter(|f| !f.is_zero()) {
+    for f in v.iter().filter(|f| **f != Fr::zero()) {
         tmp *= *f;
         prod.push(tmp);
     }
 
     // This doesn't panic, as the above loop skips `f == 0`.
-    tmp = tmp.inverse().unwrap();
+    tmp = tmp.invert().unwrap();
 
     tmp *= *coeff;
 
     for (f, s) in v
         .iter_mut()
         .rev()
-        .filter(|f| !f.is_zero())
+        .filter(|f| **f != Fr::zero())
         .zip(prod.into_iter().rev().skip(1).chain(Some(Fr::one())))
     {
         let new_tmp = tmp * *f;

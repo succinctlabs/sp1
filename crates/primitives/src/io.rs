@@ -69,13 +69,13 @@ impl SP1PublicValues {
     /// ```solidity
     /// sha256(publicValues) & bytes32(uint256((1 << 253) - 1));
     /// ```
-    pub fn hash_bn254(&self) -> BigUint {
-        self.hash_bn254_with_fn(sha256_hash)
+    pub fn hash_bls12_381(&self) -> BigUint {
+        self.hash_bls12_381_with_fn(sha256_hash)
     }
 
     /// Hash the public values using the provided `hasher` function, mask the top 3 bits and
     /// return a BigUint.
-    pub fn hash_bn254_with_fn<F>(&self, hasher: F) -> BigUint
+    pub fn hash_bls12_381_with_fn<F>(&self, hasher: F) -> BigUint
     where
         F: Fn(&[u8]) -> Vec<u8>,
     {
@@ -87,6 +87,21 @@ impl SP1PublicValues {
 
         // Return the masked hash as a BigUint.
         BigUint::from_bytes_be(hash.as_slice())
+    }
+
+    /// The old name of [`Self::hash_bls12_381`], which returns the same digest.
+    #[deprecated(note = "use `hash_bls12_381`")]
+    pub fn hash_bn254(&self) -> BigUint {
+        self.hash_bls12_381()
+    }
+
+    /// The old name of [`Self::hash_bls12_381_with_fn`], which returns the same digest.
+    #[deprecated(note = "use `hash_bls12_381_with_fn`")]
+    pub fn hash_bn254_with_fn<F>(&self, hasher: F) -> BigUint
+    where
+        F: Fn(&[u8]) -> Vec<u8>,
+    {
+        self.hash_bls12_381_with_fn(hasher)
     }
 }
 
@@ -119,7 +134,7 @@ mod tests {
 
         let mut public_values = SP1PublicValues::new();
         public_values.write_slice(&test_bytes);
-        let hash = public_values.hash_bn254();
+        let hash = public_values.hash_bls12_381();
 
         let expected_hash = "1ce987d0a7fcc2636fe87e69295ba12b1cc46c256b369ae7401c51b805ee91bd";
         let expected_hash_biguint = BigUint::from_bytes_be(&hex::decode(expected_hash).unwrap());
@@ -134,7 +149,7 @@ mod tests {
 
         let mut public_values = SP1PublicValues::new();
         public_values.write_slice(&test_bytes);
-        let hash = public_values.hash_bn254_with_fn(blake3_hash);
+        let hash = public_values.hash_bls12_381_with_fn(blake3_hash);
 
         let expected_hash = "1639647ab9e42519f0cbdcf343033482b018c0c1ed48f8367f32381c60913447";
         let expected_hash_biguint = BigUint::from_bytes_be(&hex::decode(expected_hash).unwrap());

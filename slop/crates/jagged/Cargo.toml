@@ -12,7 +12,7 @@ categories.workspace = true
 [dependencies]
 slop-multilinear = { workspace = true }
 slop-baby-bear = { workspace = true }
-slop-bn254 = { workspace = true }
+slop-bls12-381 = { workspace = true }
 slop-koala-bear = { workspace = true }
 slop-sumcheck = { workspace = true }
 slop-algebra = { workspace = true }

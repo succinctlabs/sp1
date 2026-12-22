@@ -2,7 +2,7 @@
 
 package gpu
 
-import "github.com/consensys/gnark-crypto/ecc/bn254/fr"
+import "github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 
 func mapBytes(n int) ([]byte, error) { return make([]byte, n), nil }
 
