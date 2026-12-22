@@ -96,6 +96,57 @@ __constant__ constexpr const uint32_t INTERNAL_DIAG_SHIFTS[WIDTH - 1] = {
     1u << 0,  1u << 1,  1u << 2,  1u << 3,  1u << 4,  1u << 5,  1u << 6,  1u << 7,
     1u << 8,  1u << 9,  1u << 10, 1u << 11, 1u << 12, 1u << 13, 1u << 15};
 
+constexpr uint32_t mul_mod(uint32_t a, uint32_t b) {
+    return static_cast<uint32_t>(static_cast<uint64_t>(a) * b % kb31_t::MOD);
+}
+
+// 2^e mod MOD
+constexpr uint32_t pow2_mod(int e) {
+    uint32_t base = e >= 0 ? 2u : (kb31_t::MOD + 1u) / 2u;
+    uint32_t r = 1u;
+    for (uint32_t k = e >= 0 ? e : -e; k != 0u; k >>= 1, base = mul_mod(base, base)) {
+        if (k & 1u) {
+            r = mul_mod(r, base);
+        }
+    }
+    return r;
+}
+
+// Constants of a permutation that runs its internal rounds in pairs. Each pair takes one Montgomery
+// reduction per lane instead of two, which leaves the state scaled by another 2^32.
+struct ScaledRoundConstants {
+    uint32_t first_rc[ROUNDS_P / 2 + 1];
+    uint32_t first_scale[ROUNDS_P / 2 + 1];
+    uint32_t second_rc[ROUNDS_P / 2];
+    uint32_t second_scale[ROUNDS_P / 2];
+    kb31_t external_rc[ROUNDS_F / 2 * WIDTH];
+};
+
+// The scale 2^(32 * ROUNDS_P / 2) after the internal rounds, cubed by each external round.
+constexpr int INTERNAL_SCALE_LOG = 32 * ROUNDS_P / 2;
+constexpr uint32_t OUTPUT_UNSCALE = pow2_mod(32 - 81 * INTERNAL_SCALE_LOG);
+
+constexpr ScaledRoundConstants scaled_round_constants() {
+    ScaledRoundConstants c{};
+    for (int i = 0; i < ROUNDS_P / 2; i++) {
+        const int scale_log = 32 * i;
+        c.first_rc[i] = mul_mod(INTERNAL_ROUND_CONSTANTS[2 * i].val, pow2_mod(scale_log));
+        c.first_scale[i] = pow2_mod(32 - 2 * scale_log);
+        c.second_rc[i] = mul_mod(INTERNAL_ROUND_CONSTANTS[2 * i + 1].val, pow2_mod(scale_log + 32));
+        c.second_scale[i] = pow2_mod(-32 - 2 * scale_log);
+    }
+    int scale_log = INTERNAL_SCALE_LOG;
+    for (int r = 0; r < ROUNDS_F / 2; r++, scale_log *= 3) {
+        for (int k = 0; k < WIDTH; k++) {
+            const uint32_t rc = EXTERNAL_ROUND_CONSTANTS[(ROUNDS_F / 2 + r) * WIDTH + k].val;
+            c.external_rc[r * WIDTH + k] = kb31_t(mul_mod(rc, pow2_mod(scale_log)));
+        }
+    }
+    return c;
+}
+
+__constant__ constexpr const ScaledRoundConstants SCALED = scaled_round_constants();
+
 } // namespace constants
 
 class KoalaBear {
@@ -186,6 +237,12 @@ class KoalaBear {
     __device__ __forceinline__ static uint32_t monty_reduce_32(uint64_t x) {
         const uint32_t r = monty_reduce_unreduced(x);
         return min(r, r - kb31_t::MOD);
+    }
+
+    __device__ __forceinline__ static uint32_t mul_monty_32(uint32_t a, uint32_t b) {
+        uint64_t x;
+        asm("mul.wide.u32 %0, %1, %2;" : "=l"(x) : "r"(a), "r"(b));
+        return monty_reduce_32(x);
     }
 
     // Fast x^3 for KoalaBear: exact canonical result in [0, MOD) for any x <= 1.12 * MOD
@@ -441,6 +498,17 @@ class KoalaBear {
         return min(r, r - kb31_t::MOD);
     }
 
+    // Canonical value of an output lane, without the scale of SCALED if `UNSCALE`.
+    template <bool UNSCALE>
+    __device__ __forceinline__ static uint32_t reduce_output_hl(uint32_t lo, uint32_t hi) {
+        if constexpr (UNSCALE) {
+            return mul_monty_32(reduce_lazy_lt_16mod_hl(lo, hi), constants::OUTPUT_UNSCALE);
+        } else {
+            return reduce_lt_36mod_hl(lo, hi);
+        }
+    }
+
+    template <bool UNSCALE>
     __device__ __forceinline__ static void
     externalLinearLayerBlock(F_t state[WIDTH], int i, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
         const uint32_t x0 = state[i + 0].val + s0; // < 2*MOD < 2^32
@@ -468,8 +536,8 @@ class KoalaBear {
                 "addc.u32   %5, %5, 0;\n\t"
                 : "=&r"(lo1), "=&r"(hi1), "=&r"(y0_lo), "=&r"(y0_hi), "=&r"(y1_lo), "=&r"(y1_hi)
                 : "r"(s_lo), "r"(s_hi), "r"(x1), "r"(t01_lo), "r"(t01_hi), "r"(x2));
-            state[i + 0].val = reduce_lt_36mod_hl(y0_lo, y0_hi);
-            state[i + 1].val = reduce_lt_36mod_hl(y1_lo, y1_hi);
+            state[i + 0].val = reduce_output_hl<UNSCALE>(y0_lo, y0_hi);
+            state[i + 1].val = reduce_output_hl<UNSCALE>(y1_lo, y1_hi);
         }
         {
             uint32_t lo3, hi3, y2_lo, y2_hi, y3_lo, y3_hi;
@@ -483,8 +551,8 @@ class KoalaBear {
                 "addc.u32   %5, %5, 0;\n\t"
                 : "=&r"(lo3), "=&r"(hi3), "=&r"(y2_lo), "=&r"(y2_hi), "=&r"(y3_lo), "=&r"(y3_hi)
                 : "r"(s_lo), "r"(s_hi), "r"(x3), "r"(t23_lo), "r"(t23_hi), "r"(x0));
-            state[i + 2].val = reduce_lt_36mod_hl(y2_lo, y2_hi);
-            state[i + 3].val = reduce_lt_36mod_hl(y3_lo, y3_hi);
+            state[i + 2].val = reduce_output_hl<UNSCALE>(y2_lo, y2_hi);
+            state[i + 3].val = reduce_output_hl<UNSCALE>(y3_lo, y3_hi);
         }
     }
 
@@ -492,6 +560,7 @@ class KoalaBear {
     //   M4(x_c) + sum_j M4(x_j) == M4(x_c + sum_j x_j)
     // Optional masks skip unused halves of the final permutation output (rate state[0..7] when
     // overwritten by the next sponge absorb, or capacity state[8..15] on Merkle digests).
+    template <bool UNSCALE = false>
     __device__ __forceinline__ static void
     externalLinearLayerMasked(F_t state[WIDTH], bool need_lo, bool need_hi) {
         const uint32_t s0 = sum4_mod(state[0].val, state[4].val, state[8].val, state[12].val);
@@ -499,12 +568,123 @@ class KoalaBear {
         const uint32_t s2 = sum4_mod(state[2].val, state[6].val, state[10].val, state[14].val);
         const uint32_t s3 = sum4_mod(state[3].val, state[7].val, state[11].val, state[15].val);
         if (need_lo) {
-            externalLinearLayerBlock(state, 0, s0, s1, s2, s3);
-            externalLinearLayerBlock(state, 4, s0, s1, s2, s3);
+            externalLinearLayerBlock<UNSCALE>(state, 0, s0, s1, s2, s3);
+            externalLinearLayerBlock<UNSCALE>(state, 4, s0, s1, s2, s3);
         }
         if (need_hi) {
-            externalLinearLayerBlock(state, 8, s0, s1, s2, s3);
-            externalLinearLayerBlock(state, 12, s0, s1, s2, s3);
+            externalLinearLayerBlock<UNSCALE>(state, 8, s0, s1, s2, s3);
+            externalLinearLayerBlock<UNSCALE>(state, 12, s0, s1, s2, s3);
+        }
+    }
+
+    // x^3 * scale * 2^-32 in [0, MOD) for any x <= 1.13 * MOD.
+    __device__ __forceinline__ static uint32_t sbox3_scaled(uint32_t x, uint32_t scale) {
+        uint64_t sq;
+        asm("mul.wide.u32 %0, %1, %2;" : "=l"(sq) : "r"(x), "r"(x));
+        const uint32_t x2 = monty_reduce_unreduced(sq);
+        uint64_t cu;
+        asm("mul.wide.u32 %0, %1, %2;" : "=l"(cu) : "r"(x2), "r"(x));
+        return mul_monty_32(monty_reduce_unreduced(cu), scale);
+    }
+
+    template <int K>
+    __device__ __forceinline__ static uint32_t shift_add_reduce(uint64_t t, uint64_t sum) {
+        return monty_reduce_unreduced((t << K) + sum);
+    }
+
+    // All internal rounds, two at a time. With lanes z_i, S-box outputs v1 and v2, s1 = sum z_i + v1:
+    //   t_i = 2^k_i * z_i + s1,  z_i' = (2^k_i * t_i + sum t_i + v2) / 2^32
+    // is the state after two rounds, times 2^32. Only lanes 14 and 15 need a final subtraction for
+    // the pairwise sums below to fit in 32 bits.
+    __device__ __forceinline__ static void internalRoundPairs(F_t state[WIDTH]) {
+        constexpr uint32_t P = kb31_t::MOD;
+        uint32_t z[WIDTH];
+#pragma unroll
+        for (int i = 0; i < WIDTH; i++) {
+            z[i] = state[i].val;
+        }
+        uint32_t v1 = sbox3_u32(kb_add32(z[0], constants::SCALED.first_rc[0])).val;
+#pragma unroll 1
+        for (int r = 0; r < ROUNDS_P / 2; r++) {
+            uint32_t lo_a = z[1] + z[2], hi_a = 0u;
+            uint32_t lo_b = z[9] + z[10], hi_b = 0u;
+            asm("add.cc.u32 %0, %0, %4;\n\t"
+                "addc.u32   %1, %1, 0;\n\t"
+                "add.cc.u32 %2, %2, %5;\n\t"
+                "addc.u32   %3, %3, 0;\n\t"
+                "add.cc.u32 %0, %0, %6;\n\t"
+                "addc.u32   %1, %1, 0;\n\t"
+                "add.cc.u32 %2, %2, %7;\n\t"
+                "addc.u32   %3, %3, 0;\n\t"
+                "add.cc.u32 %0, %0, %8;\n\t"
+                "addc.u32   %1, %1, 0;\n\t"
+                "add.cc.u32 %2, %2, %9;\n\t"
+                "addc.u32   %3, %3, 0;\n\t"
+                : "+r"(lo_a), "+r"(hi_a), "+r"(lo_b), "+r"(hi_b)
+                : "r"(z[3] + z[4]), "r"(z[11] + z[12]), "r"(z[5] + z[6]), "r"(z[13] + z[15]),
+                  "r"(z[7] + z[8]), "r"(z[14]));
+
+            uint32_t lo, hi, s1_lo, s1_hi, x_lo, x_hi;
+            asm("add.cc.u32 %0, %6, %7;\n\t"
+                "addc.u32   %1, %8, %9;\n\t"
+                "add.cc.u32 %2, %0, %10;\n\t"
+                "addc.u32   %3, %1, 0;\n\t"
+                "add.cc.u32 %4, %0, %11;\n\t"
+                "addc.u32   %5, %1, 0;\n\t"
+                : "=&r"(lo), "=&r"(hi), "=&r"(s1_lo), "=&r"(s1_hi), "=r"(x_lo), "=r"(x_hi)
+                : "r"(lo_a), "r"(lo_b), "r"(hi_a), "r"(hi_b), "r"(v1),
+                  "r"(P - v1 + constants::SCALED.second_rc[r]));
+            const uint32_t s1 = reduce_lazy_lt_16mod_hl(s1_lo, s1_hi);
+            const uint32_t v2 = sbox3_scaled(
+                reduce_lazy_lt_16mod_hl(x_lo, x_hi), constants::SCALED.second_scale[r]);
+
+            const uint64_t t1 = add_u32_to_u64(z[1], s1);
+            const uint64_t t2 = shl_add64<1>(z[2], s1, 0u);
+            const uint64_t t3 = shl_add64<2>(z[3], s1, 0u);
+            const uint64_t t4 = shl_add64<3>(z[4], s1, 0u);
+            const uint64_t t5 = shl_add64<4>(z[5], s1, 0u);
+            const uint64_t t6 = shl_add64<5>(z[6], s1, 0u);
+            const uint64_t t7 = shl_add64<6>(z[7], s1, 0u);
+            const uint64_t t8 = shl_add64<7>(z[8], s1, 0u);
+            const uint64_t t9 = shl_add64<8>(z[9], s1, 0u);
+            const uint64_t t10 = shl_add64<9>(z[10], s1, 0u);
+            const uint64_t t11 = shl_add64<10>(z[11], s1, 0u);
+            const uint64_t t12 = shl_add64<11>(z[12], s1, 0u);
+            const uint64_t t13 = shl_add64<12>(z[13], s1, 0u);
+            const uint64_t t14 = shl_add64<13>(z[14], s1, 0u);
+            const uint64_t t15 = shl_add64<15>(z[15], s1, 0u);
+            const uint64_t t = ((t1 + t2) + (t3 + t4)) + ((t5 + t6) + (t7 + t8)) +
+                               (((t9 + t10) + (t11 + t12)) + ((t13 + t14) + t15));
+            const uint64_t sum = t + v2;
+
+            z[0] = monty_reduce_unreduced(t + (P - v2));
+            z[1] = shift_add_reduce<0>(t1, sum);
+            z[2] = shift_add_reduce<1>(t2, sum);
+            z[3] = shift_add_reduce<2>(t3, sum);
+            z[4] = shift_add_reduce<3>(t4, sum);
+            z[5] = shift_add_reduce<4>(t5, sum);
+            z[6] = shift_add_reduce<5>(t6, sum);
+            z[7] = shift_add_reduce<6>(t7, sum);
+            z[8] = shift_add_reduce<7>(t8, sum);
+            z[9] = shift_add_reduce<8>(t9, sum);
+            z[10] = shift_add_reduce<9>(t10, sum);
+            z[11] = shift_add_reduce<10>(t11, sum);
+            z[12] = shift_add_reduce<11>(t12, sum);
+            z[13] = shift_add_reduce<12>(t13, sum);
+            z[14] = shift_add_reduce<13>(t14, sum);
+            z[15] = shift_add_reduce<15>(t15, sum);
+            z[14] = min(z[14], z[14] - P);
+            z[15] = min(z[15], z[15] - P);
+
+            if (r + 1 == ROUNDS_P / 2) {
+                break;
+            }
+            const uint32_t x = z[0] + constants::SCALED.first_rc[r + 1];
+            v1 = sbox3_scaled(min(x, x - P), constants::SCALED.first_scale[r + 1]);
+        }
+#pragma unroll
+        for (int i = 0; i < WIDTH; i++) {
+            state[i].val = z[i];
         }
     }
 

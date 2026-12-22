@@ -225,24 +225,19 @@ class StaticHasher : public Hasher<Params> {
             }
             KB::externalLinearLayer(state);
 
-#pragma unroll 2
-            for (int i = 0; i < ROUNDS_P; i++) {
-                KB::internalRoundLazy(state, INTERNAL_ROUND_CONSTANTS[i]);
-            }
+            KB::internalRoundPairs(state);
 
-            // Skip finalizeLazyState: after internalRoundLazy, state[k] < MOD + 16264, so
-            // u = state[k] + rc[k] < 2*MOD + 16264 < 2^32, and min(u, u - MOD) < MOD + 16264
-            // < 1.00001*MOD, which is exact for sbox3_u32.
+            // state[k] < 1.004 * MOD, so u < 2^32 and min(u, u - MOD) is exact for sbox3_u32.
 #pragma unroll
             for (int k = 0; k < 16; k++) {
-                const uint32_t u = state[k].val + EXTERNAL_ROUND_CONSTANTS[4 * 16 + k].val;
+                const uint32_t u = state[k].val + SCALED.external_rc[k].val;
                 state[k] = KB::sbox3_u32(min(u, u - kb31_t::MOD));
             }
 #pragma unroll
-            for (int i = 5; i < 8; i++) {
-                KB::externalLinearLayerAddRcSbox(state, EXTERNAL_ROUND_CONSTANTS + i * 16);
+            for (int i = 1; i < 4; i++) {
+                KB::externalLinearLayerAddRcSbox(state, SCALED.external_rc + i * 16);
             }
-            KB::externalLinearLayerMasked(state, need_lo, need_hi);
+            KB::externalLinearLayerMasked<true>(state, need_lo, need_hi);
         } else {
             Hasher_t::permute(state, state, roundConstants);
         }
