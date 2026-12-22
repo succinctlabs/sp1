@@ -38,6 +38,12 @@ pub unsafe trait TracegenRiscvCoreOpsKernel<F> {
     fn tracegen_riscv_load_store_double_kernel() -> KernelPtr;
     fn tracegen_riscv_load_byte_kernel() -> KernelPtr;
     fn tracegen_riscv_store_byte_kernel() -> KernelPtr;
+    fn tracegen_riscv_sub_kernel() -> KernelPtr;
+    fn tracegen_riscv_addw_kernel() -> KernelPtr;
+    fn tracegen_riscv_lt_kernel() -> KernelPtr;
+    fn tracegen_riscv_mul_kernel() -> KernelPtr;
+    fn tracegen_riscv_shift_left_kernel() -> KernelPtr;
+    fn tracegen_riscv_shift_right_kernel() -> KernelPtr;
 }
 
 unsafe impl TracegenRiscvCoreOpsKernel<SP1Field> for TaskScope {
@@ -61,6 +67,24 @@ unsafe impl TracegenRiscvCoreOpsKernel<SP1Field> for TaskScope {
     }
     fn tracegen_riscv_store_byte_kernel() -> KernelPtr {
         unsafe { sp1_gpu_sys::tracegen::riscv_store_byte_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_sub_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_sub_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_addw_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_addw_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_lt_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_lt_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_mul_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_mul_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_shift_left_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_shift_left_generate_trace_kernel() }
+    }
+    fn tracegen_riscv_shift_right_kernel() -> KernelPtr {
+        unsafe { sp1_gpu_sys::tracegen::riscv_shift_right_generate_trace_kernel() }
     }
 }
 

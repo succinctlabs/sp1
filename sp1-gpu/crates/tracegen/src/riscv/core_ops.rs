@@ -14,7 +14,11 @@ use sp1_core_machine::{
     alu::{
         add::{AddChip, AddCols},
         addi::{AddiChip, AddiCols},
+        addw::{AddwChip, AddwCols},
         bitwise::{BitwiseChip, BitwiseCols},
+        sub::{SubChip, SubCols},
+        LtChip, LtCols, MulChip, MulCols, ShiftLeftChip, ShiftLeftCols, ShiftRightChip,
+        ShiftRightCols,
     },
     control_flow::{BranchChip, BranchColumns},
     memory::{
@@ -28,7 +32,9 @@ use sp1_core_machine::{
         },
         MemoryAccessCols, RegisterAccessCols,
     },
-    operations::{AddressOperation, BitwiseU16Operation, LtOperationSigned, LtOperationUnsigned},
+    operations::{
+        AddressOperation, BitwiseU16Operation, LtOperationSigned, LtOperationUnsigned, MulOperation,
+    },
     SupervisorMode, TrustMode, UserMode,
 };
 use sp1_gpu_cudart::{
@@ -195,6 +201,91 @@ const _: () = {
     assert!(offset_of!(StoreByteColumns<F, UserMode>, store_value) == 45 * FS);
     assert!(offset_of!(StoreByteColumns<F, UserMode>, is_real) == 49 * FS);
     assert!(offset_of!(StoreByteColumns<F, UserMode>, adapter_cols) == 50 * FS);
+
+    assert!(size_of::<SubCols<F, SupervisorMode>>() == 33 * FS);
+    assert!(size_of::<SubCols<F, UserMode>>() == 34 * FS);
+    assert!(offset_of!(SubCols<F, UserMode>, adapter) == 6 * FS);
+    assert!(offset_of!(SubCols<F, UserMode>, sub_operation) == 28 * FS);
+    assert!(offset_of!(SubCols<F, UserMode>, is_real) == 32 * FS);
+    assert!(offset_of!(SubCols<F, UserMode>, adapter_cols) == 33 * FS);
+
+    assert!(size_of::<AddwCols<F, SupervisorMode>>() == 36 * FS);
+    assert!(size_of::<AddwCols<F, UserMode>>() == 37 * FS);
+    assert!(offset_of!(AddwCols<F, UserMode>, adapter) == 6 * FS);
+    assert!(offset_of!(AddwCols<F, UserMode>, addw_operation) == 32 * FS);
+    assert!(offset_of!(AddwCols<F, UserMode>, is_real) == 35 * FS);
+    assert!(offset_of!(AddwCols<F, UserMode>, adapter_cols) == 36 * FS);
+
+    assert!(size_of::<LtCols<F, SupervisorMode>>() == 44 * FS);
+    assert!(size_of::<LtCols<F, UserMode>>() == 45 * FS);
+    assert!(offset_of!(LtCols<F, UserMode>, adapter) == 6 * FS);
+    assert!(offset_of!(LtCols<F, UserMode>, is_slt) == 32 * FS);
+    assert!(offset_of!(LtCols<F, UserMode>, is_sltu) == 33 * FS);
+    assert!(offset_of!(LtCols<F, UserMode>, lt_operation) == 34 * FS);
+    assert!(offset_of!(LtCols<F, UserMode>, adapter_cols) == 44 * FS);
+
+    assert!(size_of::<MulOperation<F>>() == 45 * FS);
+    assert!(offset_of!(MulOperation<F>, carry) == 0);
+    assert!(offset_of!(MulOperation<F>, product) == 16 * FS);
+    assert!(offset_of!(MulOperation<F>, b_lower_byte) == 32 * FS);
+    assert!(offset_of!(MulOperation<F>, c_lower_byte) == 36 * FS);
+    assert!(offset_of!(MulOperation<F>, b_msb) == 40 * FS);
+    assert!(offset_of!(MulOperation<F>, c_msb) == 41 * FS);
+    assert!(offset_of!(MulOperation<F>, product_msb) == 42 * FS);
+    assert!(offset_of!(MulOperation<F>, b_sign_extend) == 43 * FS);
+    assert!(offset_of!(MulOperation<F>, c_sign_extend) == 44 * FS);
+
+    assert!(size_of::<MulCols<F, SupervisorMode>>() == 82 * FS);
+    assert!(size_of::<MulCols<F, UserMode>>() == 83 * FS);
+    assert!(offset_of!(MulCols<F, UserMode>, adapter) == 6 * FS);
+    assert!(offset_of!(MulCols<F, UserMode>, a) == 28 * FS);
+    assert!(offset_of!(MulCols<F, UserMode>, mul_operation) == 32 * FS);
+    assert!(offset_of!(MulCols<F, UserMode>, is_mul) == 77 * FS);
+    assert!(offset_of!(MulCols<F, UserMode>, is_mulh) == 78 * FS);
+    assert!(offset_of!(MulCols<F, UserMode>, is_mulhu) == 79 * FS);
+    assert!(offset_of!(MulCols<F, UserMode>, is_mulhsu) == 80 * FS);
+    assert!(offset_of!(MulCols<F, UserMode>, is_mulw) == 81 * FS);
+    assert!(offset_of!(MulCols<F, UserMode>, adapter_cols) == 82 * FS);
+
+    assert!(size_of::<ShiftLeftCols<F, SupervisorMode>>() == 65 * FS);
+    assert!(size_of::<ShiftLeftCols<F, UserMode>>() == 66 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, adapter) == 6 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, a) == 32 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, c_bits) == 36 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, v_01) == 42 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, v_012) == 43 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, v_0123) == 44 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, shift_u16) == 45 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, lower_limb) == 49 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, higher_limb) == 53 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, limb_result) == 57 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, sllw_msb) == 61 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, is_sll) == 62 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, is_sllw) == 63 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, is_sllw_imm) == 64 * FS);
+    assert!(offset_of!(ShiftLeftCols<F, UserMode>, adapter_cols) == 65 * FS);
+
+    assert!(size_of::<ShiftRightCols<F, SupervisorMode>>() == 69 * FS);
+    assert!(size_of::<ShiftRightCols<F, UserMode>>() == 70 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, adapter) == 6 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, a) == 32 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, b_msb) == 36 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, srw_msb) == 37 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, c_bits) == 38 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, sra_msb_v0123) == 44 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, v_0123) == 45 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, v_012) == 46 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, v_01) == 47 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, lower_limb) == 48 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, higher_limb) == 52 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, limb_result) == 56 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, shift_u16) == 60 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, is_srl) == 64 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, is_sra) == 65 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, is_srlw) == 66 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, is_sraw) == 67 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, is_w_imm) == 68 * FS);
+    assert!(offset_of!(ShiftRightCols<F, UserMode>, adapter_cols) == 69 * FS);
 };
 
 #[inline(always)]
@@ -459,9 +550,17 @@ struct RiscvAddGpuEvent {
 const _: () = assert!(size_of::<RiscvAddGpuEvent>() == 56);
 
 #[inline(always)]
-fn pack_add_event(
+fn pack_r_type_event(
     (ev, rec): &(sp1_core_executor::events::AluEvent, sp1_core_executor::RTypeRecord),
 ) -> RiscvAddGpuEvent {
+    let op_tag: u8 = match ev.opcode {
+        Opcode::ADD | Opcode::SUB | Opcode::MUL => 0,
+        Opcode::MULH => 1,
+        Opcode::MULHU => 2,
+        Opcode::MULHSU => 3,
+        Opcode::MULW => 4,
+        _ => unreachable!("unexpected R-type opcode {:?}", ev.opcode),
+    };
     debug_assert_eq!(rec.b.prev_value, ev.b);
     debug_assert_eq!(rec.c.prev_value, ev.c);
     let (ts0, ts1) = pack_clk_ab_ts(ev.clk, rec.a, rec.b);
@@ -472,7 +571,7 @@ fn pack_add_event(
         pc_flags: pack_pc_flags(ev.pc, rec.op_a, rec.op_b, !rec.is_untrusted, rec.op_c as u16),
         ts0,
         ts1,
-        ts2: pack_c_ts(rec.c, 0),
+        ts2: pack_c_ts(rec.c, op_tag << 5),
     }
 }
 
@@ -480,8 +579,24 @@ impl_packed_core_chip!(
     AddChip,
     add_events,
     RiscvAddGpuEvent,
-    pack_add_event,
+    pack_r_type_event,
     TaskScope::tracegen_riscv_add_kernel
+);
+
+impl_packed_core_chip!(
+    SubChip,
+    sub_events,
+    RiscvAddGpuEvent,
+    pack_r_type_event,
+    TaskScope::tracegen_riscv_sub_kernel
+);
+
+impl_packed_core_chip!(
+    MulChip,
+    mul_events,
+    RiscvAddGpuEvent,
+    pack_r_type_event,
+    TaskScope::tracegen_riscv_mul_kernel
 );
 
 // ---------------------------------------------------------------------------
@@ -502,11 +617,18 @@ struct RiscvBitwiseGpuEvent {
 const _: () = assert!(size_of::<RiscvBitwiseGpuEvent>() == 56);
 
 #[inline(always)]
-fn pack_bitwise_event(
+fn pack_alu_type_event(
     (ev, rec): &(sp1_core_executor::events::AluEvent, sp1_core_executor::ALUTypeRecord),
 ) -> RiscvBitwiseGpuEvent {
     debug_assert_eq!(rec.b.prev_value, ev.b);
-    let (c_word, ts2) = if rec.is_imm {
+    let op_tag: u64 = match ev.opcode {
+        Opcode::XOR | Opcode::ADDW | Opcode::SLT | Opcode::SLL | Opcode::SRL => 0,
+        Opcode::OR | Opcode::SLTU | Opcode::SLLW | Opcode::SRA => 1,
+        Opcode::AND | Opcode::SRLW => 2,
+        Opcode::SRAW => 3,
+        _ => unreachable!("unexpected ALU-type opcode {:?}", ev.opcode),
+    };
+    let (c_word, c_ts) = if rec.is_imm {
         debug_assert_eq!(rec.op_c, ev.c);
         (rec.op_c, 0u64)
     } else {
@@ -514,13 +636,8 @@ fn pack_bitwise_event(
         debug_assert!(rec.op_c < 32);
         (rec.c.prev_value, pack_c_ts(rec.c, rec.op_c as u8))
     };
-    let op_tag: u16 = match ev.opcode {
-        Opcode::XOR => 0,
-        Opcode::OR => 1,
-        Opcode::AND => 2,
-        _ => 3,
-    };
-    let extra5 = u16::from(rec.is_imm) | (op_tag << 1);
+    let ts2 = c_ts | (op_tag << 45);
+    let extra5 = u16::from(rec.is_imm);
     let (ts0, ts1) = pack_clk_ab_ts(ev.clk, rec.a, rec.b);
     RiscvBitwiseGpuEvent {
         a_prev_value: rec.a.prev_value,
@@ -537,8 +654,40 @@ impl_packed_core_chip!(
     BitwiseChip,
     bitwise_events,
     RiscvBitwiseGpuEvent,
-    pack_bitwise_event,
+    pack_alu_type_event,
     TaskScope::tracegen_riscv_bitwise_kernel
+);
+
+impl_packed_core_chip!(
+    AddwChip,
+    addw_events,
+    RiscvBitwiseGpuEvent,
+    pack_alu_type_event,
+    TaskScope::tracegen_riscv_addw_kernel
+);
+
+impl_packed_core_chip!(
+    LtChip,
+    lt_events,
+    RiscvBitwiseGpuEvent,
+    pack_alu_type_event,
+    TaskScope::tracegen_riscv_lt_kernel
+);
+
+impl_packed_core_chip!(
+    ShiftLeftChip,
+    shift_left_events,
+    RiscvBitwiseGpuEvent,
+    pack_alu_type_event,
+    TaskScope::tracegen_riscv_shift_left_kernel
+);
+
+impl_packed_core_chip!(
+    ShiftRightChip,
+    shift_right_events,
+    RiscvBitwiseGpuEvent,
+    pack_alu_type_event,
+    TaskScope::tracegen_riscv_shift_right_kernel
 );
 
 // ---------------------------------------------------------------------------
@@ -750,13 +899,16 @@ mod tests {
         ALUTypeRecord, ExecutionRecord, ITypeRecord, Opcode, RTypeRecord,
     };
     use sp1_core_machine::{
-        alu::{add::AddChip, addi::AddiChip, bitwise::BitwiseChip},
+        alu::{
+            add::AddChip, addi::AddiChip, addw::AddwChip, bitwise::BitwiseChip, sub::SubChip,
+            LtChip, MulChip, ShiftLeftChip, ShiftRightChip,
+        },
         control_flow::BranchChip,
         memory::{
             load::{load_byte::LoadByteChip, load_double::LoadDoubleChip},
             store::{store_byte::StoreByteChip, store_double::StoreDoubleChip},
         },
-        SupervisorMode, UserMode,
+        SupervisorMode, TrustMode, UserMode,
     };
     use std::sync::Arc;
 
@@ -984,6 +1136,75 @@ mod tests {
                 },
             ));
 
+            let extreme = [0u64, 1, u64::MAX, 1 << 63, 0x8000_0000, 0xFFFF_FFFF, b_val, c_val];
+            let (x, y) = (extreme[rng.gen_range(0..8)], extreme[rng.gen_range(0..8)]);
+            let sext = |v: u32| v as i32 as i64 as u64;
+
+            for (op, a) in [
+                (Opcode::SUB, x.wrapping_sub(y)),
+                (Opcode::MUL, x.wrapping_mul(y)),
+                (Opcode::MULH, ((x as i64 as i128 * y as i64 as i128) >> 64) as u64),
+                (Opcode::MULHU, ((x as u128 * y as u128) >> 64) as u64),
+                (Opcode::MULHSU, ((x as i64 as i128 * y as i128) >> 64) as u64),
+                (Opcode::MULW, sext((x as u32).wrapping_mul(y as u32))),
+            ] {
+                let event = (
+                    AluEvent::new(clk, pc, op, a, x, y, op_a == 0),
+                    RTypeRecord {
+                        op_a,
+                        a: rand_reg_write(rng, clk, 4, cross),
+                        op_b,
+                        b: rand_reg_read(rng, clk, 3, cross, x),
+                        op_c: op_c_reg,
+                        c: rand_reg_read(rng, clk, 2, cross, y),
+                        is_untrusted,
+                    },
+                );
+                if op == Opcode::SUB {
+                    record.sub_events.push(event);
+                } else {
+                    record.mul_events.push(event);
+                }
+            }
+
+            let shift = [0u64, 1, 15, 16, 17, 31, 32, 48, 63, y][rng.gen_range(0..10)];
+            let word_shift = if is_imm { shift % 32 } else { shift };
+            for (op, c, a) in [
+                (Opcode::ADDW, y, sext((x as u32).wrapping_add(y as u32))),
+                (Opcode::SLT, y, ((x as i64) < (y as i64)) as u64),
+                (Opcode::SLTU, y, (x < y) as u64),
+                (Opcode::SLL, shift, x << (shift & 63)),
+                (Opcode::SLLW, word_shift, sext((x as u32) << (word_shift & 31))),
+                (Opcode::SRL, shift, x >> (shift & 63)),
+                (Opcode::SRA, shift, ((x as i64) >> (shift & 63)) as u64),
+                (Opcode::SRLW, word_shift, sext((x as u32) >> (word_shift & 31))),
+                (Opcode::SRAW, word_shift, sext(((x as i32) >> (word_shift & 31)) as u32)),
+            ] {
+                let event = (
+                    AluEvent::new(clk, pc, op, a, x, c, op_a == 0),
+                    ALUTypeRecord {
+                        op_a,
+                        a: rand_reg_write(rng, clk, 4, cross),
+                        op_b,
+                        b: rand_reg_read(rng, clk, 3, cross, x),
+                        op_c: if is_imm { c } else { op_c_reg as u64 },
+                        c: if is_imm {
+                            sp1_core_executor::events::RegisterAccessRecord::default()
+                        } else {
+                            rand_reg_read(rng, clk, 2, cross, c)
+                        },
+                        is_imm,
+                        is_untrusted,
+                    },
+                );
+                match op {
+                    Opcode::ADDW => record.addw_events.push(event),
+                    Opcode::SLT | Opcode::SLTU => record.lt_events.push(event),
+                    Opcode::SLL | Opcode::SLLW => record.shift_left_events.push(event),
+                    _ => record.shift_right_events.push(event),
+                }
+            }
+
             // Branch (all 6 opcodes + equal/limb-differing edge cases)
             let br_op =
                 [Opcode::BEQ, Opcode::BNE, Opcode::BLT, Opcode::BGE, Opcode::BLTU, Opcode::BGEU]
@@ -1121,6 +1342,33 @@ mod tests {
             ));
         }
         record
+    }
+
+    async fn assert_alu_chips_match_cpu<M: TrustMode + Default>(
+        record: &ExecutionRecord,
+        scope: &sp1_gpu_cudart::TaskScope,
+    ) {
+        assert_chip_matches_cpu(&SubChip::<M>::default(), record, scope, "Sub").await;
+        assert_chip_matches_cpu(&AddwChip::<M>::default(), record, scope, "Addw").await;
+        assert_chip_matches_cpu(&LtChip::<M>::default(), record, scope, "Lt").await;
+        assert_chip_matches_cpu(&MulChip::<M>::default(), record, scope, "Mul").await;
+        assert_chip_matches_cpu(&ShiftLeftChip::<M>::default(), record, scope, "ShiftLeft").await;
+        assert_chip_matches_cpu(&ShiftRightChip::<M>::default(), record, scope, "ShiftRight").await;
+    }
+
+    #[tokio::test]
+    async fn test_riscv_alu_tracegen_matches_cpu() {
+        sp1_gpu_cudart::spawn(move |scope| async move {
+            let mut rng = StdRng::seed_from_u64(0xA1B2_C3D4);
+            for n in [1usize, 37, 290, 3000] {
+                let record = build_test_record(&mut rng, false, n);
+                assert_alu_chips_match_cpu::<SupervisorMode>(&record, &scope).await;
+                let record = build_test_record(&mut rng, true, n);
+                assert_alu_chips_match_cpu::<UserMode>(&record, &scope).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
