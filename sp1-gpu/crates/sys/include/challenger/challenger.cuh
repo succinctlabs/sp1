@@ -169,21 +169,34 @@ class MultiField32Challenger {
     size_t* buffer_sizes;
     kb31_t* output_buffer;
 
+    static constexpr int ABSORB_LIMBS = 8;
+    static constexpr int SQUEEZE_LIMBS = 7;
+
     __device__ void duplexing() {
-        // Assert input size doesn't exceed RATE
-        assert(buffer_sizes[3] == 4);
-        assert(buffer_sizes[0] <= buffer_sizes[2] * RATE);
+        const size_t count = buffer_sizes[0];
+        assert(buffer_sizes[2] == ABSORB_LIMBS && buffer_sizes[3] == SQUEEZE_LIMBS);
+        assert(count <= ABSORB_LIMBS * RATE);
 
-        // Copy input buffer elements to sponge state
-        for (size_t i = 0; i < buffer_sizes[0]; i += buffer_sizes[2]) {
-            size_t end = min(buffer_sizes[0], i + buffer_sizes[2]);
-            bls12_381_t reduced =
-                poseidon2_bls12_381_3::reduceKoalaBear(input_buffer + i, nullptr, end - i, 0);
-            sponge_state[i / buffer_sizes[2]] = reduced;
+        // A pure squeeze leaves the rate untouched. For an absorb, pad
+        // unused words with zero and add the scalar count to the capacity.
+        if (count != 0) {
+            for (size_t i = 0; i < RATE; ++i) {
+                const size_t start = i * ABSORB_LIMBS;
+                if (start < count) {
+                    const size_t n = min(count - start, size_t(ABSORB_LIMBS));
+                    sponge_state[i] = poseidon2_bls12_381_3::reduceKoalaBear(
+                        input_buffer + start, nullptr, n, 0);
+                } else {
+                    sponge_state[i].set_to_zero();
+                }
+            }
+            bls12_381_t tag;
+            tag.set_to_zero();
+            tag[0] = count;
+            tag.to();
+            sponge_state[RATE] += tag;
+            buffer_sizes[0] = 0;
         }
-
-        // Clear input buffer.
-        buffer_sizes[0] = 0;
 
         // Apply the permutation to the sponge state and store the output in the output buffer.
         poseidon2::Bls12381Hasher hasher;
@@ -194,37 +207,31 @@ class MultiField32Challenger {
         }
         hasher.permute(sponge_state, next_state);
 
-        // Copy the output buffer to the sponge state.
-        buffer_sizes[1] = RATE * buffer_sizes[3];
-        for (size_t i = 0; i < WIDTH; i++) {
+        buffer_sizes[1] = RATE * SQUEEZE_LIMBS;
+        for (size_t i = 0; i < WIDTH; ++i) {
             sponge_state[i] = next_state[i];
+        }
+        for (size_t i = 0; i < RATE; ++i) {
             bls12_381_t x = next_state[i];
             x.from();
-            if (i < RATE) {
-                uint32_t v0 =
-                    (uint32_t)(((uint64_t)(x[0]) + (uint64_t(1) << 32) * (uint64_t)(x[1])) %
-                               0x7f000001);
-                uint32_t v1 =
-                    (uint32_t)(((uint64_t)(x[2]) + (uint64_t(1) << 32) * (uint64_t)(x[3])) %
-                               0x7f000001);
-                uint32_t v2 =
-                    (uint32_t)(((uint64_t)(x[4]) + (uint64_t(1) << 32) * (uint64_t)(x[5])) %
-                               0x7f000001);
-                uint32_t v3 =
-                    (uint32_t)(((uint64_t)(x[6]) + (uint64_t(1) << 32) * (uint64_t)(x[7])) %
-                               0x7f000001);
-                output_buffer[i * 4] = kb31_t::from_canonical_u32(v0);
-                output_buffer[i * 4 + 1] = kb31_t::from_canonical_u32(v1);
-                output_buffer[i * 4 + 2] = kb31_t::from_canonical_u32(v2);
-                output_buffer[i * 4 + 3] = kb31_t::from_canonical_u32(v3);
+            // Divide the canonical 256-bit integer by p once per digit.
+            // Store low digits first so sample() pops the highest retained digit.
+#pragma unroll
+            for (int j = 0; j < SQUEEZE_LIMBS; ++j) {
+                uint64_t rem = 0;
+#pragma unroll
+                for (int k = 7; k >= 0; --k) {
+                    const uint64_t v = (rem << 32) | x[k];
+                    x[k] = v / kb31_t::MOD;
+                    rem = v % kb31_t::MOD;
+                }
+                output_buffer[i * SQUEEZE_LIMBS + j] = kb31_t::from_canonical_u32(rem);
             }
         }
     }
 
-    // Number of KB31 elements for input buffer (WIDTH * num_duplex_elms = 3 * 8 = 24)
-    static constexpr const int INPUT_BUFFER_SIZE = 24;
-    // Number of KB31 elements for output buffer (WIDTH * num_f_elms = 3 * 4 = 12)
-    static constexpr const int OUTPUT_BUFFER_SIZE = 12;
+    static constexpr int INPUT_BUFFER_SIZE = WIDTH * ABSORB_LIMBS;
+    static constexpr int OUTPUT_BUFFER_SIZE = WIDTH * SQUEEZE_LIMBS;
     // Number of buffer size entries
     static constexpr const int NUM_BUFFER_SIZES = 4;
 

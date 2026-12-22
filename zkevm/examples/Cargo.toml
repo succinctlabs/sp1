@@ -61,3 +61,11 @@ tracing = "0.1"
 sha2 = "0.10"
 tiny-keccak = { version = "2.0.2", features = ["keccak"] }
 ripemd = "0.1"
+
+[patch.crates-io]
+# Match the SP1 prover workspace until the next Berg release.
+p3-challenger = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-field = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-maybe-rayon = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-symmetric = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }
+p3-util = { git = "https://github.com/bergkvist/Plonky3", branch = "min/update-multi-field" }

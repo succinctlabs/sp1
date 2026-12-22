@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 
-use slop_algebra::{AbstractField, Field};
-use slop_bls12_381::{OUTER_CHALLENGER_RATE, OUTER_DIGEST_SIZE};
+use slop_algebra::AbstractField;
+use slop_bls12_381::{Bls12381Fr, OUTER_CHALLENGER_RATE, OUTER_DIGEST_SIZE};
 use slop_challenger::DuplexChallenger;
 use slop_multilinear::Point;
 use slop_symmetric::CryptographicPermutation;
@@ -260,60 +260,58 @@ pub struct MultiField32ChallengerVariable<C: CircuitConfig> {
     sponge_state: [Var<C::N>; 3],
     input_buffer: Vec<Felt<SP1Field>>,
     output_buffer: Vec<Felt<SP1Field>>,
-    output_var_buffer: Vec<Var<C::N>>,
-    num_duplex_elms: usize,
-    num_f_elms: usize,
+    /// Number of rate words left to split, starting from the end of the rate.
+    remaining_words: usize,
 }
 
 impl<C: CircuitConfig> MultiField32ChallengerVariable<C> {
-    pub fn new(builder: &mut Builder<C>) -> Self {
-        MultiField32ChallengerVariable::<C> {
-            sponge_state: [
-                builder.eval(C::N::zero()),
-                builder.eval(C::N::zero()),
-                builder.eval(C::N::zero()),
-            ],
+    // Eight 31-bit KoalaBear elements fit in one BLS12-381 scalar.
+    const ABSORB_LIMBS: usize = 8;
+
+    pub fn new(builder: &mut Builder<C>) -> Self
+    where
+        C: CircuitConfig<N = Bls12381Fr>,
+    {
+        Self {
+            sponge_state: core::array::from_fn(|_| builder.eval(C::N::zero())),
             input_buffer: vec![],
             output_buffer: vec![],
-            output_var_buffer: vec![],
-            num_duplex_elms: C::N::bits() / SP1Field::bits(),
-            num_f_elms: C::N::bits() / SP1Field::bits() / 2,
+            remaining_words: 0,
         }
     }
 
     pub fn duplexing(&mut self, builder: &mut Builder<C>) {
-        assert!(self.input_buffer.len() <= self.num_duplex_elms * OUTER_CHALLENGER_RATE);
-
-        for (i, f_chunk) in self.input_buffer.chunks(self.num_duplex_elms).enumerate() {
-            self.sponge_state[i] = reduce_31(builder, f_chunk);
+        // The program's observe calls fix this count at circuit construction.
+        // The buffer contains wire handles, so even a zero witness counts.
+        let count = self.input_buffer.len();
+        assert!(count <= Self::ABSORB_LIMBS * OUTER_CHALLENGER_RATE);
+        for (i, chunk) in self.input_buffer.chunks(Self::ABSORB_LIMBS).enumerate() {
+            self.sponge_state[i] = reduce_31(builder, chunk);
         }
         self.input_buffer.clear();
-
-        builder.push_op(DslIr::CircuitPoseidon2Permute(self.sponge_state));
-
-        self.output_buffer.clear();
-        self.output_var_buffer.clear();
-        for &pf_val in self.sponge_state[0..OUTER_CHALLENGER_RATE].iter() {
-            self.output_var_buffer.push(pf_val);
-        }
+        self.permute(builder, count.div_ceil(Self::ABSORB_LIMBS), count);
     }
 
-    pub fn split_var(&mut self, builder: &mut Builder<C>) {
-        assert!(self.output_buffer.is_empty());
-        assert!(!self.output_var_buffer.is_empty());
-        let pf_val = self.output_var_buffer.pop().expect("output var buffer shouldn't be empty");
-        let f_vals = split_32(builder, pf_val, self.num_f_elms);
-        for f_val in f_vals {
-            self.output_buffer.push(f_val);
+    fn permute(&mut self, builder: &mut Builder<C>, words: usize, count: usize) {
+        // Empty squeezes retain the entire rate. Absorbs zero the unused
+        // rate and tag the capacity with the number of logical inputs.
+        if count != 0 {
+            for slot in &mut self.sponge_state[words..OUTER_CHALLENGER_RATE] {
+                *slot = builder.eval(C::N::zero());
+            }
+            let capacity = &mut self.sponge_state[OUTER_CHALLENGER_RATE];
+            builder.assign(*capacity, *capacity + C::N::from_canonical_usize(count));
         }
+        builder.push_op(DslIr::CircuitPoseidon2Permute(self.sponge_state));
+        self.output_buffer.clear();
+        self.remaining_words = OUTER_CHALLENGER_RATE;
     }
 
     pub fn observe(&mut self, builder: &mut Builder<C>, value: Felt<SP1Field>) {
         self.output_buffer.clear();
-        self.output_var_buffer.clear();
-
+        self.remaining_words = 0;
         self.input_buffer.push(value);
-        if self.input_buffer.len() == self.num_duplex_elms * OUTER_CHALLENGER_RATE {
+        if self.input_buffer.len() == Self::ABSORB_LIMBS * OUTER_CHALLENGER_RATE {
             self.duplexing(builder);
         }
     }
@@ -323,23 +321,29 @@ impl<C: CircuitConfig> MultiField32ChallengerVariable<C> {
         builder: &mut Builder<C>,
         value: [Var<C::N>; OUTER_DIGEST_SIZE],
     ) {
-        for val in value {
-            let f_vals: Vec<Felt<SP1Field>> = split_32(builder, val, self.num_f_elms);
-            for f_val in f_vals {
-                self.observe(builder, f_val);
-            }
+        if !self.input_buffer.is_empty() {
+            self.duplexing(builder);
         }
+        // SP1 commitments always occupy one rate word. Only the word is a
+        // circuit variable. The length tag is fixed by the digest type.
+        let [word] = value;
+        // The permutation writes in place. Keep the original digest intact.
+        self.sponge_state[0] = builder.eval(word);
+        self.permute(builder, OUTER_DIGEST_SIZE, OUTER_DIGEST_SIZE);
     }
 
     pub fn sample(&mut self, builder: &mut Builder<C>) -> Felt<SP1Field> {
-        if !self.input_buffer.is_empty()
-            || (self.output_buffer.is_empty() && self.output_var_buffer.is_empty())
-        {
-            self.duplexing(builder);
-        }
-
         if self.output_buffer.is_empty() {
-            self.split_var(builder);
+            if self.remaining_words == 0 {
+                self.duplexing(builder);
+            }
+            // Split only words that are sampled. Observing new input discards
+            // the rest without paying any decomposition constraints.
+            self.remaining_words -= 1;
+            let word = self.sponge_state[self.remaining_words];
+            let limbs = core::array::from_fn(|_| builder.uninit());
+            builder.push_op(DslIr::CircuitSqueezeKoalaBear(word, limbs));
+            self.output_buffer.extend(limbs);
         }
         self.output_buffer.pop().expect("output buffer should be non-empty")
     }
@@ -353,6 +357,7 @@ impl<C: CircuitConfig> MultiField32ChallengerVariable<C> {
     }
 
     pub fn sample_bits(&mut self, builder: &mut Builder<C>, bits: usize) -> Vec<Var<C::N>> {
+        assert!(bits < NUM_BITS);
         let rand_f = self.sample(builder);
         builder.num2bits_f_circuit(rand_f)[0..bits].to_vec()
     }
@@ -363,6 +368,9 @@ impl<C: CircuitConfig> MultiField32ChallengerVariable<C> {
         bits: usize,
         witness: Felt<SP1Field>,
     ) {
+        if bits == 0 {
+            return;
+        }
         self.observe(builder, witness);
         let element = self.sample_bits(builder, bits);
         for bit in element {
@@ -374,23 +382,11 @@ impl<C: CircuitConfig> MultiField32ChallengerVariable<C> {
 impl<C: CircuitConfig> CanCopyChallenger<C> for MultiField32ChallengerVariable<C> {
     /// Creates a new challenger with the same state as an existing challenger.
     fn copy(&self, builder: &mut Builder<C>) -> Self {
-        let MultiField32ChallengerVariable {
-            sponge_state,
-            input_buffer,
-            output_buffer,
-            output_var_buffer,
-            num_duplex_elms,
-            num_f_elms,
-        } = self;
-        let sponge_state = sponge_state.map(|x| builder.eval(x));
-        let mut copy_vec = |v: &Vec<Felt<SP1Field>>| v.iter().map(|x| builder.eval(*x)).collect();
-        MultiField32ChallengerVariable::<C> {
-            sponge_state,
-            num_duplex_elms: *num_duplex_elms,
-            num_f_elms: *num_f_elms,
-            input_buffer: copy_vec(input_buffer),
-            output_buffer: copy_vec(output_buffer),
-            output_var_buffer: output_var_buffer.iter().map(|x| builder.eval(*x)).collect(),
+        Self {
+            sponge_state: self.sponge_state.map(|x| builder.eval(x)),
+            input_buffer: self.input_buffer.iter().map(|x| builder.eval(*x)).collect(),
+            output_buffer: self.output_buffer.iter().map(|x| builder.eval(*x)).collect(),
+            remaining_words: self.remaining_words,
         }
     }
 }
@@ -452,31 +448,11 @@ pub fn reduce_31<C: CircuitConfig>(builder: &mut Builder<C>, vals: &[Felt<SP1Fie
     result
 }
 
-pub fn split_32<C: CircuitConfig>(
-    builder: &mut Builder<C>,
-    val: Var<C::N>,
-    n: usize,
-) -> Vec<Felt<SP1Field>> {
-    let bits = builder.num2bits_v_circuit(val, 256);
-    let mut results = Vec::new();
-    for i in 0..n {
-        let result: Felt<SP1Field> = builder.eval(SP1Field::zero());
-        for j in 0..64 {
-            let bit = bits[i * 64 + j];
-            let t = builder.eval(result + SP1Field::from_wrapped_u64(1 << j));
-            let z = builder.select_f(bit, t, result);
-            builder.assign(result, z);
-        }
-        results.push(result);
-    }
-    results
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::print_stdout)]
 
-    use std::{iter::zip, marker::PhantomData};
+    use std::marker::PhantomData;
 
     use crate::{
         challenger::{CanCopyChallenger, MultiField32ChallengerVariable},
@@ -485,10 +461,10 @@ pub(crate) mod tests {
     };
     use slop_algebra::AbstractField;
 
-    use slop_bls12_381::{outer_perm, Bls12381Fr, OuterPerm};
+    use slop_bls12_381::Bls12381Fr;
     use slop_challenger::{
-        CanObserve, CanSample, CanSampleBits, DuplexChallenger, FieldChallenger, IopCtx,
-        MultiField32Challenger,
+        CanObserve, CanSample, CanSampleBits, DuplexChallenger, FieldChallenger,
+        GrindingChallenger, IopCtx,
     };
 
     use slop_symmetric::{CryptographicHasher, Hash, PseudoCompressionFunction};
@@ -498,7 +474,7 @@ pub(crate) mod tests {
         circuit::{AsmBuilder, AsmCompiler, AsmConfig},
         config::OuterConfig,
         constraints::ConstraintCompiler,
-        ir::{Builder, Config, Ext, ExtConst, Felt, Var},
+        ir::{Builder, Config, DslIr, Ext, ExtConst, Felt, Var},
     };
     use sp1_recursion_gnark_ffi::PlonkBls12381Prover;
     use sp1_recursion_machine::test::run_recursion_test_machines;
@@ -558,72 +534,93 @@ pub(crate) mod tests {
         run_recursion_test_machines(program.clone(), witness_stream).await;
     }
 
-    #[tokio::test]
-    #[allow(clippy::uninlined_format_args)]
-    async fn test_challenger_outer() {
-        type GC = SP1OuterGlobalContext;
-        type F = <GC as IopCtx>::F;
-        type EF = <GC as IopCtx>::EF;
-        type N = <C as Config>::N;
-
-        let default_perm = outer_perm();
-        let mut challenger = MultiField32Challenger::<SP1Field, Bls12381Fr, OuterPerm, 3, 2>::new(
-            default_perm.clone(),
-        )
-        .unwrap();
-        challenger.observe(F::one());
-        challenger.observe(F::two());
-        challenger.observe(F::two());
-        challenger.observe(F::two());
-        let commit = Hash::from([N::two()]);
-        challenger.observe(commit);
-        let result: F = challenger.sample();
-        println!("expected result: {result}");
-        let result_ef: EF = challenger.sample_ext_element();
-        println!("expected result_ef: {result_ef}");
-        let mut bits = challenger.sample_bits(30);
-        let mut bits_vec = vec![];
-        for _ in 0..30 {
-            bits_vec.push(bits % 2);
-            bits >>= 1;
-        }
-        println!("expected bits: {bits_vec:?}");
-
+    #[test]
+    fn outer_absorb_tags_are_immediate_constants() {
         let mut builder = Builder::<C>::default();
+        let mut challenger = MultiField32ChallengerVariable::new(&mut builder);
+        let capacity = challenger.sponge_state[slop_bls12_381::OUTER_CHALLENGER_RATE];
 
-        // let width: Var<_> = builder.eval(F::from_canonical_usize(PERMUTATION_WIDTH));
-        let mut challenger = MultiField32ChallengerVariable::<C>::new(&mut builder);
-        let one: Felt<_> = builder.eval(F::one());
-        let two: Felt<_> = builder.eval(F::two());
-        let two_var: Var<_> = builder.eval(N::two());
-        // builder.halt();
-        challenger.observe(&mut builder, one);
-        challenger.observe(&mut builder, two);
-        challenger.observe(&mut builder, two);
-        challenger.observe(&mut builder, two);
-        challenger.observe_commitment(&mut builder, [two_var]);
-
-        // Check to make sure the copying works.
-        challenger = challenger.copy(&mut builder);
-        let element = challenger.sample(&mut builder);
-        let element_ef = challenger.sample_ext(&mut builder);
-        let bits = challenger.sample_bits(&mut builder, 31);
-
-        let expected_result: Felt<_> = builder.eval(result);
-        let expected_result_ef: Ext<_, _> = builder.eval(result_ef.cons());
-        builder.print_f(element);
-        builder.assert_felt_eq(expected_result, element);
-        builder.print_e(element_ef);
-        builder.assert_ext_eq(expected_result_ef, element_ef);
-        for (expected_bit, bit) in zip(bits_vec.iter(), bits.iter()) {
-            let expected_bit: Var<_> = builder.eval(N::from_canonical_usize(*expected_bit));
-            builder.print_v(*bit);
-            builder.assert_var_eq(expected_bit, *bit);
+        // Build the entire schedule before supplying any witness values.
+        for _ in 0..19 {
+            let scalar = builder.witness_felt();
+            challenger.observe(&mut builder, scalar);
+        }
+        let digest = builder.witness_var();
+        challenger.observe_commitment(&mut builder, [digest]);
+        for _ in 0..15 {
+            challenger.sample(&mut builder);
         }
 
-        let mut backend = ConstraintCompiler::<C>::default();
-        let constraints = backend.emit(builder.into_operations());
-        let witness = OuterWitness::default();
+        // Full batch, partial batch, native digest, then an untagged squeeze.
+        let mut tags = Vec::new();
+        let mut tag = None;
+        for op in builder.into_operations() {
+            match op {
+                DslIr::AddVI(_, src, value) if src == capacity => tag = Some(value),
+                DslIr::CircuitPoseidon2Permute(_) => tags.push(tag.take()),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            tags,
+            [Some(16), Some(3), Some(1), None].map(|n| n.map(Bls12381Fr::from_canonical_u32))
+        );
+    }
+
+    #[test]
+    fn test_challenger_outer() {
+        let mut native = SP1OuterGlobalContext::default_challenger();
+        let mut builder = Builder::<C>::default();
+        let mut circuit = MultiField32ChallengerVariable::new(&mut builder);
+        let mut witness = OuterWitness::<C>::default();
+
+        // One full absorb followed by a partial batch with a trailing zero.
+        for x in (0..16).map(F::from_canonical_u32).chain([F::neg_one(), F::one(), F::zero()]) {
+            native.observe(x);
+            witness.felts.push(x);
+            let value = builder.witness_felt();
+            circuit.observe(&mut builder, value);
+        }
+        let digest = Bls12381Fr::neg_one();
+        native.observe(Hash::from([digest]));
+        witness.vars.push(digest);
+        let word = builder.witness_var();
+        circuit.observe_commitment(&mut builder, [word]);
+        builder.assert_var_eq(word, digest);
+
+        // Independently computed from the width-3 Poseidon2 constants and
+        // integer base-p division. Cross both rate words and an empty squeeze.
+        let expected = [
+            700784764, 995759064, 1049934216, 28190119, 1444548513, 964245046, 1608165131,
+            662116330, 1695018683, 492394523, 1316756962, 857007156, 257050080, 346675802,
+            773857882,
+        ];
+        for (i, expected) in expected.into_iter().enumerate() {
+            if i == 3 {
+                circuit = circuit.copy(&mut builder);
+            }
+            let value: F = native.sample();
+            assert_eq!(value, F::from_canonical_u32(expected));
+            let sampled = circuit.sample(&mut builder);
+            builder.assert_felt_eq(sampled, value);
+        }
+
+        // Discard unused digits, then check the extension and bit samplers.
+        assert!(native.check_witness(0, F::zero()));
+        let zero = builder.eval(F::zero());
+        circuit.check_witness(&mut builder, 0, zero);
+        let pow = native.grind(4);
+        let pow_var = builder.eval(pow);
+        circuit.check_witness(&mut builder, 4, pow_var);
+        let expected: EF = native.sample_ext_element();
+        let ext = circuit.sample_ext(&mut builder);
+        builder.assert_ext_eq(ext, expected.cons());
+        let bits = native.sample_bits(30);
+        for (i, bit) in circuit.sample_bits(&mut builder, 30).into_iter().enumerate() {
+            builder.assert_var_eq(bit, Bls12381Fr::from_canonical_usize((bits >> i) & 1));
+        }
+
+        let constraints = ConstraintCompiler::<C>::default().emit(builder.into_operations());
         PlonkBls12381Prover::test::<C>(constraints, witness);
     }
 
