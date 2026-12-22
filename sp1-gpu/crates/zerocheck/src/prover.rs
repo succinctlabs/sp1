@@ -765,7 +765,7 @@ unsafe impl Sync for MachineBytecode {}
 
 /// Compile + upload the entire machine's bytecode once. Call at prover
 /// construction; the result is reused for every shard and every cluster.
-/// Chips that are in the same `clusters` form a family.
+/// The chips of the first cluster form a family, as do others that are in the same `clusters`.
 pub fn upload_machine_bytecode<A>(
     chips: &BTreeSet<Chip<Felt, A>>,
     clusters: &[BTreeSet<Chip<Felt, A>>],
@@ -778,7 +778,10 @@ where
     let mut compiled = compile_chips(chips, budget);
     let mut families: Vec<Vec<bool>> = Vec::new();
     for (chip, compiled_chip) in chips.iter().zip(&mut compiled) {
-        let membership: Vec<bool> = clusters.iter().map(|c| c.contains(chip)).collect();
+        let mut membership: Vec<bool> = clusters.iter().map(|c| c.contains(chip)).collect();
+        if membership.first() == Some(&true) {
+            membership.truncate(1);
+        }
         let family = families.iter().position(|m| *m == membership).unwrap_or_else(|| {
             families.push(membership);
             families.len() - 1
