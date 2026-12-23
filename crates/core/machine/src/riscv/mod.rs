@@ -2010,36 +2010,34 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_mul_prove() {
-        let mul_ops = [Opcode::MUL, Opcode::MULH, Opcode::MULHU, Opcode::MULHSU];
+        let mul_ops = [Opcode::MUL, Opcode::MULH, Opcode::MULHU, Opcode::MULHSU, Opcode::MULW];
         setup_logger();
         let operands = [
-            (1, 1),
-            (1234, 5678),
-            (8765, 4321),
-            (0xffff, 0xffff - 1),
-            (u64::MAX - 1, u64::MAX),
-            (1 << 31, u32::MAX as u64),
+            0,
+            1,
+            1234,
+            5678,
+            8765,
+            4321,
+            0xffff - 1,
+            0xffff,
+            i32::MAX as u64,
+            1 << 31,
+            u32::MAX as u64,
+            (1 << 32) + 1,
+            i64::MAX as u64,
+            1 << 63,
+            u64::MAX - 1,
+            u64::MAX,
         ];
         let mut instructions = vec![];
         for mul_op in mul_ops.iter() {
-            for operand in operands.iter() {
-                instructions.push(Instruction::new(
-                    Opcode::ADDI,
-                    29,
-                    0,
-                    operand.0 as u64,
-                    false,
-                    true,
-                ));
-                instructions.push(Instruction::new(
-                    Opcode::ADDI,
-                    30,
-                    0,
-                    operand.1 as u64,
-                    false,
-                    true,
-                ));
-                instructions.push(Instruction::new(*mul_op, 31, 30, 29, false, false));
+            for op1 in operands.iter() {
+                for op2 in operands.iter() {
+                    instructions.push(Instruction::new(Opcode::ADDI, 29, 0, *op1, false, true));
+                    instructions.push(Instruction::new(Opcode::ADDI, 30, 0, *op2, false, true));
+                    instructions.push(Instruction::new(*mul_op, 31, 30, 29, false, false));
+                }
             }
         }
         add_halt(&mut instructions);
@@ -2053,18 +2051,34 @@ pub mod tests {
     async fn test_lt_prove() {
         setup_logger();
         let less_than = [Opcode::SLT, Opcode::SLTU];
+        let operands = [
+            0,
+            5,
+            8,
+            1 << 16,
+            1 << 32,
+            i64::MAX as u64,
+            1 << 63,
+            u64::MAX << 48,
+            u64::MAX << 32,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut instructions = vec![];
         for lt_op in less_than.iter() {
-            let mut instructions = vec![
-                Instruction::new(Opcode::ADDI, 29, 0, 5, false, true),
-                Instruction::new(Opcode::ADDI, 30, 0, 8, false, true),
-                Instruction::new(*lt_op, 31, 30, 29, false, false),
-            ];
-            add_halt(&mut instructions);
-            let program = Program::new(instructions, 0, 0);
-            let stdin = SP1Stdin::new();
-            run_test(Arc::new(program.clone()), stdin.clone()).await.unwrap();
-            run_test_small_trace(Arc::new(program), stdin).await.unwrap();
+            for op1 in operands.iter() {
+                for op2 in operands.iter() {
+                    instructions.push(Instruction::new(Opcode::ADDI, 29, 0, *op1, false, true));
+                    instructions.push(Instruction::new(Opcode::ADDI, 30, 0, *op2, false, true));
+                    instructions.push(Instruction::new(*lt_op, 31, 30, 29, false, false));
+                }
+            }
         }
+        add_halt(&mut instructions);
+        let program = Program::new(instructions, 0, 0);
+        let stdin = SP1Stdin::new();
+        run_test(Arc::new(program.clone()), stdin.clone()).await.unwrap();
+        run_test_small_trace(Arc::new(program), stdin).await.unwrap();
     }
 
     #[tokio::test]
