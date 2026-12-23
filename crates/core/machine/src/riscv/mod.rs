@@ -1955,7 +1955,7 @@ pub mod tests {
             for op in operands.iter() {
                 instructions.push(Instruction::new(Opcode::ADDI, 29, 0, op.0 as u64, false, true));
                 instructions.push(Instruction::new(Opcode::ADDI, 30, 0, op.1 as u64, false, true));
-                instructions.push(Instruction::new(*shift_op, 31, 29, 3, false, false));
+                instructions.push(Instruction::new(*shift_op, 31, 29, 30, false, false));
             }
         }
         add_halt(&mut instructions);
