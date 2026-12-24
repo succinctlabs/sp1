@@ -8,7 +8,7 @@ use either::Either;
 use mti::prelude::{MagicTypeIdExt, V7};
 use sp1_core_executor::{ExecutionReport, SP1Context};
 use sp1_core_machine::io::SP1Stdin;
-use sp1_hypercube::{SP1PcsProofOuter, SP1VerifyingKey, SP1WrapProof};
+use sp1_hypercube::{air::PROOF_NONCE_NUM_WORDS, SP1PcsProofOuter, SP1VerifyingKey, SP1WrapProof};
 use sp1_primitives::{io::SP1PublicValues, SP1OuterGlobalContext};
 use sp1_prover_types::{
     network_base_types::ProofMode, Artifact, ArtifactClient, ArtifactType, InMemoryArtifactClient,
@@ -21,10 +21,56 @@ use tracing::{instrument, Instrument};
 use crate::{
     shapes::DEFAULT_ARITY,
     worker::{
-        LocalWorkerClient, ProofId, RawTaskRequest, RequesterId, SP1NodeCore, TaskContext,
-        VkeyMapControllerInput, VkeyMapControllerOutput, WorkerClient,
+        ControllerInputMetadata, ControllerInputs, LocalWorkerClient, ProofId, RawTaskRequest,
+        RequesterId, SP1NodeCore, TaskContext, VkeyMapControllerInput, VkeyMapControllerOutput,
+        WorkerClient,
     },
 };
+
+async fn prepare_controller_request(
+    artifact_client: &impl ArtifactClient,
+    elf: &[u8],
+    stdin: SP1Stdin,
+    context: &SP1Context<'_>,
+    mode: ProofMode,
+    proof_id: ProofId,
+    output_artifact: Artifact,
+) -> anyhow::Result<RawTaskRequest> {
+    let elf_artifact = artifact_client.create_artifact()?;
+    let proof_nonce_artifact = (context.proof_nonce != [0u32; PROOF_NONCE_NUM_WORDS])
+        .then(|| artifact_client.create_artifact())
+        .transpose()?;
+    let stdin_artifact = artifact_client.create_artifact()?;
+
+    artifact_client.upload_program(&elf_artifact, elf.to_vec()).await?;
+    if let Some(ref proof_nonce_artifact) = proof_nonce_artifact {
+        artifact_client
+            .upload::<[u32; PROOF_NONCE_NUM_WORDS]>(proof_nonce_artifact, context.proof_nonce)
+            .await?;
+    }
+    artifact_client.upload_with_type(&stdin_artifact, ArtifactType::Stdin, stdin).await?;
+
+    let inputs = ControllerInputs {
+        elf: elf_artifact,
+        stdin_artifact,
+        mode,
+        cycle_limit: context.max_cycles,
+        proof_nonce: proof_nonce_artifact,
+        metadata: ControllerInputMetadata::default(),
+    }
+    .into_artifacts()?;
+
+    Ok(RawTaskRequest {
+        inputs,
+        outputs: vec![output_artifact],
+        context: TaskContext {
+            proof_id,
+            parent_id: None,
+            parent_context: None,
+            requester_id: RequesterId::new(format!("local-node-{}", std::process::id())),
+        },
+    })
+}
 
 pub(crate) struct SP1NodeInner {
     artifact_client: InMemoryArtifactClient,
@@ -172,43 +218,24 @@ impl SP1LocalNode {
         context: SP1Context<'static>,
         mode: ProofMode,
     ) -> anyhow::Result<ProofFromNetwork> {
-        // Allocate the per-proof artifacts and id up front so the cleanup below
+        // Allocate the output artifact and id up front so the cleanup below
         // can always reach them, regardless of how the proving body exits.
-        let elf_artifact = self.inner.artifact_client.create_artifact()?;
-        let proof_nonce_artifact = self.inner.artifact_client.create_artifact()?;
-        let stdin_artifact = self.inner.artifact_client.create_artifact()?;
         let output_artifact = self.inner.artifact_client.create_artifact()?;
         let proof_id = ProofId::new("proof".create_type_id::<V7>().to_string());
 
         // Run the actual proving. `?` inside only short-circuits this block; the
         // cleanup afterwards always runs (on both success and failure).
         let result = async {
-            self.inner.artifact_client.upload_program(&elf_artifact, elf.to_vec()).await?;
-            self.inner
-                .artifact_client
-                .upload::<[u32; 4]>(&proof_nonce_artifact, context.proof_nonce)
-                .await?;
-            self.inner
-                .artifact_client
-                .upload_with_type(&stdin_artifact, ArtifactType::Stdin, stdin)
-                .await?;
-
-            let mode_artifact = Artifact((mode as i32).to_string());
-            let request = RawTaskRequest {
-                inputs: vec![
-                    elf_artifact.clone(),
-                    stdin_artifact.clone(),
-                    mode_artifact,
-                    proof_nonce_artifact.clone(),
-                ],
-                outputs: vec![output_artifact.clone()],
-                context: TaskContext {
-                    proof_id: proof_id.clone(),
-                    parent_id: None,
-                    parent_context: None,
-                    requester_id: RequesterId::new(format!("local-node-{}", std::process::id())),
-                },
-            };
+            let request = prepare_controller_request(
+                &self.inner.artifact_client,
+                elf,
+                stdin,
+                &context,
+                mode,
+                proof_id.clone(),
+                output_artifact.clone(),
+            )
+            .await?;
 
             let task_id =
                 self.inner.worker_client.submit_task(TaskType::Controller, request).await?;
@@ -325,6 +352,96 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_prepare_controller_request_round_trip() -> anyhow::Result<()> {
+        let artifact_client = InMemoryArtifactClient::new();
+
+        // Case 1: proof_nonce set, max_cycles unset (regression test for #3084).
+        let nonce = [1, 2, 3, 4];
+        let context = SP1Context { proof_nonce: nonce, ..Default::default() };
+        let output = artifact_client.create_artifact()?;
+        let request = prepare_controller_request(
+            &artifact_client,
+            b"elf-bytes",
+            SP1Stdin::default(),
+            &context,
+            ProofMode::Groth16,
+            ProofId::new("proof-1"),
+            output,
+        )
+        .await?;
+        let parsed = ControllerInputs::try_from(request.inputs.as_slice())?;
+        assert_eq!(parsed.mode, ProofMode::Groth16);
+        assert_eq!(parsed.cycle_limit, None);
+        let nonce_artifact =
+            parsed.proof_nonce.expect("proof_nonce artifact should be present at inputs[4]");
+        let downloaded: [u32; PROOF_NONCE_NUM_WORDS] =
+            artifact_client.download(&nonce_artifact).await?;
+        assert_eq!(downloaded, nonce);
+
+        // Case 2: proof_nonce unset, max_cycles unset.
+        let context = SP1Context::default();
+        let output = artifact_client.create_artifact()?;
+        let request = prepare_controller_request(
+            &artifact_client,
+            b"elf-bytes",
+            SP1Stdin::default(),
+            &context,
+            ProofMode::Compressed,
+            ProofId::new("proof-2"),
+            output,
+        )
+        .await?;
+        let parsed = ControllerInputs::try_from(request.inputs.as_slice())?;
+        assert_eq!(parsed.mode, ProofMode::Compressed);
+        assert_eq!(parsed.cycle_limit, None);
+        assert_eq!(parsed.proof_nonce, None);
+
+        // Case 3: proof_nonce set, max_cycles set.
+        let nonce = [0x6284, 0xC0DE, 0x4242, 0xCAFE];
+        let context =
+            SP1Context { proof_nonce: nonce, max_cycles: Some(1_000_000), ..Default::default() };
+        let output = artifact_client.create_artifact()?;
+        let request = prepare_controller_request(
+            &artifact_client,
+            b"elf-bytes",
+            SP1Stdin::default(),
+            &context,
+            ProofMode::Core,
+            ProofId::new("proof-3"),
+            output,
+        )
+        .await?;
+        let parsed = ControllerInputs::try_from(request.inputs.as_slice())?;
+        assert_eq!(parsed.mode, ProofMode::Core);
+        assert_eq!(parsed.cycle_limit, Some(1_000_000));
+        let nonce_artifact =
+            parsed.proof_nonce.expect("proof_nonce artifact should be present at inputs[4]");
+        let downloaded: [u32; PROOF_NONCE_NUM_WORDS] =
+            artifact_client.download(&nonce_artifact).await?;
+        assert_eq!(downloaded, nonce);
+
+        // Case 4: proof_nonce unset, max_cycles set.
+        let context = SP1Context { max_cycles: Some(500), ..Default::default() };
+        let output = artifact_client.create_artifact()?;
+        let request = prepare_controller_request(
+            &artifact_client,
+            b"elf-bytes",
+            SP1Stdin::default(),
+            &context,
+            ProofMode::Plonk,
+            ProofId::new("proof-4"),
+            output,
+        )
+        .await?;
+        let parsed = ControllerInputs::try_from(request.inputs.as_slice())?;
+        assert_eq!(parsed.mode, ProofMode::Plonk);
+        assert_eq!(parsed.cycle_limit, Some(500));
+        assert_eq!(parsed.proof_nonce, None);
+
+        Ok(())
+    }
 
     async fn run_e2e_node_test(
         builder: SP1WorkerBuilder<CpuSP1ProverComponents>,

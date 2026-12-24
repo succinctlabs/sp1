@@ -3,6 +3,7 @@ mod core;
 mod deferred;
 mod gate;
 mod global;
+mod inputs;
 mod precompiles;
 mod splicing;
 mod vk_tree;
@@ -12,6 +13,7 @@ pub use core::*;
 pub use deferred::*;
 pub use gate::*;
 pub use global::*;
+pub use inputs::*;
 pub use precompiles::*;
 pub use splicing::*;
 pub use vk_tree::*;
@@ -20,7 +22,6 @@ use lru::LruCache;
 
 use slop_algebra::PrimeField32;
 
-use serde::{Deserialize, Serialize};
 use sp1_core_executor::SP1CoreOpts;
 use sp1_core_executor_runner::MinimalExecutorRunner;
 use sp1_core_machine::{executor::ExecutionOutput, io::SP1Stdin};
@@ -804,78 +805,6 @@ fn check_shard_chain(sorted: &[ShardRange]) -> Result<(), TaskError> {
         }
     }
     Ok(())
-}
-
-#[derive(Clone)]
-pub struct ControllerInputs {
-    pub elf: Artifact,
-    pub stdin_artifact: Artifact,
-    pub mode: ProofMode,
-    pub cycle_limit: Option<u64>,
-    pub proof_nonce: Option<Artifact>,
-    pub metadata: ControllerInputMetadata,
-}
-
-impl TryFrom<&[String]> for ControllerInputs {
-    type Error = TaskError;
-
-    fn try_from(inputs: &[String]) -> Result<Self, Self::Error> {
-        let inputs = inputs.iter().map(|x| Artifact(x.clone())).collect::<Vec<_>>();
-        Self::try_from(inputs.as_slice())
-    }
-}
-
-impl TryFrom<&[Artifact]> for ControllerInputs {
-    type Error = TaskError;
-
-    fn try_from(inputs: &[Artifact]) -> Result<Self, Self::Error> {
-        #[allow(clippy::get_first)]
-        let elf = inputs.get(0).cloned().ok_or_else(|| {
-            TaskError::Fatal(anyhow::anyhow!("ControllerInputs inputs[0] (elf) is required"))
-        })?;
-        let stdin_artifact = inputs.get(1).cloned().ok_or_else(|| {
-            TaskError::Fatal(anyhow::anyhow!("ControllerInputs inputs[1] (stdin) is required"))
-        })?;
-        let mode = {
-            let input = inputs.get(2).cloned().ok_or_else(|| {
-                TaskError::Fatal(anyhow::anyhow!("ControllerInputs inputs[2] (mode) is required"))
-            })?;
-            let parsed = input.to_id().parse::<i32>().map_err(|e| TaskError::Fatal(e.into()))?;
-            ProofMode::try_from(parsed).map_err(|e| TaskError::Fatal(e.into()))?
-        };
-        let cycle_limit = inputs.get(3).and_then(|a| a.clone().to_id().parse::<u64>().ok());
-        let proof_nonce = match inputs.get(4) {
-            Some(Artifact(s)) if !s.is_empty() => Some(Artifact(s.clone())),
-            _ => None,
-        };
-        let metadata = match inputs.get(5) {
-            Some(Artifact(s)) if !s.is_empty() => serde_json::from_str(s),
-            _ => Ok(Default::default()),
-        }
-        .map_err(|e| {
-            TaskError::Fatal(anyhow::anyhow!(
-                "failed to deserialize ControllerTaskMetadata from inputs[5]: {e}"
-            ))
-        })?;
-        Ok(Self { elf, stdin_artifact, mode, cycle_limit, proof_nonce, metadata })
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ControllerInputMetadata {
-    #[serde(default)]
-    pub stdin_private: bool,
-    // TODO: Consider moving cycle_limit and other fields in here in the future
-}
-
-impl ControllerInputMetadata {
-    pub fn stdin_artifact_type(&self) -> ArtifactType {
-        if self.stdin_private {
-            ArtifactType::PrivateStdin
-        } else {
-            ArtifactType::Stdin
-        }
-    }
 }
 
 #[cfg(test)]
