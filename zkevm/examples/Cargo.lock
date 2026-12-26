@@ -6118,6 +6118,7 @@ version = "6.10.0"
 dependencies = [
  "itertools 0.14.0",
  "p3-merkle-tree",
+ "rayon",
  "serde",
  "slop-algebra 6.10.0",
  "slop-alloc",
