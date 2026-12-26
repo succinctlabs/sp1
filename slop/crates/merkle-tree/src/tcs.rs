@@ -150,7 +150,7 @@ impl<GC: IopCtx> MerkleTreeTcs<GC> {
         order.sort_unstable_by_key(|&i| indices[i]);
         // Keep enough batches to use wider pools while limiting each worker's serial work.
         let batch_size =
-            indices.len().div_ceil(rayon::current_num_threads()).clamp(1, 32).next_power_of_two();
+            (indices.len().next_power_of_two() / rayon::current_num_threads()).clamp(1, 32);
         order.par_chunks(batch_size).try_for_each(|batch| {
             let mut previous = vec![None; expected_path_len];
             for &i in batch {
