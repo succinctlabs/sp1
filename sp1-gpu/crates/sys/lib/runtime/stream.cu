@@ -1,5 +1,7 @@
 // CUDA runtime bindings.
 
+#include <cstdlib>
+#include <cstring>
 #include <cuda.h>
 #include <nvtx3/nvToolsExt.h>
 #include <cuda_runtime.h>
@@ -29,10 +31,26 @@ extern "C" rustCudaError_t cuda_device_synchronize() {
     return CUDA_SUCCESS_CSL;
 }
 
+// Opt in once at process startup. Mode 1 parks event waiters. Mode 2 also
+// changes the scheduling policy of each device used to create streams.
+enum class WaitPolicy { Default, Events, Device };
+
+static WaitPolicy wait_policy() {
+    static const WaitPolicy policy = [] {
+        const char* value = std::getenv("SP1_GPU_BLOCK_WAITS");
+        if (value && std::strcmp(value, "1") == 0) return WaitPolicy::Events;
+        if (value && std::strcmp(value, "2") == 0) return WaitPolicy::Device;
+        return WaitPolicy::Default;
+    }();
+    return policy;
+}
+
 // Cuda events.
 
 extern "C" rustCudaError_t cuda_event_create(cudaEvent_t* event) {
-    CUDA_OK(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
+    unsigned int flags = cudaEventDisableTiming;
+    if (wait_policy() != WaitPolicy::Default) flags |= cudaEventBlockingSync;
+    CUDA_OK(cudaEventCreateWithFlags(event, flags));
     return CUDA_SUCCESS_CSL;
 }
 
@@ -61,6 +79,13 @@ extern "C" rustCudaError_t cuda_event_elapsed_time(float* ms, cudaEvent_t start,
 extern "C" const cudaStream_t DEFAULT_STREAM = cudaStreamDefault;
 
 extern "C" rustCudaError_t cuda_stream_create(cudaStream_t* stream) {
+    if (wait_policy() == WaitPolicy::Device) {
+        unsigned int flags = 0;
+        CUDA_OK(cudaGetDeviceFlags(&flags));
+        if ((flags & cudaDeviceScheduleMask) != cudaDeviceScheduleBlockingSync) {
+            CUDA_OK(cudaSetDeviceFlags((flags & ~cudaDeviceScheduleMask) | cudaDeviceScheduleBlockingSync));
+        }
+    }
     int least_prio = 0;
     int greatest_prio = 0;
     CUDA_OK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
