@@ -218,8 +218,106 @@ pub(super) fn populate<F: PrimeField32, M: TrustMode>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{EdAddAssignChip, NUM_ED_ADD_COLS_SUPERVISOR};
     use super::*;
+    use crate::SupervisorMode;
+    use core::borrow::BorrowMut;
     use num::{BigUint, Integer};
+    use slop_algebra::AbstractField;
+    use sp1_core_executor::events::{MemoryReadRecord, MemoryWriteRecord};
+    use sp1_curves::{
+        edwards::{ed25519::Ed25519, EdwardsParameters},
+        AffinePoint, EllipticCurve,
+    };
+    use sp1_primitives::SP1Field;
+
+    type Point = AffinePoint<Ed25519>;
+    type Chip = EdAddAssignChip<Ed25519, SupervisorMode>;
+    type Cols = EdAddAssignCols<SP1Field, SupervisorMode>;
+
+    fn event(p: &Point, q: &Point, sum: &Point) -> EllipticCurveAddEvent {
+        let clk = 16;
+        let p = p.to_words_le();
+        let q = q.to_words_le();
+        EllipticCurveAddEvent {
+            clk,
+            p_ptr: 0x1_0000,
+            q_ptr: 0x1_0040,
+            p_memory_records: sum
+                .to_words_le()
+                .into_iter()
+                .zip(&p)
+                .map(|(value, &prev_value)| MemoryWriteRecord {
+                    value,
+                    prev_value,
+                    timestamp: clk + 1,
+                    ..Default::default()
+                })
+                .collect(),
+            q_memory_records: q
+                .iter()
+                .map(|&value| MemoryReadRecord { value, timestamp: clk, ..Default::default() })
+                .collect(),
+            p,
+            q,
+            ..Default::default()
+        }
+    }
+
+    fn row() -> Vec<SP1Field> {
+        vec![SP1Field::from_canonical_u32(123456); NUM_ED_ADD_COLS_SUPERVISOR]
+    }
+
+    fn cols(row: &mut [SP1Field]) -> &mut Cols {
+        row.borrow_mut()
+    }
+
+    #[test]
+    fn checked_columns_match_scalar_additions_and_doublings() {
+        let d = limbs(&Ed25519::d_biguint());
+        let generator = Ed25519::ec_generator();
+        let mut p = Ed25519::ec_neutral().unwrap();
+        for i in 0..64 {
+            let (q, sum) = if i == 2 {
+                let q = -&p;
+                let sum = &p + &q;
+                (q, sum)
+            } else if i % 3 == 1 {
+                (p.clone(), Ed25519::ec_double(&p))
+            } else {
+                (generator.clone(), &p + &generator)
+            };
+            let input = event(&p, &q, &sum);
+            let mut checked = row();
+            let mut scalar = row();
+            assert!(populate(&input, cols(&mut checked), &d), "case {i}");
+            Chip::populate_field_ops(&mut (), cols(&mut scalar), p.x, p.y, q.x, q.y);
+            assert_eq!(checked, scalar, "case {i}");
+            p = sum;
+        }
+    }
+
+    #[test]
+    fn corrupt_writes_leave_columns_untouched_and_use_the_scalar_path() {
+        let d = limbs(&Ed25519::d_biguint());
+        let p = Ed25519::ec_generator();
+        let q = Ed25519::ec_double(&p);
+        let valid = event(&p, &q, &(&p + &q));
+        assert!(populate(&valid, cols(&mut row()), &d));
+        let chip = Chip::new();
+        let corruptions = (0..8).map(|word| (word, 1)).chain([(3, 1 << 63), (7, 1 << 63)]);
+        for (word, mask) in corruptions {
+            let mut input = valid.clone();
+            input.p_memory_records[word].value ^= mask;
+            let mut checked = row();
+            assert!(!populate(&input, cols(&mut checked), &d), "word {word}, mask {mask:#x}");
+            assert_eq!(checked, row(), "partial write for word {word}, mask {mask:#x}");
+            let mut scalar = row();
+            chip.event_to_row(&input, cols(&mut checked), &mut (), Some(&d));
+            chip.event_to_row(&input, cols(&mut scalar), &mut (), None);
+            assert_eq!(checked, scalar, "fallback for word {word}, mask {mask:#x}");
+        }
+    }
 
     fn limbs(value: &BigUint) -> Bytes {
         let mut result = [0u8; 32];
