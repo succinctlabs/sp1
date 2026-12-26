@@ -17,7 +17,6 @@ const INNER_CRATE_NAME: &str = "sp1-core-executor-runner-binary";
 fn main() {
     // The embedded runner is built by a nested Cargo invocation. Track its sources
     // and the workspace code used by native execution in the outer build as well.
-    println!("cargo:rerun-if-changed=../runner-binary");
     println!("cargo:rerun-if-changed=../executor");
     println!("cargo:rerun-if-changed=../jit");
     println!("cargo:rerun-if-changed=../../curves");

@@ -264,6 +264,7 @@ enum-map = "2.7.3"
 eventsource-stream = "0.2.0"
 eyre = "0.6.12"
 ff = "0.13"
+fiat-crypto = { version = "=0.3.0", default-features = false }
 fd-lock = "4.0.4"
 futures = "0.3"
 futures-util = "0.3"

@@ -1,4 +1,6 @@
 pub mod ed25519;
+#[cfg(not(target_os = "zkvm"))]
+mod fiat_affine;
 
 use generic_array::GenericArray;
 use num::{BigUint, Zero};
@@ -113,10 +115,21 @@ impl EllipticCurve for EdwardsCurve<Ed25519Parameters> {
     }
 }
 
+#[cfg(not(target_os = "zkvm"))]
+static USE_FIAT_AFFINE: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SP1_ED25519_AFFINE").as_deref() == Ok("1"));
+
 impl AffinePoint<Ed25519> {
     pub(crate) fn ed_add(&self, other: &Self) -> Self {
         if self.x == other.x && self.y == other.y {
             return self.ed_double();
+        }
+
+        #[cfg(not(target_os = "zkvm"))]
+        if *USE_FIAT_AFFINE {
+            if let Some(result) = fiat_affine::add_checked(self, other) {
+                return result;
+            }
         }
 
         match (affine_to_dalek(self), affine_to_dalek(other)) {
@@ -126,6 +139,13 @@ impl AffinePoint<Ed25519> {
     }
 
     pub(crate) fn ed_double(&self) -> Self {
+        #[cfg(not(target_os = "zkvm"))]
+        if *USE_FIAT_AFFINE {
+            if let Some(result) = fiat_affine::add_checked(self, self) {
+                return result;
+            }
+        }
+
         match affine_to_dalek(self) {
             Some(point) => dalek_to_affine(&(point + point)),
             None => self.ed_add_biguint(self),

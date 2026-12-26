@@ -2853,6 +2853,7 @@ dependencies = [
  "curve25519-dalek 5.1.0",
  "dashu",
  "elliptic-curve",
+ "fiat-crypto 0.3.0",
  "generic-array 1.1.0",
  "itertools 0.14.0",
  "k256",

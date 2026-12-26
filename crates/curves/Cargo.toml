@@ -28,6 +28,9 @@ rug = { workspace = true, optional = true }
 cfg-if = { workspace = true }
 curve25519-dalek = { workspace = true }
 
+[target.'cfg(not(target_os = "zkvm"))'.dependencies]
+fiat-crypto = { workspace = true }
+
 [dev-dependencies]
 rand = { workspace = true }
 num = { workspace = true, features = ["rand"] }
