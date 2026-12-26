@@ -15,10 +15,12 @@ const OVERRIDE_ENV_VAR: &str = "SP1_CORE_RUNNER_OVERRIDE_BINARY";
 const INNER_CRATE_NAME: &str = "sp1-core-executor-runner-binary";
 
 fn main() {
-    // This is a quick-and-dirty fix so when sp1-core-executor or sp1-jit
-    // changes, our runner also gets rebuild.
+    // The embedded runner is built by a nested Cargo invocation. Track its sources
+    // and the workspace code used by native execution in the outer build as well.
+    println!("cargo:rerun-if-changed=../runner-binary");
     println!("cargo:rerun-if-changed=../executor");
     println!("cargo:rerun-if-changed=../jit");
+    println!("cargo:rerun-if-changed=../../curves");
 
     sp1_core_executor::build::detect_executor();
 
