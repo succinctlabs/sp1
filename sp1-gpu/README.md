@@ -12,6 +12,7 @@ These options are disabled by default.
 | `SP1_GPU_BLOCK_WAITS` | `1` | Put the host thread to sleep while it waits for a CUDA event created by the runtime. |
 | `SP1_GPU_BLOCK_WAITS` | `2` | Also request blocking synchronization on each CUDA device when creating streams. This affects other users of the same CUDA context. |
 | `SP1_ED25519_AFFINE` | `1` | Use native affine arithmetic for canonical, on-curve Ed25519 inputs. Other inputs follow the existing path. |
+| `SP1_ED_ADD_WITNESS` | `1` | Build EdAdd witness columns directly from recorded words for supervisor traces with deferred byte lookups. The fast path checks both coordinate equations before writing columns. |
 
 Set `SP1_WORKER_FUSED_TRACE_SLOTS=2` to let local supervisor workers split and trace
 a chunk in one pass. The value bounds the number of records being built or waiting

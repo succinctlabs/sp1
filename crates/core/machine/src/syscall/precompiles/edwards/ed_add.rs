@@ -1,3 +1,5 @@
+mod witness;
+
 use core::{
     borrow::{Borrow, BorrowMut},
     mem::{size_of, MaybeUninit},
@@ -172,6 +174,15 @@ impl<F: PrimeField32, E: EllipticCurve + EdwardsParameters, M: TrustMode> Machin
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, num_event_rows * width) };
 
+        // This path has no host lookup sink. The GPU recounts the finished trace.
+        let witness_d: Option<[u8; 32]> = if M::IS_TRUSTED
+            && input.byte_lookups_deferred
+            && std::env::var("SP1_ED_ADD_WITNESS").as_deref() == Ok("1")
+        {
+            E::d_biguint().to_bytes_le().try_into().ok()
+        } else {
+            None
+        };
         values.par_chunks_mut(width).enumerate().for_each(|(idx, row)| {
             if idx < events.len() {
                 let (_, event) = &events[idx];
@@ -182,7 +193,7 @@ impl<F: PrimeField32, E: EllipticCurve + EdwardsParameters, M: TrustMode> Machin
                 };
                 let cols: &mut EdAddAssignCols<F, M> = row.borrow_mut();
                 let mut blu = ();
-                self.event_to_row(event, cols, &mut blu);
+                self.event_to_row(event, cols, &mut blu, witness_d.as_ref());
             }
         });
 
@@ -233,7 +244,7 @@ impl<F: PrimeField32, E: EllipticCurve + EdwardsParameters, M: TrustMode> Machin
 
                     let mut row = vec![F::zero(); width];
                     let cols: &mut EdAddAssignCols<F, M> = row.as_mut_slice().borrow_mut();
-                    self.event_to_row(event, cols, &mut blu);
+                    self.event_to_row(event, cols, &mut blu, None);
                 });
                 blu
             })
@@ -259,15 +270,8 @@ impl<E: EllipticCurve + EdwardsParameters, M: TrustMode> EdAddAssignChip<E, M> {
         event: &EllipticCurveAddEvent,
         cols: &mut EdAddAssignCols<F, M>,
         blu: &mut impl ByteRecord,
+        witness_d: Option<&[u8; 32]>,
     ) {
-        // Decode affine points.
-        let p = &event.p;
-        let q = &event.q;
-        let p = AffinePoint::<E>::from_words_le(p);
-        let (p_x, p_y) = (p.x, p.y);
-        let q = AffinePoint::<E>::from_words_le(q);
-        let (q_x, q_y) = (q.x, q.y);
-
         // Populate basic columns.
         cols.is_real = F::one();
         cols.clk_high = F::from_canonical_u32((event.clk >> 24) as u32);
@@ -276,7 +280,17 @@ impl<E: EllipticCurve + EdwardsParameters, M: TrustMode> EdAddAssignChip<E, M> {
         cols.p_ptr.populate(blu, event.p_ptr, 64);
         cols.q_ptr.populate(blu, event.q_ptr, 64);
 
-        Self::populate_field_ops(blu, cols, p_x, p_y, q_x, q_y);
+        if !witness_d.is_some_and(|d| witness::populate(event, cols, d)) {
+            // Decode affine points.
+            let p = &event.p;
+            let q = &event.q;
+            let p = AffinePoint::<E>::from_words_le(p);
+            let (p_x, p_y) = (p.x, p.y);
+            let q = AffinePoint::<E>::from_words_le(q);
+            let (q_x, q_y) = (q.x, q.y);
+
+            Self::populate_field_ops(blu, cols, p_x, p_y, q_x, q_y);
+        }
 
         let mut is_not_trap = true;
         let mut trap_code = 0;
