@@ -39,7 +39,7 @@ use crate::{
     worker::{
         AirProverWorker, CommonProverInput, DeferredEvents, GlobalMemoryShard,
         PrecompileArtifactSlice, ProofId, ProverMetrics, RawTaskRequest, SP1RecursionProver,
-        TaskContext, TaskError, TaskId, TaskMetadata, TraceData, WorkerClient,
+        ShardInput, TaskContext, TaskError, TaskId, TaskMetadata, TraceData, WorkerClient,
     },
     SP1CircuitWitness, SP1ProverComponents,
 };
@@ -373,7 +373,7 @@ where
         let (elf, common_input, record) = tokio::try_join!(
             self.artifact_client.download_program(&input.elf),
             self.artifact_client.download::<CommonProverInput>(&input.common_input),
-            self.artifact_client.take_or_download::<TraceData>(&input.record),
+            ShardInput::take(&self.artifact_client, &input.record, input.deferred_output.is_some()),
         )?;
 
         if let Some((dir, _)) = self.record_write_dir_and_frequency.as_ref() {
@@ -383,11 +383,12 @@ where
             file.write_all(&elf).expect("failed to write program.bin");
         }
         // Extract precompile artifacts before moving input
-        let precompile_artifacts = if let TraceData::Precompile(ref artifacts, _) = record {
-            Some(artifacts.clone())
-        } else {
-            None
-        };
+        let precompile_artifacts =
+            if let ShardInput::Trace(TraceData::Precompile(ref artifacts, _)) = record {
+                Some(artifacts.clone())
+            } else {
+                None
+            };
 
         let span = tracing::debug_span!("into_record");
         let (program, mut record, deferred_record, is_precompile) = tokio::task::spawn_blocking({
@@ -399,7 +400,7 @@ where
                 {
                     let program = parsed_program_cache.get(elf)?;
                     let (record, deferred_record, is_precompile) = match record {
-                        TraceData::Core(chunk_bytes) => {
+                        ShardInput::Trace(TraceData::Core(chunk_bytes)) => {
                             let chunk: TraceChunk =
                                 bincode::deserialize(&chunk_bytes).map_err(|e| {
                                     TaskError::Fatal(anyhow::anyhow!(
@@ -435,7 +436,14 @@ where
 
                             (record, Some(deferred_record), false)
                         }
-                        TraceData::CoreChunk(chunk) => {
+                        ShardInput::Record(record, slot) => {
+                            // The worker already holds a record slot, so the producer can resume.
+                            drop(slot);
+                            let mut record = *record;
+                            let deferred_record = record.defer(&opts.retained_events_presets);
+                            (record, Some(deferred_record), false)
+                        }
+                        ShardInput::Trace(TraceData::CoreChunk(chunk)) => {
                             let chunk = *chunk;
                             tracing::debug!(
                                 "tracing chunk at clk range: {}..{}",
@@ -467,7 +475,7 @@ where
 
                             (record, Some(deferred_record), false)
                         }
-                        TraceData::Memory(shard) => {
+                        ShardInput::Trace(TraceData::Memory(shard)) => {
                             tracing::debug!("global memory shard");
                             let GlobalMemoryShard {
                                 final_state,
@@ -534,7 +542,7 @@ where
                             record.finalize_public_values::<SP1Field>(false);
                             (record, None, false)
                         }
-                        TraceData::Precompile(artifacts, code) => {
+                        ShardInput::Trace(TraceData::Precompile(artifacts, code)) => {
                             tracing::debug!("precompile events: code {}", code);
                             let mut main_record = ExecutionRecord::new(
                                 program.clone(),

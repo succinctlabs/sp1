@@ -17,11 +17,13 @@ use crate::{
         PrecompileEvent, SyscallEvent, TrapExecEvent, TrapMemInstrEvent, UTypeEvent,
     },
     vm::{
+        memory::CompressedMemory,
         results::{
             AluResult, BranchResult, CycleResult, EcallResult, FetchResult, JumpResult, LoadResult,
             LoadResultSupervisor, MaybeImmediate, StoreResult, StoreResultSupervisor, TrapResult,
             UTypeResult,
         },
+        shapes::ShapeChecker,
         syscall::SyscallRuntime,
         CoreVM,
     },
@@ -38,6 +40,8 @@ pub struct TracingVM<'a, M: ExecutionMode> {
     pub core: CoreVM<'a, M>,
     /// The local memory access for the CPU.
     pub local_memory_access: LocalMemoryAccess,
+    // Registers already inserted in the CPU map for each currently active interval.
+    register_mask: u32,
     /// The local page prot access for the CPU.
     pub local_page_prot_access: LocalPageProtAccess,
     /// The local memory access for any deferred precompiles.
@@ -48,11 +52,23 @@ pub struct TracingVM<'a, M: ExecutionMode> {
     pub decoded_instruction_events: HashMap<u32, InstructionDecodeEvent>,
     /// The execution record were populating.
     pub record: &'a mut ExecutionRecord,
+    // Only local supervisor workers can determine a shard boundary while emitting its record.
+    splice: Option<(Box<ShapeChecker<M>>, &'a mut CompressedMemory)>,
     /// Phantom data for the execution mode.
     _mode: PhantomData<M>,
 }
 
-impl TracingVM<'_, SupervisorMode> {
+impl<'a> TracingVM<'a, SupervisorMode> {
+    /// Stop at the same limits as the splicer when reading an unsplit supervisor trace.
+    pub fn enable_splicing(&mut self, touched_addresses: &'a mut CompressedMemory) {
+        let shape = ShapeChecker::new(
+            self.core.program.instructions.len() as u64,
+            self.core.clk(),
+            self.core.opts.sharding_threshold,
+        );
+        self.splice = Some((Box::new(shape), touched_addresses));
+    }
+
     /// Execute the program until it halts.
     pub fn execute(&mut self) -> Result<CycleResult, ExecutionError> {
         if self.core.is_done() {
@@ -124,7 +140,7 @@ impl TracingVM<'_, SupervisorMode> {
             | Opcode::LHU
             | Opcode::LW
             | Opcode::LWU
-            | Opcode::LD => self.execute_load(&instruction, mr_record.as_ref(), pc)?,
+            | Opcode::LD => self.execute_load_inner(&instruction, mr_record.as_ref(), pc)?,
             Opcode::SB | Opcode::SH | Opcode::SW | Opcode::SD => {
                 self.execute_store(&instruction, mr_record.as_ref(), pc)?;
             }
@@ -143,6 +159,21 @@ impl TracingVM<'_, SupervisorMode> {
             }
         }
 
+        if let Some((shape, _)) = &mut self.splice {
+            shape.handle_instruction(
+                &instruction,
+                self.core.needs_bump_clk_high(),
+                instruction.is_alu_instruction() && instruction.op_a == 0,
+                instruction.is_memory_load_instruction() && instruction.op_a == 0,
+                self.core.needs_state_bump(&instruction),
+            );
+            let result = self.core.advance();
+            if !result.is_done() && shape.check_shard_limit() {
+                return Ok(CycleResult::TraceEnd);
+            }
+            return Ok(result);
+        }
+
         Ok(self.core.advance())
     }
 }
@@ -155,8 +186,24 @@ impl TracingVM<'_, SupervisorMode> {
         untrusted_instruction_record: Option<&MemoryReadRecord>,
         pc: u64,
     ) -> Result<(), ExecutionError> {
+        self.execute_load_inner(instruction, untrusted_instruction_record, pc)?;
+        self.finish_registers();
+        Ok(())
+    }
+
+    fn execute_load_inner(
+        &mut self,
+        instruction: &Instruction,
+        untrusted_instruction_record: Option<&MemoryReadRecord>,
+        pc: u64,
+    ) -> Result<(), ExecutionError> {
         let LoadResultSupervisor { mut a, b, c, rs1, rd, addr, rr_record, rw_record, mr_record } =
             self.core.execute_load(instruction)?;
+
+        if let Some((shape, touched)) = &mut self.splice {
+            touched.insert(addr & !0b111, true);
+            shape.handle_mem_event(addr, mr_record.prev_timestamp);
+        }
 
         let mem_access_record = MemoryAccessRecord {
             a: Some(MemoryRecordEnum::Write(rw_record)),
@@ -172,8 +219,10 @@ impl TracingVM<'_, SupervisorMode> {
             a = 0;
         }
 
-        self.local_memory_access.insert_record(rd as u64, rw_record);
-        self.local_memory_access.insert_record(rs1 as u64, rr_record);
+        if self.need_register_entries((1 << rd as u8) | (1 << rs1 as u8)) {
+            self.local_memory_access.insert_record(rd as u64, rw_record);
+            self.local_memory_access.insert_record(rs1 as u64, rr_record);
+        }
         self.local_memory_access.insert_record(addr & !0b111, mr_record);
 
         if let Some(untrusted_instruction_record) = untrusted_instruction_record {
@@ -220,6 +269,11 @@ impl TracingVM<'_, SupervisorMode> {
             mw_record,
         } = self.core.execute_store(instruction)?;
 
+        if let Some((shape, touched)) = &mut self.splice {
+            touched.insert(addr & !0b111, true);
+            shape.handle_mem_event(addr, mw_record.prev_timestamp);
+        }
+
         let mem_access_record = MemoryAccessRecord {
             a: Some(MemoryRecordEnum::Read(rs1_record)),
             b: Some(MemoryRecordEnum::Read(rs2_record)),
@@ -235,8 +289,10 @@ impl TracingVM<'_, SupervisorMode> {
         }
 
         self.local_memory_access.insert_record(addr & !0b111, mw_record);
-        self.local_memory_access.insert_record(rs1 as u64, rs1_record);
-        self.local_memory_access.insert_record(rs2 as u64, rs2_record);
+        if self.need_register_entries((1 << rs1 as u8) | (1 << rs2 as u8)) {
+            self.local_memory_access.insert_record(rs1 as u64, rs1_record);
+            self.local_memory_access.insert_record(rs2 as u64, rs2_record);
+        }
         if let Some(untrusted_instruction_record) = untrusted_instruction_record {
             self.local_memory_access.insert_record(pc & !0b111, *untrusted_instruction_record);
             self.local_page_prot_access.insert_record(
@@ -544,8 +600,46 @@ impl TracingVM<'_, UserMode> {
     }
 }
 
+#[inline]
+fn register_bit(value: &MaybeImmediate) -> u32 {
+    match value {
+        MaybeImmediate::Register(reg, _) => 1 << *reg as u8,
+        MaybeImmediate::Immediate(_) => 0,
+    }
+}
+
 impl<M: ExecutionMode> TracingVM<'_, M> {
+    // A register's initial value is fixed when the instruction that touches it
+    // first inserts it. Preserve insertion order, including aliased operands.
+    #[inline]
+    fn need_register_entries(&mut self, mask: u32) -> bool {
+        if M::PAGE_PROTECTION_ENABLED || self.splice.is_none() {
+            return true;
+        }
+        let missing = self.register_mask & mask != mask;
+        self.register_mask |= mask;
+        missing
+    }
+
+    // At halt, the final register values are already available in the VM.
+    fn finish_registers(&mut self) {
+        let mut mask = std::mem::take(&mut self.register_mask);
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            let entry = self
+                .local_memory_access
+                .get_mut(&(index as u64))
+                .expect("tracked register has a local memory entry");
+            let register = self.core.registers()[index];
+            if register.timestamp > entry.final_mem_access.timestamp {
+                entry.final_mem_access = register;
+            }
+            mask &= mask - 1;
+        }
+    }
+
     fn postprocess(&mut self) {
+        self.finish_registers();
         if self.record.last_timestamp == 0 {
             self.record.last_timestamp = self.core.clk();
         }
@@ -577,6 +671,8 @@ impl<M: ExecutionMode> TracingVM<'_, M> {
     }
 
     fn register_refresh(&mut self) {
+        // The refresh itself records the latest timestamp for every register.
+        self.register_mask = 0;
         for (addr, record) in self.core.register_refresh().into_iter().enumerate() {
             self.local_memory_access.insert_record(addr as u64, record);
 
@@ -615,7 +711,9 @@ impl<'a, M: ExecutionMode> TracingVM<'a, M> {
         Self {
             core: CoreVM::new(trace, program, opts, proof_nonce),
             record,
+            splice: None,
             local_memory_access: LocalMemoryAccess::default(),
+            register_mask: 0,
             local_page_prot_access: LocalPageProtAccess::default(),
             precompile_local_memory_access: None,
             precompile_local_page_prot_access: None,
@@ -650,15 +748,17 @@ impl<'a, M: ExecutionMode> TracingVM<'a, M> {
     ) {
         let AluResult { rd, rw_record, mut a, b, c, rs1, rs2 } = self.core.execute_alu(instruction);
 
-        if let MaybeImmediate::Register(rs2, rs2_record) = rs2 {
-            self.local_memory_access.insert_record(rs2 as u64, rs2_record);
-        }
+        if self.need_register_entries((1 << rd as u8) | register_bit(&rs1) | register_bit(&rs2)) {
+            if let MaybeImmediate::Register(rs2, rs2_record) = rs2 {
+                self.local_memory_access.insert_record(rs2 as u64, rs2_record);
+            }
 
-        if let MaybeImmediate::Register(rs1, rs1_record) = rs1 {
-            self.local_memory_access.insert_record(rs1 as u64, rs1_record);
-        }
+            if let MaybeImmediate::Register(rs1, rs1_record) = rs1 {
+                self.local_memory_access.insert_record(rs1 as u64, rs1_record);
+            }
 
-        self.local_memory_access.insert_record(rd as u64, rw_record);
+            self.local_memory_access.insert_record(rd as u64, rw_record);
+        }
         if let Some(untrusted_instruction_record) = untrusted_instruction_record {
             self.local_memory_access.insert_record(pc & !0b111, *untrusted_instruction_record);
             self.local_page_prot_access.insert_record(
@@ -704,11 +804,13 @@ impl<'a, M: ExecutionMode> TracingVM<'a, M> {
     ) {
         let JumpResult { mut a, b, c, rd, rd_record, rs1 } = self.core.execute_jump(instruction);
 
-        if let MaybeImmediate::Register(rs1, rs1_record) = rs1 {
-            self.local_memory_access.insert_record(rs1 as u64, rs1_record);
-        }
+        if self.need_register_entries((1 << rd as u8) | register_bit(&rs1)) {
+            if let MaybeImmediate::Register(rs1, rs1_record) = rs1 {
+                self.local_memory_access.insert_record(rs1 as u64, rs1_record);
+            }
 
-        self.local_memory_access.insert_record(rd as u64, rd_record);
+            self.local_memory_access.insert_record(rd as u64, rd_record);
+        }
         if let Some(untrusted_instruction_record) = untrusted_instruction_record {
             self.local_memory_access.insert_record(pc & !0b111, *untrusted_instruction_record);
             self.local_page_prot_access.insert_record(
@@ -775,8 +877,10 @@ impl<'a, M: ExecutionMode> TracingVM<'a, M> {
         let BranchResult { mut a, rs1, a_record, b, rs2, b_record, c } =
             self.core.execute_branch(instruction);
 
-        self.local_memory_access.insert_record(rs2 as u64, b_record);
-        self.local_memory_access.insert_record(rs1 as u64, a_record);
+        if self.need_register_entries((1 << rs1 as u8) | (1 << rs2 as u8)) {
+            self.local_memory_access.insert_record(rs2 as u64, b_record);
+            self.local_memory_access.insert_record(rs1 as u64, a_record);
+        }
         if let Some(untrusted_instruction_record) = untrusted_instruction_record {
             self.local_memory_access.insert_record(pc & !0b111, *untrusted_instruction_record);
             self.local_page_prot_access.insert_record(
@@ -830,7 +934,9 @@ impl<'a, M: ExecutionMode> TracingVM<'a, M> {
     ) {
         let UTypeResult { mut a, b, c, rd, rw_record } = self.core.execute_utype(instruction);
 
-        self.local_memory_access.insert_record(rd as u64, rw_record);
+        if self.need_register_entries(1 << rd as u8) {
+            self.local_memory_access.insert_record(rd as u64, rw_record);
+        }
         if let Some(untrusted_instruction_record) = untrusted_instruction_record {
             self.local_memory_access.insert_record(pc & !0b111, *untrusted_instruction_record);
             self.local_page_prot_access.insert_record(
@@ -876,6 +982,9 @@ impl<'a, M: ExecutionMode> TracingVM<'a, M> {
     ) -> Result<(), ExecutionError> {
         let code = self.core.read_code();
         let is_sigreturn = code == SyscallCode::SIG_RETURN;
+        if let Some((shape, _)) = &mut self.splice {
+            shape.begin_ecall(code, self.core.is_retained_syscall(code));
+        }
 
         // If the syscall is not retained, we need to track the local memory access separately.
         //
@@ -907,6 +1016,12 @@ impl<'a, M: ExecutionMode> TracingVM<'a, M> {
             CoreVM::<'a>::execute_ecall(&mut PrecompileMemory::new(self), instruction, code)?;
 
         if let Some(record) = sig_return_pc_record {
+            if let Some((shape, _)) = &mut self.splice {
+                let sent = shape.get_syscall_sent();
+                shape.set_syscall_sent(false);
+                shape.handle_mem_event(b, record.prev_timestamp);
+                shape.set_syscall_sent(sent);
+            }
             self.local_memory_access.insert_record(b, record);
         }
 
@@ -1623,7 +1738,16 @@ impl<'a, M: ExecutionMode> SyscallRuntime<'a, M> for PrecompileMemory<'a, '_, M>
         let mut precompile_local_memory_access = Vec::new();
         if let Some(local_memory_access) = &mut self.inner.precompile_local_memory_access {
             for (addr, event) in local_memory_access.drain() {
-                if let Some(cpu_mem_access) = self.inner.local_memory_access.remove(&addr) {
+                if let Some(mut cpu_mem_access) = self.inner.local_memory_access.remove(&addr) {
+                    if addr < 32 && self.inner.register_mask & (1 << addr) != 0 {
+                        self.inner.register_mask &= !(1 << addr);
+                        // A deferred register read or write begins exactly where the
+                        // CPU interval ended, including SIG_RETURN's argument reads.
+                        let register = event.initial_mem_access;
+                        if register.timestamp > cpu_mem_access.final_mem_access.timestamp {
+                            cpu_mem_access.final_mem_access = register;
+                        }
+                    }
                     self.inner.record.cpu_local_memory_access.push(cpu_mem_access);
                 }
                 precompile_local_memory_access.push(event);
@@ -1705,6 +1829,9 @@ impl<'a, M: ExecutionMode> SyscallRuntime<'a, M> for PrecompileMemory<'a, '_, M>
             prev_page_prot_record: None,
         };
 
+        if let Some((shape, _)) = &mut self.inner.splice {
+            shape.local_mem_syscall_rr();
+        }
         let reg_no = reg_no as u64;
         if let Some(local_memory_access) = &mut self.inner.precompile_local_memory_access {
             local_memory_access.insert_record(reg_no, record);
@@ -1732,6 +1859,9 @@ impl<'a, M: ExecutionMode> SyscallRuntime<'a, M> for PrecompileMemory<'a, '_, M>
             prev_page_prot_record: None,
         };
 
+        if let Some((shape, _)) = &mut self.inner.splice {
+            shape.local_mem_syscall_rr();
+        }
         let reg_no = reg_no as u64;
         if let Some(local_memory_access) = &mut self.inner.precompile_local_memory_access {
             local_memory_access.insert_record(reg_no, record);
@@ -1744,6 +1874,9 @@ impl<'a, M: ExecutionMode> SyscallRuntime<'a, M> for PrecompileMemory<'a, '_, M>
 
     fn mr_without_prot(&mut self, addr: u64) -> MemoryReadRecord {
         let record = self.inner.mr_without_prot(addr);
+        if let Some((shape, _)) = &mut self.inner.splice {
+            shape.handle_mem_event(addr, record.prev_timestamp);
+        }
 
         if let Some(local_memory_access) = &mut self.inner.precompile_local_memory_access {
             local_memory_access.insert_record(addr, record);
@@ -1757,6 +1890,9 @@ impl<'a, M: ExecutionMode> SyscallRuntime<'a, M> for PrecompileMemory<'a, '_, M>
     fn mr_slice_without_prot(&mut self, addr: u64, len: usize) -> Vec<MemoryReadRecord> {
         let records = self.inner.mr_slice_without_prot(addr, len);
         for (i, record) in records.iter().enumerate() {
+            if let Some((shape, _)) = &mut self.inner.splice {
+                shape.handle_mem_event(addr + i as u64 * 8, record.prev_timestamp);
+            }
             if let Some(local_memory_access) = &mut self.inner.precompile_local_memory_access {
                 local_memory_access.insert_record(addr + i as u64 * 8, *record);
             } else {
@@ -1769,6 +1905,9 @@ impl<'a, M: ExecutionMode> SyscallRuntime<'a, M> for PrecompileMemory<'a, '_, M>
     fn mw_slice_without_prot(&mut self, addr: u64, len: usize) -> Vec<MemoryWriteRecord> {
         let records = self.inner.mw_slice_without_prot(addr, len);
         for (i, record) in records.iter().enumerate() {
+            if let Some((shape, _)) = &mut self.inner.splice {
+                shape.handle_mem_event(addr + i as u64 * 8, record.prev_timestamp);
+            }
             if let Some(local_memory_access) = &mut self.inner.precompile_local_memory_access {
                 local_memory_access.insert_record(addr + i as u64 * 8, *record);
             } else {
@@ -1780,6 +1919,9 @@ impl<'a, M: ExecutionMode> SyscallRuntime<'a, M> for PrecompileMemory<'a, '_, M>
 
     fn mw_without_prot(&mut self, addr: u64) -> MemoryWriteRecord {
         let record = self.inner.mw_without_prot(addr);
+        if let Some((shape, _)) = &mut self.inner.splice {
+            shape.handle_mem_event(addr, record.prev_timestamp);
+        }
 
         if let Some(local_memory_access) = &mut self.inner.precompile_local_memory_access {
             local_memory_access.insert_record(addr, record);

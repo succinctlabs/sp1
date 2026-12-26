@@ -67,6 +67,11 @@ pub struct ShapeChecker<M: ExecutionMode> {
 
 impl<M: ExecutionMode> ShapeChecker<M> {
     pub fn new(program_len: u64, shard_start_clk: u64, elem_threshold: ShardingThreshold) -> Self {
+        let ShardingThreshold { element_threshold, height_threshold } = elem_threshold;
+        assert!(
+            element_threshold >= HALT_AREA && height_threshold >= HALT_HEIGHT,
+            "invalid sharding threshold"
+        );
         let costs = *rv64im_costs();
 
         let preprocessed_trace_area = program_len.next_multiple_of(32) * costs[RiscvAirId::Program]
@@ -84,7 +89,10 @@ impl<M: ExecutionMode> ShapeChecker<M> {
             syscall_sent: false,
             shard_start_clk,
             heights: EnumMap::default(),
-            sharding_threshold: elem_threshold,
+            sharding_threshold: ShardingThreshold {
+                element_threshold: element_threshold - HALT_AREA,
+                height_threshold: height_threshold - HALT_HEIGHT,
+            },
             costs,
             // Assume that all registers will be touched in each shard.
             local_mem_counts: 32,
@@ -173,6 +181,21 @@ impl<M: ExecutionMode> ShapeChecker<M> {
         self.heights[riscv_air_id] += 1;
         self.max_height = self.max_height.max(self.heights[riscv_air_id]);
         self.trace_area += self.costs[riscv_air_id];
+    }
+
+    #[inline]
+    pub(crate) fn begin_ecall(&mut self, code: SyscallCode, retained: bool) {
+        if code.should_send() == 1 {
+            if retained {
+                self.handle_retained_syscall(code);
+            } else {
+                self.syscall_sent();
+            }
+        }
+
+        if code == SyscallCode::COMMIT || code == SyscallCode::COMMIT_DEFERRED_PROOFS {
+            self.handle_commit();
+        }
     }
 
     #[inline]

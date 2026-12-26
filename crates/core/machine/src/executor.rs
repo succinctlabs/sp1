@@ -35,6 +35,18 @@ pub fn trace_chunk<F: PrimeField32>(
 ) -> Result<(bool, ExecutionRecord, [MemoryRecord; 32]), ExecutionError> {
     let mut vm = TracingVMEnum::new(&chunk, program, opts, proof_nonce, &mut record);
     let status = vm.execute()?;
+    finish_chunk::<F>(&mut vm, status)?;
+    let registers = *vm.registers();
+    drop(vm);
+    Ok((status.is_done(), record, registers))
+}
+
+/// Finalize a record after execution, including the trace-only continuation of a commit
+/// sequence that straddles two chunks. Save the splice boundary before calling this function.
+pub fn finish_chunk<F: PrimeField32>(
+    vm: &mut TracingVMEnum<'_>,
+    status: sp1_core_executor::CycleResult,
+) -> Result<(), ExecutionError> {
     tracing::trace!("chunk ended at clk: {}", vm.clk());
     tracing::trace!("chunk ended at pc: {}", vm.pc());
 
@@ -59,7 +71,5 @@ pub fn trace_chunk<F: PrimeField32>(
 
     vm.record_mut().finalize_public_values::<F>(true);
 
-    let registers = *vm.registers();
-    drop(vm);
-    Ok((status.is_done(), record, registers))
+    Ok(())
 }

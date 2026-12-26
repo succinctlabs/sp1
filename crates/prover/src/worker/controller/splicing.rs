@@ -3,20 +3,25 @@ use std::sync::Arc;
 use futures::{stream::FuturesUnordered, StreamExt};
 use slop_futures::pipeline::{AsyncEngine, AsyncWorker, Pipeline};
 use sp1_core_executor::{
-    CompressedMemory, CompressedPages, CycleResult, Program, SP1CoreOpts, SplicedMinimalTrace,
-    SplicingVMEnum,
+    CompressedMemory, CompressedPages, CycleResult, ExecutionRecord, Program, SP1CoreOpts,
+    SplicedMinimalTrace, SplicingVMEnum, SupervisorMode, TracingVM, TracingVMEnum,
 };
+use sp1_core_machine::executor::finish_chunk;
 use sp1_hypercube::air::{ShardBoundary, ShardRange};
 use sp1_jit::{MinimalTrace, TraceChunkRaw};
+use sp1_primitives::SP1Field;
 use sp1_prover_types::{await_blocking, Artifact, ArtifactClient};
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::{mpsc, Semaphore},
+    task::JoinSet,
+};
 use tracing::Instrument;
 
 use crate::worker::{
     controller::{create_core_proving_task, ProveShardGate},
     CommonProverInput, DeferredMessage, FinalVmState, FinalVmStateLock, MessageSender, ProofData,
-    SpawnProveOutput, TaskContext, TaskError, TouchedAddresses, TouchedPages, TraceData,
-    WorkerClient,
+    ShardInput, SpawnProveOutput, TaskContext, TaskError, TouchedAddresses, TouchedPages,
+    TraceData, WorkerClient,
 };
 
 // The task on the other side already stopped and reports the cause itself. Whichever error
@@ -51,6 +56,32 @@ pub struct SplicingWorker<A: ArtifactClient, W: WorkerClient> {
     gate: ProveShardGate<A, W>,
     number_of_send_splice_workers: usize,
     send_splice_input_buffer_size: usize,
+    fused_slots: Option<Arc<Semaphore>>,
+}
+
+fn trace_supervisor_shard<T: MinimalTrace>(
+    chunk: &T,
+    mut vm: TracingVM<'_, SupervisorMode>,
+) -> Result<(FinalVmState, Option<SplicedMinimalTrace<T>>), TaskError> {
+    let status = vm.execute()?;
+    // COMMIT replay may advance the tracer beyond the raw chunk boundary.
+    // Its continuation contributes to the record, never to the splice range.
+    let state = FinalVmState::new(&vm.core);
+    let next = if status.is_done() || vm.core.is_trace_end() {
+        None
+    } else {
+        let mut trace = SplicedMinimalTrace::new(
+            chunk.clone(),
+            state.registers.map(|r| r.value),
+            state.pc,
+            state.timestamp,
+            chunk.num_mem_reads() as usize - vm.core.mem_reads.len(),
+        );
+        trace.set_last_clk(chunk.clk_end());
+        Some(trace)
+    };
+    finish_chunk::<SP1Field>(&mut TracingVMEnum::Supervisor(vm), status)?;
+    Ok((state, next))
 }
 
 impl<A, W> SplicingWorker<A, W>
@@ -71,7 +102,87 @@ where
             gate,
             number_of_send_splice_workers,
             send_splice_input_buffer_size,
+            fused_slots: None,
         }
+    }
+
+    pub(super) fn with_fused_slots(mut self, slots: Option<Arc<Semaphore>>) -> Self {
+        self.fused_slots = slots;
+        self
+    }
+
+    async fn trace_supervisor(
+        &self,
+        input: SplicingTask<W>,
+        slots: &Arc<Semaphore>,
+    ) -> Result<(), TaskError> {
+        let common = self
+            .artifact_client
+            .download::<CommonProverInput>(&input.common_input_artifact)
+            .await?;
+        let mut touched = CompressedMemory::new();
+        let mut remaining = SplicedMinimalTrace::new_full_trace(input.chunk.clone());
+        remaining.set_last_clk(input.chunk.clk_end());
+        let mut start = ShardBoundary {
+            timestamp: input.chunk.clk_start(),
+            initialized_address: 0,
+            finalized_address: 0,
+            initialized_page_index: 0,
+            finalized_page_index: 0,
+            deferred_proof: input.num_deferred_proofs as u64,
+        };
+
+        loop {
+            let slot =
+                slots.clone().acquire_owned().await.map_err(|e| TaskError::Fatal(e.into()))?;
+            let (record, end_state, next) = await_blocking(|| {
+                let mut record = ExecutionRecord::new_preallocated(
+                    input.program.clone(),
+                    common.nonce,
+                    input.opts.global_dependencies_opt,
+                    input.opts.shard_size >> 3,
+                );
+                let mut vm = TracingVM::<SupervisorMode>::new(
+                    &remaining,
+                    input.program.clone(),
+                    input.opts.clone(),
+                    common.nonce,
+                    &mut record,
+                );
+                vm.enable_splicing(&mut touched);
+                let (state, next) = trace_supervisor_shard(&input.chunk, vm)?;
+                Ok::<_, TaskError>((Box::new(record), state, next))
+            })
+            .await
+            .map_err(|e| TaskError::Fatal(anyhow::anyhow!("tracing shard panicked: {e}")))??;
+
+            if end_state.pc == sp1_core_executor::HALT_PC {
+                input.final_vm_state.set(end_state)?;
+            }
+            let end = ShardBoundary { timestamp: end_state.timestamp, ..start };
+            let SpawnProveOutput { deferred_message, proof_data } = create_core_proving_task(
+                input.elf_artifact.clone(),
+                input.common_input_artifact.clone(),
+                input.context.clone(),
+                (start..end).into(),
+                ShardInput::Record(record, Arc::new(slot)),
+                self.worker_client.clone(),
+                self.artifact_client.clone(),
+                &self.gate,
+            )
+            .await?;
+            input.prove_shard_tx.send(proof_data).await?;
+            input
+                .deferred_marker_tx
+                .send(deferred_message.expect("execution shards have deferred markers"))
+                .map_err(|e| disconnected("error in send deferred message", e))?;
+            let Some(next) = next else { break };
+            remaining = next;
+            start = end;
+        }
+        input.all_touched_addresses.extend(touched).await?;
+        input.all_touched_pages.extend(CompressedPages::new()).await?;
+        Ok(())
     }
 
     fn initialize_send_splice_engine(
@@ -105,6 +216,11 @@ where
     W: WorkerClient,
 {
     async fn call(&self, input: SplicingTask<W>) -> Result<(), TaskError> {
+        if let Some(slots) = &self.fused_slots {
+            if !input.program.enable_untrusted_programs {
+                return self.trace_supervisor(input, slots).await;
+            }
+        }
         let SplicingTask {
             program,
             chunk,
@@ -385,3 +501,93 @@ where
 
 type SendSpliceEngine<A, W> =
     AsyncEngine<SendSpliceTask, Result<(), TaskError>, SendSpliceWorker<A, W>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sp1_core_executor::{
+        events::MemoryRecord, Instruction, Opcode, ShardingThreshold, SyscallCode, CLK_INC, HALT_PC,
+    };
+    use sp1_jit::{MemValue, TraceChunk};
+
+    const PC: u64 = 0x1000;
+    const ECALL_EXTRA: u64 = 256;
+
+    fn trace(instructions: Vec<Instruction>, chunk: TraceChunk) -> (FinalVmState, ExecutionRecord) {
+        let program = Arc::new(Program::new(instructions, PC, PC));
+        let opts = SP1CoreOpts {
+            retained_events_presets: Default::default(),
+            sharding_threshold: ShardingThreshold {
+                element_threshold: 1 << 28,
+                height_threshold: 1 << 22,
+            },
+            ..Default::default()
+        };
+        let mut record = ExecutionRecord::default();
+        let mut touched = CompressedMemory::new();
+        let mut vm = TracingVM::<SupervisorMode>::new(
+            &chunk,
+            program,
+            opts,
+            Default::default(),
+            &mut record,
+        );
+        vm.enable_splicing(&mut touched);
+        let (state, next) = trace_supervisor_shard(&chunk, vm).unwrap();
+        assert!(next.is_none());
+        (state, record)
+    }
+
+    #[test]
+    fn commit_replay_keeps_the_original_splice_boundary() {
+        use SyscallCode::{COMMIT, COMMIT_DEFERRED_PROOFS, HALT};
+
+        let mut instructions = Vec::new();
+        for (i, code) in [COMMIT, COMMIT_DEFERRED_PROOFS, COMMIT, HALT].into_iter().enumerate() {
+            let index = if code == HALT { 0 } else { i as u64 };
+            for (reg, value) in [(5, code as u64), (10, index), (11, 42 + i as u64)] {
+                instructions.push(Instruction::new(Opcode::ADDI, reg, 0, value, false, true));
+            }
+            instructions.push(Instruction::new(Opcode::ECALL, 5, 10, 11, false, false));
+        }
+
+        for cut in 1..=3 {
+            let clk_end = 1 + cut * (4 * CLK_INC as u64 + ECALL_EXTRA);
+            let chunk = TraceChunk { pc_start: PC, clk_start: 1, clk_end, ..Default::default() };
+            let (state, record) = trace(instructions.clone(), chunk);
+            assert_eq!(state.timestamp, clk_end);
+            assert_eq!(state.pc, PC + 16 * cut);
+            assert_eq!(record.next_pc, HALT_PC);
+            assert_eq!(record.public_values.committed_value_digest[2], 44);
+            assert_eq!(record.public_values.deferred_proofs_digest[1], 43);
+        }
+    }
+
+    #[test]
+    fn deferred_precompile_splits_cpu_register_accesses() {
+        // x12 is both an ADDI operand and the precompile's third input pointer.
+        let add = Instruction::new(Opcode::ADDI, 12, 12, 8, false, true);
+        let ecall = Instruction::new(Opcode::ECALL, 5, 10, 11, false, false);
+        let mut start_registers = [0; 32];
+        start_registers[5] = SyscallCode::UINT256_ADD_CARRY as u64;
+        start_registers[10..15].copy_from_slice(&[0x200, 0x220, 0x230, 0x260, 0x280]);
+        let clk_end = 1 + 4 * CLK_INC as u64 + ECALL_EXTRA;
+        let chunk = TraceChunk {
+            start_registers,
+            pc_start: PC,
+            clk_start: 1,
+            clk_end,
+            // Three four-word inputs, then old and new values for two four-word outputs.
+            mem_reads: Arc::from([MemValue::default(); 12 + 2 * 8]),
+        };
+        let (_, record) = trace(vec![add, add, ecall, add], chunk);
+        let mut accesses = record.cpu_local_memory_access.iter().filter(|e| e.addr == 12);
+        let before = accesses.next().unwrap();
+        let after = accesses.next().unwrap();
+        assert!(accesses.next().is_none());
+        assert_eq!(before.initial_mem_access, MemoryRecord { value: 0x230, timestamp: 0 });
+        assert_eq!(before.final_mem_access, MemoryRecord { value: 0x240, timestamp: 13 });
+        assert_eq!(after.initial_mem_access, MemoryRecord { value: 0x240, timestamp: 17 });
+        assert_eq!(after.final_mem_access, MemoryRecord { value: 0x248, timestamp: clk_end - 1 });
+    }
+}

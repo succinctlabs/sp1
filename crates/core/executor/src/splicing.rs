@@ -13,12 +13,12 @@ use crate::{
             CycleResult, FetchResult, LoadResult, LoadResultSupervisor, StoreResult,
             StoreResultSupervisor, TrapResult,
         },
-        shapes::{ShapeChecker, HALT_AREA, HALT_HEIGHT},
+        shapes::ShapeChecker,
         syscall::SyscallRuntime,
         CoreVM,
     },
-    ExecutionError, ExecutionMode, Instruction, Opcode, Program, SP1CoreOpts, ShardingThreshold,
-    SupervisorMode, SyscallCode, TrapError, UserMode,
+    ExecutionError, ExecutionMode, Instruction, Opcode, Program, SP1CoreOpts, SupervisorMode,
+    TrapError, UserMode,
 };
 
 /// A RISC-V VM that uses a [`MinimalTrace`] to create multiple [`SplicedMinimalTrace`]s.
@@ -410,24 +410,13 @@ impl<'a, M: ExecutionMode> SplicingVM<'a, M> {
         opts: SP1CoreOpts,
     ) -> Self {
         let program_len = program.instructions.len() as u64;
-        let ShardingThreshold { element_threshold, height_threshold } = opts.sharding_threshold;
-        assert!(
-            element_threshold >= HALT_AREA && height_threshold >= HALT_HEIGHT,
-            "invalid sharding threshold"
-        );
+        let threshold = opts.sharding_threshold;
 
         Self {
             core: CoreVM::new(trace, program, opts, proof_nonce),
             touched_addresses,
             touched_pages,
-            shape_checker: ShapeChecker::new(
-                program_len,
-                trace.clk_start(),
-                ShardingThreshold {
-                    element_threshold: element_threshold - HALT_AREA,
-                    height_threshold: height_threshold - HALT_HEIGHT,
-                },
-            ),
+            shape_checker: ShapeChecker::new(program_len, trace.clk_start(), threshold),
             _mode: PhantomData,
         }
     }
@@ -477,17 +466,7 @@ impl<'a, M: ExecutionMode> SplicingVM<'a, M> {
     pub fn execute_ecall(&mut self, instruction: &Instruction) -> Result<(), ExecutionError> {
         let code = self.core.read_code();
 
-        if code.should_send() == 1 {
-            if self.core.is_retained_syscall(code) {
-                self.shape_checker.handle_retained_syscall(code);
-            } else {
-                self.shape_checker.syscall_sent();
-            }
-        }
-
-        if code == SyscallCode::COMMIT || code == SyscallCode::COMMIT_DEFERRED_PROOFS {
-            self.shape_checker.handle_commit();
-        }
+        self.shape_checker.begin_ecall(code, self.core.is_retained_syscall(code));
 
         let result = CoreVM::execute_ecall(self, instruction, code)?;
 

@@ -169,6 +169,10 @@ where
         &self,
         gate: ProveShardGate<A, W>,
     ) -> Arc<SplicingEngine<A, W>> {
+        // Bound both records under construction and queued in-memory artifacts across all
+        // splicers. Zero slots preserves independent splicing and tracing.
+        let fused_slots = core::fused_store(&self.artifact_client)
+            .map(|(_, slots)| Arc::new(tokio::sync::Semaphore::new(slots)));
         let splicing_workers = (0..self.config.num_splicing_workers)
             .map(|_| {
                 SplicingWorker::new(
@@ -178,6 +182,7 @@ where
                     self.config.number_of_send_splice_workers_per_splice,
                     self.config.send_splice_input_buffer_size_per_splice,
                 )
+                .with_fused_slots(fused_slots.clone())
             })
             .collect();
         Arc::new(SplicingEngine::new(splicing_workers, self.config.splicing_buffer_size))

@@ -5,13 +5,19 @@ An implementation of the GPU prover.
 ## CPU usage during proving
 
 Set these options before starting the GPU server. Restart it between comparisons.
-The server uses the existing CUDA and curve implementations when both variables are unset.
+These options are disabled by default.
 
 | Variable | Value | Effect |
 | --- | --- | --- |
 | `SP1_GPU_BLOCK_WAITS` | `1` | Put the host thread to sleep while it waits for a CUDA event created by the runtime. |
 | `SP1_GPU_BLOCK_WAITS` | `2` | Also request blocking synchronization on each CUDA device when creating streams. This affects other users of the same CUDA context. |
 | `SP1_ED25519_AFFINE` | `1` | Use native affine arithmetic for canonical, on-curve Ed25519 inputs. Other inputs follow the existing path. |
+
+Set `SP1_WORKER_FUSED_TRACE_SLOTS=2` to let local supervisor workers split and trace
+a chunk in one pass. The value bounds the number of records being built or waiting
+for a core worker per proof. Each slot can hold a full execution record. Leave it
+unset or use `0` for separate splicing and tracing. Remote and untrusted programs
+continue to use separate passes.
 
 Blocking waits can free CPU time for tracing and witness generation. Waking a thread can also
 add latency. Compare verified proof times on fresh inputs with the same worker counts and

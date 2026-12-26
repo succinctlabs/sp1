@@ -264,6 +264,11 @@ pub trait ArtifactClient: Send + Sync + Clone + 'static {
         false
     }
 
+    /// Access the local store when both endpoints can move typed values without serialization.
+    fn local_store(&self) -> Option<&InMemoryArtifactClient> {
+        None
+    }
+
     /// Upload an owned, cloneable value. In-memory stores retain the typed value directly without
     /// bincode round-tripping; remote stores fall back to [`upload_with_type`](Self::upload_with_type).
     fn upload_owned_with_type<T: Serialize + Clone + Send + Sync + 'static>(
@@ -475,6 +480,27 @@ impl InMemoryArtifactClient {
         }
     }
 
+    /// Take a typed value only if the stored type matches. Leave other entries intact so
+    /// the caller can still use the normal typed or serialized download path.
+    pub async fn take_if_typed<T: Clone + Send + Sync + 'static>(
+        &self,
+        artifact: &impl ArtifactId,
+    ) -> Option<T> {
+        let mut artifacts = self.artifacts.write().await;
+        let id = artifact.id();
+        if !matches!(artifacts.get(id), Some(StoredArtifact::Typed(entry)) if entry.value.is::<T>())
+        {
+            return None;
+        }
+        let Some(StoredArtifact::Typed(entry)) = artifacts.remove(id) else {
+            unreachable!("typed artifact checked under the same lock");
+        };
+        drop(artifacts);
+        self.index.untrack(id);
+        let value = Arc::downcast::<T>(entry.value).expect("checked artifact type");
+        Some(Arc::unwrap_or_clone(value))
+    }
+
     async fn stored_entry(&self, artifact: &impl ArtifactId) -> Result<StoredArtifact> {
         let artifacts = self.artifacts.read().await;
         artifacts.get(artifact.id()).cloned().ok_or_else(|| anyhow!("artifact not found"))
@@ -500,6 +526,10 @@ impl Default for InMemoryArtifactClient {
 }
 
 impl ArtifactClient for InMemoryArtifactClient {
+    fn local_store(&self) -> Option<&InMemoryArtifactClient> {
+        Some(self)
+    }
+
     fn is_in_memory(&self) -> bool {
         true
     }

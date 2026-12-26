@@ -180,6 +180,66 @@ pub enum TraceData {
     CoreChunk(Box<sp1_jit::TraceChunk>),
 }
 
+// The public TraceData enum and its wire format also serve remote workers. Keep the
+// pre-traced record private and move its permit with it through the local artifact store.
+#[derive(Clone, Serialize)]
+pub(crate) enum ShardInput {
+    Trace(TraceData),
+    #[serde(skip)]
+    Record(Box<sp1_core_executor::ExecutionRecord>, Arc<tokio::sync::OwnedSemaphorePermit>),
+}
+
+impl From<TraceData> for ShardInput {
+    fn from(trace: TraceData) -> Self {
+        Self::Trace(trace)
+    }
+}
+
+impl ShardInput {
+    async fn upload(self, client: &impl ArtifactClient, artifact: &Artifact) -> anyhow::Result<()> {
+        match self {
+            Self::Trace(trace) => client.upload_owned(artifact, trace).await,
+            Self::Record(..) => client.upload_owned(artifact, self).await,
+        }
+    }
+
+    pub(crate) async fn take(
+        client: &impl ArtifactClient,
+        artifact: &Artifact,
+        is_execution: bool,
+    ) -> anyhow::Result<Self> {
+        if is_execution {
+            if let Some((store, _)) = fused_store(client) {
+                if let Some(record) = store.take_if_typed::<Self>(artifact).await {
+                    return Ok(record);
+                }
+            }
+        }
+        client.take_or_download::<TraceData>(artifact).await.map(Self::Trace)
+    }
+}
+
+// The producer and consumer must agree for the lifetime of an in-flight record.
+pub(super) fn fused_store(
+    client: &impl ArtifactClient,
+) -> Option<(&sp1_prover_types::InMemoryArtifactClient, usize)> {
+    let store = client.local_store()?;
+    static SLOTS: OnceLock<usize> = OnceLock::new();
+    let slots = *SLOTS.get_or_init(|| {
+        let Some(raw) = std::env::var_os("SP1_WORKER_FUSED_TRACE_SLOTS") else {
+            return 0;
+        };
+        match raw.to_str().and_then(|value| value.parse::<usize>().ok()) {
+            Some(value) if value <= tokio::sync::Semaphore::MAX_PERMITS => value,
+            _ => {
+                tracing::warn!("Invalid SP1_WORKER_FUSED_TRACE_SLOTS, disabling fused tracing");
+                0
+            }
+        }
+    });
+    (slots > 0).then_some((store, slots))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalMemoryShard {
     pub final_state: FinalVmState,
@@ -637,7 +697,7 @@ pub(super) async fn create_core_proving_task<A: ArtifactClient, W: WorkerClient>
     common_input_artifact: Artifact,
     context: TaskContext,
     range: ShardRange,
-    trace_data: TraceData,
+    trace_data: impl Into<ShardInput>,
     worker_client: W,
     artifact_client: A,
     gate: &super::ProveShardGate<A, W>,
@@ -649,8 +709,10 @@ pub(super) async fn create_core_proving_task<A: ArtifactClient, W: WorkerClient>
 
     // Make a deferred marker task. This is used for the worker to send
     // its deferred record back to the controller.
+    let trace_data = trace_data.into();
     let deferred_message = match &trace_data {
-        TraceData::Core(_) | TraceData::CoreChunk(_) => {
+        ShardInput::Trace(TraceData::Core(_) | TraceData::CoreChunk(_))
+        | ShardInput::Record(..) => {
             let marker_task_id = worker_client
                 .submit_task(
                     TaskType::MarkerDeferredRecord,
@@ -669,10 +731,10 @@ pub(super) async fn create_core_proving_task<A: ArtifactClient, W: WorkerClient>
             let deferred_output_artifact = artifact_client.create_artifact()?;
             Some(DeferredMessage { task_id: marker_task_id, record: deferred_output_artifact })
         }
-        TraceData::Memory(_) | TraceData::Precompile(_, _) => None,
+        ShardInput::Trace(TraceData::Memory(_) | TraceData::Precompile(_, _)) => None,
     };
 
-    artifact_client.upload_owned(&record_artifact, trace_data).await?;
+    trace_data.upload(&artifact_client, &record_artifact).await?;
 
     // Allocate an artifact for the proof
     let proof_artifact = artifact_client.create_artifact()?;
@@ -917,5 +979,46 @@ mod classify_chunk_error_tests {
         assert!(!is_retryable(ExecutionError::TooMuchMemory()));
         assert!(!is_retryable(ExecutionError::Other("boom".to_string())));
         assert!(!is_retryable(ExecutionError::Unimplemented()));
+    }
+}
+
+#[cfg(test)]
+mod shard_input_tests {
+    use super::*;
+    use sp1_prover_types::InMemoryArtifactClient;
+    use tokio::sync::Semaphore;
+
+    #[tokio::test]
+    async fn probing_for_a_fused_record_preserves_a_typed_chunk() {
+        let client = InMemoryArtifactClient::new();
+        let artifact = client.create_artifact().unwrap();
+        let chunk = sp1_jit::TraceChunk { pc_start: 128, ..Default::default() };
+        let input = ShardInput::from(TraceData::CoreChunk(Box::new(chunk.clone())));
+        input.upload(&client, &artifact).await.unwrap();
+
+        assert!(client.take_if_typed::<ShardInput>(&artifact).await.is_none());
+        let ShardInput::Trace(TraceData::CoreChunk(received)) =
+            ShardInput::take(&client, &artifact, true).await.unwrap()
+        else {
+            panic!("expected the original typed chunk");
+        };
+        assert_eq!(*received, chunk);
+    }
+
+    #[tokio::test]
+    async fn local_record_keeps_its_permit_until_consumed() {
+        let client = InMemoryArtifactClient::new();
+        let artifact = client.create_artifact().unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let input = ShardInput::Record(Box::default(), Arc::new(permit));
+        assert!(bincode::serialize(&input).is_err());
+
+        input.upload(&client, &artifact).await.unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        let record = client.take_if_typed::<ShardInput>(&artifact).await.unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        drop(record);
+        assert_eq!(slots.available_permits(), 1);
     }
 }
