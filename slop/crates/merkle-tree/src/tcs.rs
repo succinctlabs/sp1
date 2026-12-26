@@ -136,38 +136,47 @@ impl<GC: IopCtx> MerkleTreeTcs<GC> {
             return Err(MerkleTreeTcsError::IncorrectShape);
         }
 
-        indices.par_iter().enumerate().try_for_each(|(i, index)| {
-            // Collect the lead slices of the claimed values.
-            let claimed_values_slices = opening.get(i).unwrap().as_slice();
-            // Check that the proof is the correct length.
-            if claimed_values_slices.len() != proof.width {
-                return Err(MerkleTreeTcsError::IncorrectShape);
-            }
+        if !indices.is_empty()
+            && (proof.paths.dimensions.sizes()[1] != expected_path_len
+                || opening.dimensions.sizes()[1] != expected_width)
+        {
+            return Err(MerkleTreeTcsError::IncorrectShape);
+        }
 
-            let path = proof.paths.get(i).unwrap().as_slice();
-
-            // Iterate the path and compute the root.
-            let digest = self.hasher.hash_iter_slices(vec![claimed_values_slices]);
-
-            let mut root = digest;
-            let mut index = *index;
-
-            if path.len() != expected_path_len {
-                return Err(MerkleTreeTcsError::IncorrectShape);
-            }
-
-            for sibling in path.iter().cloned() {
-                let (left, right) = if index & 1 == 0 { (root, sibling) } else { (sibling, root) };
-                root = self.compressor.compress([left, right]);
-                index >>= 1;
-            }
-
-            if root != proof.merkle_root {
-                return Err(MerkleTreeTcsError::RootMismatch);
-            }
-
-            if index != 0 {
-                return Err(MerkleTreeTcsError::IncorrectShape);
+        // Adjacent leaves share the top of their Merkle paths. Keep the most recent
+        // ordered child pair and its compression at each level, local to this batch.
+        // Every sibling is still checked, even for duplicate indices.
+        let mut order = (0..indices.len()).collect::<Vec<_>>();
+        order.sort_unstable_by_key(|&i| indices[i]);
+        // Keep enough batches to use wider pools while limiting each worker's serial work.
+        let batch_size =
+            indices.len().div_ceil(rayon::current_num_threads()).clamp(1, 32).next_power_of_two();
+        order.par_chunks(batch_size).try_for_each(|batch| {
+            let mut previous = vec![None; expected_path_len];
+            for &i in batch {
+                let values = opening.get(i).unwrap().as_slice();
+                let path = proof.paths.get(i).unwrap().as_slice();
+                let mut root = self.hasher.hash_iter_slices([values]);
+                let mut index = indices[i];
+                for (level, &sibling) in path.iter().enumerate() {
+                    let cached = &mut previous[level];
+                    let children = if index & 1 == 0 { [root, sibling] } else { [sibling, root] };
+                    root = match *cached {
+                        Some((pair, parent)) if pair == children => parent,
+                        _ => {
+                            let parent = self.compressor.compress(children);
+                            *cached = Some((children, parent));
+                            parent
+                        }
+                    };
+                    index >>= 1;
+                }
+                if root != proof.merkle_root {
+                    return Err(MerkleTreeTcsError::RootMismatch);
+                }
+                if index != 0 {
+                    return Err(MerkleTreeTcsError::IncorrectShape);
+                }
             }
             Ok(())
         })?;
@@ -190,5 +199,61 @@ impl<GC: IopCtx> MerkleTreeTcs<GC> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slop_koala_bear::{KoalaBear as F, KoalaBearDegree4Duplex as GC};
+
+    #[test]
+    fn every_repeated_opening_and_sibling_must_match() {
+        let tcs = MerkleTreeTcs::<GC>::default();
+        let values = [F::zero(), F::one(), F::two(), F::from_canonical_u32(3)];
+        let leaves = values.map(|v| tcs.hasher.hash_slice(&[v]));
+        let parents = [
+            tcs.compressor.compress([leaves[0], leaves[1]]),
+            tcs.compressor.compress([leaves[2], leaves[3]]),
+        ];
+        let root = tcs.compressor.compress(parents);
+        let metadata = tcs.hasher.hash_slice(&[F::two(), F::one()]);
+        let commit = tcs.compressor.compress([root, metadata]);
+
+        // Exercise both branch directions and a final short batch.
+        let indices = (0..65).map(|i| (i * 3) % 4).collect::<Vec<_>>();
+        let mut openings =
+            Tensor::from(indices.iter().map(|&i| values[i]).collect::<Vec<_>>()).reshape([65, 1]);
+        let paths = indices.iter().flat_map(|&i| [leaves[i ^ 1], parents[(i >> 1) ^ 1]]);
+        let mut proof = MerkleTreeTcsProof {
+            merkle_root: root,
+            log_tensor_height: 2,
+            width: 1,
+            paths: Tensor::from(paths.collect::<Vec<_>>()).reshape([65, 2]),
+        };
+        tcs.verify_tensor_openings(&commit, &indices, &openings, 1, 2, &proof).unwrap();
+
+        for row in [0, 4, 31, 32, 63, 64] {
+            openings.storage.as_mut_slice()[row] += F::one();
+            assert!(matches!(
+                tcs.verify_tensor_openings(&commit, &indices, &openings, 1, 2, &proof),
+                Err(MerkleTreeTcsError::RootMismatch)
+            ));
+            openings.storage.as_mut_slice()[row] -= F::one();
+            for level in 0..2 {
+                proof.paths.storage.as_mut_slice()[2 * row + level][0] += F::one();
+                assert!(matches!(
+                    tcs.verify_tensor_openings(&commit, &indices, &openings, 1, 2, &proof),
+                    Err(MerkleTreeTcsError::RootMismatch)
+                ));
+                proof.paths.storage.as_mut_slice()[2 * row + level][0] -= F::one();
+            }
+        }
+        let mut invalid = indices;
+        invalid[64] += 4;
+        assert!(matches!(
+            tcs.verify_tensor_openings(&commit, &invalid, &openings, 1, 2, &proof),
+            Err(MerkleTreeTcsError::IncorrectShape)
+        ));
     }
 }
