@@ -24,6 +24,36 @@ Blocking waits can free CPU time for tracing and witness generation. Waking a th
 add latency. Compare verified proof times on fresh inputs with the same worker counts and
 resource limits. Keep the first proof separate to account for initialization.
 
+### Comparing worker counts on four CPU cores
+
+For a local supervisor proof, start with four core workers, four record slots and
+one recursion prover worker. This example holds intermediate verification on and
+uses the optional CPU settings above. Run each configuration in a fresh process
+with the same inputs and a prepared JIT cache.
+
+```bash
+unset WITHOUT_VK_VERIFICATION
+export CUDA_DEVICE_MAX_CONNECTIONS=32
+export SP1_GPU_BLOCK_WAITS=2 SP1_ED25519_AFFINE=1 SP1_ED_ADD_WITNESS=1
+export SP1_WORKER_FUSED_TRACE_SLOTS=2 SP1_WORKER_VERIFY_INTERMEDIATES=true
+export SP1_WORKER_NUM_CORE_WORKERS=4 SP1_WORKER_NUM_RECORD_SLOTS=4
+export SP1_WORKER_NUM_RECURSION_PROVER_WORKERS=1
+export SP1_WORKER_NUM_SPLICING_WORKERS=4 SP1_WORKER_SPLICING_BUFFER_SIZE=4
+export SP1_WORKER_NUMBER_OF_SEND_SPLICE_WORKERS_PER_SPLICE=4
+export SP1_WORKER_GLOBAL_MEMORY_BUFFER_SIZE=8 SP1_WORKER_NORMALIZE_PROGRAM_CACHE_SIZE=48
+export SP1_WORKER_NUM_RECURSION_EXECUTOR_WORKERS=8 SP1_WORKER_RECURSION_EXECUTOR_BUFFER_SIZE=8
+export SP1_WORKER_NUM_PREPARE_REDUCE_WORKERS=8 SP1_WORKER_PREPARE_REDUCE_BUFFER_SIZE=8
+export SP1_WORKER_RECURSION_PROVER_BUFFER_SIZE=12
+```
+
+For the second run, keep the four record slots and change only these two values.
+More workers can overlap host preparation with GPU work at the cost of extra
+CPU time. Compare peak memory and CPU seconds as well as verified proof latency.
+
+```bash
+export SP1_WORKER_NUM_CORE_WORKERS=8 SP1_WORKER_NUM_RECURSION_PROVER_WORKERS=2
+```
+
 ## Compilation
 
 ### CUDA Architecture Selection
