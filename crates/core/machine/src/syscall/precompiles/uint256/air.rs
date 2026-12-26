@@ -143,6 +143,35 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
         output: &mut ExecutionRecord,
         buffer: &mut [MaybeUninit<F>],
     ) {
+        if input.byte_lookups_deferred {
+            self.populate_trace(input, &mut (), buffer);
+        } else {
+            let mut lookups = Vec::new();
+            self.populate_trace(input, &mut lookups, buffer);
+            output.add_byte_lookup_events(lookups);
+        }
+    }
+
+    fn included(&self, shard: &Self::Record) -> bool {
+        if M::IS_TRUSTED == shard.program.enable_untrusted_programs {
+            return false;
+        }
+
+        if let Some(shape) = shard.shape.as_ref() {
+            shape.included::<F, _>(self)
+        } else {
+            !shard.get_precompile_events(SyscallCode::UINT256_MUL).is_empty()
+        }
+    }
+}
+
+impl<M: TrustMode> Uint256MulChip<M> {
+    fn populate_trace<F: PrimeField32>(
+        &self,
+        input: &ExecutionRecord,
+        lookups: &mut impl ByteRecord,
+        buffer: &mut [MaybeUninit<F>],
+    ) {
         if input.program.enable_untrusted_programs == M::IS_TRUSTED {
             return;
         }
@@ -164,8 +193,6 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let buffer_as_slice =
             unsafe { core::slice::from_raw_parts_mut(buffer_ptr, num_event_rows * width) };
-
-        let mut new_byte_lookup_events = Vec::new();
 
         buffer_as_slice.chunks_exact_mut(chunk_size * width).enumerate().for_each(|(i, rows)| {
             rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
@@ -195,8 +222,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
                     cols.clk_high = F::from_canonical_u32((event.clk >> 24) as u32);
                     cols.clk_low = F::from_canonical_u32((event.clk & 0xFFFFFF) as u32);
 
-                    cols.x_ptr.populate(&mut new_byte_lookup_events, event.x_ptr, 32);
-                    cols.y_ptr.populate(&mut new_byte_lookup_events, event.y_ptr, 64);
+                    cols.x_ptr.populate(lookups, event.x_ptr, 32);
+                    cols.y_ptr.populate(lookups, event.y_ptr, 64);
 
                     let modulus_ptr = event.y_ptr + WORDS_FIELD_ELEMENT as u64 * 8;
 
@@ -207,7 +234,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
                         let cols: &mut Uint256MulCols<F, UserMode> = row.borrow_mut();
                         // Populate page protection operations (once per event, not per word)
                         cols.address_slice_page_prot_access_y.populate(
-                            &mut new_byte_lookup_events,
+                            lookups,
                             event.y_ptr,
                             event.y_ptr + ((WORDS_FIELD_ELEMENT * 2 - 1) * 8) as u64,
                             event.clk,
@@ -218,7 +245,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
                         );
 
                         cols.address_slice_page_prot_access_x.populate(
-                            &mut new_byte_lookup_events,
+                            lookups,
                             event.x_ptr,
                             event.x_ptr + ((WORDS_FIELD_ELEMENT - 1) * 8) as u64,
                             event.clk + 1,
@@ -232,20 +259,12 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
                     let cols: &mut Uint256MulCols<F, M> = row.borrow_mut();
                     // Populate memory columns.
                     for i in 0..WORDS_FIELD_ELEMENT {
-                        cols.x_addrs[i].populate(
-                            &mut new_byte_lookup_events,
-                            event.x_ptr,
-                            8 * i as u64,
-                        );
+                        cols.x_addrs[i].populate(lookups, event.x_ptr, 8 * i as u64);
 
-                        cols.y_and_modulus_addrs[i].populate(
-                            &mut new_byte_lookup_events,
-                            event.y_ptr,
-                            8 * i as u64,
-                        );
+                        cols.y_and_modulus_addrs[i].populate(lookups, event.y_ptr, 8 * i as u64);
 
                         cols.y_and_modulus_addrs[i + WORDS_FIELD_ELEMENT].populate(
-                            &mut new_byte_lookup_events,
+                            lookups,
                             modulus_ptr,
                             8 * i as u64,
                         );
@@ -256,10 +275,9 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
                             let y_memory_record = MemoryRecordEnum::Read(event.y_memory_records[i]);
                             let modulus_memory_record =
                                 MemoryRecordEnum::Read(event.modulus_memory_records[i]);
-                            cols.x_memory[i].populate(x_memory_record, &mut new_byte_lookup_events);
-                            cols.y_memory[i].populate(y_memory_record, &mut new_byte_lookup_events);
-                            cols.modulus_memory[i]
-                                .populate(modulus_memory_record, &mut new_byte_lookup_events);
+                            cols.x_memory[i].populate(x_memory_record, lookups);
+                            cols.y_memory[i].populate(y_memory_record, lookups);
+                            cols.modulus_memory[i].populate(modulus_memory_record, lookups);
                         } else {
                             cols.x_memory[i] = MemoryAccessColsU8::default();
                             cols.y_memory[i] = MemoryAccessColsU8::default();
@@ -275,7 +293,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
                     let effective_modulus =
                         if modulus.is_zero() { BigUint::one() << 256 } else { modulus.clone() };
                     let result = cols.output.populate_with_modulus(
-                        &mut new_byte_lookup_events,
+                        lookups,
                         &x,
                         &y,
                         &effective_modulus,
@@ -284,11 +302,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
 
                     cols.modulus_is_not_zero = F::one() - cols.modulus_is_zero.result;
                     if cols.modulus_is_not_zero == F::one() {
-                        cols.output_range_check.populate(
-                            &mut new_byte_lookup_events,
-                            &result,
-                            &effective_modulus,
-                        );
+                        cols.output_range_check.populate(lookups, &result, &effective_modulus);
                     }
                 }
             })
@@ -304,21 +318,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for Uint256MulChip<M> {
 
             let x = BigUint::zero();
             let y = BigUint::zero();
-            cols.output.populate(&mut vec![], &x, &y, FieldOperation::Mul);
-        }
-
-        output.add_byte_lookup_events(new_byte_lookup_events);
-    }
-
-    fn included(&self, shard: &Self::Record) -> bool {
-        if M::IS_TRUSTED == shard.program.enable_untrusted_programs {
-            return false;
-        }
-
-        if let Some(shape) = shard.shape.as_ref() {
-            shape.included::<F, _>(self)
-        } else {
-            !shard.get_precompile_events(SyscallCode::UINT256_MUL).is_empty()
+            cols.output.populate(&mut (), &x, &y, FieldOperation::Mul);
         }
     }
 }

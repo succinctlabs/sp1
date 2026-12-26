@@ -12,7 +12,7 @@ use slop_air::{Air, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
 use sp1_core_executor::{
-    events::{ByteLookupEvent, ByteRecord, FieldOperation, MemoryRecordEnum, PrecompileEvent},
+    events::{ByteRecord, FieldOperation, MemoryRecordEnum, PrecompileEvent},
     ExecutionRecord, Program, SyscallCode,
 };
 use sp1_curves::{
@@ -81,7 +81,7 @@ impl<P: FpOpField, M: TrustMode> Fp2AddSubAssignChip<P, M> {
 
     #[allow(clippy::too_many_arguments)]
     fn populate_field_ops<F: PrimeField32>(
-        blu_events: &mut Vec<ByteLookupEvent>,
+        blu_events: &mut impl ByteRecord,
         cols: &mut Fp2AddSubAssignCols<F, P, M>,
         p_x: BigUint,
         p_y: BigUint,
@@ -131,6 +131,51 @@ impl<F: PrimeField32, P: FpOpField, M: TrustMode> MachineAir<F> for Fp2AddSubAss
         output: &mut ExecutionRecord,
         buffer: &mut [MaybeUninit<F>],
     ) {
+        if input.byte_lookups_deferred {
+            self.populate_trace(input, &mut (), buffer);
+        } else {
+            let mut lookups = Vec::new();
+            self.populate_trace(input, &mut lookups, buffer);
+            output.add_byte_lookup_events(lookups);
+        }
+    }
+
+    fn included(&self, shard: &Self::Record) -> bool {
+        if M::IS_TRUSTED == shard.program.enable_untrusted_programs {
+            return false;
+        }
+
+        // All the fp2 sub and add events for a given curve are coalesce to the curve's Add
+        // operation.  Only retrieve precompile events for that operation.
+        // TODO:  Fix this.
+
+        assert!(
+            shard.get_precompile_events(SyscallCode::BN254_FP_SUB).is_empty()
+                && shard.get_precompile_events(SyscallCode::BLS12381_FP_SUB).is_empty()
+        );
+
+        if let Some(shape) = shard.shape.as_ref() {
+            shape.included::<F, _>(self)
+        } else {
+            match P::FIELD_TYPE {
+                FieldType::Bn254 => {
+                    !shard.get_precompile_events(SyscallCode::BN254_FP2_ADD).is_empty()
+                }
+                FieldType::Bls12381 => {
+                    !shard.get_precompile_events(SyscallCode::BLS12381_FP2_ADD).is_empty()
+                }
+            }
+        }
+    }
+}
+
+impl<P: FpOpField, M: TrustMode> Fp2AddSubAssignChip<P, M> {
+    fn populate_trace<F: PrimeField32>(
+        &self,
+        input: &ExecutionRecord,
+        lookups: &mut impl ByteRecord,
+        buffer: &mut [MaybeUninit<F>],
+    ) {
         if input.program.enable_untrusted_programs == M::IS_TRUSTED {
             return;
         }
@@ -145,7 +190,6 @@ impl<F: PrimeField32, P: FpOpField, M: TrustMode> MachineAir<F> for Fp2AddSubAss
         };
 
         let num_event_rows = events.len();
-        let mut new_byte_lookup_events = Vec::new();
 
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, num_event_rows * width) };
@@ -180,18 +224,10 @@ impl<F: PrimeField32, P: FpOpField, M: TrustMode> MachineAir<F> for Fp2AddSubAss
 
             cols.clk_high = F::from_canonical_u32((event.clk >> 24) as u32);
             cols.clk_low = F::from_canonical_u32((event.clk & 0xFFFFFF) as u32);
-            cols.x_ptr.populate(&mut new_byte_lookup_events, event.x_ptr, P::NB_LIMBS as u64 * 2);
-            cols.y_ptr.populate(&mut new_byte_lookup_events, event.y_ptr, P::NB_LIMBS as u64 * 2);
+            cols.x_ptr.populate(lookups, event.x_ptr, P::NB_LIMBS as u64 * 2);
+            cols.y_ptr.populate(lookups, event.y_ptr, P::NB_LIMBS as u64 * 2);
 
-            Self::populate_field_ops(
-                &mut new_byte_lookup_events,
-                cols,
-                p_x,
-                p_y,
-                q_x,
-                q_y,
-                event.op,
-            );
+            Self::populate_field_ops(lookups, cols, p_x, p_y, q_x, q_y, event.op);
 
             let mut is_not_trap = true;
             let mut trap_code = 0u8;
@@ -199,7 +235,7 @@ impl<F: PrimeField32, P: FpOpField, M: TrustMode> MachineAir<F> for Fp2AddSubAss
             if !M::IS_TRUSTED {
                 let cols: &mut Fp2AddSubAssignCols<F, P, UserMode> = row.borrow_mut();
                 cols.read_slice_page_prot_access.populate(
-                    &mut new_byte_lookup_events,
+                    lookups,
                     event.y_ptr,
                     event.y_ptr + 8 * (cols.y_addrs.len() - 1) as u64,
                     event.clk,
@@ -210,7 +246,7 @@ impl<F: PrimeField32, P: FpOpField, M: TrustMode> MachineAir<F> for Fp2AddSubAss
                 );
 
                 cols.write_slice_page_prot_access.populate(
-                    &mut new_byte_lookup_events,
+                    lookups,
                     event.x_ptr,
                     event.x_ptr + 8 * (cols.x_addrs.len() - 1) as u64,
                     event.clk + 1,
@@ -224,19 +260,19 @@ impl<F: PrimeField32, P: FpOpField, M: TrustMode> MachineAir<F> for Fp2AddSubAss
             // Populate the memory access columns.
             let cols: &mut Fp2AddSubAssignCols<F, P, M> = row.borrow_mut();
             for i in 0..cols.y_addrs.len() {
-                cols.y_addrs[i].populate(&mut new_byte_lookup_events, event.y_ptr, i as u64 * 8);
+                cols.y_addrs[i].populate(lookups, event.y_ptr, i as u64 * 8);
             }
             for i in 0..cols.x_addrs.len() {
-                cols.x_addrs[i].populate(&mut new_byte_lookup_events, event.x_ptr, i as u64 * 8);
+                cols.x_addrs[i].populate(lookups, event.x_ptr, i as u64 * 8);
             }
             if is_not_trap {
                 for i in 0..cols.y_access.len() {
                     let record = MemoryRecordEnum::Read(event.y_memory_records[i]);
-                    cols.y_access[i].populate(record, &mut new_byte_lookup_events);
+                    cols.y_access[i].populate(record, lookups);
                 }
                 for i in 0..cols.x_access.len() {
                     let record = MemoryRecordEnum::Write(event.x_memory_records[i]);
-                    cols.x_access[i].populate(record, &mut new_byte_lookup_events);
+                    cols.x_access[i].populate(record, lookups);
                 }
             } else {
                 for i in 0..cols.y_access.len() {
@@ -248,8 +284,6 @@ impl<F: PrimeField32, P: FpOpField, M: TrustMode> MachineAir<F> for Fp2AddSubAss
             }
         });
 
-        output.add_byte_lookup_events(new_byte_lookup_events);
-
         for idx in num_event_rows..padded_nb_rows {
             let row_start = idx * width;
             let row = unsafe {
@@ -259,7 +293,7 @@ impl<F: PrimeField32, P: FpOpField, M: TrustMode> MachineAir<F> for Fp2AddSubAss
             cols.is_add = F::one();
             let zero = BigUint::zero();
             Self::populate_field_ops(
-                &mut vec![],
+                &mut (),
                 cols,
                 zero.clone(),
                 zero.clone(),
@@ -267,34 +301,6 @@ impl<F: PrimeField32, P: FpOpField, M: TrustMode> MachineAir<F> for Fp2AddSubAss
                 zero,
                 FieldOperation::Add,
             );
-        }
-    }
-
-    fn included(&self, shard: &Self::Record) -> bool {
-        if M::IS_TRUSTED == shard.program.enable_untrusted_programs {
-            return false;
-        }
-
-        // All the fp2 sub and add events for a given curve are coalesce to the curve's Add
-        // operation.  Only retrieve precompile events for that operation.
-        // TODO:  Fix this.
-
-        assert!(
-            shard.get_precompile_events(SyscallCode::BN254_FP_SUB).is_empty()
-                && shard.get_precompile_events(SyscallCode::BLS12381_FP_SUB).is_empty()
-        );
-
-        if let Some(shape) = shard.shape.as_ref() {
-            shape.included::<F, _>(self)
-        } else {
-            match P::FIELD_TYPE {
-                FieldType::Bn254 => {
-                    !shard.get_precompile_events(SyscallCode::BN254_FP2_ADD).is_empty()
-                }
-                FieldType::Bls12381 => {
-                    !shard.get_precompile_events(SyscallCode::BLS12381_FP2_ADD).is_empty()
-                }
-            }
         }
     }
 }
