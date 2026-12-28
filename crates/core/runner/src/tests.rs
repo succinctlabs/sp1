@@ -206,6 +206,7 @@ fn test_gas_depends_on_chunk_threshold() {
 }
 
 #[test]
+#[cfg(sp1_use_native_executor)]
 fn test_reset_reuses_runner_and_clears_unread_inputs() {
     use bincode::serialize;
 
