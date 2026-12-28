@@ -68,25 +68,29 @@ fn main() {
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
 
-    let input: Input = bincode::deserialize_from(&mut reader).expect("deserializing input");
+    let Input {
+        program,
+        is_debug,
+        max_trace_size,
+        input: mut run_input,
+        shm_slot_size,
+        id: mut run_id,
+        max_memory_size,
+        ..
+    } = bincode::deserialize_from(&mut reader).expect("deserializing input");
 
-    let transpiler =
-        MinimalTranspiler::new(input.max_memory_size, input.is_debug, input.max_trace_size);
-    let mut compiled = transpiler.transpile::<SharedMemory>(input.program.as_ref());
+    let transpiler = MinimalTranspiler::new(max_memory_size, is_debug, max_trace_size);
+    let mut compiled = transpiler.transpile::<SharedMemory>(program.as_ref());
     let tracing = transpiler.tracing();
-    let trace_buf_size = trace_capacity(input.max_trace_size);
-    let shm_slot_size = input.shm_slot_size;
+    let trace_buf_size = trace_capacity(max_trace_size);
 
-    let mut first_run = true;
-    let mut run_id = input.id;
-    let mut run_input = input.input;
-    let initial_memory_image = input.program.memory_image.clone();
+    let mut initial_memory_image = Some(program.memory_image.clone());
+    drop(program);
 
     loop {
-        if first_run {
+        if let Some(memory_image) = initial_memory_image.take() {
             compiled.memory.open_readwrite(&run_id).expect("initialize memory");
-            compiled.with_initial_memory_image(initial_memory_image.clone());
-            first_run = false;
+            compiled.with_initial_memory_image(memory_image);
         } else {
             compiled.reset_for_shared_run(&run_id).expect("reset memory for next run");
         }
@@ -121,26 +125,32 @@ fn main() {
             assert_eq!(compiled.pc, HALT_PC);
         }
 
-        // Release this run's shared memory mapping before signalling completion to the parent.
+        // Release this run's shared memory mapping and any unread inputs before signalling
+        // completion and waiting for the next request.
         compiled.memory.close();
+        compiled.clear_input_buffer();
 
-        let output = Output {
-            public_values_stream: std::mem::take(&mut compiled.public_values_stream),
-            hints: std::mem::take(&mut compiled.hints),
-            global_clk: compiled.global_clk,
-            clk: compiled.clk,
-            exit_code: compiled.exit_code,
-            public_value_digest: compiled.public_value_digest,
-        };
-
+        // Scope `output` so `public_values_stream` and `hints` are freed before blocking on
+        // and deserializing the next run's inputs.
         {
-            let mut err = io::stderr().lock();
-            let _ = writeln!(err, "{STDERR_SYNC_SENTINEL}");
-            let _ = err.flush();
-        }
+            let output = Output {
+                public_values_stream: std::mem::take(&mut compiled.public_values_stream),
+                hints: std::mem::take(&mut compiled.hints),
+                global_clk: compiled.global_clk,
+                clk: compiled.clk,
+                exit_code: compiled.exit_code,
+                public_value_digest: compiled.public_value_digest,
+            };
 
-        bincode::serialize_into(&mut writer, &output).expect("serialize output");
-        writer.flush().expect("flush");
+            {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "{STDERR_SYNC_SENTINEL}");
+                let _ = err.flush();
+            }
+
+            bincode::serialize_into(&mut writer, &output).expect("serialize output");
+            writer.flush().expect("flush");
+        }
 
         match bincode::deserialize_from::<_, Option<NextRun>>(&mut reader) {
             Ok(Some(next)) => {

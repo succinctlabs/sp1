@@ -312,6 +312,11 @@ impl<M: JitMemory> JitFunction<M> {
         self.input_buffer = input;
     }
 
+    /// Release any unread inputs and their backing allocation.
+    pub fn clear_input_buffer(&mut self) {
+        self.input_buffer = VecDeque::new();
+    }
+
     /// Call the function, returning the trace buffer, starting at the starting PC of the program.
     ///
     /// If the PC is 0, then the program has completed and we return None.
@@ -423,9 +428,9 @@ impl JitFunction<memory::SharedMemory> {
         self.clk = 1;
         self.global_clk = 0;
         self.exit_code = 0;
-        self.input_buffer.clear();
-        self.hints.clear();
-        self.public_values_stream.clear();
+        self.input_buffer = VecDeque::new();
+        self.hints = Vec::new();
+        self.public_values_stream = Vec::new();
         self.public_value_digest = [0; context::PUBLIC_VALUE_DIGEST_WORDS];
         self.memory.close();
         self.memory.open_readwrite(id)?;

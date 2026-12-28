@@ -3,7 +3,7 @@ use sp1_core_executor::{
     publish_output_line, ExecutionError, MinimalTranspiler, Opcode, OutputConsumers, Program,
     UnsafeMemory, DEFAULT_MEMORY_LIMIT, DEFAULT_TRACE_CHUNK_SLOTS,
 };
-use sp1_core_executor_runner_binary::{Input, NextRun, Output, STDERR_SYNC_SENTINEL};
+use sp1_core_executor_runner_binary::{Input, NextRunRef, Output, STDERR_SYNC_SENTINEL};
 use sp1_jit::{
     memory::SharedMemory,
     shm::{ShmTraceRing, TraceResult},
@@ -194,12 +194,12 @@ impl MinimalExecutorRunner {
             if proc.running {
                 return Ok(());
             }
-            let next = NextRun { id: self.input.id.clone(), input: self.input.input.clone() };
+            let next = NextRunRef { id: &self.input.id, input: &self.input.input };
             let send_ok = proc.stdin.as_mut().is_some_and(|writer| {
-                bincode::serialize_into(&mut *writer, &Some(&next)).is_ok()
-                    && writer.flush().is_ok()
+                bincode::serialize_into(&mut *writer, &Some(next)).is_ok() && writer.flush().is_ok()
             });
             if send_ok {
+                self.input.input = VecDeque::new();
                 proc.runs_started += 1;
                 proc.running = true;
                 return Ok(());
@@ -263,6 +263,7 @@ impl MinimalExecutorRunner {
             return Err(error);
         }
 
+        self.input.input = VecDeque::new();
         self.process = Some(PersistentChild {
             child,
             stdin: Some(writer),
@@ -523,7 +524,7 @@ impl MinimalExecutorRunner {
             }
         }
         self.output = None;
-        self.input.input.clear();
+        self.input.input = VecDeque::new();
         self.input.id = format!("sp1_{}", URL_SAFE.encode(uuid::Uuid::new_v4().as_bytes()));
 
         let (memory, consumer) = create(&self.input);
