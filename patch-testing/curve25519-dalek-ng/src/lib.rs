@@ -51,16 +51,18 @@ fn test_decompressed_noncanonical(
 fn test_add_then_multiply(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use curve25519_dalek_ng::edwards::CompressedEdwardsY;
     use curve25519_dalek_ng::scalar::Scalar;
+    use rand::Rng;
 
+    let mut rng = sp1_test::test_rng();
     let times = 100u16;
     stdin.write(&{ times });
 
     let mut result_vec = Vec::with_capacity(times as usize);
 
     for _ in 0..times {
-        let bytes1 = rand::random::<[u8; 32]>();
-        let bytes2 = rand::random::<[u8; 32]>();
-        let scalar = rand::random::<[u8; 32]>();
+        let bytes1 = rng.gen::<[u8; 32]>();
+        let bytes2 = rng.gen::<[u8; 32]>();
+        let scalar = rng.gen::<[u8; 32]>();
         stdin.write(&bytes1);
         stdin.write(&bytes2);
         stdin.write(&scalar);

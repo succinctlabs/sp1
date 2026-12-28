@@ -1,17 +1,21 @@
+#[cfg(test)]
+use rand::Rng;
+
 #[sp1_test::sp1_test("bigint_test_mul_mod_special", syscalls = [UINT256_MUL], gpu, prove)]
 pub fn test_bigint_mul_mod_special(
     stdin: &mut sp1_sdk::SP1Stdin,
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use crypto_bigint::{Encoding, Limb, Uint};
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 255;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<Vec<u8>> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let a_bytes_64 = rand::random::<[u64; 4]>();
-        let b_bytes_64 = rand::random::<[u64; 4]>();
+        let a_bytes_64 = rng.gen::<[u64; 4]>();
+        let b_bytes_64 = rng.gen::<[u64; 4]>();
 
         stdin.write(&a_bytes_64);
         stdin.write(&b_bytes_64);
@@ -47,14 +51,15 @@ pub fn test_bigint_mul_add_residue(
         "9CC24C5DF431A864188AB905AC751B727C9447A8E99E6366E1AD78A21E8D882B"
     );
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 255;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<Vec<u8>> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let a = rand::random::<u64>();
-        let b = rand::random::<u64>();
+        let a = rng.gen::<u64>();
+        let b = rng.gen::<u64>();
         stdin.write(&a);
         stdin.write(&b);
 
