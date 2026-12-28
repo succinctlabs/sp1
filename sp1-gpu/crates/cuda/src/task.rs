@@ -18,7 +18,7 @@ use futures::{future::MapOkOrElse, TryFutureExt};
 use pin_project::pin_project;
 use slop_alloc::{
     mem::{CopyDirection, CopyError, DeviceMemory},
-    AllocError, Allocator, Backend, Buffer, Slice,
+    AllocError, Allocator, Backend, Buffer, Slice, TryReserveError,
 };
 use slop_futures::queue::{AcquireWorkerError, TryAcquireWorkerError, Worker, WorkerQueue};
 use sp1_gpu_sys::runtime::{
@@ -138,6 +138,9 @@ pub enum TaskPoolBuildError {
     #[error("failed to create CUDA event: {0}")]
     EventCreationFailed(CudaError),
 
+    #[error("failed to allocate pinned staging buffer: {0}")]
+    StagingAllocationFailed(TryReserveError),
+
     #[error("failed to push task back into pool")]
     PushTaskFailed,
 }
@@ -207,10 +210,8 @@ impl TaskPoolBuilder {
         for (i, _) in (0..num_tasks).enumerate() {
             let stream = CudaStream::create().map_err(TaskPoolBuildError::StreamCreationFailed)?;
             let end_event = CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?;
-            let h2d_staging =
-                Mutex::new(H2dStagingRing::new().map_err(TaskPoolBuildError::EventCreationFailed)?);
-            let d2h_staging =
-                Mutex::new(D2hStaging::new().map_err(TaskPoolBuildError::EventCreationFailed)?);
+            let h2d_staging = Mutex::new(H2dStagingRing::new()?);
+            let d2h_staging = Mutex::new(D2hStaging::new()?);
             tasks.push(Task { owner_id: id, id: i, stream, end_event, h2d_staging, d2h_staging });
         }
 
@@ -458,7 +459,8 @@ impl TaskScope {
     /// Returns the raw `cudaStream_t` (`CUstream`) handle for this task's stream.
     #[inline]
     pub fn raw_stream(&self) -> *mut c_void {
-        unsafe { self.stream().raw_handle() }
+        let owner = self.0.upgrade().expect("TaskScope used after its owning task finished");
+        owner.inner.stream.raw_handle()
     }
 
     /// Sends the CUDA task to sleep for **at least** the given duration.
@@ -545,9 +547,12 @@ impl TaskScope {
     /// Enqueues a host-side notification on this stream that resolves when all previously
     /// enqueued stream operations complete, without blocking the caller or stalling the stream.
     pub fn on_stream_complete(&self) -> Result<oneshot::Receiver<bool>, CudaError> {
+        let owner = self.0.upgrade().expect("TaskScope used after its owning task finished");
         let (tx, rx) = oneshot::channel::<bool>();
         let tx_ptr = Box::into_raw(Box::new(tx));
-        if let Err(e) = unsafe { self.launch_host_fn(sync_host, tx_ptr as *mut c_void) } {
+        if let Err(e) = unsafe {
+            owner.stream().launch_host_fn_uncheked(Some(sync_host), tx_ptr as *mut c_void)
+        } {
             unsafe {
                 drop(Box::from_raw(tx_ptr));
             }
@@ -662,10 +667,14 @@ impl std::fmt::Debug for H2dStagingRing {
 }
 
 impl H2dStagingRing {
-    fn new() -> Result<Self, CudaError> {
+    fn new() -> Result<Self, TaskPoolBuildError> {
         Ok(Self {
-            buf: PinnedBuffer::with_capacity(2 * H2D_STAGING_HALF_BYTES),
-            half_events: [CudaEvent::create()?, CudaEvent::create()?],
+            buf: PinnedBuffer::try_with_capacity(2 * H2D_STAGING_HALF_BYTES)
+                .map_err(TaskPoolBuildError::StagingAllocationFailed)?,
+            half_events: [
+                CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?,
+                CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?,
+            ],
             half_in_use: [false, false],
             cur_half: 0,
             offset: 0,
@@ -682,14 +691,17 @@ impl H2dStagingRing {
     ) -> Result<(), CopyError> {
         let aligned = size.next_multiple_of(16);
         if self.offset + aligned > H2D_STAGING_HALF_BYTES {
+            let next_half = self.cur_half ^ 1;
+            // Synchronize the target half before switching `cur_half`/`offset`, so a failure
+            // leaves state unchanged and cannot let a later upload overwrite in-flight GPU reads.
+            if self.half_in_use[next_half] {
+                self.half_events[next_half].synchronize().map_err(|_| CopyError)?;
+                self.half_in_use[next_half] = false;
+            }
             stream.record_unchecked(&self.half_events[self.cur_half]).map_err(|_| CopyError)?;
             self.half_in_use[self.cur_half] = true;
-            self.cur_half ^= 1;
+            self.cur_half = next_half;
             self.offset = 0;
-            if self.half_in_use[self.cur_half] {
-                self.half_events[self.cur_half].synchronize().map_err(|_| CopyError)?;
-                self.half_in_use[self.cur_half] = false;
-            }
         }
         let staged =
             self.buf.as_mut_ptr().add(self.cur_half * H2D_STAGING_HALF_BYTES + self.offset);
@@ -712,10 +724,11 @@ impl std::fmt::Debug for D2hStaging {
 }
 
 impl D2hStaging {
-    fn new() -> Result<Self, CudaError> {
+    fn new() -> Result<Self, TaskPoolBuildError> {
         Ok(Self {
-            buf: PinnedBuffer::with_capacity(D2H_STAGING_BYTES),
-            event: CudaEvent::create()?,
+            buf: PinnedBuffer::try_with_capacity(D2H_STAGING_BYTES)
+                .map_err(TaskPoolBuildError::StagingAllocationFailed)?,
+            event: CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?,
         })
     }
 
@@ -1023,5 +1036,35 @@ mod tests {
         }
 
         assert_eq!(count, num_callers);
+    }
+
+    #[test]
+    #[should_panic(expected = "TaskScope used after its owning task finished")]
+    fn test_expired_scope_on_stream_complete_panics() {
+        let pool = TaskPoolBuilder::new().num_tasks(1).build().unwrap();
+        let expired_scope = pool.run_sync(|scope| scope).unwrap();
+        let _ = expired_scope.on_stream_complete();
+    }
+
+    #[test]
+    fn test_h2d_staging_ring_rollover() {
+        crate::run_sync_in_place(|scope| {
+            // 128 uploads of 4 KiB = 512 KiB total (8 full 64 KiB half-buffers).
+            const CHUNK_U32S: usize = 1024; // 4 KiB
+            const NUM_CHUNKS: usize = 128;
+            let mut device_bufs = Vec::with_capacity(NUM_CHUNKS);
+            for i in 0..NUM_CHUNKS {
+                let host: Vec<u32> = (0..CHUNK_U32S).map(|j| (i * CHUNK_U32S + j) as u32).collect();
+                let dev = crate::DeviceBuffer::from_host_slice(&host, &scope).unwrap();
+                device_bufs.push(dev);
+            }
+            for (i, dev) in device_bufs.into_iter().enumerate() {
+                let got = dev.to_host().unwrap();
+                assert_eq!(got.len(), CHUNK_U32S);
+                assert_eq!(got[0], (i * CHUNK_U32S) as u32);
+                assert_eq!(got[CHUNK_U32S - 1], ((i + 1) * CHUNK_U32S - 1) as u32);
+            }
+        })
+        .unwrap();
     }
 }

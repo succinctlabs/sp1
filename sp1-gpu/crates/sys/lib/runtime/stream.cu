@@ -61,10 +61,7 @@ extern "C" rustCudaError_t cuda_event_elapsed_time(float* ms, cudaEvent_t start,
 extern "C" const cudaStream_t DEFAULT_STREAM = cudaStreamDefault;
 
 extern "C" rustCudaError_t cuda_stream_create(cudaStream_t* stream) {
-    int least_prio = 0;
-    int greatest_prio = 0;
-    CUDA_OK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
-    CUDA_OK(cudaStreamCreateWithPriority(stream, cudaStreamNonBlocking, greatest_prio));
+    CUDA_OK(cudaStreamCreateWithFlags(stream, cudaStreamNonBlocking));
     return CUDA_SUCCESS_CSL;
 }
 

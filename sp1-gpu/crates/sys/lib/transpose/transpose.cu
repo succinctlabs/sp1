@@ -57,16 +57,16 @@ __global__ void transpose_array_kernel(
     size_t dimZ) {
     size_t startX = blockIdx.x * blockDim.x + threadIdx.x;
     size_t startY = blockIdx.y * blockDim.y + threadIdx.y;
-    size_t gridStrideX = blockDim.y * gridDim.y;
-    size_t gridStrideY = blockDim.x * gridDim.x;
+    size_t gridStrideX = blockDim.x * gridDim.x;
+    size_t gridStrideY = blockDim.y * gridDim.y;
     size_t startZ = blockIdx.z * blockDim.z + threadIdx.z;
     size_t gridStrideZ = blockDim.z * gridDim.z;
 
     for (size_t idxX = startX; idxX < dimX; idxX += gridStrideX) {
         for (size_t idxY = startY; idxY < dimY; idxY += gridStrideY) {
             for (size_t idxZ = startZ; idxZ < dimZ; idxZ += gridStrideZ) {
-                T* out_ptr = out[idxZ * dimX * dimY + idxX * dimY + idxY];
-                T* in_ptr = in[idxZ * dimX * dimY + idxY * dimX + idxX];
+                T* out_ptr = out[idxZ * dimX * dimY + idxY * dimX + idxX];
+                T* in_ptr = in[idxZ * dimX * dimY + idxX * dimY + idxY];
 #pragma unroll
                 for (int i = 0; i < N; i++) {
                     out_ptr[i] = in_ptr[i];

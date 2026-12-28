@@ -5,7 +5,7 @@ use std::{
     ptr::{self, NonNull},
 };
 
-use slop_alloc::{AllocError, Allocator, RawBuffer};
+use slop_alloc::{AllocError, Allocator, RawBuffer, TryReserveError};
 use sp1_gpu_sys::runtime::{cuda_free_host, cuda_malloc_host};
 
 use crate::CudaError;
@@ -45,6 +45,10 @@ pub struct PinnedBuffer<T> {
 impl<T> PinnedBuffer<T> {
     pub fn with_capacity(capacity: usize) -> Self {
         Self { buf: RawBuffer::with_capacity_in(capacity, PINNED_ALLOCATOR) }
+    }
+
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, TryReserveError> {
+        Ok(Self { buf: RawBuffer::try_with_capacity_in(capacity, PINNED_ALLOCATOR)? })
     }
 
     pub fn as_slice(&self) -> &[MaybeUninit<T>] {

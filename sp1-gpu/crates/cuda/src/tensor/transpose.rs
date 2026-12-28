@@ -157,4 +157,57 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_digest_transpose_raw_into_and_tensor() {
+        let digests: [[u32; 8]; 6] = std::array::from_fn(|i| [(i as u32) + 1; 8]);
+        // 2x3 row-major [[A, B, C], [D, E, F]] -> 3x2 row-major [[A, D], [B, E], [C, F]].
+        let expected_2x3 = [digests[0], digests[3], digests[1], digests[4], digests[2], digests[5]];
+
+        let (raw_out, tensor_out) = crate::run_sync_in_place(|t| {
+            let src = crate::DeviceBuffer::from_host_slice(&digests, &t).unwrap();
+            let mut dst =
+                crate::DeviceBuffer::<[u32; 8]>::with_capacity_in(digests.len(), t.clone());
+            unsafe {
+                dst.assume_init();
+                transpose_raw_into(src.as_ptr(), dst.as_mut_ptr(), 2, 3, &t);
+            }
+            let raw_out = dst.to_host().unwrap();
+
+            let mut host_tensor = Tensor::<[u32; 8]>::with_sizes([2, 3]);
+            host_tensor.as_mut_buffer().extend_from_slice(&digests);
+            let device_tensor = DeviceTensor::from_host(&host_tensor, &t).unwrap();
+            let tensor_out = device_tensor.transpose().to_host().unwrap();
+
+            (raw_out, tensor_out)
+        })
+        .unwrap();
+
+        assert_eq!(raw_out.as_slice(), &expected_2x3);
+        assert_eq!(tensor_out.sizes(), &[3, 2]);
+        assert_eq!(tensor_out.as_buffer().as_slice(), &expected_2x3);
+
+        // Also check non-square sizes larger than a single 32x32 block.
+        for (dim_x, dim_y) in [(7usize, 41usize), (41usize, 7usize), (35usize, 67usize)] {
+            let input: Vec<[u32; 8]> = (0..dim_x * dim_y).map(|idx| [idx as u32; 8]).collect();
+            let mut expected = vec![[0u32; 8]; dim_x * dim_y];
+            for x in 0..dim_x {
+                for y in 0..dim_y {
+                    expected[y * dim_x + x] = input[x * dim_y + y];
+                }
+            }
+            let out = crate::run_sync_in_place(|t| {
+                let src = crate::DeviceBuffer::from_host_slice(&input, &t).unwrap();
+                let mut dst =
+                    crate::DeviceBuffer::<[u32; 8]>::with_capacity_in(input.len(), t.clone());
+                unsafe {
+                    dst.assume_init();
+                    transpose_raw_into(src.as_ptr(), dst.as_mut_ptr(), dim_x, dim_y, &t);
+                }
+                dst.to_host().unwrap()
+            })
+            .unwrap();
+            assert_eq!(out, expected);
+        }
+    }
 }
