@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use rand::Rng;
     use secp256k1::{
         ecdsa::{RecoverableSignature, RecoveryId, Signature},
         Error, Message, PublicKey, Secp256k1, SecretKey,
@@ -345,6 +346,7 @@ mod tests {
     fn recover_rand_lte_100(
         stdin: &mut sp1_sdk::SP1Stdin,
     ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
+        let mut rng = sp1_test::test_rng();
         let times = 100_u8;
 
         stdin.write(&times);
@@ -353,12 +355,11 @@ mod tests {
 
         let mut pubkeys = Vec::with_capacity(times.into());
         for _ in 0..times {
-            let mut rng = rand::thread_rng();
             let (secret, public) = secp.generate_keypair(&mut rng);
 
             pubkeys.push(public);
 
-            let msg = rand::random::<[u8; 32]>();
+            let msg = rng.gen::<[u8; 32]>();
             let msg = Message::from_digest_slice(&msg).unwrap();
 
             let signature = secp.sign_ecdsa_recoverable(&msg, &secret);
@@ -398,16 +399,16 @@ mod tests {
     }
 
     fn verify_rand_lte_100(stdin: &mut sp1_sdk::SP1Stdin) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
+        let mut rng = sp1_test::test_rng();
         let times = 100_u8;
         stdin.write(&times);
 
         let secp = Secp256k1::new();
 
         for _ in 0..times {
-            let mut rng = rand::thread_rng();
             let (secret, public) = secp.generate_keypair(&mut rng);
 
-            let msg = rand::random::<[u8; 32]>();
+            let msg = rng.gen::<[u8; 32]>();
             let msg = Message::from_digest_slice(&msg).unwrap();
 
             let signature = secp.sign_ecdsa(&msg, &secret);

@@ -1,16 +1,20 @@
+#[cfg(test)]
+use rand::Rng;
+
 #[sp1_test::sp1_test("bn_test_fq_sqrt", syscalls = [BN254_FP_MUL], gpu, prove)]
 pub fn test_bn_test_fq_sqrt_100(
     stdin: &mut sp1_sdk::SP1Stdin,
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use substrate_bn::Fq;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let rand_bytes = rand::random::<[u8; 32]>();
+        let rand_bytes = rng.gen::<[u8; 32]>();
         let rand = match Fq::from_slice(&rand_bytes) {
             Ok(rand) => rand,
             Err(_) => continue,
@@ -43,13 +47,14 @@ pub fn test_bn_test_fq_inverse_100(
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use substrate_bn::Fq;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<Vec<u8>> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let rand_bytes = rand::random::<[u8; 32]>();
+        let rand_bytes = rng.gen::<[u8; 32]>();
         let rand = match Fq::from_slice(&rand_bytes) {
             Ok(rand) => rand,
             Err(_) => continue,
@@ -79,13 +84,14 @@ pub fn test_bn_test_fr_inverse_100(
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use substrate_bn::Fr;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut unpatched_results: Vec<Vec<u8>> = Vec::new();
 
     while unpatched_results.len() < times as usize {
-        let rand_bytes = rand::random::<[u8; 32]>();
+        let rand_bytes = rng.gen::<[u8; 32]>();
         let rand = match Fr::from_slice(&rand_bytes) {
             Ok(rand) => rand,
             Err(_) => continue,
@@ -115,15 +121,15 @@ pub fn test_bn_test_g1_add_100(
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use substrate_bn::{AffineG1, Fr, Group, G1};
 
-    let rng = &mut rand::thread_rng();
+    let mut rng = sp1_test::test_rng();
 
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut i = 0;
     while i < times {
-        let a_s = Fr::random(rng);
-        let b_s = Fr::random(rng);
+        let a_s = Fr::random(&mut rng);
+        let b_s = Fr::random(&mut rng);
 
         let a = G1::one() * a_s;
         let b = G1::one() * b_s;
@@ -167,7 +173,7 @@ pub fn test_bn_test_g1_add_neg(
     use substrate_bn::{Fr, Group, G1};
     use substrate_bn_patched::AffineG1 as PatchedAffineG1;
 
-    let rng = &mut rand::thread_rng();
+    let mut rng = sp1_test::test_rng();
 
     let times: u8 = 10;
     stdin.write(&times);
@@ -176,7 +182,7 @@ pub fn test_bn_test_g1_add_neg(
 
     let mut i = 0;
     while i < times {
-        let a_s = Fr::random(rng);
+        let a_s = Fr::random(&mut rng);
         let a_jac = G1::one() * a_s;
         let a = substrate_bn::AffineG1::from_jacobian(a_jac).unwrap();
 
@@ -247,9 +253,9 @@ pub fn test_bn_test_g1_mul_zero(
     use substrate_bn::{Fr, Group, G1};
     use substrate_bn_patched::{AffineG1 as PatchedAffineG1, Fr as PatchedFr};
 
-    let rng = &mut rand::thread_rng();
+    let mut rng = sp1_test::test_rng();
 
-    let a_s = Fr::random(rng);
+    let a_s = Fr::random(&mut rng);
     let a_jac = G1::one() * a_s;
     let a = substrate_bn::AffineG1::from_jacobian(a_jac).unwrap();
 
@@ -306,14 +312,14 @@ pub fn test_bn_test_g1_msm_edge(
     use substrate_bn::{Fr, Group, G1};
     use substrate_bn_patched::{AffineG1 as PatchedAffineG1, Fr as PatchedFr};
 
-    let rng = &mut rand::thread_rng();
+    let mut rng = sp1_test::test_rng();
 
     let n: u8 = 100;
     stdin.write(&n);
 
     let mut point_bytes = Vec::new();
     for _ in 0..n {
-        let s = Fr::random(rng);
+        let s = Fr::random(&mut rng);
         let p_jac = G1::one() * s;
         let p = substrate_bn::AffineG1::from_jacobian(p_jac).unwrap();
 
@@ -379,12 +385,13 @@ pub fn test_bn_test_fq_partial_ord(
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use substrate_bn_patched::Fq as PatchedFq;
 
+    let mut rng = sp1_test::test_rng();
     let times: u8 = 100;
     stdin.write(&times);
 
     for _ in 0..times {
         loop {
-            let rand_bytes = rand::random::<[u8; 32]>();
+            let rand_bytes = rng.gen::<[u8; 32]>();
             if let Ok(a) = PatchedFq::from_slice(&rand_bytes) {
                 let b = PatchedFq::from_slice(&rand_bytes).unwrap();
                 assert_eq!(a.partial_cmp(&b), Some(core::cmp::Ordering::Equal));
@@ -408,14 +415,14 @@ pub fn test_bn_test_g1_double_100(
 ) -> impl FnOnce(sp1_sdk::SP1PublicValues) {
     use substrate_bn::{AffineG1, Fr, Group, G1};
 
-    let rng = &mut rand::thread_rng();
+    let mut rng = sp1_test::test_rng();
 
     let times: u8 = 100;
     stdin.write(&times);
 
     let mut i = 0;
     while i < times {
-        let a_s = Fr::random(rng);
+        let a_s = Fr::random(&mut rng);
 
         let a = G1::one() * a_s;
         let b = a + a;
