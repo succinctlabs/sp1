@@ -59,17 +59,23 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
         let main = builder.main();
         let local = main.row_slice(0);
         let local: &MlDsaNttControlCols<AB::Var, M> = (*local).borrow();
+
+        // Flags `real`, `first`, `last`, `inverse` are all boolean.
         for flag in [local.real, local.first, local.last, local.inverse] {
             builder.assert_bool(flag);
         }
+        // Constrain `first == 1 => real == 1`.
         builder.when(local.first).assert_one(local.real);
+        // Constrain `first == 1 => idx == 0`.
         builder.when(local.first).assert_zero(local.idx);
+        // Constrain `last == 1 => idx == 127`.
         builder.when(local.last).assert_eq(local.idx, AB::Expr::from_canonical_u32(127));
 
         let ptr = SyscallAddrOperation::<AB::F>::eval(builder, 1024, local.ptr, local.first.into());
         let base = Word([ptr[0].into(), ptr[1].into(), ptr[2].into(), AB::Expr::zero()]);
-        // Walk memory backwards so the first address is also the upper
-        // endpoint for permission checks, including on a trapped syscall.
+
+        // Set `word_idx = 127 - idx`.
+        // Constrain `local.addr == ptr + 8 * (127 - idx)`.
         let word_idx = AB::Expr::from_canonical_u32(127) - local.idx;
         AddrAddOperation::<AB::F>::eval(
             builder,
@@ -107,6 +113,8 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
             builder.extract_public_values().is_untrusted_programs_enabled,
             AB::Expr::from_bool(!M::IS_TRUSTED),
         );
+
+        // Receive the syscall when `first` is true.
         builder.receive_syscall(
             local.clk[0],
             local.clk[1],
@@ -120,9 +128,15 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
 
         // A successful syscall starts exactly one chain of 128 word accesses.
         // Each continuation must carry the same timestamp, address and direction.
+        // Successful start: `real = 1, first = 1, ok = 1 => active = 1`.
+        // Trapped start: `real = 1, first = 1, ok = 0 => active = 0`.
+        // Continuation: `real = 1, first = 0, ok = 0 => active = 1`.
+        // Padding: `real = 0, first = 0, ok = 0 => active = 0`.
         let active = local.real - local.first + ok;
         builder.assert_bool(active.clone());
+        // Check `last == 1 => active == 1`.
         builder.when(local.last).assert_one(active.clone());
+
         let link = |idx, mult| {
             AirInteraction::new(
                 vec![
@@ -138,11 +152,16 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
                 InteractionKind::NttControl,
             )
         };
+
+        // When `real = 1, first = 1`, no need to receive anything.
         builder.receive(link(local.idx.into(), local.real - local.first), InteractionScope::Local);
+        // When `active = 1, last = 1`, no need to send anything.
         builder.send(
             link(local.idx + AB::Expr::one(), active.clone() - local.last),
             InteractionScope::Local,
         );
+
+        // Write to the `addr` with `output` as the value.
         builder.eval_memory_access_write(
             local.clk[0],
             local.clk[1],
@@ -152,15 +171,17 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
             active.clone(),
         );
 
+        // Check that `prev_value` and `output` contain two canonical `F_Q` elements.
         for i in 0..2 {
             let [prev, next] = [local.memory.prev_value, local.output]
                 .map(|w| w[2 * i] + w[2 * i + 1] * AB::Expr::from_canonical_u32(1 << 16));
-            // Both endpoints and their complements q-1-x must fit in 23 bits.
             for (side, word) in [local.memory.prev_value, local.output].iter().enumerate() {
+                // Set `diff := diff_hi * 2^16 + diff_lo = Q - 1 - value`.
                 let hi = local.diff_hi[side][i];
                 let diff_lo = AB::Expr::from_canonical_u32(Q - 1)
                     - word[2 * i]
                     - (word[2 * i + 1] + hi) * AB::Expr::from_canonical_u32(1 << 16);
+                // Check `value` and `diff` are within 23 bits.
                 for (value, bits) in [
                     (word[2 * i].into(), 16),
                     (word[2 * i + 1].into(), 7),
@@ -176,10 +197,15 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
                     );
                 }
             }
+
+            // Check `input_coeffs[i] = inverse ? next : prev`.
             let input = local.input_coeffs[i];
             builder.assert_eq(input, prev.clone() + local.inverse * (next.clone() - prev.clone()));
+            // Set `index = word_idx * 2 + i`.
             let index = word_idx.clone() * AB::Expr::from_canonical_u32(2)
                 + AB::Expr::from_canonical_usize(i);
+
+            // Start on the top node with `input` being the value at `index`.
             builder.send(
                 coefficient::<AB>(
                     local.clk,
@@ -190,6 +216,8 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
                 ),
                 InteractionScope::Local,
             );
+            // End on the bottom node with `output` being the value at `index`.
+            // Here, `output = prev + next - input = inverse ? prev : next`.
             builder.receive(
                 coefficient::<AB>(
                     local.clk,
@@ -202,36 +230,45 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
             );
         }
 
-        // Amortize the fixed root table over the memory rows. Row i supplies
-        // nodes i and i+128, with one lookup per butterfly in each node.
+        // Decompose the `idx` as `16 * hi + lo`, where `hi \in [0, 8)` and `lo \in [0, 16)`.
         let mut index = AB::Expr::zero();
         for (selectors, weight) in [(local.hi.as_slice(), 16), (local.lo.as_slice(), 1)] {
             let mut sum = AB::Expr::zero();
             for (i, &bit) in selectors.iter().enumerate() {
+                // Check that selectors are boolean.
                 builder.assert_bool(bit);
                 sum = sum + bit;
                 index = index + bit * AB::Expr::from_canonical_u32(i as u32 * weight);
             }
+            // Exactly one selector for each `hi`, `lo` must be on, if `active` is on.
             builder.assert_eq(sum, active.clone());
         }
+        // Check that the selectors correctly index `idx`. This also shows `0 <= idx < 128`.
         builder.assert_eq(index, local.idx);
+
         let mut len = AB::Expr::zero();
         let mut log_len = AB::Expr::zero();
         let mut roots = [AB::Expr::zero(), AB::Expr::zero()];
         for k in 0usize..128 {
+            // Form a degree 2 selector for `k == idx` and `active`.
             let select = local.hi[k / 16] * local.lo[k % 16];
             if k != 0 {
                 let log = 7 - k.ilog2();
+                // Set `len = 2^(7 - log_2(idx))`.
                 len = len + select.clone() * AB::Expr::from_canonical_u32(1 << log);
+                // Set `log_len = 7 - log_2(idx)`.
                 log_len = log_len + select.clone() * AB::Expr::from_canonical_u32(log);
             }
+            // Set `roots = [ZETAS[idx], ZETAS[idx + 128]]`.
             for (i, root) in roots.iter_mut().enumerate() {
                 *root = root.clone()
                     + select.clone() * AB::Expr::from_canonical_u32(ML_DSA_ZETAS[k + 128 * i]);
             }
         }
+        // Check that `len`, `log_len` are the correct values.
         builder.assert_eq(local.len, len);
         builder.assert_eq(local.log_len, log_len);
+        // Check that `local.roots` are correct values, with correct 23-bit decomposition.
         for i in 0..2 {
             let [lo, hi] = local.roots[i];
             builder.assert_eq(lo + hi * AB::Expr::from_canonical_u32(B), roots[i].clone());
@@ -245,6 +282,7 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
                 );
             }
         }
+        // Send `idx, len, log_len, roots` with multiplicity `len`.
         builder.send(
             AirInteraction::new(
                 vec![
@@ -259,6 +297,7 @@ impl<AB: SP1CoreAirBuilder, M: TrustMode> Air<AB> for MlDsaNttControlChip<M> {
             ),
             InteractionScope::Local,
         );
+        // Send `idx + 128, 1, 0, roots` with multiplicity `active`.
         builder.send(
             AirInteraction::new(
                 vec![
