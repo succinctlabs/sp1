@@ -18,53 +18,66 @@ jobs:
     permissions:
       contents: read
       packages: read
-      pull-requests: write
-      issues: write
+    env:
+      OLD_CYCLE_STATS: ${{ github.workspace }}/results/old_cycle_stats.json
+      NEW_CYCLE_STATS: ${{ github.workspace }}/results/new_cycle_stats.json
     steps:
-      - name: "Checkout sources"
-        uses: "actions/checkout@v6"
+      - name: Check out PR head
+        uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
 
       - name: Setup CI
-        uses: ./.github/actions/setup
+        uses: ./head/.github/actions/setup
         with:
           pull_token: ${{ secrets.PRIVATE_PULL_TOKEN }}
 
-      - name: Install SP1 toolchain from repo
+      - name: Benchmark head
+        id: benchmark_head
         run: |
-          cargo run -p sp1-cli --no-default-features -- prove install-toolchain
+          mkdir results
+          bash head/.github/scripts/benchmark-patch-revision.sh head "$NEW_CYCLE_STATS"
 
-      - name: "Run patch testing on new branch"
+      # Run both head tests before the base install replaces +succinct.
+      - name: Test head with a random seed
+        id: random_head
+        continue-on-error: true
+        working-directory: head/patch-testing
         run: |
-          cd ./patch-testing
-          SP1_PATCH_BENCH=../new_cycle_stats.json cargo test --release -- --test-threads=1
+          set -euo pipefail
+          unset CARGO_TARGET_DIR RUSTC_WRAPPER SP1_PATCH_BENCH
+          seed=$(python3 -c 'import secrets; print(secrets.randbits(64))')
+          echo "Replay from patch-testing/: env -u SP1_PATCH_BENCH SP1_PATCH_TEST_SEED=$seed cargo test --release -- --test-threads=1"
+          SP1_PATCH_TEST_SEED="$seed" cargo test --release -- --test-threads=1
 
-      - name: "Checkout old patches"
+      - name: Check out PR base
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+
+      - name: Benchmark base
+        run: bash head/.github/scripts/benchmark-patch-revision.sh base "$OLD_CYCLE_STATS"
+
+      - name: Compare results
+        working-directory: head/patch-testing
         run: |
-          cd ./patch-testing
-          git checkout origin/${{ github.event.pull_request.base.ref }} -- . ':(exclude)new_cycle_stats.json' ':(exclude)sp1-test/' ':(exclude)sp1-test-macro/'
+          set -euo pipefail
+          unset CARGO_TARGET_DIR RUSTC_WRAPPER
+          cargo run --release --bin compare-results | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: "Run patch testing on old branch"
-        run: |
-          # Install the toolchain from the old head.
-          cargo run -p sp1-cli -- prove install-toolchain
-          cd ./patch-testing
-          SP1_PATCH_BENCH=../old_cycle_stats.json cargo test --release -- --test-threads=1
-
-      - name: "Compare results"
-        run: |
-          cd ./patch-testing
-          cargo run --bin compare-results
-        env:
-          OLD_CYCLE_STATS: ${{ github.workspace }}/patch-testing/old_cycle_stats.json
-          NEW_CYCLE_STATS: ${{ github.workspace }}/patch-testing/new_cycle_stats.json
-
-      - name: "Upload cycle stats"
+      - name: Upload cycle stats
+        if: ${{ !cancelled() && steps.benchmark_head.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: patch-testing-results
           path: |
-            patch-testing/new_cycle_stats.json
-            patch-testing/old_cycle_stats.json
+            results/new_cycle_stats.json
+            results/old_cycle_stats.json
+            results/toolchains.txt
           retention-days: 1
+
+      - name: Fail if the randomized head tests failed
+        if: steps.random_head.outcome == 'failure'
+        run: exit 1
