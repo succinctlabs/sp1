@@ -16,6 +16,7 @@ slop-maybe-rayon = { workspace = true }
 slop-poseidon2 = { workspace = true }
 slop-symmetric = { workspace = true }
 sp1-derive = { workspace = true }
+sp1-primitives = { workspace = true }
 tracing = { workspace = true }
 sp1-hypercube = { workspace = true }
 hashbrown = { workspace = true, features = ["serde"] }

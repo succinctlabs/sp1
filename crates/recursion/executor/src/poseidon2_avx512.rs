@@ -5,12 +5,20 @@
 //! without requiring `-C target-cpu=native`. Callers verify exact equivalence against the generic
 //! `Poseidon2` instance once before enabling this fast path.
 
+#[cfg(target_arch = "x86_64")]
+use std::any::TypeId;
+
+#[cfg(target_arch = "x86_64")]
+use slop_algebra::AbstractField;
 use slop_algebra::PrimeField32;
 use slop_poseidon2::{Poseidon2, Poseidon2ExternalMatrixGeneral};
 use slop_symmetric::Permutation;
+#[cfg(target_arch = "x86_64")]
 use sp1_hypercube::operations::poseidon2::air::{
     external_linear_layer_mut, internal_linear_layer_mut,
 };
+#[cfg(target_arch = "x86_64")]
+use sp1_primitives::SP1Field;
 
 use crate::{PERMUTATION_WIDTH, POSEIDON2_SBOX_DEGREE};
 
@@ -313,25 +321,29 @@ mod imp {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn to_raw_u32<F: Copy>(x: F) -> u32 {
-    debug_assert_eq!(std::mem::size_of::<F>(), 4);
-    debug_assert_eq!(std::mem::align_of::<F>(), 4);
-    std::mem::transmute_copy(&x)
+unsafe fn kb_to_raw_u32(x: SP1Field) -> u32 {
+    std::mem::transmute::<SP1Field, u32>(x)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn arr_to_raw<F: Copy>(a: [F; PERMUTATION_WIDTH]) -> [u32; PERMUTATION_WIDTH] {
-    std::mem::transmute_copy(&a)
+unsafe fn arr_to_raw<F: Copy + 'static>(a: [F; PERMUTATION_WIDTH]) -> [u32; PERMUTATION_WIDTH] {
+    debug_assert_eq!(TypeId::of::<F>(), TypeId::of::<SP1Field>());
+    let kb: [SP1Field; PERMUTATION_WIDTH] = std::mem::transmute_copy(&a);
+    std::mem::transmute::<[SP1Field; PERMUTATION_WIDTH], [u32; PERMUTATION_WIDTH]>(kb)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn raw_to_arr<F: Copy>(a: [u32; PERMUTATION_WIDTH]) -> [F; PERMUTATION_WIDTH] {
-    std::mem::transmute_copy(&a)
+unsafe fn raw_to_arr<F: Copy + 'static>(a: [u32; PERMUTATION_WIDTH]) -> [F; PERMUTATION_WIDTH] {
+    debug_assert_eq!(TypeId::of::<F>(), TypeId::of::<SP1Field>());
+    let kb: [SP1Field; PERMUTATION_WIDTH] =
+        std::mem::transmute::<[u32; PERMUTATION_WIDTH], [SP1Field; PERMUTATION_WIDTH]>(a);
+    std::mem::transmute_copy(&kb)
 }
 
-/// Checks CPU AVX-512 support, KoalaBear Montgomery layout, and exact output match against `perm`.
+/// Checks CPU AVX-512 support, `F == SP1Field` (`KoalaBear`), KoalaBear Montgomery layout, and
+/// exact output match against `perm`.
 pub(crate) fn detect_and_verify<F, Diffusion>(
     perm: &Poseidon2<
         F,
@@ -353,14 +365,18 @@ where
 {
     #[cfg(target_arch = "x86_64")]
     {
-        if !std::is_x86_feature_detected!("avx512f") {
+        if TypeId::of::<F>() != TypeId::of::<SP1Field>() {
             return false;
         }
-        if std::mem::size_of::<F>() != 4 || std::mem::align_of::<F>() != 4 || F::ORDER_U32 != KB_P {
+        if !std::is_x86_feature_detected!("avx512f") || SP1Field::ORDER_U32 != KB_P {
             return false;
         }
+        // SAFETY: `TypeId` check above guarantees `F` is `SP1Field` (`KoalaBear`), which is a
+        // `#[repr(transparent)]` wrapper around a canonical Montgomery `u32` (`< KB_P`).
+        // The checks below verify `SP1Field`'s Montgomery representation and that `perm`'s
+        // constants/diffusion match the hardcoded AVX-512 implementation.
         unsafe {
-            if to_raw_u32(F::zero()) != 0 || to_raw_u32(F::one()) != KB_ONE {
+            if kb_to_raw_u32(SP1Field::zero()) != 0 || kb_to_raw_u32(SP1Field::one()) != KB_ONE {
                 return false;
             }
             let sample: [F; PERMUTATION_WIDTH] = std::array::from_fn(|i| {
@@ -396,9 +412,10 @@ where
 }
 
 /// # Safety
-/// Caller must have verified [`detect_and_verify`] returned `true` for type `F`.
+/// Caller must have verified [`detect_and_verify`] returned `true` for type `F` (guaranteeing
+/// `F == SP1Field` and CPU AVX-512F support).
 #[inline]
-pub(crate) unsafe fn permute_generic<F: Copy>(
+pub(crate) unsafe fn permute_generic<F: Copy + 'static>(
     input: [F; PERMUTATION_WIDTH],
 ) -> [F; PERMUTATION_WIDTH] {
     #[cfg(target_arch = "x86_64")]
@@ -413,9 +430,12 @@ pub(crate) unsafe fn permute_generic<F: Copy>(
 }
 
 /// # Safety
-/// Caller must have verified [`detect_and_verify`] returned `true` for type `F`.
+/// Caller must have verified [`detect_and_verify`] returned `true` for type `F` (guaranteeing
+/// `F == SP1Field` and CPU AVX-512F support).
 #[inline]
-pub(crate) unsafe fn external_linear_generic<F: Copy>(state: &mut [F; PERMUTATION_WIDTH]) {
+pub(crate) unsafe fn external_linear_generic<F: Copy + 'static>(
+    state: &mut [F; PERMUTATION_WIDTH],
+) {
     #[cfg(target_arch = "x86_64")]
     {
         *state = raw_to_arr(imp::external_linear_raw(arr_to_raw(*state)));
@@ -428,9 +448,12 @@ pub(crate) unsafe fn external_linear_generic<F: Copy>(state: &mut [F; PERMUTATIO
 }
 
 /// # Safety
-/// Caller must have verified [`detect_and_verify`] returned `true` for type `F`.
+/// Caller must have verified [`detect_and_verify`] returned `true` for type `F` (guaranteeing
+/// `F == SP1Field` and CPU AVX-512F support).
 #[inline]
-pub(crate) unsafe fn internal_linear_generic<F: Copy>(state: &mut [F; PERMUTATION_WIDTH]) {
+pub(crate) unsafe fn internal_linear_generic<F: Copy + 'static>(
+    state: &mut [F; PERMUTATION_WIDTH],
+) {
     #[cfg(target_arch = "x86_64")]
     {
         *state = raw_to_arr(imp::internal_linear_raw(arr_to_raw(*state)));
@@ -439,5 +462,52 @@ pub(crate) unsafe fn internal_linear_generic<F: Copy>(state: &mut [F; PERMUTATIO
     {
         let _ = state;
         unreachable!("AVX-512 Poseidon2 is only enabled on x86_64")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sp1_primitives::poseidon2_init;
+
+    use super::*;
+
+    #[test]
+    fn test_detect_and_verify_sp1_field() {
+        let perm = poseidon2_init();
+        let enabled = detect_and_verify(&perm);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(enabled, std::is_x86_feature_detected!("avx512f"));
+            if enabled {
+                for seed in 0u32..16 {
+                    let input: [SP1Field; PERMUTATION_WIDTH] = std::array::from_fn(|i| {
+                        SP1Field::from_canonical_u32(
+                            seed.wrapping_mul(0x9E37_79B9)
+                                .wrapping_add((i as u32).wrapping_mul(0x0102_0305))
+                                % KB_P,
+                        )
+                    });
+                    unsafe {
+                        assert_eq!(permute_generic(input), perm.permute(input));
+
+                        let mut expected_ext = input;
+                        external_linear_layer_mut(&mut expected_ext);
+                        let mut actual_ext = input;
+                        external_linear_generic(&mut actual_ext);
+                        assert_eq!(actual_ext, expected_ext);
+
+                        let mut expected_int = input;
+                        internal_linear_layer_mut(&mut expected_int);
+                        let mut actual_int = input;
+                        internal_linear_generic(&mut actual_int);
+                        assert_eq!(actual_int, expected_int);
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(!enabled);
     }
 }
