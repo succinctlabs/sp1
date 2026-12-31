@@ -31,19 +31,9 @@ pub(crate) async fn sign_raw(
     Ok(signer.sign_message(message).await?)
 }
 
-/// Sign a message and return signature bytes with Ethereum-style recovery ID.
+/// Sign a message and return signature bytes with an Ethereum-style recovery ID of 27 or 28.
 pub(crate) async fn sign_message(message: &[u8], signer: &SignerSource) -> Result<Vec<u8>> {
-    let signature = signer.sign_message(message).await?;
-    let bytes = signature.as_bytes();
-
-    // Extract r,s (first 64 bytes) and v (last byte).
-    let mut signature_bytes = bytes[..64].to_vec();
-    let v = bytes[64];
-
-    // Ethereum uses 27 + v for the recovery id.
-    signature_bytes.push(v + 27);
-
-    Ok(signature_bytes)
+    Ok(signer.sign_message(message).await?.as_bytes().to_vec())
 }
 
 /// Calculate the timeout for a proof request based on gas limit.
@@ -85,7 +75,7 @@ pub fn get_default_cycle_limit_for_mode(network_mode: super::NetworkMode) -> u64
 
 #[cfg(test)]
 mod tests {
-    use super::{Signable, SignerSource};
+    use super::{sign_message, Signable, SignerSource};
     use crate::network::{
         proto::{auction_types, base_types},
         signer::NetworkSigner,
@@ -99,6 +89,20 @@ mod tests {
         let signature = signer.sign_message(&bytes).await.unwrap();
         let source = SignerSource::from(signer);
         assert_eq!(message.sign(&source).await.unwrap(), signature.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn sign_message_recovers_to_its_signer() {
+        let signer = NetworkSigner::local(&"01".repeat(32)).unwrap();
+        let address = signer.address();
+        let signature =
+            sign_message(b"create_artifact", &SignerSource::from(signer)).await.unwrap();
+        assert!(matches!(signature[64], 27 | 28));
+        let recovered = alloy_primitives::Signature::try_from(signature.as_slice())
+            .unwrap()
+            .recover_address_from_msg(b"create_artifact")
+            .unwrap();
+        assert_eq!(recovered, address);
     }
 
     #[tokio::test]
