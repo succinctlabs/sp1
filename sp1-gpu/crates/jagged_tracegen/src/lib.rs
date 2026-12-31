@@ -867,9 +867,9 @@ where
                         },
                     );
                 });
-                // Make this explicit.
-                // If we are the last users of the record, this will expensively drop it.
-                drop(record);
+                if let Some(record) = Arc::into_inner(record) {
+                    A::recycle_record(record);
+                }
             });
 
             (device_airs, host_traces, chip_set, shard_chips)
@@ -968,9 +968,7 @@ async fn device_main_tracegen<A: CudaTracegenAir<Felt>>(
     // That is, this value will have the correct global cumulative sum.
     let public_values = record.public_values::<Felt>();
 
-    // If we're the last users of the record, expensively drop it in a separate task.
-    // TODO: in general, figure out the best way to drop expensive-to-drop things.
-    tokio::task::spawn_blocking(move || drop(record));
+    tokio::task::spawn_blocking(move || Arc::into_inner(record).map(A::recycle_record));
 
     (all_traces, public_values)
 }

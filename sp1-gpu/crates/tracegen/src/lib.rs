@@ -379,6 +379,9 @@ pub trait CudaTracegenAir<F: Field>: MachineAir<F> {
         false
     }
 
+    /// Takes back a record whose traces are generated.
+    fn recycle_record(_record: Self::Record) {}
+
     /// Whether this AIR supports preprocessed trace generation on the device.
     fn supports_device_preprocessed_tracegen(&self) -> bool {
         false
