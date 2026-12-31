@@ -8,7 +8,7 @@ use std::{
     ptr::{self, NonNull},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
     task::{Context, Poll},
     time::Duration,
@@ -18,17 +18,18 @@ use futures::{future::MapOkOrElse, TryFutureExt};
 use pin_project::pin_project;
 use slop_alloc::{
     mem::{CopyDirection, CopyError, DeviceMemory},
-    AllocError, Allocator, Backend, Buffer, Slice,
+    AllocError, Allocator, Backend, Buffer, Slice, TryReserveError,
 };
 use slop_futures::queue::{AcquireWorkerError, TryAcquireWorkerError, Worker, WorkerQueue};
 use sp1_gpu_sys::runtime::{
-    cuda_device_get_default_mem_pool, cuda_mem_pool_set_release_threshold, CudaDevice, CudaMemPool,
+    cuda_device_get_default_mem_pool, cuda_free_async, cuda_malloc_async,
+    cuda_mem_pool_set_release_threshold, cuda_stream_synchronize, CudaDevice, CudaMemPool,
     CudaStreamHandle, Dim3, KernelPtr,
 };
 use thiserror::Error;
 use tokio::{sync::oneshot, task::JoinHandle};
 
-use crate::{DeviceCopy, ToDevice};
+use crate::{cuda_memory_info, DeviceCopy, PinnedBuffer, ToDevice};
 
 use super::{
     stream::{StreamRef, INTERVAL_MS},
@@ -37,6 +38,8 @@ use super::{
 };
 
 const DEFAULT_NUM_TASKS: usize = 64;
+const H2D_STAGING_HALF_BYTES: usize = 64 * 1024;
+const D2H_STAGING_BYTES: usize = 64 * 1024;
 
 static GLOBAL_TASK_POOL: OnceLock<Arc<TaskPool>> = OnceLock::new();
 
@@ -135,6 +138,9 @@ pub enum TaskPoolBuildError {
     #[error("failed to create CUDA event: {0}")]
     EventCreationFailed(CudaError),
 
+    #[error("failed to allocate pinned staging buffer: {0}")]
+    StagingAllocationFailed(TryReserveError),
+
     #[error("failed to push task back into pool")]
     PushTaskFailed,
 }
@@ -204,8 +210,52 @@ impl TaskPoolBuilder {
         for (i, _) in (0..num_tasks).enumerate() {
             let stream = CudaStream::create().map_err(TaskPoolBuildError::StreamCreationFailed)?;
             let end_event = CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?;
-            tasks.push(Task { owner_id: id, id: i, stream, end_event });
+            let h2d_staging = Mutex::new(H2dStagingRing::new()?);
+            let d2h_staging = Mutex::new(D2hStaging::new()?);
+            tasks.push(Task { owner_id: id, id: i, stream, end_event, h2d_staging, d2h_staging });
         }
+
+        // Pre-warm the CUDA default mempool once at startup so subsequent `cudaMallocAsync` calls
+        // reuse already-mapped pool slabs instead of triggering synchronous driver `cuMemCreate` /
+        // `cuMemMap` stalls mid-proof. `cuda_pool_available_memory()` counts `reserved - used` as
+        // available, so pre-warming preserves permit accounting on both 24 GiB and 32 GiB GPUs.
+        if self.mem_release_threshold > 0 && !tasks.is_empty() {
+            if let Ok((free, total)) = cuda_memory_info() {
+                let default_prewarm_mib: usize = if total >= 28usize << 30 {
+                    29_184
+                } else if total >= 20usize << 30 {
+                    18_432
+                } else {
+                    0
+                };
+                let prewarm_mib = std::env::var("SP1_CUDA_PREWARM_MIB")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(default_prewarm_mib);
+                let reserve = if total >= 28usize << 30 { 2560usize << 20 } else { 2usize << 30 };
+                let max_safe = free.saturating_sub(reserve);
+                let prewarm_bytes = (prewarm_mib << 20).min(max_safe) & !((256usize << 20) - 1);
+                if prewarm_bytes > 0 {
+                    unsafe {
+                        let stream_handle = tasks[0].stream.0;
+                        let mut ptr: *mut c_void = ptr::null_mut();
+                        if CudaError::result_from_ffi(cuda_malloc_async(
+                            &mut ptr as *mut *mut c_void,
+                            prewarm_bytes,
+                            stream_handle,
+                        ))
+                        .is_ok()
+                            && !ptr.is_null()
+                        {
+                            let _ = CudaError::result_from_ffi(cuda_free_async(ptr, stream_handle));
+                            let _ =
+                                CudaError::result_from_ffi(cuda_stream_synchronize(stream_handle));
+                        }
+                    }
+                }
+            }
+        }
+
         let inner = Arc::new(WorkerQueue::new(tasks));
 
         Ok(TaskPool { inner })
@@ -345,7 +395,7 @@ unsafe extern "C" fn sleep(ptr: *mut c_void) {
 
 unsafe extern "C" fn sync_host(ptr: *mut c_void) {
     let tx = unsafe { Box::from_raw(ptr as *mut oneshot::Sender<bool>) };
-    tx.send(true).unwrap();
+    let _ = tx.send(true);
 }
 
 impl TaskScope {
@@ -406,6 +456,13 @@ impl TaskScope {
         self.stream().launch_kernel(kernel, grid_dim, block_dim, args, shared_mem)
     }
 
+    /// Returns the raw `cudaStream_t` (`CUstream`) handle for this task's stream.
+    #[inline]
+    pub fn raw_stream(&self) -> *mut c_void {
+        let owner = self.0.upgrade().expect("TaskScope used after its owning task finished");
+        owner.inner.stream.raw_handle()
+    }
+
     /// Sends the CUDA task to sleep for **at least** the given duration.
     ///
     /// This function will not block the calling host thread. The function does a small allocation
@@ -427,6 +484,26 @@ impl TaskScope {
         src: &Slice<T, Self>,
     ) -> Result<(), CopyError> {
         dst.copy_from_slice(src, self)
+    }
+
+    /// Asynchronously copies `size` bytes from pinned host memory `src` into device memory `dst`
+    /// on this task's stream without synchronizing the host thread.
+    ///
+    /// # Safety
+    /// `src` must point to valid pinned host memory that remains alive and unmodified until the
+    /// stream completes this copy, and `dst` must point to at least `size` bytes of valid device
+    /// memory on this stream.
+    #[inline]
+    pub unsafe fn copy_from_pinned_host_async(
+        &self,
+        src: *const u8,
+        dst: *mut u8,
+        size: usize,
+    ) -> Result<(), CopyError> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.stream.copy_nonoverlapping(src, dst, size, CopyDirection::HostToDevice)
     }
 
     /// Waits for all work enqueued so far in this task to finish.
@@ -465,6 +542,23 @@ impl TaskScope {
         }
 
         Ok(())
+    }
+
+    /// Enqueues a host-side notification on this stream that resolves when all previously
+    /// enqueued stream operations complete, without blocking the caller or stalling the stream.
+    pub fn on_stream_complete(&self) -> Result<oneshot::Receiver<bool>, CudaError> {
+        let owner = self.0.upgrade().expect("TaskScope used after its owning task finished");
+        let (tx, rx) = oneshot::channel::<bool>();
+        let tx_ptr = Box::into_raw(Box::new(tx));
+        if let Err(e) = unsafe {
+            owner.stream().launch_host_fn_uncheked(Some(sync_host), tx_ptr as *mut c_void)
+        } {
+            unsafe {
+                drop(Box::from_raw(tx_ptr));
+            }
+            return Err(e);
+        }
+        Ok(rx)
     }
 
     /// Joins this task into another task.
@@ -555,12 +649,114 @@ impl StreamRef for TaskScope {
     }
 }
 
+struct H2dStagingRing {
+    buf: PinnedBuffer<u8>,
+    half_events: [CudaEvent; 2],
+    half_in_use: [bool; 2],
+    cur_half: usize,
+    offset: usize,
+}
+
+impl std::fmt::Debug for H2dStagingRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("H2dStagingRing")
+            .field("cur_half", &self.cur_half)
+            .field("offset", &self.offset)
+            .finish()
+    }
+}
+
+impl H2dStagingRing {
+    fn new() -> Result<Self, TaskPoolBuildError> {
+        Ok(Self {
+            buf: PinnedBuffer::try_with_capacity(2 * H2D_STAGING_HALF_BYTES)
+                .map_err(TaskPoolBuildError::StagingAllocationFailed)?,
+            half_events: [
+                CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?,
+                CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?,
+            ],
+            half_in_use: [false, false],
+            cur_half: 0,
+            offset: 0,
+        })
+    }
+
+    #[inline]
+    unsafe fn stage_and_copy(
+        &mut self,
+        stream: &CudaStream,
+        src: *const u8,
+        dst: *mut u8,
+        size: usize,
+    ) -> Result<(), CopyError> {
+        let aligned = size.next_multiple_of(16);
+        if self.offset + aligned > H2D_STAGING_HALF_BYTES {
+            let next_half = self.cur_half ^ 1;
+            // Synchronize the target half before switching `cur_half`/`offset`, so a failure
+            // leaves state unchanged and cannot let a later upload overwrite in-flight GPU reads.
+            if self.half_in_use[next_half] {
+                self.half_events[next_half].synchronize().map_err(|_| CopyError)?;
+                self.half_in_use[next_half] = false;
+            }
+            stream.record_unchecked(&self.half_events[self.cur_half]).map_err(|_| CopyError)?;
+            self.half_in_use[self.cur_half] = true;
+            self.cur_half = next_half;
+            self.offset = 0;
+        }
+        let staged =
+            self.buf.as_mut_ptr().add(self.cur_half * H2D_STAGING_HALF_BYTES + self.offset);
+        ptr::copy_nonoverlapping(src, staged, size);
+        stream.copy_nonoverlapping(staged, dst, size, CopyDirection::HostToDevice)?;
+        self.offset += aligned;
+        Ok(())
+    }
+}
+
+struct D2hStaging {
+    buf: PinnedBuffer<u8>,
+    event: CudaEvent,
+}
+
+impl std::fmt::Debug for D2hStaging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("D2hStaging").finish()
+    }
+}
+
+impl D2hStaging {
+    fn new() -> Result<Self, TaskPoolBuildError> {
+        Ok(Self {
+            buf: PinnedBuffer::try_with_capacity(D2H_STAGING_BYTES)
+                .map_err(TaskPoolBuildError::StagingAllocationFailed)?,
+            event: CudaEvent::create().map_err(TaskPoolBuildError::EventCreationFailed)?,
+        })
+    }
+
+    #[inline]
+    unsafe fn copy_and_unstage(
+        &mut self,
+        stream: &CudaStream,
+        src: *const u8,
+        dst: *mut u8,
+        size: usize,
+    ) -> Result<(), CopyError> {
+        let staged = self.buf.as_mut_ptr();
+        stream.copy_nonoverlapping(src, staged, size, CopyDirection::DeviceToHost)?;
+        stream.record_unchecked(&self.event).map_err(|_| CopyError)?;
+        self.event.synchronize().map_err(|_| CopyError)?;
+        ptr::copy_nonoverlapping(staged, dst, size);
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Task {
     pub(crate) owner_id: usize,
     pub(crate) id: usize,
     pub(crate) stream: CudaStream,
     end_event: CudaEvent,
+    h2d_staging: Mutex<H2dStagingRing>,
+    d2h_staging: Mutex<D2hStaging>,
 }
 
 impl PartialEq for Task {
@@ -620,6 +816,14 @@ impl DeviceMemory for TaskScope {
     ) -> Result<(), CopyError> {
         if size == 0 {
             return Ok(());
+        }
+        if direction == CopyDirection::HostToDevice && size <= H2D_STAGING_HALF_BYTES {
+            let mut ring = self.h2d_staging.lock().unwrap_or_else(|e| e.into_inner());
+            return ring.stage_and_copy(&self.stream, src, dst, size);
+        }
+        if direction == CopyDirection::DeviceToHost && size <= D2H_STAGING_BYTES {
+            let mut staging = self.d2h_staging.lock().unwrap_or_else(|e| e.into_inner());
+            return staging.copy_and_unstage(&self.stream, src, dst, size);
         }
         self.stream.copy_nonoverlapping(src, dst, size, direction)?;
         // Buffer and Tensor expose their host data immediately after this call. A
@@ -832,5 +1036,35 @@ mod tests {
         }
 
         assert_eq!(count, num_callers);
+    }
+
+    #[test]
+    #[should_panic(expected = "TaskScope used after its owning task finished")]
+    fn test_expired_scope_on_stream_complete_panics() {
+        let pool = TaskPoolBuilder::new().num_tasks(1).build().unwrap();
+        let expired_scope = pool.run_sync(|scope| scope).unwrap();
+        let _ = expired_scope.on_stream_complete();
+    }
+
+    #[test]
+    fn test_h2d_staging_ring_rollover() {
+        crate::run_sync_in_place(|scope| {
+            // 128 uploads of 4 KiB = 512 KiB total (8 full 64 KiB half-buffers).
+            const CHUNK_U32S: usize = 1024; // 4 KiB
+            const NUM_CHUNKS: usize = 128;
+            let mut device_bufs = Vec::with_capacity(NUM_CHUNKS);
+            for i in 0..NUM_CHUNKS {
+                let host: Vec<u32> = (0..CHUNK_U32S).map(|j| (i * CHUNK_U32S + j) as u32).collect();
+                let dev = crate::DeviceBuffer::from_host_slice(&host, &scope).unwrap();
+                device_bufs.push(dev);
+            }
+            for (i, dev) in device_bufs.into_iter().enumerate() {
+                let got = dev.to_host().unwrap();
+                assert_eq!(got.len(), CHUNK_U32S);
+                assert_eq!(got[0], (i * CHUNK_U32S) as u32);
+                assert_eq!(got[CHUNK_U32S - 1], ((i + 1) * CHUNK_U32S - 1) as u32);
+            }
+        })
+        .unwrap();
     }
 }

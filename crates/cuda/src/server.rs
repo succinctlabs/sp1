@@ -36,6 +36,9 @@ mod native {
     async fn start_binary(cuda_id: u32, path: &Path) -> Result<Child, CudaClientError> {
         let mut cmd = Command::new(path);
         cmd.env("CUDA_VISIBLE_DEVICES", cuda_id.to_string());
+        if std::env::var_os("CUDA_DEVICE_MAX_CONNECTIONS").is_none() {
+            cmd.env("CUDA_DEVICE_MAX_CONNECTIONS", "32");
+        }
 
         cmd.kill_on_drop(true)
             .stdout(Stdio::inherit())

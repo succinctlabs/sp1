@@ -101,9 +101,28 @@ pub unsafe fn partial_sum_reduction_into<
             .unwrap();
     }
 
-    // Now we need to sum the partial sums. We will do it in an iterative manner until the length
-    // is small enough to do the final summation in one kernel.
-    let mut partial_sums = partial_sums;
+    reduce_partial_sums_into::<T, BLOCK_SIZE, INTIAL_STRIDE>(partial_sums, dst, dim, scope);
+}
+
+/// Reduces a buffer of per-block partial sums along `dim` into `dst`.
+///
+/// # Safety
+/// Caller must ensure `partial_sums` is initialized and matches `dst` with `dim` inserted.
+#[inline]
+pub(crate) unsafe fn reduce_partial_sums_into<
+    T: DeviceCopy,
+    const BLOCK_SIZE: usize,
+    const INTIAL_STRIDE: usize,
+>(
+    mut partial_sums: Tensor<T, TaskScope>,
+    dst: TensorViewMut<T, TaskScope>,
+    dim: usize,
+    scope: &TaskScope,
+) where
+    TaskScope: DeviceSumKernel<T>,
+{
+    let mut sizes = partial_sums.sizes().to_vec();
+    let width = partial_sums.total_len() / sizes[dim];
     while sizes[dim] > MAX_NUM_FINAL_BLOCKS * BLOCK_SIZE {
         let height = sizes[dim];
         let block_dim: Dim3 = BLOCK_SIZE.into();
@@ -127,7 +146,6 @@ pub unsafe fn partial_sum_reduction_into<
                 )
                 .unwrap();
         }
-        // sizes[dim] = num_reduce_blocks;
         partial_sums = current;
     }
 

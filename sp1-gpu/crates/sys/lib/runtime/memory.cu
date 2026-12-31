@@ -61,6 +61,13 @@ extern "C" rustCudaError_t cuda_get_device_name(char* name, size_t len) {
     return CUDA_SUCCESS_CSL;
 }
 
+extern "C" rustCudaError_t cuda_get_sm_count(int* sm_count) {
+    int device = 0;
+    CUDA_OK(cudaGetDevice(&device));
+    CUDA_OK(cudaDeviceGetAttribute(sm_count, cudaDevAttrMultiProcessorCount, device));
+    return CUDA_SUCCESS_CSL;
+}
+
 extern "C" rustCudaError_t cuda_mem_copy_host_to_device(void* dst, const void* src, size_t count) {
     CUDA_OK(cudaMemcpy(dst, src, count, cudaMemcpyHostToDevice));
     return CUDA_SUCCESS_CSL;
