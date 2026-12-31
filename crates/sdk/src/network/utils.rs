@@ -97,6 +97,7 @@ mod tests {
         let address = signer.address();
         let signature =
             sign_message(b"create_artifact", &SignerSource::from(signer)).await.unwrap();
+        assert!(matches!(signature[64], 27 | 28));
         let recovered = alloy_primitives::Signature::try_from(signature.as_slice())
             .unwrap()
             .recover_address_from_msg(b"create_artifact")
