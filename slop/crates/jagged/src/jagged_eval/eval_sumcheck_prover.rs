@@ -53,7 +53,7 @@ pub fn prove_jagged_eval_sumcheck<
     let host_sum_values = unsafe { sum_values.copy_into_host_vec() };
 
     // The jagged eval sumcheck has degree 2, so each round needs three evaluations.
-    let (sum_value_chunks, remainder) = host_sum_values.as_slice().as_chunks::<3>();
+    let (sum_value_chunks, remainder) = host_sum_values.as_chunks::<3>();
     assert!(remainder.is_empty(), "sumcheck evaluations must form complete rounds");
 
     let univariate_polys = sum_value_chunks
