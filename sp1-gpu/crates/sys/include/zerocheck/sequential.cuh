@@ -35,9 +35,6 @@ struct LeafRef {
 };
 
 // Opcodes — must match `BcOp` in sp1-gpu-air/src/ir/bytecode.rs.
-// Asserts aren't an opcode: they live in a separate per-chunk
-// `(reg, alpha_idx)` array (`stc.asserts`) so the interpreter can iterate
-// them after the bytecode body, summed against `powers_of_alpha`.
 enum BcOp : uint8_t {
     BC_LOAD_LEAF   = 0,
     BC_LOAD_CONST  = 1,
@@ -46,7 +43,13 @@ enum BcOp : uint8_t {
     BC_SUB_F       = 4,
     BC_MUL_F       = 5,
     BC_NEG_F       = 6,
-    BC_MUL_CONST   = 7, // rhs is consts[instr.b], not a register
+    BC_MUL_CONST   = 7,  // rhs is consts[instr.b], not a register
+    BC_ASSERT      = 8,  // acc += alpha[chip_alpha_offset + ((out << 16) | b)] * regs[a]
+    BC_ADD_CONST   = 9,  // out = regs[a] + consts[b]
+    BC_SUB_CONST   = 10, // out = regs[a] - consts[b]
+    BC_CONST_SUB   = 11, // out = consts[b] - regs[a]
+    BC_SQUARE      = 12, // out = regs[a] * regs[a]
+    BC_CUBE        = 13, // out = regs[a]^3
 };
 
 // Shard-static per-chunk descriptor. Must match `ChunkStaticC` in
@@ -126,12 +129,17 @@ __device__ __forceinline__ K interp_load_pair(
 // and launches one kernel per non-empty tier so each kernel's per-thread
 // register array is sized to its tier's worst case (not the entire
 // workload's worst case).
+// Univariate 1-point parallel kernels (`grid = (n_blocks, 1, 3)`, `e = blockIdx.z`).
+extern "C" void* zerocheck_fused_sequential_kb_8_kernel();
+extern "C" void* zerocheck_fused_sequential_kb_16_kernel();
 extern "C" void* zerocheck_fused_sequential_kb_32_kernel();
 extern "C" void* zerocheck_fused_sequential_kb_64_kernel();
 extern "C" void* zerocheck_fused_sequential_kb_128_kernel();
 extern "C" void* zerocheck_fused_sequential_kb_256_kernel();
 extern "C" void* zerocheck_fused_sequential_kb_512_kernel();
 extern "C" void* zerocheck_fused_sequential_kb_1024_kernel();
+extern "C" void* zerocheck_fused_sequential_ext_8_kernel();
+extern "C" void* zerocheck_fused_sequential_ext_16_kernel();
 extern "C" void* zerocheck_fused_sequential_ext_32_kernel();
 extern "C" void* zerocheck_fused_sequential_ext_64_kernel();
 extern "C" void* zerocheck_fused_sequential_ext_128_kernel();
@@ -139,9 +147,18 @@ extern "C" void* zerocheck_fused_sequential_ext_256_kernel();
 extern "C" void* zerocheck_fused_sequential_ext_512_kernel();
 extern "C" void* zerocheck_fused_sequential_ext_1024_kernel();
 
-// Bivariate variants: twelve adjacent blocks evaluate the nodes of each row tile;
-// output stride is twelve and each thread consumes a quadruple. Round 0 only —
-// base-field trace, so no ext instantiations. See zerocheck/bivariate.cuh.
+// Univariate 3-point SIMD fused kernels (`grid = (n_blocks, 1, 1)`), used for
+// small-register tiers on large saturated rounds.
+extern "C" void* zerocheck_fused_sequential_fused3_kb_8_kernel();
+extern "C" void* zerocheck_fused_sequential_fused3_kb_16_kernel();
+extern "C" void* zerocheck_fused_sequential_fused3_ext_8_kernel();
+extern "C" void* zerocheck_fused_sequential_fused3_ext_16_kernel();
+
+// Bivariate (fused first-two-rounds) variants: 4-wide SIMD over the 12
+// non-boolean grid nodes of `{0,1,2,4}^2`, quadruple row consumption, output
+// stride 12. Round 0 only — base-field trace, so no ext instantiations.
+extern "C" void* zerocheck_fused_sequential_bivariate_kb_8_kernel();
+extern "C" void* zerocheck_fused_sequential_bivariate_kb_16_kernel();
 extern "C" void* zerocheck_fused_sequential_bivariate_kb_32_kernel();
 extern "C" void* zerocheck_fused_sequential_bivariate_kb_64_kernel();
 extern "C" void* zerocheck_fused_sequential_bivariate_kb_128_kernel();

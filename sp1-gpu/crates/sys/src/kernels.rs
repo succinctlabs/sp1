@@ -40,23 +40,33 @@ extern "C" {
     // Fused dispatch: one launch per non-empty tier handles every
     // Sequential chunk in a round. The launcher's per-block dispatch
     // descriptor maps each block to its `(chunk_id, row_offset, n_rows)`.
+    pub fn zerocheck_fused_sequential_kb_8_kernel() -> KernelPtr;
+    pub fn zerocheck_fused_sequential_kb_16_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_kb_32_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_kb_64_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_kb_128_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_kb_256_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_kb_512_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_kb_1024_kernel() -> KernelPtr;
+    pub fn zerocheck_fused_sequential_ext_8_kernel() -> KernelPtr;
+    pub fn zerocheck_fused_sequential_ext_16_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_ext_32_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_ext_64_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_ext_128_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_ext_256_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_ext_512_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_ext_1024_kernel() -> KernelPtr;
+    pub fn zerocheck_fused_sequential_fused3_kb_8_kernel() -> KernelPtr;
+    pub fn zerocheck_fused_sequential_fused3_kb_16_kernel() -> KernelPtr;
+    pub fn zerocheck_fused_sequential_fused3_ext_8_kernel() -> KernelPtr;
+    pub fn zerocheck_fused_sequential_fused3_ext_16_kernel() -> KernelPtr;
 
     // zerocheck (DAG-native): bivariate variants for the fused
-    // first-two-rounds evaluation. Eval nodes on blockIdx.z (12 non-boolean
-    // grid nodes of {0,1,2,4}^2), quadruple row consumption, output stride
+    // first-two-rounds evaluation. 4-wide SIMD over the 12 non-boolean
+    // grid nodes of {0,1,2,4}^2, quadruple row consumption, output stride
     // 12. Round 0 only — base-field trace.
+    pub fn zerocheck_fused_sequential_bivariate_kb_8_kernel() -> KernelPtr;
+    pub fn zerocheck_fused_sequential_bivariate_kb_16_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_bivariate_kb_32_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_bivariate_kb_64_kernel() -> KernelPtr;
     pub fn zerocheck_fused_sequential_bivariate_kb_128_kernel() -> KernelPtr;
@@ -92,6 +102,9 @@ extern "C" {
     // group). Launched with gridDim.x == stride.
     pub fn zerocheck_aggregate_partials_strided_kernel() -> KernelPtr;
 
+    // zerocheck (DAG-native): pairwise-sum halving of partial_lagrange on device.
+    pub fn zerocheck_fold_partial_lagrange_kernel() -> KernelPtr;
+
     // zerocheck (DAG-native): per-chip GKR column sweep. Decoupled from the
     // sequential constraint kernel so wide chips can parallelise the column
     // reduction across a warp's lanes. One block per (chip, row-tile).
@@ -104,16 +117,48 @@ extern "C" {
     pub fn zerocheck_gkr_corner_sweep_kb_kernel() -> KernelPtr;
 
     // zerocheck (DAG-native): per-chunk padded_row_adjustment via the
-    // bytecode interpreter at the all-zero trace. One thread per chunk;
-    // output is one ext_t per chunk, summed by chip on the host into the
-    // per-chip `padded_row_adjustment`. Tiered by MAX_REGS like
-    // `fused_sequential`.
+    // bytecode interpreter at the all-zero trace, plus on-device per-chip
+    // reduction.
+    pub fn zerocheck_pad_adj_8_kernel() -> KernelPtr;
+    pub fn zerocheck_pad_adj_16_kernel() -> KernelPtr;
     pub fn zerocheck_pad_adj_32_kernel() -> KernelPtr;
     pub fn zerocheck_pad_adj_64_kernel() -> KernelPtr;
     pub fn zerocheck_pad_adj_128_kernel() -> KernelPtr;
     pub fn zerocheck_pad_adj_256_kernel() -> KernelPtr;
     pub fn zerocheck_pad_adj_512_kernel() -> KernelPtr;
     pub fn zerocheck_pad_adj_1024_kernel() -> KernelPtr;
+    pub fn zerocheck_reduce_pad_adj_kernel() -> KernelPtr;
+
+    // Runtime PTX JIT driver API bridge for zerocheck constraint chunks.
+    pub fn zc_jit_is_available() -> bool;
+    pub fn zc_jit_get_sm_arch() -> i32;
+    pub fn zc_jit_load_cubin(cubin: *const c_void, out_module: *mut *mut c_void) -> i32;
+    pub fn zc_jit_get_current_ctx(out_ctx: *mut *mut c_void) -> i32;
+    pub fn zc_jit_set_current_ctx(ctx: *mut c_void) -> i32;
+    pub fn zc_jit_load_module(
+        ptx: *const std::ffi::c_char,
+        out_module: *mut *mut c_void,
+        err_buf: *mut std::ffi::c_char,
+        err_cap: usize,
+    ) -> i32;
+    pub fn zc_jit_get_function(
+        module: *mut c_void,
+        name: *const std::ffi::c_char,
+        out_func: *mut *mut c_void,
+    ) -> i32;
+    pub fn zc_jit_launch(
+        func: *mut c_void,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        bx: u32,
+        by: u32,
+        bz: u32,
+        smem: u32,
+        stream: *mut c_void,
+        kernel_params: *mut *mut c_void,
+    ) -> i32;
+    pub fn zc_jit_unload_module(module: *mut c_void);
 
     // JaggedMle fold-metadata: one fused multi-block kernel reads
     // `column_heights`, writes `new_column_heights` (= `h.div_ceil(4)*2`

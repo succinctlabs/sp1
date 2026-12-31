@@ -171,6 +171,66 @@ class kb31_extension_t {
         return *this;
     }
 
+    __device__ __forceinline__ kb31_extension_t square() const {
+        uint32_t x0 = value[0].val, x1 = value[1].val, x2 = value[2].val, x3 = value[3].val;
+        uint32_t x0_2 = x0 + x0;
+        uint32_t x1_2 = x1 + x1;
+        uint32_t x2_2 = x2 + x2;
+
+        uint64_t a0, a1, a2, a3, a4, a5, a6;
+        uint32_t l4, l5, l6;
+        uint32_t h4, h5, h6;
+
+        mul_wide(a0, x0, x0);
+        mul_wide(a1, x0_2, x1);
+        mul_wide(a2, x0_2, x2);
+        mad_wide(a2, x1, x1, a2);
+        mul_wide(a3, x0_2, x3);
+        mad_wide(a3, x1_2, x2, a3);
+        mul_wide(a4, x1_2, x3);
+        mad_wide(a4, x2, x2, a4);
+        mul_wide(a5, x2_2, x3);
+        mul_wide(a6, x3, x3);
+
+        unpack(l4, h4, a4);
+        mad_wide(a0, l4, W_INT, a0);
+        mad_wide(a0, h4, W_X_MUL2_32, a0);
+        unpack(l5, h5, a5);
+        mad_wide(a1, l5, W_INT, a1);
+        mad_wide(a1, h5, W_X_MUL2_32, a1);
+        unpack(l6, h6, a6);
+        mad_wide(a2, l6, W_INT, a2);
+        mad_wide(a2, h6, W_X_MUL2_32, a2);
+
+        kb31_extension_t res;
+        res.value[0] = monty_reduce_lt_4mod2(a0);
+        res.value[1] = monty_reduce_lt_4mod2(a1);
+        res.value[2] = monty_reduce_lt_4mod2(a2);
+        res.value[3] = monty_reduce_lt_4mod2(a3);
+        return res;
+    }
+
+    __device__ __forceinline__ kb31_extension_t add_base(kb31_t c) const {
+        kb31_extension_t res = *this;
+        res.value[0] += c;
+        return res;
+    }
+
+    __device__ __forceinline__ kb31_extension_t sub_base(kb31_t c) const {
+        kb31_extension_t res = *this;
+        res.value[0] -= c;
+        return res;
+    }
+
+    __device__ __forceinline__ kb31_extension_t base_sub(kb31_t c) const {
+        kb31_extension_t res;
+        res.value[0] = c - value[0];
+        res.value[1] = -value[1];
+        res.value[2] = -value[2];
+        res.value[3] = -value[3];
+        return res;
+    }
+
     __device__ __forceinline__ kb31_extension_t& operator*=(const kb31_t b) {
 #pragma unroll
         for (size_t i = 0; i < D; i++) {
