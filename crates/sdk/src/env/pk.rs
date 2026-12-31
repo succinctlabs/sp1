@@ -25,7 +25,7 @@ pub enum EnvProvingKey {
         pk: SP1ProvingKey,
         seal: sealed::Seal,
     },
-    #[cfg(feature = "network")]
+    #[cfg(feature = "network-core")]
     Network {
         pk: SP1ProvingKey,
         seal: sealed::Seal,
@@ -50,7 +50,7 @@ impl EnvProvingKey {
         Self::Light { pk: inner, seal: sealed::Seal::new() }
     }
 
-    #[cfg(feature = "network")]
+    #[cfg(feature = "network-core")]
     pub(crate) const fn network(inner: SP1ProvingKey) -> Self {
         Self::Network { pk: inner, seal: sealed::Seal::new() }
     }
@@ -65,7 +65,7 @@ impl ProvingKey for EnvProvingKey {
             Self::Cuda { pk, .. } => pk.verifying_key(),
             Self::Mock { pk, .. } => pk.verifying_key(),
             Self::Light { pk, .. } => pk.verifying_key(),
-            #[cfg(feature = "network")]
+            #[cfg(feature = "network-core")]
             Self::Network { pk, .. } => pk.verifying_key(),
         }
     }
@@ -78,7 +78,7 @@ impl ProvingKey for EnvProvingKey {
             Self::Cuda { pk, .. } => pk.elf(),
             Self::Mock { pk, .. } => pk.elf(),
             Self::Light { pk, .. } => pk.elf(),
-            #[cfg(feature = "network")]
+            #[cfg(feature = "network-core")]
             Self::Network { pk, .. } => pk.elf(),
         }
     }

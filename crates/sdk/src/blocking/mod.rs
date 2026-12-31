@@ -7,7 +7,7 @@ mod cuda;
 mod env;
 mod light;
 mod mock;
-#[cfg(feature = "network")]
+#[cfg(feature = "network-core")]
 mod network;
 mod prover;
 
@@ -18,7 +18,7 @@ pub use cuda::{builder::CudaProverBuilder, CudaProver};
 pub use env::{EnvProver, EnvProvingKey};
 pub use light::LightProver;
 pub use mock::MockProver;
-#[cfg(feature = "network")]
+#[cfg(feature = "network-core")]
 pub use network::{builder::NetworkProverBuilder, NetworkProver};
 pub use prover::{ProveRequest, Prover};
 

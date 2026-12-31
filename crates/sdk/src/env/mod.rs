@@ -13,7 +13,7 @@ use crate::{
 use crate::{cuda::builder::CudaProverBuilder, CudaProver};
 use sp1_core_executor::SP1CoreOpts;
 
-#[cfg(feature = "network")]
+#[cfg(feature = "network-core")]
 use crate::NetworkProver;
 
 pub mod pk;
@@ -42,7 +42,7 @@ pub enum EnvProver {
     #[cfg(feature = "cuda")]
     Cuda(CudaProver),
     /// A network prover.
-    #[cfg(feature = "network")]
+    #[cfg(feature = "network-core")]
     Network(NetworkProver),
 }
 
@@ -110,7 +110,7 @@ impl EnvProver {
             "cuda" => panic!("The CUDA prover requires the `cuda` feature to be enabled"),
             "mock" => Self::Mock(MockProver::new_with_machine(machine).await),
             "light" => Self::Light(LightProver::new_with_machine(machine).await),
-            #[cfg(feature = "network")]
+            #[cfg(feature = "network-core")]
             "network" | "hosted" => {
                 let private_key =
                     std::env::var("NETWORK_PRIVATE_KEY").ok().filter(|k| !k.is_empty()).expect(
@@ -147,7 +147,7 @@ impl Prover for EnvProver {
             Self::Cuda(prover) => prover.inner(),
             Self::Mock(prover) => prover.inner(),
             Self::Light(prover) => prover.inner(),
-            #[cfg(feature = "network")]
+            #[cfg(feature = "network-core")]
             Self::Network(prover) => prover.inner(),
         }
     }
@@ -171,7 +171,7 @@ impl Prover for EnvProver {
                     let pk = prover.setup(elf).await?;
                     Ok(EnvProvingKey::light(pk))
                 }
-                #[cfg(feature = "network")]
+                #[cfg(feature = "network-core")]
                 Self::Network(prover) => {
                     let pk = prover.setup(elf).await?;
                     Ok(EnvProvingKey::network(pk))
@@ -196,7 +196,7 @@ impl Prover for EnvProver {
             Self::Cuda(prover) => prover.verify(proof, vkey, status_code),
             Self::Mock(prover) => prover.verify(proof, vkey, status_code),
             Self::Light(prover) => prover.verify(proof, vkey, status_code),
-            #[cfg(feature = "network")]
+            #[cfg(feature = "network-core")]
             Self::Network(prover) => prover.verify(proof, vkey, status_code),
         }
     }

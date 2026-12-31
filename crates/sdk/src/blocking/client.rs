@@ -13,9 +13,9 @@ use sp1_primitives::SP1Field;
 #[cfg(feature = "cuda")]
 use crate::blocking::cuda::builder::CudaProverBuilder;
 
-#[cfg(feature = "network")]
+#[cfg(feature = "network-core")]
 use crate::blocking::network::builder::NetworkProverBuilder;
-#[cfg(feature = "network")]
+#[cfg(feature = "network-core")]
 use crate::network::NetworkMode;
 
 /// An entrypoint for interacting with the prover for the SP1 RISC-V zkVM.
@@ -141,7 +141,7 @@ impl ProverClientBuilder {
     /// let pk = prover.setup(elf).unwrap();
     /// let proof = prover.prove(&pk, stdin).compressed().run().unwrap();
     /// ```
-    #[cfg(feature = "network")]
+    #[cfg(feature = "network-core")]
     #[must_use]
     #[allow(clippy::unused_self)]
     pub fn network(&self) -> NetworkProverBuilder {
@@ -161,7 +161,7 @@ impl ProverClientBuilder {
     /// let pk = prover.setup(elf).unwrap();
     /// let proof = prover.prove(&pk, stdin).compressed().run().unwrap();
     /// ```
-    #[cfg(feature = "network")]
+    #[cfg(feature = "network-core")]
     #[must_use]
     #[allow(clippy::unused_self)]
     pub fn network_for(&self, mode: NetworkMode) -> NetworkProverBuilder {
@@ -196,7 +196,7 @@ impl ProverClientBuilder {
     /// let pk = prover.setup(elf).unwrap();
     /// let proof = prover.prove(&pk, stdin).compressed().run().unwrap();
     /// ```
-    #[cfg(feature = "network")]
+    #[cfg(feature = "network-core")]
     #[must_use]
     #[allow(clippy::unused_self)]
     pub fn hosted(&self) -> NetworkProverBuilder {

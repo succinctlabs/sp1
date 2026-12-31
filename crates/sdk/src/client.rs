@@ -14,7 +14,7 @@ use crate::{
 #[cfg(feature = "cuda")]
 use crate::cuda::builder::CudaProverBuilder;
 
-#[cfg(feature = "network")]
+#[cfg(feature = "network-core")]
 use crate::network::{builder::NetworkProverBuilder, NetworkMode};
 
 /// An entrypoint for interacting with the prover for the SP1 RISC-V zkVM.
@@ -179,7 +179,7 @@ impl ProverClientBuilder {
     ///     let proof = prover.prove(&pk, stdin).compressed().await.unwrap();
     /// });
     /// ```
-    #[cfg(feature = "network")]
+    #[cfg(feature = "network-core")]
     #[must_use]
     pub fn network(&self) -> NetworkProverBuilder {
         NetworkProverBuilder::new_with_machine(self.machine.clone())
@@ -200,7 +200,7 @@ impl ProverClientBuilder {
     ///     let proof = prover.prove(&pk, stdin).compressed().await.unwrap();
     /// });
     /// ```
-    #[cfg(feature = "network")]
+    #[cfg(feature = "network-core")]
     #[must_use]
     pub fn network_for(&self, mode: NetworkMode) -> NetworkProverBuilder {
         NetworkProverBuilder {
@@ -236,7 +236,7 @@ impl ProverClientBuilder {
     ///     let proof = prover.prove(&pk, stdin).compressed().await.unwrap();
     /// });
     /// ```
-    #[cfg(feature = "network")]
+    #[cfg(feature = "network-core")]
     #[must_use]
     pub fn hosted(&self) -> NetworkProverBuilder {
         self.network_for(NetworkMode::Reserved).hosted()
