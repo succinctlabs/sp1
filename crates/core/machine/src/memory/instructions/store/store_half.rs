@@ -10,7 +10,7 @@ use crate::{
     utils::next_multiple_of_32,
     SupervisorMode, TrustMode, UserMode,
 };
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use rayon::prelude::*;
 use slop_air::{Air, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
@@ -108,7 +108,10 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for StoreHalfChip<M> {
         if input.program.enable_untrusted_programs == M::IS_TRUSTED {
             return;
         }
-        let chunk_size = std::cmp::max((input.memory_store_half_events.len()) / num_cpus::get(), 1);
+        let chunk_size = std::cmp::max(
+            (input.memory_store_half_events.len()) / rayon::current_num_threads(),
+            256,
+        );
         let padded_nb_rows = <StoreHalfChip<M> as MachineAir<F>>::num_rows(self, input).unwrap();
         let num_event_rows = input.memory_store_half_events.len();
         let width = <StoreHalfChip<M> as BaseAir<F>>::width(self);
@@ -122,9 +125,9 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for StoreHalfChip<M> {
         }
 
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
-        let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * width) };
+        let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, num_event_rows * width) };
 
-        values.chunks_mut(chunk_size * width).enumerate().par_bridge().for_each(|(i, rows)| {
+        crate::utils::par_chunks_mut_enumerate(values, chunk_size * width, &|i, rows| {
             let mut blu = ();
             rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
                 let idx = i * chunk_size + j;
@@ -149,13 +152,13 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for StoreHalfChip<M> {
             return;
         }
 
-        let chunk_size = std::cmp::max(input.memory_store_half_events.len() / num_cpus::get(), 1);
+        let chunk_size =
+            std::cmp::max(input.memory_store_half_events.len() / rayon::current_num_threads(), 256);
         let width = <Self as BaseAir<F>>::width(self);
 
         let blu_batches = input
             .memory_store_half_events
-            .chunks(chunk_size)
-            .par_bridge()
+            .par_chunks(chunk_size)
             .map(|events| {
                 let mut blu = ByteLookupCounts::default();
                 let mut row = vec![F::zero(); width];

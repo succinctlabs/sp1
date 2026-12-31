@@ -1345,7 +1345,7 @@ impl<M: ExecutionMode> TracingVM<'_, M> {
         trap_result: Option<TrapResult>,
         trap_error: Option<TrapError>,
     ) {
-        let syscall_event = self.syscall_event(
+        let mut syscall_event = self.syscall_event(
             clk,
             syscall_code,
             arg1,
@@ -1356,6 +1356,8 @@ impl<M: ExecutionMode> TracingVM<'_, M> {
             trap_result,
             trap_error,
         );
+        syscall_event.op_a_value =
+            record.a.expect("expected MemoryRecord for op_a in syscall").value();
 
         let record = RTypeRecord::new(record, instruction);
         self.record.syscall_events.push((syscall_event, record));
@@ -1400,6 +1402,7 @@ impl<'a, M: ExecutionMode> SyscallRuntime<'a, M> for TracingVM<'a, M> {
             syscall_id: syscall_code.syscall_id(),
             arg1,
             arg2,
+            op_a_value: 0,
             exit_code,
             sig_return_pc_record,
             trap_result,

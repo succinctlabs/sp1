@@ -204,3 +204,37 @@ fn test_gas_depends_on_chunk_threshold() {
         "expected cost inflation: smallest-threshold cost {smallest_cost} !> baseline {baseline}",
     );
 }
+
+#[test]
+#[cfg(sp1_use_native_executor)]
+fn test_reset_reuses_runner_and_clears_unread_inputs() {
+    use bincode::serialize;
+
+    let program = Arc::new(Program::from(&KECCAK256_ELF).expect("parse program"));
+    let mut runner = MinimalExecutorRunner::simple(program.clone());
+
+    // Run 1: supply 1 case plus an extra unread input buffer that must not leak into run 2.
+    runner.with_input(&serialize(&1_usize).unwrap());
+    runner.with_input(&serialize(&vec![1u8, 2, 3]).unwrap());
+    runner.with_input(&serialize(&vec![0xAAu8; 4096]).unwrap());
+    assert_eq!(run(&mut runner), None);
+    let run1_pv = runner.public_values_stream().clone();
+    assert_eq!(run1_pv.len(), 32);
+
+    // Run 2 on the same runner after reset() exercises persistent-child reuse (`NextRunRef`).
+    runner.reset();
+    runner.with_input(&serialize(&2_usize).unwrap());
+    runner.with_input(&serialize(&vec![4u8, 5, 6, 7]).unwrap());
+    runner.with_input(&serialize(&vec![8u8, 9]).unwrap());
+    assert_eq!(run(&mut runner), None);
+    let run2_pv = runner.public_values_stream().clone();
+    assert_eq!(run2_pv.len(), 64);
+
+    // Compare run 2 against a fresh runner to confirm no state leaked across reset().
+    let mut fresh = MinimalExecutorRunner::simple(program);
+    fresh.with_input(&serialize(&2_usize).unwrap());
+    fresh.with_input(&serialize(&vec![4u8, 5, 6, 7]).unwrap());
+    fresh.with_input(&serialize(&vec![8u8, 9]).unwrap());
+    assert_eq!(run(&mut fresh), None);
+    assert_eq!(run2_pv, *fresh.public_values_stream());
+}

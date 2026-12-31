@@ -141,7 +141,7 @@ impl AffinePoint<Ed25519> {
         let dxy = (Ed25519Parameters::d_biguint() * all_xy) % &p;
         let den_x = (1u32 + &dxy) % &p;
         let den_y = (1u32 + &p - dxy) % &p;
-        let den_product_inv = (&den_x * &den_y % &p).modpow(&(&p - 2u32), &p);
+        let den_product_inv = crate::utils::fast_mod_inv(&(&den_x * &den_y % &p), &p);
 
         AffinePoint::new(
             x_3n * &den_y * &den_product_inv % &p,

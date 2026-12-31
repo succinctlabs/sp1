@@ -39,9 +39,9 @@ impl<F: PrimeField32> AddressOperation<F> {
         let memory_addr = b.wrapping_add(c);
         let addr_limbs = u64_to_u16_limbs(memory_addr);
         self.addr_operation.populate(record, b, c);
-        let sum_top_two_limb =
-            F::from_canonical_u16(addr_limbs[1]) + F::from_canonical_u16(addr_limbs[2]);
-        self.top_two_limb_inv = sum_top_two_limb.inverse();
+        let sum_top_two_limb = addr_limbs[1] as u32 + addr_limbs[2] as u32;
+        assert!(sum_top_two_limb != 0, "sum_top_two_limb must be nonzero");
+        self.top_two_limb_inv = crate::utils::small_inv(sum_top_two_limb);
         record.add_bit_range_check(addr_limbs[0] / 8, 13);
         memory_addr
     }

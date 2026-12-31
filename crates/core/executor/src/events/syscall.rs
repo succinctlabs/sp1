@@ -28,6 +28,8 @@ pub struct SyscallEvent {
     pub arg1: u64,
     /// The second operand value (`op_c`).
     pub arg2: u64,
+    /// The post-syscall value written to register `op_a`.
+    pub op_a_value: u64,
     /// The exit code.
     pub exit_code: u32,
     /// The memory record to read the next pc, if a `SIG_RETURN` is called.

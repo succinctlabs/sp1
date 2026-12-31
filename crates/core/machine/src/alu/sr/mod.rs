@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use slop_air::{Air, AirBuilder, BaseAir};
 use slop_algebra::{AbstractField, Field, PrimeField, PrimeField32};
 use slop_matrix::Matrix;
-use slop_maybe_rayon::prelude::{ParallelBridge, ParallelIterator, ParallelSlice};
+use slop_maybe_rayon::prelude::*;
 use sp1_core_executor::{
     events::{AluEvent, ByteLookupCounts, ByteRecord},
     ByteOpcode, ExecutionRecord, Opcode, Program, CLK_INC, PC_INC,
@@ -146,7 +146,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for ShiftRightChip<M> {
         // Generate the trace rows for each event.
         let nb_rows = input.shift_right_events.len();
         let padded_nb_rows = <ShiftRightChip<M> as MachineAir<F>>::num_rows(self, input).unwrap();
-        let chunk_size = std::cmp::max((nb_rows + 1) / num_cpus::get(), 1);
+        let chunk_size = std::cmp::max((nb_rows + 1) / rayon::current_num_threads(), 256);
         let width = <ShiftRightChip<M> as BaseAir<F>>::width(self);
 
         unsafe {
@@ -169,7 +169,7 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for ShiftRightChip<M> {
             row
         };
 
-        values.chunks_mut(chunk_size * width).enumerate().par_bridge().for_each(|(i, rows)| {
+        crate::utils::par_chunks_mut_enumerate(values, chunk_size * width, &|i, rows| {
             rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
                 let idx = i * chunk_size + j;
                 let cols: &mut ShiftRightCols<F, M> = row.borrow_mut();
@@ -200,7 +200,8 @@ impl<F: PrimeField32, M: TrustMode> MachineAir<F> for ShiftRightChip<M> {
             return;
         }
 
-        let chunk_size = std::cmp::max(input.shift_right_events.len() / num_cpus::get(), 1);
+        let chunk_size =
+            std::cmp::max(input.shift_right_events.len() / rayon::current_num_threads(), 256);
         let width = <ShiftRightChip<M> as BaseAir<F>>::width(self);
 
         let blu_batches = input

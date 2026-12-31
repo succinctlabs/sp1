@@ -287,22 +287,16 @@ impl<E: WeierstrassParameters> AffinePoint<SwCurve<E>> {
             if #[cfg(feature = "bigint-rug")] {
                 self.sw_add_rug(other)
             } else {
-                let p = biguint_to_dashu(&E::BaseField::modulus());
-                let self_x = biguint_to_dashu(&self.x);
-                let self_y = biguint_to_dashu(&self.y);
-                let other_x = biguint_to_dashu(&other.x);
-                let other_y = biguint_to_dashu(&other.y);
-
-                let slope_numerator = (&p + &other_y - &self_y) % &p;
-                let slope_denominator = (&p + &other_x - &self_x) % &p;
-                let slope_denom_inverse =
-                    dashu_modpow(&slope_denominator, &(&p - &dashu::integer::UBig::from(2u32)), &p);
+                let p = E::BaseField::modulus();
+                let slope_numerator = (&p + &other.y - &self.y) % &p;
+                let slope_denominator = (&p + &other.x - &self.x) % &p;
+                let slope_denom_inverse = crate::utils::fast_mod_inv(&slope_denominator, &p);
                 let slope = (slope_numerator * &slope_denom_inverse) % &p;
 
-                let x_3n = (&slope * &slope + &p + &p - &self_x - &other_x) % &p;
-                let y_3n = (&slope * &(&p + &self_x - &x_3n) + &p - &self_y) % &p;
+                let x_3n = (&slope * &slope + &p + &p - &self.x - &other.x) % &p;
+                let y_3n = (&slope * (&p + &self.x - &x_3n) + &p - &self.y) % &p;
 
-                AffinePoint::new(dashu_to_biguint(&x_3n), dashu_to_biguint(&y_3n))
+                AffinePoint::new(x_3n, y_3n)
             }
         }
     }
@@ -312,25 +306,18 @@ impl<E: WeierstrassParameters> AffinePoint<SwCurve<E>> {
             if #[cfg(feature = "bigint-rug")] {
                 self.sw_double_rug()
             } else {
-                let p = biguint_to_dashu(&E::BaseField::modulus());
-                let a = biguint_to_dashu(&E::a_int());
+                let p = E::BaseField::modulus();
+                let a = E::a_int();
 
-                let self_x = biguint_to_dashu(&self.x);
-                let self_y = biguint_to_dashu(&self.y);
-
-                let slope_numerator = (&a + &(&self_x * &self_x) * 3u32) % &p;
-
-                let slope_denominator = (&self_y * 2u32) % &p;
-                let slope_denom_inverse =
-                    dashu_modpow(&slope_denominator, &(&p - &dashu::integer::UBig::from(2u32)), &p);
-                // let slope_denom_inverse = slope_denominator.modpow(&(&p - 2u32), &p);
+                let slope_numerator = (&a + (&self.x * &self.x) * 3u32) % &p;
+                let slope_denominator = (&self.y * 2u32) % &p;
+                let slope_denom_inverse = crate::utils::fast_mod_inv(&slope_denominator, &p);
                 let slope = (slope_numerator * &slope_denom_inverse) % &p;
 
-                let x_3n = (&slope * &slope + &p + &p - &self_x - &self_x) % &p;
+                let x_3n = (&slope * &slope + &p + &p - &self.x - &self.x) % &p;
+                let y_3n = (&slope * (&p + &self.x - &x_3n) + &p - &self.y) % &p;
 
-                let y_3n = (&slope * &(&p + &self_x - &x_3n) + &p - &self_y) % &p;
-
-                AffinePoint::new(dashu_to_biguint(&x_3n), dashu_to_biguint(&y_3n))
+                AffinePoint::new(x_3n, y_3n)
             }
         }
     }

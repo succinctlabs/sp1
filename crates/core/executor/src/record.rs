@@ -644,31 +644,39 @@ pub struct MemoryAccessRecord {
 /// Memory record where all three operands are registers.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, DeepSizeOf)]
 pub struct RTypeRecord {
-    /// The a operand.
-    pub op_a: u8,
     /// The register `op_a` record.
-    pub a: MemoryRecordEnum,
-    /// The b operand.
-    pub op_b: u64,
+    pub a: crate::events::RegisterAccessRecord,
     /// The register `op_b` record.
-    pub b: MemoryRecordEnum,
-    /// The c operand.
-    pub op_c: u64,
+    pub b: crate::events::RegisterAccessRecord,
     /// The register `op_c` record.
-    pub c: MemoryRecordEnum,
+    pub c: crate::events::RegisterAccessRecord,
+    /// The a operand register index.
+    pub op_a: u8,
+    /// The b operand register index.
+    pub op_b: u8,
+    /// The c operand register index.
+    pub op_c: u8,
     /// Whether the instruction is untrusted.
     pub is_untrusted: bool,
 }
 
 impl RTypeRecord {
+    #[inline]
     pub(crate) fn new(value: &MemoryAccessRecord, instruction: &Instruction) -> Self {
+        debug_assert!(instruction.op_b < 32 && instruction.op_c < 32);
         Self {
+            a: crate::events::RegisterAccessRecord::from_memory_record(
+                value.a.expect("expected MemoryRecord for op_a in RTypeRecord"),
+            ),
+            b: crate::events::RegisterAccessRecord::from_memory_record(
+                value.b.expect("expected MemoryRecord for op_b in RTypeRecord"),
+            ),
+            c: crate::events::RegisterAccessRecord::from_memory_record(
+                value.c.expect("expected MemoryRecord for op_c in RTypeRecord"),
+            ),
             op_a: instruction.op_a,
-            a: value.a.expect("expected MemoryRecord for op_a in RTypeRecord"),
-            op_b: instruction.op_b,
-            b: value.b.expect("expected MemoryRecord for op_b in RTypeRecord"),
-            op_c: instruction.op_c,
-            c: value.c.expect("expected MemoryRecord for op_c in RTypeRecord"),
+            op_b: instruction.op_b as u8,
+            op_c: instruction.op_c as u8,
             is_untrusted: value.untrusted_instruction.is_some(),
         }
     }
@@ -676,29 +684,35 @@ impl RTypeRecord {
 /// Memory record where the first two operands are registers.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, DeepSizeOf)]
 pub struct ITypeRecord {
-    /// The a operand.
-    pub op_a: u8,
     /// The register `op_a` record.
-    pub a: MemoryRecordEnum,
-    /// The b operand.
-    pub op_b: u64,
+    pub a: crate::events::RegisterAccessRecord,
     /// The register `op_b` record.
-    pub b: MemoryRecordEnum,
-    /// The c operand.
+    pub b: crate::events::RegisterAccessRecord,
+    /// The c immediate operand.
     pub op_c: u64,
+    /// The a operand register index.
+    pub op_a: u8,
+    /// The b operand register index.
+    pub op_b: u8,
     /// Whether the instruction is untrusted.
     pub is_untrusted: bool,
 }
 
 impl ITypeRecord {
+    #[inline]
     pub(crate) fn new(value: &MemoryAccessRecord, instruction: &Instruction) -> Self {
         debug_assert!(value.c.is_none());
+        debug_assert!(instruction.op_b < 32);
         Self {
-            op_a: instruction.op_a,
-            a: value.a.expect("expected MemoryRecord for op_a in ITypeRecord"),
-            op_b: instruction.op_b,
-            b: value.b.expect("expected MemoryRecord for op_b in ITypeRecord"),
+            a: crate::events::RegisterAccessRecord::from_memory_record(
+                value.a.expect("expected MemoryRecord for op_a in ITypeRecord"),
+            ),
+            b: crate::events::RegisterAccessRecord::from_memory_record(
+                value.b.expect("expected MemoryRecord for op_b in ITypeRecord"),
+            ),
             op_c: instruction.op_c,
+            op_a: instruction.op_a,
+            op_b: instruction.op_b as u8,
             is_untrusted: value.untrusted_instruction.is_some(),
         }
     }
@@ -707,27 +721,30 @@ impl ITypeRecord {
 /// Memory record where only one operand is a register.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, DeepSizeOf)]
 pub struct JTypeRecord {
-    /// The a operand.
-    pub op_a: u8,
     /// The register `op_a` record.
-    pub a: MemoryRecordEnum,
+    pub a: crate::events::RegisterAccessRecord,
     /// The b operand.
     pub op_b: u64,
     /// The c operand.
     pub op_c: u64,
+    /// The a operand register index.
+    pub op_a: u8,
     /// Whether the instruction is untrusted.
     pub is_untrusted: bool,
 }
 
 impl JTypeRecord {
+    #[inline]
     pub(crate) fn new(value: &MemoryAccessRecord, instruction: &Instruction) -> Self {
         debug_assert!(value.b.is_none());
         debug_assert!(value.c.is_none());
         Self {
-            op_a: instruction.op_a,
-            a: value.a.expect("expected MemoryRecord for op_a in JTypeRecord"),
+            a: crate::events::RegisterAccessRecord::from_memory_record(
+                value.a.expect("expected MemoryRecord for op_a in JTypeRecord"),
+            ),
             op_b: instruction.op_b,
             op_c: instruction.op_c,
+            op_a: instruction.op_a,
             is_untrusted: value.untrusted_instruction.is_some(),
         }
     }
@@ -736,34 +753,45 @@ impl JTypeRecord {
 /// Memory record where only the first two operands are known to be registers, but the third isn't.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, DeepSizeOf)]
 pub struct ALUTypeRecord {
-    /// The a operand.
-    pub op_a: u8,
     /// The register `op_a` record.
-    pub a: MemoryRecordEnum,
-    /// The b operand.
-    pub op_b: u64,
+    pub a: crate::events::RegisterAccessRecord,
     /// The register `op_b` record.
-    pub b: MemoryRecordEnum,
-    /// The c operand.
+    pub b: crate::events::RegisterAccessRecord,
+    /// The register `op_c` record (valid when `!is_imm`).
+    pub c: crate::events::RegisterAccessRecord,
+    /// The c operand (register index when `!is_imm`, immediate value when `is_imm`).
     pub op_c: u64,
-    /// The register `op_c` record.
-    pub c: Option<MemoryRecordEnum>,
-    /// Whether the instruction has an immediate.
+    /// The a operand register index.
+    pub op_a: u8,
+    /// The b operand register index.
+    pub op_b: u8,
+    /// Whether the c operand is an immediate (`value.c.is_none()`).
     pub is_imm: bool,
     /// Whether the instruction is untrusted.
     pub is_untrusted: bool,
 }
 
 impl ALUTypeRecord {
+    #[inline]
     pub(crate) fn new(value: &MemoryAccessRecord, instruction: &Instruction) -> Self {
+        debug_assert!(instruction.op_b < 32);
+        debug_assert_eq!(value.c.is_none(), instruction.imm_c);
+        let (is_imm, c) = match value.c {
+            Some(c_rec) => (false, crate::events::RegisterAccessRecord::from_memory_record(c_rec)),
+            None => (true, crate::events::RegisterAccessRecord::default()),
+        };
         Self {
-            op_a: instruction.op_a,
-            a: value.a.expect("expected MemoryRecord for op_a in ALUTypeRecord"),
-            op_b: instruction.op_b,
-            b: value.b.expect("expected MemoryRecord for op_b in ALUTypeRecord"),
+            a: crate::events::RegisterAccessRecord::from_memory_record(
+                value.a.expect("expected MemoryRecord for op_a in ALUTypeRecord"),
+            ),
+            b: crate::events::RegisterAccessRecord::from_memory_record(
+                value.b.expect("expected MemoryRecord for op_b in ALUTypeRecord"),
+            ),
+            c,
             op_c: instruction.op_c,
-            c: value.c,
-            is_imm: instruction.imm_c,
+            op_a: instruction.op_a,
+            op_b: instruction.op_b as u8,
+            is_imm,
             is_untrusted: value.untrusted_instruction.is_some(),
         }
     }

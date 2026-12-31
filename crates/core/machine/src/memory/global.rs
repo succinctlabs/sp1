@@ -14,8 +14,7 @@ use slop_air::{Air, AirBuilder, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_matrix::Matrix;
 use slop_maybe_rayon::prelude::{
-    IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator, ParallelSlice,
-    ParallelSliceMut,
+    IntoParallelRefIterator, ParallelIterator, ParallelSlice, ParallelSliceMut,
 };
 use sp1_core_executor::{
     events::{ByteLookupCounts, ByteRecord, GlobalInteractionEvent, MemoryInitializeFinalizeEvent},
@@ -80,7 +79,7 @@ impl<F: PrimeField32> MachineAir<F> for MemoryGlobalChip {
             }
         };
 
-        memory_events.sort_by_key(|event| event.addr);
+        memory_events.par_sort_unstable_by_key(|event| event.addr);
         // The GPU counts the byte/range sends from the generated trace.
         if !input.byte_lookups_deferred {
             let previous_addr = match self.kind {
@@ -117,30 +116,34 @@ impl<F: PrimeField32> MachineAir<F> for MemoryGlobalChip {
             output.add_byte_lookup_counts(blu_batches.into_iter().flatten());
         }
 
-        let events = memory_events.into_iter().map(|event| {
-            let interaction_clk_high = if is_receive { (event.timestamp >> 24) as u32 } else { 0 };
-            let interaction_clk_low =
-                if is_receive { (event.timestamp & 0xFFFFFF) as u32 } else { 0 };
-            let limb_1 =
-                (event.value & 0xFFFF) as u32 + (1 << 16) * (event.value >> 32 & 0xFF) as u32;
-            let limb_2 =
-                (event.value >> 16 & 0xFFFF) as u32 + (1 << 16) * (event.value >> 40 & 0xFF) as u32;
+        let events: Vec<GlobalInteractionEvent> = memory_events
+            .par_iter()
+            .map(|event| {
+                let interaction_clk_high =
+                    if is_receive { (event.timestamp >> 24) as u32 } else { 0 };
+                let interaction_clk_low =
+                    if is_receive { (event.timestamp & 0xFFFFFF) as u32 } else { 0 };
+                let limb_1 =
+                    (event.value & 0xFFFF) as u32 + (1 << 16) * (event.value >> 32 & 0xFF) as u32;
+                let limb_2 = (event.value >> 16 & 0xFFFF) as u32
+                    + (1 << 16) * (event.value >> 40 & 0xFF) as u32;
 
-            GlobalInteractionEvent {
-                message: [
-                    interaction_clk_high,
-                    interaction_clk_low,
-                    (event.addr & 0xFFFF) as u32,
-                    ((event.addr >> 16) & 0xFFFF) as u32,
-                    ((event.addr >> 32) & 0xFFFF) as u32,
-                    limb_1,
-                    limb_2,
-                    ((event.value >> 48) & 0xFFFF) as u32,
-                ],
-                is_receive,
-                kind: InteractionKind::Memory as u8,
-            }
-        });
+                GlobalInteractionEvent {
+                    message: [
+                        interaction_clk_high,
+                        interaction_clk_low,
+                        (event.addr & 0xFFFF) as u32,
+                        ((event.addr >> 16) & 0xFFFF) as u32,
+                        ((event.addr >> 32) & 0xFFFF) as u32,
+                        limb_1,
+                        limb_2,
+                        ((event.value >> 48) & 0xFFFF) as u32,
+                    ],
+                    is_receive,
+                    kind: InteractionKind::Memory as u8,
+                }
+            })
+            .collect();
         output.global_interaction_events.extend(events);
     }
 
@@ -171,7 +174,7 @@ impl<F: PrimeField32> MachineAir<F> for MemoryGlobalChip {
             MemoryChipType::Finalize => input.public_values.previous_finalize_addr,
         };
 
-        memory_events.sort_by_key(|event| event.addr);
+        memory_events.par_sort_unstable_by_key(|event| event.addr);
 
         let padded_nb_rows = <MemoryGlobalChip as MachineAir<F>>::num_rows(self, input).unwrap();
         let num_event_rows = memory_events.len();
@@ -189,53 +192,107 @@ impl<F: PrimeField32> MachineAir<F> for MemoryGlobalChip {
             core::slice::from_raw_parts_mut(buffer_ptr, num_event_rows * NUM_MEMORY_INIT_COLS)
         };
 
-        values.par_chunks_exact_mut(NUM_MEMORY_INIT_COLS).zip(memory_events.par_iter()).for_each(
-            |(row, event)| {
-                let cols: &mut MemoryInitCols<F> = row.borrow_mut();
-                let MemoryInitializeFinalizeEvent { addr, value, timestamp } = event.to_owned();
+        const CHUNK_ROWS: usize = 4096;
+        crate::utils::par_chunks_mut_enumerate(
+            values,
+            CHUNK_ROWS * NUM_MEMORY_INIT_COLS,
+            &|chunk_idx, chunk_values| {
+                let base_idx = chunk_idx * CHUNK_ROWS;
+                let chunk_rows = chunk_values.len() / NUM_MEMORY_INIT_COLS;
+                let mut inv_inputs = [F::zero(); 2 * CHUNK_ROWS];
+                let mut prefix = [F::zero(); 2 * CHUNK_ROWS];
+                let mut acc = F::one();
+                let mut blu = ();
 
-                cols.addr[0] = F::from_canonical_u16((addr & 0xFFFF) as u16);
-                cols.addr[1] = F::from_canonical_u16(((addr >> 16) & 0xFFFF) as u16);
-                cols.addr[2] = F::from_canonical_u16(((addr >> 32) & 0xFFFF) as u16);
-                cols.clk_high = F::from_canonical_u32((timestamp >> 24) as u32);
-                cols.clk_low = F::from_canonical_u32((timestamp & 0xFFFFFF) as u32);
-                cols.value = Word::from(value);
-                cols.is_real = F::one();
-                cols.value_lower = F::from_canonical_u32((value >> 32 & 0xFF) as u32);
-                cols.value_upper = F::from_canonical_u32((value >> 40 & 0xFF) as u32);
+                for j in 0..chunk_rows {
+                    let idx = base_idx + j;
+                    let row_start = j * NUM_MEMORY_INIT_COLS;
+                    let cols: &mut MemoryInitCols<F> =
+                        chunk_values[row_start..row_start + NUM_MEMORY_INIT_COLS].borrow_mut();
+
+                    let MemoryInitializeFinalizeEvent { addr, value, timestamp } =
+                        memory_events[idx];
+                    let prev_addr =
+                        if idx == 0 { previous_addr } else { memory_events[idx - 1].addr };
+
+                    cols.addr[0] = F::from_canonical_u16((addr & 0xFFFF) as u16);
+                    cols.addr[1] = F::from_canonical_u16(((addr >> 16) & 0xFFFF) as u16);
+                    cols.addr[2] = F::from_canonical_u16(((addr >> 32) & 0xFFFF) as u16);
+                    cols.clk_high = F::from_canonical_u32((timestamp >> 24) as u32);
+                    cols.clk_low = F::from_canonical_u32((timestamp & 0xFFFFFF) as u32);
+                    cols.value = Word::from(value);
+                    cols.is_real = F::one();
+                    cols.value_lower = F::from_canonical_u32((value >> 32 & 0xFF) as u32);
+                    cols.value_upper = F::from_canonical_u32((value >> 40 & 0xFF) as u32);
+
+                    cols.prev_valid = if prev_addr == 0 && idx != 0 { F::zero() } else { F::one() };
+                    let idx_f = F::from_canonical_u32(idx as u32);
+                    cols.index = idx_f;
+                    let pa0 = F::from_canonical_u16((prev_addr & 0xFFFF) as u16);
+                    let pa1 = F::from_canonical_u16(((prev_addr >> 16) & 0xFFFF) as u16);
+                    let pa2 = F::from_canonical_u16(((prev_addr >> 32) & 0xFFFF) as u16);
+                    cols.prev_addr = [pa0, pa1, pa2];
+
+                    let pa_sum = pa0 + pa1 + pa2;
+                    if pa_sum != F::zero() {
+                        inv_inputs[j] = pa_sum;
+                        prefix[j] = acc;
+                        acc *= pa_sum;
+                    } else {
+                        cols.is_prev_addr_zero.inverse = F::zero();
+                        cols.is_prev_addr_zero.result = F::one();
+                    }
+
+                    if idx == 0 {
+                        cols.is_index_zero.inverse = F::zero();
+                        cols.is_index_zero.result = F::one();
+                    } else if idx <= crate::utils::SMALL_INV_MAX {
+                        cols.is_index_zero.inverse = crate::utils::small_inv(idx as u32);
+                        cols.is_index_zero.result = F::zero();
+                    } else {
+                        let slot = chunk_rows + j;
+                        inv_inputs[slot] = idx_f;
+                        prefix[slot] = acc;
+                        acc *= idx_f;
+                    }
+
+                    if prev_addr != 0 || idx != 0 {
+                        cols.is_comp = F::one();
+                        cols.lt_cols.populate_unsigned(&mut blu, 1, prev_addr, addr);
+                    } else {
+                        cols.is_comp = F::zero();
+                        cols.lt_cols = LtOperationUnsigned::<F>::default();
+                    }
+                }
+
+                // Single field inversion for up to 2 * CHUNK_ROWS elements via Montgomery's trick.
+                // Must unwind in exact reverse order of multiplication: for each j descending,
+                // unwind `is_index_zero` (slot = chunk_rows + j) before `is_prev_addr_zero` (j).
+                let mut inv_acc = acc.inverse();
+                for j in (0..chunk_rows).rev() {
+                    let row_start = j * NUM_MEMORY_INIT_COLS;
+                    let cols: &mut MemoryInitCols<F> =
+                        chunk_values[row_start..row_start + NUM_MEMORY_INIT_COLS].borrow_mut();
+
+                    let slot = chunk_rows + j;
+                    let x_idx = inv_inputs[slot];
+                    if x_idx != F::zero() {
+                        let inv_x = inv_acc * prefix[slot];
+                        inv_acc *= x_idx;
+                        cols.is_index_zero.inverse = inv_x;
+                        cols.is_index_zero.result = F::zero();
+                    }
+
+                    let x_pa = inv_inputs[j];
+                    if x_pa != F::zero() {
+                        let inv_x = inv_acc * prefix[j];
+                        inv_acc *= x_pa;
+                        cols.is_prev_addr_zero.inverse = inv_x;
+                        cols.is_prev_addr_zero.result = F::zero();
+                    }
+                }
             },
         );
-
-        let mut blu = vec![];
-        for i in 0..memory_events.len() {
-            let row_start = i * NUM_MEMORY_INIT_COLS;
-            let row = &mut values[row_start..row_start + NUM_MEMORY_INIT_COLS];
-            let cols: &mut MemoryInitCols<F> = row.borrow_mut();
-
-            let addr = memory_events[i].addr;
-            let prev_addr = if i == 0 { previous_addr } else { memory_events[i - 1].addr };
-
-            if prev_addr == 0 && i != 0 {
-                cols.prev_valid = F::zero();
-            } else {
-                cols.prev_valid = F::one();
-            }
-            cols.index = F::from_canonical_u32(i as u32);
-            cols.prev_addr[0] = F::from_canonical_u16((prev_addr & 0xFFFF) as u16);
-            cols.prev_addr[1] = F::from_canonical_u16(((prev_addr >> 16) & 0xFFFF) as u16);
-            cols.prev_addr[2] = F::from_canonical_u16(((prev_addr >> 32) & 0xFFFF) as u16);
-            cols.is_prev_addr_zero.populate_from_field_element(
-                cols.prev_addr[0] + cols.prev_addr[1] + cols.prev_addr[2],
-            );
-            cols.is_index_zero.populate(i as u64);
-            if prev_addr != 0 || i != 0 {
-                cols.is_comp = F::one();
-                cols.lt_cols.populate_unsigned(&mut blu, 1, prev_addr, addr);
-            } else {
-                cols.is_comp = F::zero();
-                cols.lt_cols = LtOperationUnsigned::<F>::default();
-            }
-        }
     }
 
     fn included(&self, shard: &Self::Record) -> bool {

@@ -26,15 +26,25 @@ pub struct SyscallAddrOperation<T> {
 impl<F: PrimeField32> SyscallAddrOperation<F> {
     pub fn populate(&mut self, record: &mut impl ByteRecord, addr: u64, len: u64) {
         let addr_limbs = u64_to_u16_limbs(addr);
+        let sum_u32 = addr_limbs[1] as u32 + addr_limbs[2] as u32;
         let sum_top_two_limb =
             F::from_canonical_u16(addr_limbs[1]) + F::from_canonical_u16(addr_limbs[2]);
         self.addr[0] = F::from_canonical_u16(addr_limbs[0]);
         self.addr[1] = F::from_canonical_u16(addr_limbs[1]);
         self.addr[2] = F::from_canonical_u16(addr_limbs[2]);
-        self.top_two_limb_min = sum_top_two_limb.inverse();
-        let is_max = self.top_two_limb_max.populate_from_field_element(
-            sum_top_two_limb - F::from_canonical_u16(u16::MAX) * F::two(),
-        );
+        assert!(sum_u32 != 0, "sum_top_two_limb must be nonzero");
+        self.top_two_limb_min = crate::utils::small_inv(sum_u32);
+        let max_sum = 2 * (u16::MAX as u32);
+        let is_max = if sum_u32 == max_sum {
+            self.top_two_limb_max.inverse = F::zero();
+            self.top_two_limb_max.result = F::one();
+            1
+        } else {
+            self.top_two_limb_max.inverse = -crate::utils::small_inv::<F>(max_sum - sum_u32);
+            self.top_two_limb_max.result = F::zero();
+            0
+        };
+        let _ = sum_top_two_limb;
         if is_max == 1 {
             record.add_bit_range_check((addr_limbs[0] + (len as u16)) / 8, 13);
         } else {

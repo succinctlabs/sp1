@@ -3,11 +3,14 @@ use std::fmt::Debug;
 use super::util_air::eval_field_operation;
 use crate::air::WordAirBuilder;
 use itertools::Itertools;
-use num::{BigUint, Zero};
+use num::{BigUint, Integer, Zero};
 use slop_air::AirBuilder;
 use slop_algebra::{AbstractField, PrimeField32};
 use sp1_core_executor::events::ByteRecord;
-use sp1_curves::params::{FieldParameters, Limbs};
+use sp1_curves::{
+    params::{FieldParameters, Limbs},
+    utils::biguint_to_le_bytes_into,
+};
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::air::SP1AirBuilder;
 use sp1_primitives::polynomial::Polynomial;
@@ -27,51 +30,48 @@ pub struct FieldInnerProductCols<T, P: FieldParameters> {
     pub(crate) witness: Limbs<T, P::Witness>,
 }
 
+const MAX_STACK_LIMBS: usize = 64;
+const MAX_STACK_WITNESS: usize = 128;
+
 impl<F: PrimeField32, P: FieldParameters> FieldInnerProductCols<F, P> {
+    #[inline(never)]
     pub fn populate(
         &mut self,
         record: &mut impl ByteRecord,
         a: &[BigUint],
         b: &[BigUint],
     ) -> BigUint {
-        let modulus = &P::modulus();
+        assert!(
+            P::NB_LIMBS <= MAX_STACK_LIMBS
+                && P::MODULUS_LIMBS <= MAX_STACK_LIMBS
+                && P::NB_WITNESS_LIMBS < MAX_STACK_WITNESS
+        );
+        let modulus = P::modulus();
         let inner_product = a.iter().zip(b.iter()).fold(BigUint::zero(), |acc, (c, d)| acc + c * d);
 
-        let result = &(&inner_product % modulus);
-        let carry = &((&inner_product - result) / modulus);
+        let (carry, result) = inner_product.div_rem(&modulus);
         debug_assert!(result < modulus);
-        debug_assert!(carry < &(2u32 * modulus));
-        debug_assert_eq!(carry * modulus, inner_product - result);
+        debug_assert!(carry < 2u32 * &modulus);
+        debug_assert_eq!(&carry * &modulus, &inner_product - &result);
 
-        let p_a_vec: Vec<Vec<u8>> = a
-            .iter()
-            .map(|x| {
-                let mut bytes = x.to_bytes_le();
-                bytes.resize(P::NB_LIMBS, 0);
-                bytes
-            })
-            .collect();
-        let p_b_vec: Vec<Vec<u8>> = b
-            .iter()
-            .map(|x| {
-                let mut bytes = x.to_bytes_le();
-                bytes.resize(P::NB_LIMBS, 0);
-                bytes
-            })
-            .collect();
+        let mut p_a = [0u8; MAX_STACK_LIMBS];
+        let mut p_b = [0u8; MAX_STACK_LIMBS];
+        let mut p_modulus = [0u8; MAX_STACK_LIMBS];
+        let mut p_result = [0u8; MAX_STACK_LIMBS];
+        let mut p_carry = [0u8; MAX_STACK_LIMBS];
+        biguint_to_le_bytes_into(&modulus, &mut p_modulus[..P::MODULUS_LIMBS]);
+        biguint_to_le_bytes_into(&result, &mut p_result[..P::NB_LIMBS]);
+        biguint_to_le_bytes_into(&carry, &mut p_carry[..P::NB_LIMBS]);
 
-        let mut p_modulus: Vec<u8> = modulus.to_bytes_le();
-        p_modulus.resize(P::MODULUS_LIMBS, 0);
-        let mut p_result: Vec<u8> = result.to_bytes_le();
-        p_result.resize(P::NB_LIMBS, 0);
-        let mut p_carry: Vec<u8> = carry.to_bytes_le();
-        p_carry.resize(P::NB_LIMBS, 0);
-
-        let mut p_vanishing_limbs = vec![0i32; P::NB_WITNESS_LIMBS + 1];
-        for (p_a, p_b) in p_a_vec.into_iter().zip_eq(p_b_vec) {
+        let len = P::NB_WITNESS_LIMBS + 1;
+        let mut p_vanishing_limbs = [0i32; MAX_STACK_WITNESS];
+        for (a_elem, b_elem) in a.iter().zip_eq(b.iter()) {
+            biguint_to_le_bytes_into(a_elem, &mut p_a[..P::NB_LIMBS]);
+            biguint_to_le_bytes_into(b_elem, &mut p_b[..P::NB_LIMBS]);
             for i in 0..P::NB_LIMBS {
+                let ai = p_a[i] as i32;
                 for j in 0..P::NB_LIMBS {
-                    p_vanishing_limbs[i + j] += (p_a[i] as u16 * p_b[j] as u16) as i32;
+                    p_vanishing_limbs[i + j] += ai * (p_b[j] as i32);
                 }
             }
         }
@@ -79,12 +79,12 @@ impl<F: PrimeField32, P: FieldParameters> FieldInnerProductCols<F, P> {
             p_vanishing_limbs[i] -= p_result[i] as i32;
         }
         for i in 0..P::NB_LIMBS {
+            let ci = p_carry[i] as i32;
             for j in 0..P::MODULUS_LIMBS {
-                p_vanishing_limbs[i + j] -= (p_carry[i] as u16 * p_modulus[j] as u16) as i32;
+                p_vanishing_limbs[i + j] -= ci * (p_modulus[j] as i32);
             }
         }
 
-        let len = P::NB_WITNESS_LIMBS + 1;
         let mut pol_carry = p_vanishing_limbs[len - 1];
         for i in (0..len - 1).rev() {
             let ai = p_vanishing_limbs[i];
@@ -107,7 +107,7 @@ impl<F: PrimeField32, P: FieldParameters> FieldInnerProductCols<F, P> {
         record.add_u8_range_checks_field(&self.carry.0);
         record.add_u16_range_checks_field(&self.witness.0);
 
-        result.clone()
+        result
     }
 }
 

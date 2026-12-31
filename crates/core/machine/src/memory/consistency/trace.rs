@@ -1,5 +1,7 @@
 use slop_algebra::PrimeField32;
-use sp1_core_executor::events::{ByteRecord, MemoryRecordEnum, PageProtRecord};
+use sp1_core_executor::events::{
+    ByteRecord, MemoryRecordEnum, PageProtRecord, RegisterAccessRecord,
+};
 
 use super::{
     MemoryAccessCols, MemoryAccessColsU8, MemoryAccessTimestamp, PageProtAccessCols,
@@ -20,15 +22,15 @@ impl<F: PrimeField32> MemoryAccessCols<F> {
 }
 
 impl<F: PrimeField32> RegisterAccessCols<F> {
-    pub fn populate(&mut self, record: MemoryRecordEnum, output: &mut impl ByteRecord) {
-        let prev_record = record.previous_record();
-        let current_record = record.current_record();
-        self.prev_value = prev_record.value.into();
-        self.access_timestamp.populate_timestamp(
-            prev_record.timestamp,
-            current_record.timestamp,
-            output,
-        );
+    #[inline]
+    pub fn populate(&mut self, record: RegisterAccessRecord, output: &mut impl ByteRecord) {
+        self.prev_value = record.prev_value.into();
+        self.access_timestamp.prev_low = F::from_canonical_u32(record.prev_low);
+        let diff_low_limb = (record.diff_minus_one & 0xFFFF) as u16;
+        self.access_timestamp.diff_low_limb = F::from_canonical_u16(diff_low_limb);
+        let diff_high_limb = (record.diff_minus_one >> 16) as u8;
+        output.add_bit_range_check(diff_low_limb, 16);
+        output.add_u8_range_check(diff_high_limb, 0);
     }
 }
 

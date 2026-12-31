@@ -1,6 +1,5 @@
 use hashbrown::HashMap;
 use itertools::Itertools;
-use rayon::iter::{ParallelBridge, ParallelIterator};
 use sp1_core_executor::{
     events::{ByteLookupEvent, ByteRecord},
     ByteOpcode, ExecutionRecord, Program, CLK_INC,
@@ -15,7 +14,7 @@ use crate::{
     adapter::state::{CPUState, CPUStateInput},
     air::{SP1CoreAirBuilder, SP1Operation},
     operations::{PageProtOperation, TrapOperation},
-    utils::next_multiple_of_32,
+    utils::{next_multiple_of_32, par_chunks_mut_enumerate_map},
 };
 use slop_air::{Air, AirBuilder, BaseAir};
 use slop_algebra::{AbstractField, PrimeField32};
@@ -84,7 +83,8 @@ impl<F: PrimeField32> MachineAir<F> for TrapExecChip {
         output: &mut ExecutionRecord,
         buffer: &mut [MaybeUninit<F>],
     ) {
-        let chunk_size = std::cmp::max((input.trap_exec_events.len()) / num_cpus::get(), 1);
+        let chunk_size =
+            std::cmp::max((input.trap_exec_events.len()) / rayon::current_num_threads(), 256);
         let padded_nb_rows = <TrapExecChip as MachineAir<F>>::num_rows(self, input).unwrap();
         let width = <TrapExecChip as BaseAir<F>>::width(self);
         let num_event_rows = input.trap_exec_events.len();
@@ -100,49 +100,44 @@ impl<F: PrimeField32> MachineAir<F> for TrapExecChip {
         let buffer_ptr = buffer.as_mut_ptr() as *mut F;
         let values = unsafe { core::slice::from_raw_parts_mut(buffer_ptr, padded_nb_rows * width) };
 
-        let blu_events = values
-            .chunks_mut(chunk_size * width)
-            .enumerate()
-            .par_bridge()
-            .map(|(i, rows)| {
-                let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
-                rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
-                    let idx = i * chunk_size + j;
-                    let cols: &mut TrapExecColumns<F> = row.borrow_mut();
+        let blu_events = par_chunks_mut_enumerate_map(values, chunk_size * width, &|i, rows| {
+            let mut blu: HashMap<ByteLookupEvent, usize> = HashMap::new();
+            rows.chunks_mut(width).enumerate().for_each(|(j, row)| {
+                let idx = i * chunk_size + j;
+                let cols: &mut TrapExecColumns<F> = row.borrow_mut();
 
-                    if idx < input.trap_exec_events.len() {
-                        let event = &input.trap_exec_events[idx];
-                        cols.state.populate(&mut blu, event.clk, event.pc);
-                        cols.page_prot_operation.populate(
-                            &mut blu,
-                            event.pc,
-                            event.clk,
-                            &event.page_prot_record,
-                        );
-                        cols.trap_operation.populate(&mut blu, event.trap_result);
-                        let perm = event.page_prot_record.page_prot;
-                        cols.trap_code = F::from_canonical_u64(event.trap_result.code_record.value);
-                        cols.prot_read_fail = F::from_bool((perm & PROT_READ) == 0);
-                        cols.prot_exec_fail = F::from_bool((perm & PROT_EXEC) == 0);
-                        blu.add_byte_lookup_event(ByteLookupEvent {
-                            opcode: ByteOpcode::AND,
-                            a: (perm & (PROT_READ | PROT_EXEC)) as u16,
-                            b: perm,
-                            c: (PROT_READ | PROT_EXEC),
-                        });
-                        #[cfg(feature = "mprotect")]
-                        for i in 0..3 {
-                            cols.addresses[i] = addr_to_limbs(input.public_values.trap_context[i]);
-                        }
-                        blu.add_u16_range_check((event.pc & 0xFFFF) as u16);
-                        blu.add_u16_range_check(((event.pc >> 16) & 0xFFFF) as u16);
-                        blu.add_u16_range_check(((event.pc >> 32) & 0xFFFF) as u16);
-                        cols.is_real = F::one();
+                if idx < input.trap_exec_events.len() {
+                    let event = &input.trap_exec_events[idx];
+                    cols.state.populate(&mut blu, event.clk, event.pc);
+                    cols.page_prot_operation.populate(
+                        &mut blu,
+                        event.pc,
+                        event.clk,
+                        &event.page_prot_record,
+                    );
+                    cols.trap_operation.populate(&mut blu, event.trap_result);
+                    let perm = event.page_prot_record.page_prot;
+                    cols.trap_code = F::from_canonical_u64(event.trap_result.code_record.value);
+                    cols.prot_read_fail = F::from_bool((perm & PROT_READ) == 0);
+                    cols.prot_exec_fail = F::from_bool((perm & PROT_EXEC) == 0);
+                    blu.add_byte_lookup_event(ByteLookupEvent {
+                        opcode: ByteOpcode::AND,
+                        a: (perm & (PROT_READ | PROT_EXEC)) as u16,
+                        b: perm,
+                        c: (PROT_READ | PROT_EXEC),
+                    });
+                    #[cfg(feature = "mprotect")]
+                    for i in 0..3 {
+                        cols.addresses[i] = addr_to_limbs(input.public_values.trap_context[i]);
                     }
-                });
-                blu
-            })
-            .collect::<Vec<_>>();
+                    blu.add_u16_range_check((event.pc & 0xFFFF) as u16);
+                    blu.add_u16_range_check(((event.pc >> 16) & 0xFFFF) as u16);
+                    blu.add_u16_range_check(((event.pc >> 32) & 0xFFFF) as u16);
+                    cols.is_real = F::one();
+                }
+            });
+            blu
+        });
 
         output.add_byte_lookup_events_from_maps(blu_events.iter().collect_vec());
     }

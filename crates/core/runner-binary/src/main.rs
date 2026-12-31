@@ -43,7 +43,7 @@ pub mod signal {
 #[cfg(sp1_use_native_executor)]
 fn main() {
     use sp1_core_executor::{MinimalTranspiler, HALT_PC};
-    use sp1_core_executor_runner_binary::{Input, Output};
+    use sp1_core_executor_runner_binary::{Input, NextRun, Output, STDERR_SYNC_SENTINEL};
     use sp1_jit::{memory::SharedMemory, shm::ShmTraceRing, trace_capacity, TraceChunkHeader};
     use std::{
         io::{self, BufReader, BufWriter, Write},
@@ -65,56 +65,99 @@ fn main() {
         .init();
 
     let mut reader = BufReader::new(io::stdin().lock());
-    let input: Input = bincode::deserialize_from(&mut reader).expect("deserializing input");
-
-    let transpiler =
-        MinimalTranspiler::new(input.max_memory_size, input.is_debug, input.max_trace_size);
-    let mut compiled = transpiler.transpile::<SharedMemory>(input.program.as_ref());
-    compiled.memory.open_readwrite(&input.id).expect("initialize memory");
-    compiled.with_initial_memory_image(input.program.memory_image.clone());
-    compiled.set_input_buffer(input.input.clone());
-
-    if transpiler.tracing() {
-        // Tracing mode is on
-        let trace_buf_size = trace_capacity(input.max_trace_size);
-        let producer = ShmTraceRing::open(&input.id, input.shm_slot_size, trace_buf_size)
-            .expect("open shm file");
-        // Setup signal handler
-        let _handler = crash_handler::CrashHandler::attach(Box::new(signal::CrashReporter {
-            ring: producer.clone(),
-        }));
-
-        while compiled.pc != HALT_PC {
-            let mut guard = producer.acquire();
-            let ptr = guard.deref_mut().as_mut_ptr();
-            unsafe {
-                // In ring buffer setup we are reusing previous memory, we cannot make sure
-                // all memory is zero, but we need to set TraceChunkHeader to 0 values.
-                std::ptr::write_bytes(ptr as *mut TraceChunkHeader, 0, 1);
-                compiled.call(ptr);
-            }
-        }
-
-        producer.mark_finished();
-    } else {
-        // Tracing mode is off, we only need to call once.
-        unsafe {
-            compiled.call(std::ptr::null_mut());
-        }
-        assert_eq!(compiled.pc, HALT_PC);
-    }
-
-    let output = Output {
-        public_values_stream: compiled.public_values_stream,
-        hints: compiled.hints,
-        global_clk: compiled.global_clk,
-        clk: compiled.clk,
-        exit_code: compiled.exit_code,
-        public_value_digest: compiled.public_value_digest,
-    };
-
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
-    bincode::serialize_into(&mut writer, &output).expect("serialize output");
-    writer.flush().expect("flush");
+
+    let Input {
+        program,
+        is_debug,
+        max_trace_size,
+        input: mut run_input,
+        shm_slot_size,
+        id: mut run_id,
+        max_memory_size,
+        ..
+    } = bincode::deserialize_from(&mut reader).expect("deserializing input");
+
+    let transpiler = MinimalTranspiler::new(max_memory_size, is_debug, max_trace_size);
+    let mut compiled = transpiler.transpile::<SharedMemory>(program.as_ref());
+    let tracing = transpiler.tracing();
+    let trace_buf_size = trace_capacity(max_trace_size);
+
+    let mut initial_memory_image = Some(program.memory_image.clone());
+    drop(program);
+
+    loop {
+        if let Some(memory_image) = initial_memory_image.take() {
+            compiled.memory.open_readwrite(&run_id).expect("initialize memory");
+            compiled.with_initial_memory_image(memory_image);
+        } else {
+            compiled.reset_for_shared_run(&run_id).expect("reset memory for next run");
+        }
+        compiled.set_input_buffer(run_input);
+
+        if tracing {
+            // Tracing mode is on. Scope the ring and crash handler so both are released before
+            // emitting Output and waiting for the next run.
+            let producer =
+                ShmTraceRing::open(&run_id, shm_slot_size, trace_buf_size).expect("open shm file");
+            let _handler = crash_handler::CrashHandler::attach(Box::new(signal::CrashReporter {
+                ring: producer.clone(),
+            }));
+
+            while compiled.pc != HALT_PC {
+                let mut guard = producer.acquire();
+                let ptr = guard.deref_mut().as_mut_ptr();
+                unsafe {
+                    // In ring buffer setup we are reusing previous memory, we cannot make sure
+                    // all memory is zero, but we need to set TraceChunkHeader to 0 values.
+                    std::ptr::write_bytes(ptr as *mut TraceChunkHeader, 0, 1);
+                    compiled.call(ptr);
+                }
+            }
+
+            producer.mark_finished();
+        } else {
+            // Tracing mode is off, we only need to call once.
+            unsafe {
+                compiled.call(std::ptr::null_mut());
+            }
+            assert_eq!(compiled.pc, HALT_PC);
+        }
+
+        // Release this run's shared memory mapping and any unread inputs before signalling
+        // completion and waiting for the next request.
+        compiled.memory.close();
+        compiled.clear_input_buffer();
+
+        // Scope `output` so `public_values_stream` and `hints` are freed before blocking on
+        // and deserializing the next run's inputs.
+        {
+            let output = Output {
+                public_values_stream: std::mem::take(&mut compiled.public_values_stream),
+                hints: std::mem::take(&mut compiled.hints),
+                global_clk: compiled.global_clk,
+                clk: compiled.clk,
+                exit_code: compiled.exit_code,
+                public_value_digest: compiled.public_value_digest,
+            };
+
+            {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "{STDERR_SYNC_SENTINEL}");
+                let _ = err.flush();
+            }
+
+            bincode::serialize_into(&mut writer, &output).expect("serialize output");
+            writer.flush().expect("flush");
+        }
+
+        match bincode::deserialize_from::<_, Option<NextRun>>(&mut reader) {
+            Ok(Some(next)) => {
+                run_id = next.id;
+                run_input = next.input;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
 }
