@@ -98,46 +98,43 @@ pub struct SP1CoreOpts {
 
 impl Default for SP1CoreOpts {
     fn default() -> Self {
-        let minimal_trace_chunk_threshold = env::var("MINIMAL_TRACE_CHUNK_THRESHOLD").map_or_else(
-            |_| MINIMAL_TRACE_CHUNK_THRESHOLD,
-            |s| s.parse::<u64>().unwrap_or(MINIMAL_TRACE_CHUNK_THRESHOLD),
-        );
+        let minimal_trace_chunk_threshold = env::var("MINIMAL_TRACE_CHUNK_THRESHOLD")
+            .map_or(MINIMAL_TRACE_CHUNK_THRESHOLD, |s| {
+                s.parse::<u64>().unwrap_or(MINIMAL_TRACE_CHUNK_THRESHOLD)
+            });
 
-        let gas_trace_chunk_threshold = env::var("GAS_TRACE_CHUNK_THRESHOLD").map_or_else(
-            |_| GAS_TRACE_CHUNK_THRESHOLD,
-            |s| s.parse::<u64>().unwrap_or(GAS_TRACE_CHUNK_THRESHOLD),
-        );
+        let gas_trace_chunk_threshold = env::var("GAS_TRACE_CHUNK_THRESHOLD")
+            .map_or(GAS_TRACE_CHUNK_THRESHOLD, |s| {
+                s.parse::<u64>().unwrap_or(GAS_TRACE_CHUNK_THRESHOLD)
+            });
 
-        let trace_chunk_slots = env::var("TRACE_CHUNK_SLOTS").map_or_else(
-            |_| DEFAULT_TRACE_CHUNK_SLOTS,
-            |s| s.parse::<usize>().unwrap_or(DEFAULT_TRACE_CHUNK_SLOTS),
-        );
+        let trace_chunk_slots = env::var("TRACE_CHUNK_SLOTS")
+            .map_or(DEFAULT_TRACE_CHUNK_SLOTS, |s| {
+                s.parse::<usize>().unwrap_or(DEFAULT_TRACE_CHUNK_SLOTS)
+            });
 
-        let gas_trace_chunk_slots = env::var("GAS_TRACE_CHUNK_SLOTS").map_or_else(
-            |_| DEFAULT_GAS_TRACE_CHUNK_SLOTS,
-            |s| s.parse::<usize>().unwrap_or(DEFAULT_GAS_TRACE_CHUNK_SLOTS),
-        );
+        let gas_trace_chunk_slots = env::var("GAS_TRACE_CHUNK_SLOTS")
+            .map_or(DEFAULT_GAS_TRACE_CHUNK_SLOTS, |s| {
+                s.parse::<usize>().unwrap_or(DEFAULT_GAS_TRACE_CHUNK_SLOTS)
+            });
 
-        let memory_limit = env::var("MEMORY_LIMIT").map_or_else(
-            |_| DEFAULT_MEMORY_LIMIT,
-            |s| s.parse::<u64>().unwrap_or(DEFAULT_MEMORY_LIMIT),
-        );
+        let memory_limit = env::var("MEMORY_LIMIT")
+            .map_or(DEFAULT_MEMORY_LIMIT, |s| s.parse::<u64>().unwrap_or(DEFAULT_MEMORY_LIMIT));
 
         let shard_size = env::var("SHARD_SIZE")
-            .map_or_else(|_| MAX_SHARD_SIZE, |s| s.parse::<usize>().unwrap_or(MAX_SHARD_SIZE));
+            .map_or(MAX_SHARD_SIZE, |s| s.parse::<usize>().unwrap_or(MAX_SHARD_SIZE));
 
         let element_threshold = env::var("ELEMENT_THRESHOLD")
-            .map_or_else(|_| ELEMENT_THRESHOLD, |s| s.parse::<u64>().unwrap_or(ELEMENT_THRESHOLD));
+            .map_or(ELEMENT_THRESHOLD, |s| s.parse::<u64>().unwrap_or(ELEMENT_THRESHOLD));
 
         let height_threshold = env::var("HEIGHT_THRESHOLD")
-            .map_or_else(|_| HEIGHT_THRESHOLD, |s| s.parse::<u64>().unwrap_or(HEIGHT_THRESHOLD));
+            .map_or(HEIGHT_THRESHOLD, |s| s.parse::<u64>().unwrap_or(HEIGHT_THRESHOLD));
 
         let sharding_threshold = ShardingThreshold { element_threshold, height_threshold };
 
-        let full_size_shards = env::var("FULL_SIZE_SHARDS").map_or_else(
-            |_| DEFAULT_FULL_SIZE_SHARDS,
-            |s| s.parse::<bool>().unwrap_or(DEFAULT_FULL_SIZE_SHARDS),
-        );
+        let full_size_shards = env::var("FULL_SIZE_SHARDS").map_or(DEFAULT_FULL_SIZE_SHARDS, |s| {
+            s.parse::<bool>().unwrap_or(DEFAULT_FULL_SIZE_SHARDS)
+        });
 
         let mut retained_events_presets = HashSet::new();
         retained_events_presets.insert(RetainedEventsPreset::Bls12381Field);

@@ -59,7 +59,7 @@ where
                     let claimed_values_slices =
                         opening.values.get(i * chunk_size + j).unwrap().as_slice().to_vec();
 
-                    let path = path.as_slice().to_vec();
+                    let path = path.clone();
                     let digest = M::hash(builder, &claimed_values_slices);
 
                     verify::<C, M>(builder, path, index.to_vec(), digest, opening.merkle_root);
