@@ -2,6 +2,7 @@ mod ec;
 mod edwards;
 mod fptower;
 mod keccak256_permute;
+mod ml_dsa_ntt;
 mod mprotect;
 mod poseidon2;
 mod sha256_compress;
@@ -19,6 +20,7 @@ pub use edwards::*;
 pub use fptower::*;
 use hashbrown::HashMap;
 pub use keccak256_permute::*;
+pub use ml_dsa_ntt::*;
 pub use mprotect::*;
 pub use poseidon2::*;
 use serde::{Deserialize, Serialize};
@@ -93,6 +95,10 @@ pub enum PrecompileEvent {
     POSEIDON2(Poseidon2PrecompileEvent),
     /// `SigReturn` precompile event.
     SigReturn(SigReturnEvent),
+    /// ML-DSA NTT precompile event.
+    MlDsaNtt(MlDsaNttEvent),
+    /// Matrix sampling and multiplication.
+    MlDsaMac(MlDsaMacEvent),
 }
 
 /// Trait to retrieve all the local memory events from a vec of precompile events.
@@ -159,6 +165,12 @@ impl PrecompileLocalMemory for Vec<(SyscallEvent, PrecompileEvent)> {
                 PrecompileEvent::Bls12381Fp2Mul(e) | PrecompileEvent::Bn254Fp2Mul(e) => {
                     iterators.push(e.local_mem_access.iter());
                 }
+                PrecompileEvent::MlDsaNtt(e) => {
+                    iterators.push(e.local_mem_access.iter());
+                }
+                PrecompileEvent::MlDsaMac(e) => {
+                    iterators.push(e.local_mem_access.iter());
+                }
                 PrecompileEvent::POSEIDON2(e) => {
                     iterators.push(e.local_mem_access.iter());
                 }
@@ -186,6 +198,12 @@ impl PrecompileLocalMemory for Vec<(SyscallEvent, PrecompileEvent)> {
                     iterators.push(e.local_page_prot_access.iter());
                 }
                 PrecompileEvent::ShaCompress(e) => {
+                    iterators.push(e.local_page_prot_access.iter());
+                }
+                PrecompileEvent::MlDsaNtt(e) => {
+                    iterators.push(e.local_page_prot_access.iter());
+                }
+                PrecompileEvent::MlDsaMac(e) => {
                     iterators.push(e.local_page_prot_access.iter());
                 }
                 PrecompileEvent::POSEIDON2(e) => {

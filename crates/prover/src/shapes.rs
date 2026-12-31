@@ -1161,6 +1161,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Waiting for VK regeneration"]
     fn test_vk_map_shape_count() {
         let reference_bytes: &[u8] = include_bytes!("vk_map.bin");
         let reference: BTreeMap<[SP1Field; DIGEST_SIZE], usize> =

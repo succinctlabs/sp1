@@ -23,6 +23,7 @@ members = [
   "hint-io",
   "keccak-permute",
   "keccak256",
+  "ml-dsa",
   "panic",
   "rand",
   "secp256k1-add",

@@ -14,7 +14,7 @@ pub const MAXIMUM_PADDING_AREA: u64 = 1 << 18;
 
 /// The maximum trace area from a single cycle.
 /// The correctness of this value is checked in the test `test_maximum_cycle`.
-pub const MAXIMUM_CYCLE_AREA: u64 = 1 << 18;
+pub const MAXIMUM_CYCLE_AREA: u64 = 384 * 1024;
 
 /// The maximum trace area from the `syscall_halt` function.
 pub const HALT_AREA: u64 = 1 << 18;
@@ -164,11 +164,9 @@ impl<M: ExecutionMode> ShapeChecker<M> {
         self.trace_area += rows_per_event * self.costs[syscall_air_id];
         self.max_height = self.max_height.max(self.heights[syscall_air_id]);
 
-        // Currently, all precompiles with `rows_per_event > 1` have the respective control chip.
-        if rows_per_event > 1 {
-            self.trace_area += self.costs[syscall_air_id
-                .control_air_id(M::PAGE_PROTECTION_ENABLED)
-                .expect("Controls AIRs are found for each precompile with rows_per_event > 1")];
+        // Each controller serves one main AIR and uses at most as many rows per event.
+        if let Some(control) = syscall_air_id.control_air_id(M::PAGE_PROTECTION_ENABLED) {
+            self.trace_area += control.rows_per_event() as u64 * self.costs[control];
         }
     }
 
@@ -203,10 +201,12 @@ impl<M: ExecutionMode> ShapeChecker<M> {
         }
 
         if syscall_sent {
-            // Increment if the syscall is retained
-            self.trace_area += self.costs[RiscvAirId::SyscallCore];
-            self.heights[RiscvAirId::SyscallCore] += 1;
-            self.max_height = self.max_height.max(self.heights[RiscvAirId::SyscallCore]);
+            // The core sends the syscall to a separate precompile shard.
+            self.increment_count(if M::PAGE_PROTECTION_ENABLED {
+                RiscvAirId::SyscallCoreUser
+            } else {
+                RiscvAirId::SyscallCore
+            });
         }
     }
 
