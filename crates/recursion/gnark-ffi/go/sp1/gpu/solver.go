@@ -45,6 +45,7 @@ type levelSolver struct {
 	// A constraint's terms come in that order, followed by the term of the wire it solves, if any.
 	terms     []byte
 	termStart []uint32
+	patterns  []r1cPattern
 	termWidth int
 	termMask  uint64
 	cBits     uint
@@ -177,6 +178,11 @@ func newR1CSSolver(r1cs *cs.R1CS, calldata *io.SectionReader) (*levelSolver, err
 		return nil, errors.New("gpu: R1CS constraints do not fit in a level code")
 	}
 	s := newLevelSolver(r1cs, 32)
+	// Research arm for the four-CPU server. Reserve one slot for key upload
+	// and other work while the Groth16 solver is active.
+	if runtime.GOMAXPROCS(0) == 4 {
+		s.nbWorkers = 3
+	}
 	nbWires, nbCoeffs := s.nbWires, len(r1cs.Coefficients)
 	s.cBits = uint(bits.Len(uint(nbCoeffs - 1)))
 	s.termWidth = (2 + int(s.cBits) + bits.Len(uint(nbWires-1)) + 7) / 8
@@ -216,6 +222,7 @@ func newR1CSSolver(r1cs *cs.R1CS, calldata *io.SectionReader) (*levelSolver, err
 		nbTerms += int(end-inst.StartCallData-4) / 2
 	}
 	s.termStart = append(s.termStart, uint32(nbTerms))
+	s.patterns = make([]r1cPattern, len(s.termStart)-1)
 	// The padding lets every term be read with an 8-byte load. The terms stay for the life of the solver.
 	if s.terms, err = mapBytes(nbTerms*s.termWidth + 8); err != nil {
 		return nil, err
@@ -238,6 +245,7 @@ func newR1CSSolver(r1cs *cs.R1CS, calldata *io.SectionReader) (*levelSolver, err
 					bad.Store(true)
 					return
 				}
+				s.patterns[inst.ConstraintOffset] = classifyR1C(cd[:4+2*nb])
 				nbL, nbLR := int(cd[1]), int(cd[1]+cd[2])
 				off := first * s.termWidth
 				for j := range nb {
@@ -1089,6 +1097,37 @@ func (a *lazySum) reduce(pow192 *fr.Element) fr.Element {
 	return lo
 }
 
+// r1cPattern records reusable facts about a checked calldata layout. The original
+// terms remain available for planning, the QAP and errors on an invalid witness.
+type r1cPattern uint8
+
+const (
+	ordinaryR1C r1cPattern = iota
+	binaryR1C
+	squareR1C
+)
+
+// classifyR1C runs once when the ordered coefficient/wire pairs are packed.
+func classifyR1C(cd []uint32) r1cPattern {
+	if cd[3] != 1 {
+		return ordinaryR1C
+	}
+	if cd[1] == 2 && cd[2] == 1 &&
+		cd[4] == constraint.CoeffIdOne && cd[5] == 0 &&
+		cd[6] == constraint.CoeffIdMinusOne && cd[7] == cd[9] &&
+		cd[8] == constraint.CoeffIdOne &&
+		cd[10] == constraint.CoeffIdZero && cd[11] == 0 {
+		return binaryR1C
+	}
+	if cd[1] == cd[2] && cd[1] > 0 {
+		mid := 4 + 2*int(cd[1])
+		if slices.Equal(cd[4:mid], cd[mid:len(cd)-2]) {
+			return squareR1C
+		}
+	}
+	return ordinaryR1C
+}
+
 // solveR1C mirrors gnark's solveR1C for the constraint L⋅R = O, which has at most one unsolved wire.
 func (s *levelSolver) solveR1C(code uint32) error {
 	i := code & r1cIndexMask
@@ -1097,6 +1136,29 @@ func (s *levelSolver) solveR1C(code uint32) error {
 		end--
 	}
 	shift, cMask := 2+s.cBits, uint64(1)<<s.cBits-1
+	var pattern r1cPattern
+	if s.patterns != nil {
+		pattern = s.patterns[i]
+	}
+	// Wire zero is the constant one. For a binary row (1-x)*x = 0 the
+	// only solutions are zero and one. Preserve the original error path.
+	if pattern == binaryR1C && code&r1cSolves == 0 &&
+		s.coeffKind[constraint.CoeffIdOne] == coeffOne &&
+		s.coeffKind[constraint.CoeffIdMinusOne] == coeffMinusOne &&
+		s.coeffKind[constraint.CoeffIdZero] == coeffZero && s.values[0].IsOne() {
+		x := &s.values[s.term(start+1)>>shift]
+		// The predicates are disjoint. Evaluate both for every input.
+		if x.IsZero() != x.IsOne() {
+			return nil
+		}
+	}
+	// Skip the second copy of L only when the sole output is the wire
+	// being assigned. Neither operand can contain this wire after planning.
+	output := end
+	square := pattern == squareR1C && code&r1cSolves != 0 && s.term(output)&3 == 2
+	if square {
+		end = start + (end-start)/2
+	}
 	var lro [4]fr.Element
 	var lazy lazySum
 	side, pending := uint64(0), false
@@ -1135,6 +1197,9 @@ func (s *levelSolver) solveR1C(code uint32) error {
 		lro[side].Add(&lro[side], &sum)
 	}
 
+	if square {
+		lro[1] = lro[0]
+	}
 	a, b, c := &lro[0], &lro[1], &lro[2]
 	var wire, check fr.Element
 	if code&r1cSolves == 0 {
@@ -1143,7 +1208,7 @@ func (s *levelSolver) solveR1C(code uint32) error {
 		}
 		return nil
 	}
-	unsolved := s.term(end)
+	unsolved := s.term(output)
 	switch loc := unsolved & 3; {
 	case loc == 0 && !b.IsZero():
 		wire.Div(c, b).Sub(&wire, a)

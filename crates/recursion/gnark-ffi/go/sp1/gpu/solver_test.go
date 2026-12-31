@@ -247,6 +247,9 @@ func TestR1CSSolverMatchesGnark(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.free()
+			if c.procs == 4 && s.nbWorkers != 3 {
+				t.Fatalf("four CPUs got %d solver workers, want 3", s.nbWorkers)
+			}
 			checkLanesPlan(t, s, c.rounds)
 			if err := s.solve(witness, nil); err != nil {
 				t.Fatal(err)
@@ -271,6 +274,9 @@ func TestPlonkSolverMatchesGnark(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.free()
+			if c.procs == 4 && s.nbWorkers != 2 {
+				t.Fatalf("four CPUs got %d solver workers, want 2", s.nbWorkers)
+			}
 			checkLanesPlan(t, s, c.rounds)
 			if err := s.solve(witness, nil); err != nil {
 				t.Fatal(err)
@@ -287,7 +293,7 @@ func TestPlonkSolverMatchesGnark(t *testing.T) {
 	}
 }
 
-var lanesCases = []struct{ rounds, procs int }{{4, 2}, {4, 8}, {4, runtime.NumCPU()}, {40, 2}, {16, 8}}
+var lanesCases = []struct{ rounds, procs int }{{4, 2}, {4, 4}, {4, 8}, {4, runtime.NumCPU()}, {40, 2}, {16, 8}}
 
 func checkLanesPlan(t *testing.T, s *levelSolver, rounds int) {
 	if s.nbWorkers >= 4 && len(s.tasks)-1 < 8*rounds {

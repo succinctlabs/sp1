@@ -73,6 +73,12 @@ cargo run --release -p sp1-gpu-perf --features nvidia-ntt --bin node -- \
 
 Rebuild an installed server after you change this feature. The feature applies during compilation.
 
+## Groth16 solver worker count
+
+On a dedicated four-CPU allocation, `GOMAXPROCS=4` selects three R1CS workers for the CUDA Groth16
+solver. This can trade additional CPU time for shorter latency. The PLONK solver keeps two workers
+at this setting. Compare the first proof and subsequent requests separately.
+
 ## Cargo profiles
 
 To use a particular profile, pass `--profile <PROFILE-NAME>` to any Cargo command. The `dev`
