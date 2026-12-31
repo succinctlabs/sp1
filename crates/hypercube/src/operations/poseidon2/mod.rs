@@ -6,6 +6,7 @@ use sp1_derive::AlignedBorrow;
 pub mod air;
 pub mod permutation;
 pub mod trace;
+pub mod width24;
 
 /// The width of the permutation.
 pub const WIDTH: usize = 16;

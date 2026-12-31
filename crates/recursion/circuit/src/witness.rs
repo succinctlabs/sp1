@@ -11,7 +11,7 @@ use slop_bls12_381::Bls12381Fr;
 use slop_challenger::{GrindingChallenger, IopCtx};
 use slop_commit::Rounds;
 use sp1_hypercube::{
-    septic_curve::SepticCurve, septic_digest::SepticDigest, septic_extension::SepticExtension,
+    global_curve::GlobalCurve, global_digest::GlobalDigest, global_extension::GlobalExtension,
     AirOpenedValues, ChipOpenedValues, MachineVerifyingKey, ShardOpenedValues, ShardProof,
     UntrustedConfig,
 };
@@ -220,13 +220,13 @@ impl<C: CircuitConfig, T: Witnessable<C>> Witnessable<C> for Rounds<T> {
     }
 }
 
-impl<C: CircuitConfig> Witnessable<C> for SepticDigest<SP1Field> {
-    type WitnessVariable = SepticDigest<Felt<SP1Field>>;
+impl<C: CircuitConfig> Witnessable<C> for GlobalDigest<SP1Field> {
+    type WitnessVariable = GlobalDigest<Felt<SP1Field>>;
 
     fn read(&self, builder: &mut Builder<C>) -> Self::WitnessVariable {
         let x = self.0.x.0.read(builder);
         let y = self.0.y.0.read(builder);
-        SepticDigest(SepticCurve { x: SepticExtension(x), y: SepticExtension(y) })
+        GlobalDigest(GlobalCurve { x: GlobalExtension(x), y: GlobalExtension(y) })
     }
 
     fn write(&self, witness: &mut impl WitnessWriter<C>) {

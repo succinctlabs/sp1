@@ -7,7 +7,7 @@ use slop_bls12_381::Bls12381Fr;
 use slop_challenger::IopCtx;
 use sp1_primitives::{poseidon2_hash, SP1Field, SP1GlobalContext};
 
-use crate::{MachineVerifyingKey, DIGEST_SIZE};
+use crate::{global_extension::GLOBAL_EXT_DEGREE, MachineVerifyingKey, DIGEST_SIZE};
 
 /// The information necessary to verify a proof for a given RISC-V program.
 #[derive(Clone, Serialize, Deserialize)]
@@ -108,9 +108,9 @@ where
 {
     fn hash_koalabear(&self) -> [SP1Field; DIGEST_SIZE] {
         #[cfg(not(feature = "mprotect"))]
-        let num_inputs = DIGEST_SIZE + 3 + 14 + 1;
+        let num_inputs = DIGEST_SIZE + 3 + 2 * GLOBAL_EXT_DEGREE + 1;
         #[cfg(feature = "mprotect")]
-        let num_inputs = DIGEST_SIZE + 3 + 14 + 1 + 1 + 9 + 6;
+        let num_inputs = DIGEST_SIZE + 3 + 2 * GLOBAL_EXT_DEGREE + 1 + 1 + 9 + 6;
         let mut inputs = Vec::with_capacity(num_inputs);
         inputs.extend(self.preprocessed_commit.borrow());
         inputs.extend(self.pc_start);

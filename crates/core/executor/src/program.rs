@@ -13,8 +13,8 @@ use slop_algebra::{Field, PrimeField32};
 use slop_maybe_rayon::prelude::{IntoParallelIterator, ParallelBridge, ParallelIterator};
 use sp1_hypercube::{
     air::{MachineAir, MachineProgram},
-    septic_curve::{SepticCurve, SepticCurveComplete},
-    septic_digest::SepticDigest,
+    global_curve::{GlobalCurve, GlobalCurveComplete},
+    global_digest::GlobalDigest,
     shape::Shape,
     InteractionKind, UntrustedConfig,
 };
@@ -167,8 +167,8 @@ impl<F: PrimeField32> MachineProgram<F> for Program {
         ]
     }
 
-    fn initial_global_cumulative_sum(&self) -> SepticDigest<F> {
-        let mut memory_digests: Vec<SepticCurveComplete<F>> = self
+    fn initial_global_cumulative_sum(&self) -> GlobalDigest<F> {
+        let mut memory_digests: Vec<GlobalCurveComplete<F>> = self
             .memory_image
             .iter()
             .par_bridge()
@@ -187,13 +187,13 @@ impl<F: PrimeField32> MachineProgram<F> for Program {
                     ((word >> 48) & 0xFFFF) as u32,
                 ];
                 let (point, _, _, _) =
-                    SepticCurve::<F>::lift_x(values.map(|x| F::from_canonical_u32(x)));
-                SepticCurveComplete::Affine(point.neg())
+                    GlobalCurve::<F>::lift_x(values.map(|x| F::from_canonical_u32(x)));
+                GlobalCurveComplete::Affine(point.neg())
             })
             .collect();
 
         if self.enable_untrusted_programs {
-            let page_prot_digests: Vec<SepticCurveComplete<F>> = self
+            let page_prot_digests: Vec<GlobalCurveComplete<F>> = self
                 .page_prot_image
                 .iter()
                 .par_bridge()
@@ -211,8 +211,8 @@ impl<F: PrimeField32> MachineProgram<F> for Program {
                         0,
                     ];
                     let (point, _, _, _) =
-                        SepticCurve::<F>::lift_x(values.map(|x| F::from_canonical_u32(x)));
-                    SepticCurveComplete::Affine(point.neg())
+                        GlobalCurve::<F>::lift_x(values.map(|x| F::from_canonical_u32(x)));
+                    GlobalCurveComplete::Affine(point.neg())
                 })
                 .collect();
 
@@ -220,11 +220,11 @@ impl<F: PrimeField32> MachineProgram<F> for Program {
             memory_digests.extend(page_prot_digests);
         }
 
-        memory_digests.push(SepticCurveComplete::Affine(SepticDigest::<F>::zero().0));
-        SepticDigest(
+        memory_digests.push(GlobalCurveComplete::Affine(GlobalDigest::<F>::zero().0));
+        GlobalDigest(
             memory_digests
                 .into_par_iter()
-                .reduce(|| SepticCurveComplete::Infinity, |a, b| a + b)
+                .reduce(|| GlobalCurveComplete::Infinity, |a, b| a + b)
                 .point(),
         )
     }

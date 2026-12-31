@@ -127,6 +127,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "waiting for regenerated vk artifacts"]
     async fn test_light_node() {
         setup_logger();
 
