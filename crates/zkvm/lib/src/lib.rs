@@ -129,6 +129,9 @@ extern "C" {
     /// Executes the Keccak-256 permutation on the given state.
     pub fn syscall_keccak_permute(state: *mut [u64; 25]);
 
+    /// Executes the last 12 rounds of the Keccak-256 permutation on the given state.
+    pub fn syscall_keccak_permute_12(state: *mut [u64; 25]);
+
     /// Executes an uint256 multiplication on the given inputs.
     pub fn syscall_uint256_mulmod(x: *mut [u64; 4], y: *const [u64; 4]);
 
