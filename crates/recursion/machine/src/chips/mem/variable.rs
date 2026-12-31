@@ -6,8 +6,7 @@ use slop_maybe_rayon::prelude::{IndexedParallelIterator, ParallelIterator, Paral
 use sp1_derive::AlignedBorrow;
 use sp1_hypercube::{air::MachineAir, next_multiple_of_32};
 use sp1_recursion_executor::{
-    instruction::{HintBitsInstr, HintExt2FeltsInstr, HintInstr},
-    Block, ExecutionRecord, Instruction, RecursionProgram,
+    instruction::HintInstr, Block, ExecutionRecord, Instruction, RecursionProgram,
 };
 use std::{borrow::BorrowMut, iter::zip, marker::PhantomData, mem::MaybeUninit};
 
@@ -81,14 +80,14 @@ impl<F: PrimeField32, const VAR_EVENTS_PER_ROW: usize> MachineAir<F>
         program.inner.for_each_basic_block(&mut |block| {
             for instruction in block {
                 match instruction.inner() {
-                    Instruction::Hint(HintInstr { output_addrs_mults })
-                    | Instruction::HintBits(HintBitsInstr { output_addrs_mults, .. }) => {
+                    Instruction::Hint(HintInstr { output_addrs_mults }) => {
                         accesses.extend_from_slice(output_addrs_mults);
                     }
-                    Instruction::HintExt2Felts(HintExt2FeltsInstr {
-                        output_addrs_mults, ..
-                    }) => {
-                        accesses.extend_from_slice(output_addrs_mults);
+                    Instruction::HintBits(instr) => {
+                        accesses.extend_from_slice(&instr.output_addrs_mults);
+                    }
+                    Instruction::HintExt2Felts(instr) => {
+                        accesses.extend_from_slice(&instr.output_addrs_mults);
                     }
                     Instruction::HintAddCurve(instr) => {
                         accesses.extend_from_slice(&instr.output_x_addrs_mults);

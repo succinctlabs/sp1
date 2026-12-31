@@ -238,11 +238,11 @@ impl PartialTestProgram {
                     let inputs: [Address<F>; 4] = core::array::from_fn(|_| self.addr_random());
                     core::array::from_fn(|i| if i == 0 { self.alloc() } else { inputs[i - 1] })
                 };
-                Instruction::ExtFelt(ExtFeltInstr {
+                Instruction::ExtFelt(Box::new(ExtFeltInstr {
                     addrs,
                     mults: self.rng.sample(Standard),
                     ext2felt,
-                })
+                }))
             }
             InsnTestable::Select => {
                 let [bit, in1, in2] = core::array::from_fn(|_| self.addr_random());
@@ -261,7 +261,7 @@ impl PartialTestProgram {
             InsnTestable::HintBits => {
                 let len = self.rng.gen_range(0..32);
                 let input_addr = self.addr_random();
-                Instruction::HintBits(HintBitsInstr {
+                Instruction::HintBits(Box::new(HintBitsInstr {
                     output_addrs_mults: core::iter::repeat_with(|| {
                         let addr = self.alloc();
                         let mult = self.rng.sample(Standard);
@@ -270,7 +270,7 @@ impl PartialTestProgram {
                     .take(len)
                     .collect(),
                     input_addr,
-                })
+                }))
             }
             InsnTestable::HintAddCurve => {
                 // The hash-to-curve curve is over a degree 7 extension of the base field.
@@ -319,14 +319,14 @@ impl PartialTestProgram {
             }
             InsnTestable::HintExt2Felts => {
                 let input_addr = self.addr_random();
-                Instruction::HintExt2Felts(HintExt2FeltsInstr {
+                Instruction::HintExt2Felts(Box::new(HintExt2FeltsInstr {
                     input_addr,
                     output_addrs_mults: core::array::from_fn(|_| {
                         let addr = self.alloc();
                         let mult = self.rng.sample(Standard);
                         (addr, mult)
                     }),
-                })
+                }))
             }
             InsnTestable::CommitPublicValues => {
                 Instruction::CommitPublicValues(Box::new(CommitPublicValuesInstr {

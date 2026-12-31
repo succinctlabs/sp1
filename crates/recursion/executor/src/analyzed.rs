@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    instruction::{HintBitsInstr, HintExt2FeltsInstr, HintInstr, Instruction},
+    instruction::{HintInstr, Instruction},
     program::RawProgram,
     BasicBlock, RecursionAirEventCount, SeqBlock,
 };
@@ -67,15 +67,15 @@ impl<F> RawProgram<Instruction<F>> {
                                     incr(&mut counts.poseidon2_sbox_events, 1)
                                 }
                                 Instruction::Select(_) => incr(&mut counts.select_events, 1),
-                                Instruction::Hint(HintInstr { output_addrs_mults })
-                                | Instruction::HintBits(HintBitsInstr {
-                                    output_addrs_mults,
-                                    input_addr: _, // No receive interaction for the hint operation
-                                }) => incr(&mut counts.mem_var_events, output_addrs_mults.len()),
-                                Instruction::HintExt2Felts(HintExt2FeltsInstr {
-                                    output_addrs_mults,
-                                    input_addr: _, // No receive interaction for the hint operation
-                                }) => incr(&mut counts.mem_var_events, output_addrs_mults.len()),
+                                Instruction::Hint(HintInstr { output_addrs_mults }) => {
+                                    incr(&mut counts.mem_var_events, output_addrs_mults.len())
+                                }
+                                Instruction::HintBits(instr) => {
+                                    incr(&mut counts.mem_var_events, instr.output_addrs_mults.len())
+                                }
+                                Instruction::HintExt2Felts(instr) => {
+                                    incr(&mut counts.mem_var_events, instr.output_addrs_mults.len())
+                                }
                                 Instruction::PrefixSumChecks(instr) => {
                                     incr(&mut counts.prefix_sum_checks_events, instr.addrs.x1.len())
                                 }
@@ -122,5 +122,16 @@ impl<F> RawProgram<Instruction<F>> {
             self.seq_blocks.into_iter().map(|block| analyze_block(block, &mut counts)).collect();
 
         (RawProgram { seq_blocks: analyzed_blocks }, counts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_analyzed_instruction_size() {
+        assert_eq!(std::mem::size_of::<Instruction<u32>>(), 32);
+        assert_eq!(std::mem::size_of::<AnalyzedInstruction<u32>>(), 40);
     }
 }

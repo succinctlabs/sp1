@@ -45,6 +45,7 @@ impl<F: PrimeField64> MemVec<F> {
     /// This should be called precisely when memory is to be read according to a happens-before
     /// relation corresponding to the documented invariants of [`crate::RecursionProgram`]
     /// invariants. This guarantees the absence of any data races.
+    #[inline(always)]
     pub unsafe fn mr_unchecked(&self, addr: Address<F>) -> &MemoryEntry<F> {
         match self.0.get(addr.as_usize()).map(|c| unsafe {
             // SAFETY: The pointer is dereferenceable. It has already been written to due to the
@@ -78,6 +79,7 @@ impl<F: PrimeField64> MemVec<F> {
     /// This should be called precisely when memory is to be written according to a happens-before
     /// relation corresponding to the documented invariants of [`crate::RecursionProgram`]
     /// invariants. This guarantees the absence of any data races.
+    #[inline(always)]
     pub unsafe fn mw_unchecked(&self, addr: Address<F>, val: Block<F>) {
         match self.0.get(addr.as_usize()).map(|c| unsafe {
             // SAFETY: The pointer is dereferenceable. There are no other aliases to the data

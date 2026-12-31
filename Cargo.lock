@@ -8267,6 +8267,7 @@ dependencies = [
  "smallvec",
  "sp1-derive",
  "sp1-hypercube",
+ "sp1-primitives 6.10.0",
  "static_assertions",
  "thiserror 1.0.69",
  "tracing",
