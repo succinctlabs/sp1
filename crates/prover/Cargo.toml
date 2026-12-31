@@ -63,7 +63,7 @@ rand = { workspace = true }
 mti = { workspace = true }
 opentelemetry = { workspace = true }
 tonic = { workspace = true }
-reqwest = { workspace = true, features = ["stream", "rustls-tls"] }
+reqwest = { workspace = true, features = ["stream", "rustls"] }
 indicatif = { workspace = true }
 tempfile = { workspace = true }
 sha2 = { workspace = true }
