@@ -152,6 +152,11 @@ func (circuit *Circuit) Define(api frontend.API) error {
 			for i := 0; i < len(cs.Args[0]); i++ {
 				vars[cs.Args[0][i]] = bits[i]
 			}
+		case "SqueezeKoalaBear":
+			digits := fieldAPI.Squeeze(vars[cs.Args[1][0]])
+			for i, digit := range digits {
+				felts[cs.Args[0][i]] = digit
+			}
 		case "Permute":
 			state := [3]frontend.Variable{vars[cs.Args[0][0]], vars[cs.Args[1][0]], vars[cs.Args[2][0]]}
 			hashAPI.PermuteMut(&state)

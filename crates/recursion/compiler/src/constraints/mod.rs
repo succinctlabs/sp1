@@ -261,6 +261,10 @@ impl<C: Config + Debug> ConstraintCompiler<C> {
                     opcode: ConstraintOpcode::Num2BitsF,
                     args: vec![output.iter().map(|x| x.id()).collect(), vec![value.id()]],
                 }),
+                DslIr::CircuitSqueezeKoalaBear(word, limbs) => constraints.push(Constraint {
+                    opcode: ConstraintOpcode::SqueezeKoalaBear,
+                    args: vec![limbs.iter().map(|x| x.id()).collect(), vec![word.id()]],
+                }),
                 DslIr::CircuitPoseidon2Permute(state) => constraints.push(Constraint {
                     opcode: ConstraintOpcode::Permute,
                     args: state.iter().map(|x| vec![x.id()]).collect(),

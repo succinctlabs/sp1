@@ -173,6 +173,8 @@ pub enum DslIr<C: Config> {
     /// Decompose a field element into bits (bits = num2bits(felt)). Should only be used when
     /// target is a gnark circuit.
     CircuitNum2BitsF(Felt<SP1Field>, Vec<Var<C::N>>),
+    /// Seven low base-KoalaBear digits of a canonical BLS12-381 scalar, least significant first.
+    CircuitSqueezeKoalaBear(Var<C::N>, [Felt<SP1Field>; 7]),
     /// Convert a Felt to a Var in a circuit. Avoids decomposing to bits and then reconstructing.
     CircuitFelt2Var(Felt<SP1Field>, Var<C::N>),
 
