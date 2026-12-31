@@ -7,13 +7,15 @@ use sp1_zkvm::syscalls::sys_bigint;
 
 fn uint256_mul(x: &[u8; 32], y: &[u8; 32], modulus: &[u8; 32]) -> [u8; 32] {
     let mut result = [0u64; 4];
-    sys_bigint(
-        result.as_mut_ptr() as *mut [u64; 4],
-        0,
-        x.as_ptr() as *const [u64; 4],
-        y.as_ptr() as *const [u64; 4],
-        modulus.as_ptr() as *const [u64; 4],
-    );
+    unsafe {
+        sys_bigint(
+            result.as_mut_ptr() as *mut [u64; 4],
+            0,
+            x.as_ptr() as *const [u64; 4],
+            y.as_ptr() as *const [u64; 4],
+            modulus.as_ptr() as *const [u64; 4],
+        );
+    }
     bytemuck::cast::<[u64; 4], [u8; 32]>(result)
 }
 

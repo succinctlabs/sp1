@@ -14,7 +14,7 @@ const N: usize = 4;
 /// aligned along an eight byte boundary.
 #[allow(unused_variables)]
 #[no_mangle]
-pub extern "C" fn sys_bigint(
+pub unsafe extern "C" fn sys_bigint(
     result: *mut [u64; N],
     op: u64,
     x: *const [u64; N],
