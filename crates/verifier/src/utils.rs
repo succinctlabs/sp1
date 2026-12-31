@@ -16,7 +16,7 @@ where
 {
     let mut result = hasher(public_inputs);
 
-    // The Plonk and Groth16 verifiers operate over a 254 bit field, so we need to zero
+    // The Plonk and Groth16 circuits commit to a 253 bit digest, so we need to zero
     // out the first 3 bits. The same logic happens in the SP1 Ethereum verifier contract.
     result[0] &= 0x1F;
 

@@ -27,7 +27,7 @@ lazy_static = { workspace = true }
 num-bigint = { workspace = true }
 slop-algebra = { workspace = true }
 slop-challenger = { workspace = true }
-slop-bn254 = { workspace = true }
+slop-bls12-381 = { workspace = true }
 slop-koala-bear = { workspace = true }
 slop-poseidon2 = { workspace = true }
 slop-primitives ={ workspace = true }

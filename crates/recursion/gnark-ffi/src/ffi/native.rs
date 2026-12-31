@@ -5,7 +5,7 @@
 //! Although we cast to *mut c_char because the Go signatures can't be immutable, the Go functions
 //! should not modify the strings.
 
-use crate::{Groth16Bn254Proof, PlonkBn254Proof, SP1_CIRCUIT_VERSION};
+use crate::{Groth16Bls12381Proof, PlonkBls12381Proof, SP1_CIRCUIT_VERSION};
 use cfg_if::cfg_if;
 use std::{
     ffi::{c_char, CStr, CString},
@@ -24,22 +24,22 @@ enum ProofSystem {
 }
 
 enum ProofResult {
-    Plonk(*mut C_PlonkBn254Proof),
-    Groth16(*mut C_Groth16Bn254Proof),
+    Plonk(*mut C_PlonkBls12381Proof),
+    Groth16(*mut C_Groth16Bls12381Proof),
 }
 
 impl ProofSystem {
     fn build_fn(&self) -> unsafe extern "C" fn(*mut c_char) {
         match self {
-            ProofSystem::Plonk => bind::BuildPlonkBn254,
-            ProofSystem::Groth16 => bind::BuildGroth16Bn254,
+            ProofSystem::Plonk => bind::BuildPlonkBls12381,
+            ProofSystem::Groth16 => bind::BuildGroth16Bls12381,
         }
     }
 
     fn prove_fn(&self) -> ProveFunction {
         match self {
-            ProofSystem::Plonk => ProveFunction::Plonk(bind::ProvePlonkBn254),
-            ProofSystem::Groth16 => ProveFunction::Groth16(bind::ProveGroth16Bn254),
+            ProofSystem::Plonk => ProveFunction::Plonk(bind::ProvePlonkBls12381),
+            ProofSystem::Groth16 => ProveFunction::Groth16(bind::ProveGroth16Bls12381),
         }
     }
 
@@ -55,22 +55,22 @@ impl ProofSystem {
         *mut c_char,
     ) -> *mut c_char {
         match self {
-            ProofSystem::Plonk => bind::VerifyPlonkBn254,
-            ProofSystem::Groth16 => bind::VerifyGroth16Bn254,
+            ProofSystem::Plonk => bind::VerifyPlonkBls12381,
+            ProofSystem::Groth16 => bind::VerifyGroth16Bls12381,
         }
     }
 
     fn test_fn(&self) -> unsafe extern "C" fn(*mut c_char, *mut c_char) -> *mut c_char {
         match self {
-            ProofSystem::Plonk => bind::TestPlonkBn254,
-            ProofSystem::Groth16 => bind::TestGroth16Bn254,
+            ProofSystem::Plonk => bind::TestPlonkBls12381,
+            ProofSystem::Groth16 => bind::TestGroth16Bls12381,
         }
     }
 }
 
 enum ProveFunction {
-    Plonk(unsafe extern "C" fn(*mut c_char, *mut c_char) -> *mut C_PlonkBn254Proof),
-    Groth16(unsafe extern "C" fn(*mut c_char, *mut c_char) -> *mut C_Groth16Bn254Proof),
+    Plonk(unsafe extern "C" fn(*mut c_char, *mut c_char) -> *mut C_PlonkBls12381Proof),
+    Groth16(unsafe extern "C" fn(*mut c_char, *mut c_char) -> *mut C_Groth16Bls12381Proof),
 }
 
 fn build(system: ProofSystem, data_dir: &str) {
@@ -158,21 +158,21 @@ fn test(system: ProofSystem, witness_json: &str, constraints_json: &str) {
 
 // Public API functions
 
-pub fn build_plonk_bn254(data_dir: &str) {
+pub fn build_plonk_bls12_381(data_dir: &str) {
     build(ProofSystem::Plonk, data_dir)
 }
 
-pub fn prove_plonk_bn254(data_dir: &str, witness_path: &str) -> PlonkBn254Proof {
+pub fn prove_plonk_bls12_381(data_dir: &str, witness_path: &str) -> PlonkBls12381Proof {
     match prove(ProofSystem::Plonk, data_dir, witness_path) {
-        ProofResult::Plonk(proof) => unsafe { plonk_bn254_proof_from_raw(proof) },
+        ProofResult::Plonk(proof) => unsafe { plonk_bls12_381_proof_from_raw(proof) },
         _ => unreachable!(),
     }
 }
 
 /// Low-level native FFI entry point; does not enforce SP1's exit-code policy.
-/// For SP1 proofs, use [`crate::PlonkBn254Prover::verify`] to enforce the
+/// For SP1 proofs, use [`crate::PlonkBls12381Prover::verify`] to enforce the
 /// zero-exit-code policy when `experimental` is disabled.
-pub fn verify_plonk_bn254(
+pub fn verify_plonk_bls12_381(
     data_dir: &str,
     proof: &str,
     vkey_hash: &str,
@@ -193,25 +193,32 @@ pub fn verify_plonk_bn254(
     )
 }
 
-pub fn test_plonk_bn254(witness_json: &str, constraints_json: &str) {
+pub fn test_plonk_bls12_381(witness_json: &str, constraints_json: &str) {
     test(ProofSystem::Plonk, witness_json, constraints_json)
 }
 
-pub fn build_groth16_bn254(data_dir: &str) {
+pub fn build_groth16_bls12_381(data_dir: &str) {
     build(ProofSystem::Groth16, data_dir)
 }
 
-pub fn prove_groth16_bn254(data_dir: &str, witness_path: &str) -> Groth16Bn254Proof {
+pub fn export_groth16_bls12_381_verifier(data_dir: &str) {
+    let data_dir = CString::new(data_dir).expect("CString::new failed");
+    unsafe {
+        bind::ExportGroth16Bls12381Verifier(data_dir.as_ptr() as *mut c_char);
+    }
+}
+
+pub fn prove_groth16_bls12_381(data_dir: &str, witness_path: &str) -> Groth16Bls12381Proof {
     match prove(ProofSystem::Groth16, data_dir, witness_path) {
-        ProofResult::Groth16(proof) => unsafe { groth16_bn254_proof_from_raw(proof) },
+        ProofResult::Groth16(proof) => unsafe { groth16_bls12_381_proof_from_raw(proof) },
         _ => unreachable!(),
     }
 }
 
 /// Low-level native FFI entry point; does not enforce SP1's exit-code policy.
-/// For SP1 proofs, use [`crate::Groth16Bn254Prover::verify`] to enforce the
+/// For SP1 proofs, use [`crate::Groth16Bls12381Prover::verify`] to enforce the
 /// zero-exit-code policy when `experimental` is disabled.
-pub fn verify_groth16_bn254(
+pub fn verify_groth16_bls12_381(
     data_dir: &str,
     proof: &str,
     vkey_hash: &str,
@@ -232,7 +239,7 @@ pub fn verify_groth16_bn254(
     )
 }
 
-pub fn test_groth16_bn254(witness_json: &str, constraints_json: &str) {
+pub fn test_groth16_bls12_381(witness_json: &str, constraints_json: &str) {
     test(ProofSystem::Groth16, witness_json, constraints_json)
 }
 
@@ -266,8 +273,8 @@ unsafe fn ptr_to_string_freed(input: *mut c_char) -> String {
     string
 }
 
-unsafe fn plonk_bn254_proof_from_raw(c_proof: *mut C_PlonkBn254Proof) -> PlonkBn254Proof {
-    let proof = PlonkBn254Proof {
+unsafe fn plonk_bls12_381_proof_from_raw(c_proof: *mut C_PlonkBls12381Proof) -> PlonkBls12381Proof {
+    let proof = PlonkBls12381Proof {
         public_inputs: [
             ptr_to_string_cloned((*c_proof).PublicInputs[0]),
             ptr_to_string_cloned((*c_proof).PublicInputs[1]),
@@ -279,12 +286,14 @@ unsafe fn plonk_bn254_proof_from_raw(c_proof: *mut C_PlonkBn254Proof) -> PlonkBn
         raw_proof: ptr_to_string_cloned((*c_proof).RawProof),
         plonk_vkey_hash: [0; 32],
     };
-    bind::FreePlonkBn254Proof(c_proof);
+    bind::FreePlonkBls12381Proof(c_proof);
     proof
 }
 
-unsafe fn groth16_bn254_proof_from_raw(c_proof: *mut C_Groth16Bn254Proof) -> Groth16Bn254Proof {
-    let proof = Groth16Bn254Proof {
+unsafe fn groth16_bls12_381_proof_from_raw(
+    c_proof: *mut C_Groth16Bls12381Proof,
+) -> Groth16Bls12381Proof {
+    let proof = Groth16Bls12381Proof {
         public_inputs: [
             ptr_to_string_cloned((*c_proof).PublicInputs[0]),
             ptr_to_string_cloned((*c_proof).PublicInputs[1]),
@@ -296,7 +305,7 @@ unsafe fn groth16_bn254_proof_from_raw(c_proof: *mut C_Groth16Bn254Proof) -> Gro
         raw_proof: ptr_to_string_cloned((*c_proof).RawProof),
         groth16_vkey_hash: [0; 32],
     };
-    bind::FreeGroth16Bn254Proof(c_proof);
+    bind::FreeGroth16Bls12381Proof(c_proof);
     proof
 }
 

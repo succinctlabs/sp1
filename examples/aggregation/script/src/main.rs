@@ -82,7 +82,7 @@ async fn main() {
             stdin.write_proof(*proof, input.vk.vk);
         }
 
-        // Generate the plonk bn254 proof.
+        // Generate the plonk proof.
         client.prove(&agg_pk, stdin).plonk().await.expect("proving failed");
     }
     .instrument(tracing::info_span!("aggregate the proofs"))

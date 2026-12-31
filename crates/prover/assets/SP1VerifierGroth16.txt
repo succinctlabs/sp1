@@ -38,7 +38,7 @@ contract SP1Verifier is Groth16Verifier, ISP1VerifierWithHash {
         return {VK_ROOT};
     }
 
-    /// @notice Hashes the public values to a field elements inside Bn254.
+    /// @notice Hashes the public values to a field elements inside BLS12-381.
     /// @param publicValues The public values.
     function hashPublicValues(
         bytes calldata publicValues
@@ -63,7 +63,9 @@ contract SP1Verifier is Groth16Verifier, ISP1VerifierWithHash {
         uint256 expectedVkRoot = uint256(VK_ROOT());
 
         bytes32 publicValuesDigest = hashPublicValues(publicValues);
-        (uint256 exitCode, uint256 vkRoot, uint256 nonce, uint256[8] memory proof) = abi.decode(proofBytes[4:], (uint256, uint256, uint256, uint256[8]));
+        uint256 exitCode = uint256(bytes32(proofBytes[4:36]));
+        uint256 vkRoot = uint256(bytes32(proofBytes[36:68]));
+        uint256 nonce = uint256(bytes32(proofBytes[68:100]));
 
         uint256[5] memory inputs;
         inputs[0] = uint256(programVKey);
@@ -78,6 +80,6 @@ contract SP1Verifier is Groth16Verifier, ISP1VerifierWithHash {
         if (vkRoot != expectedVkRoot) {
             revert InvalidVkRoot();
         }
-        this.Verify(proof, inputs);
+        this.Verify(proofBytes[100:], inputs);
     }
 }

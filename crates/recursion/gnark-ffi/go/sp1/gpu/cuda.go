@@ -16,9 +16,9 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	curve "github.com/consensys/gnark-crypto/ecc/bn254"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fp"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	curve "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 )
 
 // dvec is a device buffer of n elements.
@@ -361,9 +361,9 @@ type xyzzG2 struct{ X, Y, ZZ, ZZZ curve.E2 }
 
 // msmWindow returns the width of the windows of an MSM of n points. Every window adds each point to a
 // bucket, so fewer, wider windows are faster until their 2^(c-1) buckets hold only a few points each.
-// The wider windows take two gigabytes of workspace, which a device that is short of memory lacks.
+// The wider windows take three gigabytes of workspace, which a device that is short of memory lacks.
 func msmWindow(n int) int {
-	if n >= 1<<25 && freeMemory() >= 3<<30 {
+	if n >= 1<<25 && freeMemory() >= 5<<30 {
 		return 20
 	}
 	return 16

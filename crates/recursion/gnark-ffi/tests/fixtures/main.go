@@ -57,14 +57,14 @@ func main() {
 		if system == "plonk" {
 			builder = scs.NewBuilder
 		}
-		ccs, err := frontend.Compile(ecc.BN254.ScalarField(), builder, &Circuit{})
+		ccs, err := frontend.Compile(ecc.BLS12_381.ScalarField(), builder, &Circuit{})
 		check(err)
 		if system == "groth16" {
 			pk, vk, err := groth16.Setup(ccs)
 			check(err)
 			write(dir+"/groth16_vk.bin", vk, false)
 			for _, exit := range []int{0, 1, 3} {
-				w, err := frontend.NewWitness(&Circuit{11, 22, exit, 33, 44, exit}, ecc.BN254.ScalarField())
+				w, err := frontend.NewWitness(&Circuit{11, 22, exit, 33, 44, exit}, ecc.BLS12_381.ScalarField())
 				check(err)
 				p, err := groth16.Prove(ccs, pk, w)
 				check(err)
@@ -80,7 +80,7 @@ func main() {
 			check(err)
 			write(dir+"/plonk_vk.bin", vk, false)
 			for _, exit := range []int{0, 1, 3} {
-				w, err := frontend.NewWitness(&Circuit{11, 22, exit, 33, 44, exit}, ecc.BN254.ScalarField())
+				w, err := frontend.NewWitness(&Circuit{11, 22, exit, 33, 44, exit}, ecc.BLS12_381.ScalarField())
 				check(err)
 				p, err := plonk.Prove(ccs, pk, w)
 				check(err)

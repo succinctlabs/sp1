@@ -17,14 +17,66 @@ import (
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark/constraint"
-	cs "github.com/consensys/gnark/constraint/bn254"
+	cs "github.com/consensys/gnark/constraint/bls12-381"
 	csolver "github.com/consensys/gnark/constraint/solver"
 	"github.com/consensys/gnark/frontend"
 	"github.com/consensys/gnark/frontend/cs/r1cs"
 	"github.com/consensys/gnark/frontend/cs/scs"
 )
+
+type inverseCircuit struct {
+	X [9]frontend.Variable
+}
+
+func (c *inverseCircuit) Define(api frontend.API) error {
+	sums := make([]frontend.Variable, len(c.X)-1)
+	for i := range sums {
+		sums[i] = api.Add(c.X[i], api.Mul(c.X[i+1], 3))
+	}
+	api.(frontend.BatchInverter).BatchInvert(sums)
+	return nil
+}
+
+func TestBatchInverse(t *testing.T) {
+	field := ecc.BLS12_381.ScalarField()
+	sparse, err := frontend.Compile(field, scs.NewBuilder, &inverseCircuit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spr := sparse.(*cs.SparseR1CS)
+	n := int(ecc.NextPowerOfTwo(uint64(spr.GetNbConstraints())))
+	plonk, err := newSolver(spr, n, func() ([]uint32, [5]selector, error) { return newTrace(spr, n) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	dense, err := frontend.Compile(field, r1cs.NewBuilder, &inverseCircuit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groth16, err := newR1CSSolver(dense.(*cs.R1CS), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness := make(fr.Vector, 9)
+	for i := range witness {
+		witness[i].SetUint64(uint64(i + 1))
+	}
+	for _, s := range []*levelSolver{plonk, groth16} {
+		if err := s.solve(witness, nil); err != nil {
+			t.Fatal(err)
+		}
+		s.free()
+	}
+	witness[0].SetInt64(-6)
+	for _, s := range []*levelSolver{plonk, groth16} {
+		if s.solve(witness, nil) == nil {
+			t.Fatal("solved a circuit that inverts zero")
+		}
+		s.free()
+	}
+}
 
 func TestSolveWithoutAsyncPreemption(t *testing.T) {
 	if os.Getenv("GODEBUG") != "asyncpreemptoff=1" {
@@ -303,7 +355,7 @@ func checkLanesPlan(t *testing.T, s *levelSolver, rounds int) {
 }
 
 func compileLanes(t *testing.T, builder frontend.NewBuilder, rounds int) (*cs.SparseR1CS, fr.Vector, any) {
-	system, err := frontend.Compile(ecc.BN254.ScalarField(), builder, &lanes{rounds: rounds})
+	system, err := frontend.Compile(ecc.BLS12_381.ScalarField(), builder, &lanes{rounds: rounds})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +363,7 @@ func compileLanes(t *testing.T, builder frontend.NewBuilder, rounds int) (*cs.Sp
 	for k := range assignment.X {
 		assignment.X[k] = k + 2
 	}
-	witness, err := frontend.NewWitness(&assignment, ecc.BN254.ScalarField())
+	witness, err := frontend.NewWitness(&assignment, ecc.BLS12_381.ScalarField())
 	if err != nil {
 		t.Fatal(err)
 	}

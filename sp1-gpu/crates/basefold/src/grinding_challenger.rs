@@ -103,8 +103,8 @@ mod tests {
 
     #[test]
     fn test_grinding_multi_field32() {
-        use slop_bn254::{
-            outer_perm, Bn254Fr, OuterPerm, OUTER_CHALLENGER_RATE, OUTER_CHALLENGER_STATE_WIDTH,
+        use slop_bls12_381::{
+            outer_perm, Bls12381Fr, OuterPerm, OUTER_CHALLENGER_RATE, OUTER_CHALLENGER_STATE_WIDTH,
         };
 
         sp1_gpu_cudart::run_sync_in_place(|t| {
@@ -112,7 +112,7 @@ mod tests {
                 let perm = outer_perm();
                 let mut challenger = slop_challenger::MultiField32Challenger::<
                     SP1Field,
-                    Bn254Fr,
+                    Bls12381Fr,
                     OuterPerm,
                     OUTER_CHALLENGER_STATE_WIDTH,
                     OUTER_CHALLENGER_RATE,

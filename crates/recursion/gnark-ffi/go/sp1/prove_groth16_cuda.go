@@ -12,9 +12,9 @@ import (
 	"sync"
 
 	"github.com/consensys/gnark-crypto/ecc"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark/backend/groth16"
-	cs "github.com/consensys/gnark/constraint/bn254"
+	cs "github.com/consensys/gnark/constraint/bls12-381"
 	"github.com/succinctlabs/sp1-recursion-gnark/sp1/gpu"
 )
 
@@ -62,7 +62,7 @@ func loadGroth16CudaProver(dataDir string) *gpu.Groth16Prover {
 		panic(err)
 	}
 	defer circuitFile.Close()
-	r1cs := groth16.NewCS(ecc.BN254)
+	r1cs := groth16.NewCS(ecc.BLS12_381)
 	// The prover reads the calldata, most of the circuit, without ever holding all of it.
 	calldata, err := readCircuit(circuitFile, r1cs.(*cs.R1CS), true)
 	keyErr := <-keyRead
@@ -170,10 +170,10 @@ func ProveGroth16(dataDir string, witnessPath string) Proof {
 	if err != nil {
 		panic(err)
 	}
-	bn254Proof, err := p.ProveVector(witness)
+	bls12381Proof, err := p.ProveVector(witness)
 	if err != nil {
 		panic(err)
 	}
-	var proof groth16.Proof = bn254Proof
+	var proof groth16.Proof = bls12381Proof
 	return NewSP1Groth16Proof(&proof, witnessInput)
 }

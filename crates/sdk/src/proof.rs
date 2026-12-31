@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sp1_hypercube::create_dummy_recursion_proof;
 use sp1_primitives::io::SP1PublicValues;
-use sp1_prover::{Groth16Bn254Proof, HashableKey, PlonkBn254Proof, SP1VerifyingKey};
+use sp1_prover::{Groth16Bls12381Proof, HashableKey, PlonkBls12381Proof, SP1VerifyingKey};
 
 // Re-export the types from the verifier crate in order to avoid importing the verifier crate
 // for downstream dependencies.
@@ -25,7 +25,7 @@ pub(crate) fn verify_mock_public_inputs(
     public_inputs: &[String; 5],
 ) -> Result<()> {
     // Verify vkey hash matches (public_inputs[0]).
-    let expected_vkey_hash = vkey.hash_bn254().to_string();
+    let expected_vkey_hash = vkey.hash_bls12_381().to_string();
     if public_inputs[0] != expected_vkey_hash {
         anyhow::bail!(
             "vkey hash mismatch: expected {}, got {}",
@@ -35,7 +35,7 @@ pub(crate) fn verify_mock_public_inputs(
     }
 
     // Verify public values hash matches (public_inputs[1]).
-    let expected_pv_hash = public_values.hash_bn254().to_string();
+    let expected_pv_hash = public_values.hash_bls12_381().to_string();
     if public_inputs[1] != expected_pv_hash {
         anyhow::bail!(
             "public values hash mismatch: expected {}, got {}",
@@ -251,10 +251,10 @@ impl SP1ProofWithPublicValues {
                 // public_inputs[2]: exit_code (0 for success)
                 // public_inputs[3]: vk_root (0 for mock)
                 // public_inputs[4]: proof_nonce (0 for mock)
-                let vkey_hash = vk.hash_bn254().to_string();
-                let committed_values_digest = public_values.hash_bn254().to_string();
+                let vkey_hash = vk.hash_bls12_381().to_string();
+                let committed_values_digest = public_values.hash_bls12_381().to_string();
                 SP1ProofWithPublicValues {
-                    proof: SP1Proof::Plonk(PlonkBn254Proof {
+                    proof: SP1Proof::Plonk(PlonkBls12381Proof {
                         public_inputs: [
                             vkey_hash,
                             committed_values_digest,
@@ -278,10 +278,10 @@ impl SP1ProofWithPublicValues {
                 // public_inputs[2]: exit_code (0 for success)
                 // public_inputs[3]: vk_root (0 for mock)
                 // public_inputs[4]: proof_nonce (0 for mock)
-                let vkey_hash = vk.hash_bn254().to_string();
-                let committed_values_digest = public_values.hash_bn254().to_string();
+                let vkey_hash = vk.hash_bls12_381().to_string();
+                let committed_values_digest = public_values.hash_bls12_381().to_string();
                 SP1ProofWithPublicValues {
-                    proof: SP1Proof::Groth16(Groth16Bn254Proof {
+                    proof: SP1Proof::Groth16(Groth16Bls12381Proof {
                         public_inputs: [
                             vkey_hash,
                             committed_values_digest,
@@ -306,14 +306,14 @@ impl SP1ProofWithPublicValues {
 mod tests {
     #![allow(clippy::print_stdout)]
 
-    use sp1_prover::{Groth16Bn254Proof, PlonkBn254Proof};
+    use sp1_prover::{Groth16Bls12381Proof, PlonkBls12381Proof};
 
     use super::*;
 
     #[test]
     fn test_plonk_proof_bytes() {
         let plonk_proof = SP1ProofWithPublicValues {
-            proof: SP1Proof::Plonk(PlonkBn254Proof {
+            proof: SP1Proof::Plonk(PlonkBls12381Proof {
                 encoded_proof: "ab".to_string(),
                 plonk_vkey_hash: [0; 32],
                 public_inputs: [
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn test_groth16_proof_bytes() {
         let groth16_proof = SP1ProofWithPublicValues {
-            proof: SP1Proof::Groth16(Groth16Bn254Proof {
+            proof: SP1Proof::Groth16(Groth16Bls12381Proof {
                 encoded_proof: "ab".to_string(),
                 groth16_vkey_hash: [0; 32],
                 public_inputs: [
@@ -359,7 +359,7 @@ mod tests {
     #[test]
     fn test_mock_plonk_proof_bytes() {
         let mock_plonk_proof = SP1ProofWithPublicValues {
-            proof: SP1Proof::Plonk(PlonkBn254Proof {
+            proof: SP1Proof::Plonk(PlonkBls12381Proof {
                 encoded_proof: String::new(),
                 plonk_vkey_hash: [0; 32],
                 public_inputs: [
@@ -381,7 +381,7 @@ mod tests {
     #[test]
     fn test_mock_groth16_proof_bytes() {
         let mock_groth16_proof = SP1ProofWithPublicValues {
-            proof: SP1Proof::Groth16(Groth16Bn254Proof {
+            proof: SP1Proof::Groth16(Groth16Bls12381Proof {
                 encoded_proof: String::new(),
                 groth16_vkey_hash: [0; 32],
                 public_inputs: [

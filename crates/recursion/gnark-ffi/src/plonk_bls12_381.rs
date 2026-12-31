@@ -1,9 +1,9 @@
 use std::{io::Write, path::Path};
 
 use crate::{
-    ffi::{prove_plonk_bn254, test_plonk_bn254, verify_plonk_bn254},
+    ffi::{prove_plonk_bls12_381, test_plonk_bls12_381, verify_plonk_bls12_381},
     witness::GnarkWitness,
-    PlonkBn254Proof,
+    PlonkBls12381Proof,
 };
 use anyhow::Result;
 
@@ -16,10 +16,10 @@ use sp1_recursion_compiler::{
 
 /// A prover that can generate proofs with the PLONK protocol using bindings to Gnark.
 #[derive(Debug, Clone)]
-pub struct PlonkBn254Prover;
+pub struct PlonkBls12381Prover;
 
-impl PlonkBn254Prover {
-    /// Creates a new [PlonkBn254Prover].
+impl PlonkBls12381Prover {
+    /// Creates a new [PlonkBls12381Prover].
     pub fn new() -> Self {
         Self
     }
@@ -44,22 +44,24 @@ impl PlonkBn254Prover {
         let serialized = serde_json::to_string(&gnark_witness).unwrap();
         witness_file.write_all(serialized.as_bytes()).unwrap();
 
-        test_plonk_bn254(
+        test_plonk_bls12_381(
             witness_file.path().to_str().unwrap(),
             constraints_file.path().to_str().unwrap(),
         );
     }
 
     /// Generates a PLONK proof given a witness.
-    pub fn prove<C: Config>(&self, witness: Witness<C>, build_dir: &Path) -> PlonkBn254Proof {
+    pub fn prove<C: Config>(&self, witness: Witness<C>, build_dir: &Path) -> PlonkBls12381Proof {
         // Write witness.
         let mut witness_file = tempfile::NamedTempFile::new().unwrap();
         let gnark_witness = GnarkWitness::new(witness);
         let serialized = serde_json::to_string(&gnark_witness).unwrap();
         witness_file.write_all(serialized.as_bytes()).unwrap();
 
-        let mut proof =
-            prove_plonk_bn254(build_dir.to_str().unwrap(), witness_file.path().to_str().unwrap());
+        let mut proof = prove_plonk_bls12_381(
+            build_dir.to_str().unwrap(),
+            witness_file.path().to_str().unwrap(),
+        );
         proof.plonk_vkey_hash = Self::get_vkey_hash(build_dir);
         proof
     }
@@ -69,7 +71,7 @@ impl PlonkBn254Prover {
     #[allow(clippy::too_many_arguments)]
     pub fn verify(
         &self,
-        proof: &PlonkBn254Proof,
+        proof: &PlonkBls12381Proof,
         vkey_hash: &BigUint,
         committed_values_digest: &BigUint,
         exit_code: &BigUint,
@@ -87,7 +89,7 @@ impl PlonkBn254Prover {
                 "Proof vkey hash does not match circuit vkey hash, it was generated with a different circuit."
             ));
         }
-        verify_plonk_bn254(
+        verify_plonk_bls12_381(
             build_dir
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("Failed to convert build dir to string"))?,
@@ -102,7 +104,7 @@ impl PlonkBn254Prover {
     }
 }
 
-impl Default for PlonkBn254Prover {
+impl Default for PlonkBls12381Prover {
     fn default() -> Self {
         Self::new()
     }

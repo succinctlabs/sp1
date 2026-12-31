@@ -190,7 +190,7 @@ pub enum DslIr<C: Config> {
     /// Performs the internal SBOX mapping for Poseidon2 in a batch.
     Poseidon2InternalSBOX(Ext<SP1Field, SP1ExtensionField>, Ext<SP1Field, SP1ExtensionField>),
 
-    /// Permutes an array of Bn254 elements using Poseidon2 (output = p2_permute(array)). Should
+    /// Permutes an array of C::N elements using Poseidon2 (output = p2_permute(array)). Should
     /// only be used when target is a gnark circuit.
     CircuitPoseidon2Permute([Var<C::N>; 3]),
     /// Permutates an array of SP1Field elements in the circuit.

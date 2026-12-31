@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 
 use slop_algebra::{AbstractField, Field};
-use slop_bn254::{OUTER_CHALLENGER_RATE, OUTER_DIGEST_SIZE};
+use slop_bls12_381::{OUTER_CHALLENGER_RATE, OUTER_DIGEST_SIZE};
 use slop_challenger::DuplexChallenger;
 use slop_multilinear::Point;
 use slop_symmetric::CryptographicPermutation;
@@ -480,12 +480,12 @@ pub(crate) mod tests {
 
     use crate::{
         challenger::{CanCopyChallenger, MultiField32ChallengerVariable},
-        hash::{FieldHasherVariable, BN254_DIGEST_SIZE},
+        hash::{FieldHasherVariable, BLS12_381_DIGEST_SIZE},
         witness::OuterWitness,
     };
     use slop_algebra::AbstractField;
 
-    use slop_bn254::{outer_perm, Bn254Fr, OuterPerm};
+    use slop_bls12_381::{outer_perm, Bls12381Fr, OuterPerm};
     use slop_challenger::{
         CanObserve, CanSample, CanSampleBits, DuplexChallenger, FieldChallenger, IopCtx,
         MultiField32Challenger,
@@ -500,7 +500,7 @@ pub(crate) mod tests {
         constraints::ConstraintCompiler,
         ir::{Builder, Config, Ext, ExtConst, Felt, Var},
     };
-    use sp1_recursion_gnark_ffi::PlonkBn254Prover;
+    use sp1_recursion_gnark_ffi::PlonkBls12381Prover;
     use sp1_recursion_machine::test::run_recursion_test_machines;
 
     use crate::challenger::{DuplexChallengerVariable, FieldChallengerVariable};
@@ -567,9 +567,10 @@ pub(crate) mod tests {
         type N = <C as Config>::N;
 
         let default_perm = outer_perm();
-        let mut challenger =
-            MultiField32Challenger::<SP1Field, Bn254Fr, OuterPerm, 3, 2>::new(default_perm.clone())
-                .unwrap();
+        let mut challenger = MultiField32Challenger::<SP1Field, Bls12381Fr, OuterPerm, 3, 2>::new(
+            default_perm.clone(),
+        )
+        .unwrap();
         challenger.observe(F::one());
         challenger.observe(F::two());
         challenger.observe(F::two());
@@ -623,7 +624,7 @@ pub(crate) mod tests {
         let mut backend = ConstraintCompiler::<C>::default();
         let constraints = backend.emit(builder.into_operations());
         let witness = OuterWitness::default();
-        PlonkBn254Prover::test::<C>(constraints, witness);
+        PlonkBls12381Prover::test::<C>(constraints, witness);
     }
 
     #[test]
@@ -644,7 +645,7 @@ pub(crate) mod tests {
         let mut backend = ConstraintCompiler::<C>::default();
         let constraints = backend.emit(builder.into_operations());
         let witness = OuterWitness::default();
-        PlonkBn254Prover::test::<C>(constraints, witness);
+        PlonkBls12381Prover::test::<C>(constraints, witness);
     }
 
     #[test]
@@ -660,7 +661,7 @@ pub(crate) mod tests {
             SP1Field::from_canonical_u32(2),
             SP1Field::from_canonical_u32(2),
         ];
-        let output: [Bn254Fr; 1] = hasher.hash_iter(input);
+        let output: [Bls12381Fr; 1] = hasher.hash_iter(input);
 
         let mut builder = Builder::<C>::default();
         let a: Felt<_> = builder.eval(input[0]);
@@ -676,16 +677,16 @@ pub(crate) mod tests {
 
         let mut backend = ConstraintCompiler::<C>::default();
         let constraints = backend.emit(builder.into_operations());
-        PlonkBn254Prover::test::<C>(constraints.clone(), OuterWitness::default());
+        PlonkBls12381Prover::test::<C>(constraints.clone(), OuterWitness::default());
     }
 
     #[test]
     fn test_p2_compress() {
-        type OuterDigestVariable = [Var<<C as Config>::N>; BN254_DIGEST_SIZE];
+        type OuterDigestVariable = [Var<<C as Config>::N>; BLS12_381_DIGEST_SIZE];
         let (_, compressor) = SP1OuterGlobalContext::default_hasher_and_compressor();
 
-        let a: [Bn254Fr; 1] = [Bn254Fr::two()];
-        let b: [Bn254Fr; 1] = [Bn254Fr::two()];
+        let a: [Bls12381Fr; 1] = [Bls12381Fr::two()];
+        let b: [Bls12381Fr; 1] = [Bls12381Fr::two()];
         let gt = compressor.compress([a, b]);
 
         let mut builder = Builder::<C>::default();
@@ -696,6 +697,6 @@ pub(crate) mod tests {
 
         let mut backend = ConstraintCompiler::<C>::default();
         let constraints = backend.emit(builder.into_operations());
-        PlonkBn254Prover::test::<C>(constraints.clone(), OuterWitness::default());
+        PlonkBls12381Prover::test::<C>(constraints.clone(), OuterWitness::default());
     }
 }

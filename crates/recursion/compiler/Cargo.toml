@@ -11,7 +11,7 @@ categories = { workspace = true }
 rust-version = { workspace = true }
 
 [dependencies]
-slop-bn254 = { workspace = true }
+slop-bls12-381 = { workspace = true }
 slop-algebra = { workspace = true }
 slop-symmetric = { workspace = true }
 

@@ -2,10 +2,10 @@
 #include <cuda/atomic>
 #include "fields/kb31_t.cuh"
 #include "poseidon2/poseidon2_kb31_16.cuh"
-#include "poseidon2/poseidon2_bn254_3.cuh"
+#include "poseidon2/poseidon2_bls12_381_3.cuh"
 #include "poseidon2/poseidon2.cuh"
 #include "fields/kb31_extension_t.cuh"
-#include "fields/bn254_t.cuh"
+#include "fields/bls12_381_t.cuh"
 
 extern "C" void* grind_koala_bear();
 extern "C" void* grind_multi_field32();
@@ -161,10 +161,10 @@ class DuplexChallenger {
 };
 
 class MultiField32Challenger {
-    static constexpr const int WIDTH = poseidon2_bn254_3::Bn254::WIDTH;
-    static constexpr const int RATE = poseidon2_bn254_3::constants::RATE;
+    static constexpr const int WIDTH = poseidon2_bls12_381_3::Bls12381::WIDTH;
+    static constexpr const int RATE = poseidon2_bls12_381_3::constants::RATE;
 
-    bn254_t* sponge_state;
+    bls12_381_t* sponge_state;
     kb31_t* input_buffer;
     size_t* buffer_sizes;
     kb31_t* output_buffer;
@@ -177,8 +177,8 @@ class MultiField32Challenger {
         // Copy input buffer elements to sponge state
         for (size_t i = 0; i < buffer_sizes[0]; i += buffer_sizes[2]) {
             size_t end = min(buffer_sizes[0], i + buffer_sizes[2]);
-            bn254_t reduced =
-                poseidon2_bn254_3::reduceKoalaBear(input_buffer + i, nullptr, end - i, 0);
+            bls12_381_t reduced =
+                poseidon2_bls12_381_3::reduceKoalaBear(input_buffer + i, nullptr, end - i, 0);
             sponge_state[i / buffer_sizes[2]] = reduced;
         }
 
@@ -186,9 +186,9 @@ class MultiField32Challenger {
         buffer_sizes[0] = 0;
 
         // Apply the permutation to the sponge state and store the output in the output buffer.
-        poseidon2::Bn254Hasher hasher;
+        poseidon2::Bls12381Hasher hasher;
 
-        bn254_t next_state[WIDTH];
+        bls12_381_t next_state[WIDTH];
         for (size_t i = 0; i < WIDTH; i++) {
             next_state[i].set_to_zero();
         }
@@ -198,7 +198,7 @@ class MultiField32Challenger {
         buffer_sizes[1] = RATE * buffer_sizes[3];
         for (size_t i = 0; i < WIDTH; i++) {
             sponge_state[i] = next_state[i];
-            bn254_t x = next_state[i];
+            bls12_381_t x = next_state[i];
             x.from();
             if (i < RATE) {
                 uint32_t v0 =
@@ -230,7 +230,7 @@ class MultiField32Challenger {
 
   public:
     __device__ __forceinline__ MultiField32Challenger load(
-        bn254_t* sponge_shared, kb31_t* input_shared, kb31_t* output_shared,
+        bls12_381_t* sponge_shared, kb31_t* input_shared, kb31_t* output_shared,
         size_t* buffer_sizes) {
         MultiField32Challenger challenger;
         challenger.sponge_state = sponge_shared;
@@ -299,7 +299,7 @@ class MultiField32Challenger {
             original_buffer_sizes[j] = buffer_sizes[j];
         }
 
-        __shared__ bn254_t shared_sponge_state[WIDTH];
+        __shared__ bls12_381_t shared_sponge_state[WIDTH];
         __shared__ kb31_t shared_input_buffer[INPUT_BUFFER_SIZE];
         __shared__ kb31_t shared_output_buffer[OUTPUT_BUFFER_SIZE];
 
@@ -319,7 +319,7 @@ class MultiField32Challenger {
         __syncthreads();
 
         // Local copy of challenger state for each thread in each iteration.
-        bn254_t local_sponge_state[WIDTH];
+        bls12_381_t local_sponge_state[WIDTH];
         kb31_t local_input_buffer[INPUT_BUFFER_SIZE];
         kb31_t local_output_buffer[OUTPUT_BUFFER_SIZE];
         size_t local_buffer_sizes[NUM_BUFFER_SIZES];

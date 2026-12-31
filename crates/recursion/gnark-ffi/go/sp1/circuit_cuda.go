@@ -11,7 +11,7 @@ import (
 	"os"
 	"sync"
 
-	cs "github.com/consensys/gnark/constraint/bn254"
+	cs "github.com/consensys/gnark/constraint/bls12-381"
 	"github.com/succinctlabs/sp1-recursion-gnark/sp1/gpu"
 )
 

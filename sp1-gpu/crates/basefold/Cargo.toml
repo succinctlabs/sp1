@@ -31,7 +31,7 @@ slop-koala-bear = { workspace = true }
 slop-symmetric = { workspace = true }
 slop-dft = { workspace = true }
 slop-poseidon2 = { workspace = true }
-slop-bn254 = { workspace = true }
+slop-bls12-381 = { workspace = true }
 
 # sp1
 sp1-hypercube = { workspace = true }

@@ -12,14 +12,14 @@ import (
 	"unsafe"
 
 	"github.com/consensys/gnark-crypto/ecc"
-	curve "github.com/consensys/gnark-crypto/ecc/bn254"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr/fft"
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr/hash_to_field"
-	groth16_bn254 "github.com/consensys/gnark/backend/groth16/bn254"
+	curve "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr/fft"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr/hash_to_field"
+	groth16_bls12381 "github.com/consensys/gnark/backend/groth16/bls12-381"
 	"github.com/consensys/gnark/backend/witness"
 	"github.com/consensys/gnark/constraint"
-	cs "github.com/consensys/gnark/constraint/bn254"
+	cs "github.com/consensys/gnark/constraint/bls12-381"
 	"github.com/consensys/gnark/constraint/solver"
 	fcs "github.com/consensys/gnark/frontend/cs"
 )
@@ -28,7 +28,7 @@ import (
 type Groth16Prover struct {
 	r1cs                         *cs.R1CS
 	solver                       *levelSolver
-	pk                           *groth16_bn254.ProvingKey
+	pk                           *groth16_bls12381.ProvingKey
 	files                        groth16KeyFiles
 	logN                         int
 	tabW, tabWInv, tabC, tabCInv []fr.Element
@@ -148,7 +148,7 @@ type groth16KeyFiles struct {
 // large tables file-backed and check their destination and length after decoding.
 type dumpReader struct {
 	source   *io.SectionReader
-	pk       *groth16_bn254.ProvingKey
+	pk       *groth16_bls12381.ProvingKey
 	pos      int64
 	elements uint64
 	tables   map[*byte]*io.SectionReader
@@ -191,14 +191,14 @@ func takeDumpTable[T any](r *dumpReader, points *[]T) *io.SectionReader {
 
 // Groth16Key is a proving key, with its large tables in memory or left in its file.
 type Groth16Key struct {
-	pk    *groth16_bn254.ProvingKey
+	pk    *groth16_bls12381.ProvingKey
 	files groth16KeyFiles
 }
 
 // ReadGroth16Key reads a native gnark key. A section reader at the start of an
 // immutable key must stay available for the prover lifetime and permits streamed MSMs.
 func ReadGroth16Key(r io.Reader) (*Groth16Key, error) {
-	pk := &groth16_bn254.ProvingKey{}
+	pk := &groth16_bls12381.ProvingKey{}
 	var dump *dumpReader
 	if source, ok := r.(*io.SectionReader); ok {
 		if pos, err := source.Seek(0, io.SeekCurrent); err == nil && pos == 0 {
@@ -219,7 +219,7 @@ func ReadGroth16Key(r io.Reader) (*Groth16Key, error) {
 		if len(dump.tables) != 0 {
 			// A different decoder layout needs the ordinary, fully populated key.
 			files = groth16KeyFiles{}
-			pk = &groth16_bn254.ProvingKey{}
+			pk = &groth16_bls12381.ProvingKey{}
 			err = pk.ReadDump(io.NewSectionReader(dump.source, 0, dump.source.Size()))
 		}
 	}
@@ -290,22 +290,22 @@ func recoverGroth16Error(err *error) {
 }
 
 // Prove computes a Groth16 proof for the given full witness.
-func (p *Groth16Prover) Prove(fullWitness witness.Witness) (_ *groth16_bn254.Proof, err error) {
+func (p *Groth16Prover) Prove(fullWitness witness.Witness) (_ *groth16_bls12381.Proof, err error) {
 	defer recoverGroth16Error(&err)
 	values, ok := fullWitness.Vector().(fr.Vector)
 	if !ok {
-		return nil, fmt.Errorf("gpu: expected a BN254 witness")
+		return nil, fmt.Errorf("gpu: expected a BLS12-381 witness")
 	}
 	return p.ProveVector(values)
 }
 
 // ProveVector accepts the public and secret wires in gnark witness order.
-func (p *Groth16Prover) ProveVector(fullWitness fr.Vector) (proof *groth16_bn254.Proof, err error) {
+func (p *Groth16Prover) ProveVector(fullWitness fr.Vector) (proof *groth16_bls12381.Proof, err error) {
 	defer freeAll()
 	defer recoverGroth16Error(&err)
 	pk := p.pk
 	commitmentInfo := p.r1cs.CommitmentInfo.(constraint.Groth16Commitments)
-	proof = &groth16_bn254.Proof{Commitments: make([]curve.G1Affine, len(commitmentInfo))}
+	proof = &groth16_bls12381.Proof{Commitments: make([]curve.G1Affine, len(commitmentInfo))}
 
 	privateCommittedValues := make([][]fr.Element, len(commitmentInfo))
 	htf := hash_to_field.New([]byte(constraint.CommitmentDst))
