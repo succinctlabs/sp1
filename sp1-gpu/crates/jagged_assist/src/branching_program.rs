@@ -133,7 +133,9 @@ where
     let grid_size_x = num_columns.div_ceil(BLOCK_SIZE * STRIDE);
     let grid_size = (grid_size_x, 2, 1);
 
-    let mut bp_results: Tensor<EF, TaskScope> = Tensor::zeros_in([2, num_columns], backend.clone());
+    // SAFETY: `DeviceSumKernel<EF>` is an `unsafe trait` requiring `EF` to have a valid all-zero byte representation.
+    let mut bp_results: Tensor<EF, TaskScope> =
+        unsafe { Tensor::zeros_in([2, num_columns], backend.clone()) };
 
     unsafe {
         let args = args!(

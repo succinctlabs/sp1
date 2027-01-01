@@ -252,10 +252,13 @@ pub fn fold_jagged_metadata_n_dev(
         let mut counter = Buffer::<u32, TaskScope>::with_capacity_in(1, backend.clone());
         let mut flags = Buffer::<u32, TaskScope>::with_capacity_in(n_blocks + 1, backend.clone());
         let mut values = Buffer::<u32, TaskScope>::with_capacity_in(n_blocks + 1, backend.clone());
-        counter.write_bytes(0, bytes).unwrap();
-        flags.write_bytes(1, bytes).unwrap();
-        flags.write_bytes(0, n_blocks * bytes).unwrap();
-        values.write_bytes(0, (n_blocks + 1) * bytes).unwrap();
+        // SAFETY: `u32` accepts any repeated byte pattern.
+        unsafe {
+            counter.write_bytes(0, bytes).unwrap();
+            flags.write_bytes(1, bytes).unwrap();
+            flags.write_bytes(0, n_blocks * bytes).unwrap();
+            values.write_bytes(0, (n_blocks + 1) * bytes).unwrap();
+        }
         Some((counter, flags, values))
     };
     let (counter, flags, values) = scratch

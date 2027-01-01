@@ -69,7 +69,8 @@ impl LookupCounts {
         }
         Self {
             expressions,
-            counters: Tensor::zeros_in([replicas as usize * NUM_BINS], scope.clone()),
+            // SAFETY: `u32` is valid when zero-initialized.
+            counters: unsafe { Tensor::zeros_in([replicas as usize * NUM_BINS], scope.clone()) },
             replicas,
             scope: scope.clone(),
         }

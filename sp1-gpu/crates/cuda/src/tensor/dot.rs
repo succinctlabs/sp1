@@ -58,7 +58,11 @@ where
             let partial_args = args!(null_ptr, src.as_ptr(), scalars.as_ptr(), width, height);
             const BLOCK_SIZE: usize = 256;
             const INTIAL_STRIDE: usize = 4;
-            dst.storage.write_bytes(0, dst.total_len() * std::mem::size_of::<U>()).unwrap();
+            // SAFETY: `DotKernel<T, U>: DeviceSumKernel<U>` requires `U` to have a valid
+            // all-zero byte representation.
+            unsafe {
+                dst.storage.write_bytes(0, dst.total_len() * std::mem::size_of::<U>()).unwrap();
+            }
             unsafe {
                 partial_sum_reduction_into::<U, BLOCK_SIZE, INTIAL_STRIDE, 5>(
                     dst.as_view_mut(),
