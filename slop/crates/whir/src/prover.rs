@@ -1267,8 +1267,10 @@ mod tests {
 
         let polynomial_1: Mle<GC::F> = Mle::rand(&mut rng, 2, num_variables as u32 - 2);
         let polynomial_2: Mle<GC::F> = Mle::rand(&mut rng, 6, num_variables as u32 - 4);
-        let polynomial_3: Mle<GC::F> =
-            Mle::new(Tensor::zeros_in([1 << (num_variables - 4), 1], CpuBackend));
+        let polynomial_3: Mle<GC::F> = Mle::new(
+            Tensor::from(vec![GC::F::zero(); 1 << (num_variables - 4)])
+                .reshape([1 << (num_variables - 4), 1]),
+        );
 
         whir_test_generic::<GC, MerkleProver>(
             config,

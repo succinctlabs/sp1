@@ -637,7 +637,8 @@ fn update_global_dependencies(
     let byte_trace_offset = main_table_index.get("Byte").unwrap().dense_offset.start;
 
     let backend = dense_data.backend().clone();
-    let mut cnt_buf = Tensor::<u32, TaskScope>::zeros_in([320], backend.clone());
+    // SAFETY: `u32` is valid when zero-initialized.
+    let mut cnt_buf = unsafe { Tensor::<u32, TaskScope>::zeros_in([320], backend.clone()) };
 
     count_and_add(
         cnt_buf.as_mut_ptr(),
@@ -1657,7 +1658,8 @@ mod tests {
             scope.synchronize().await.unwrap();
 
             let t = std::time::Instant::now();
-            let mut cnt_buf = Tensor::<u32, TaskScope>::zeros_in([320], scope.clone());
+            // SAFETY: `u32` is valid when zero-initialized.
+            let mut cnt_buf = unsafe { Tensor::<u32, TaskScope>::zeros_in([320], scope.clone()) };
             count_and_add(cnt_buf.as_mut_ptr(), random_buf.as_ptr(), len, &scope);
             let final_cnt_host =
                 DeviceTensor::from_raw(cnt_buf).to_host().unwrap().into_buffer().to_vec();

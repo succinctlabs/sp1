@@ -77,15 +77,16 @@ fn launch_fold_metadata(
     // doesn't wait, `flags[1..n_blocks+1] = 0` and `scan_values[0..n_blocks+1]
     // = 0` so the decoupled-lookback chain starts from a clean state.
     let u32_bytes = std::mem::size_of::<u32>();
+    // SAFETY: `u32` has no drop glue and accepts any repeated byte pattern.
     unsafe {
         scratch.block_counter.set_len(0);
         scratch.flags.set_len(0);
         scratch.scan_values.set_len(0);
+        scratch.block_counter.write_bytes(0, u32_bytes).unwrap();
+        scratch.flags.write_bytes(1, u32_bytes).unwrap();
+        scratch.flags.write_bytes(0, n_blocks * u32_bytes).unwrap();
+        scratch.scan_values.write_bytes(0, (n_blocks + 1) * u32_bytes).unwrap();
     }
-    scratch.block_counter.write_bytes(0, u32_bytes).unwrap();
-    scratch.flags.write_bytes(1, u32_bytes).unwrap();
-    scratch.flags.write_bytes(0, n_blocks * u32_bytes).unwrap();
-    scratch.scan_values.write_bytes(0, (n_blocks + 1) * u32_bytes).unwrap();
 
     unsafe {
         let args = args!(
@@ -558,7 +559,10 @@ pub fn round_batch_evaluations(
         if offset.poly_size == 0 {
             let mut zeros = Buffer::with_capacity_in(offset.num_polys, CpuBackend);
 
-            zeros.write_bytes(0, offset.num_polys * size_of::<Ext>()).unwrap();
+            // SAFETY: `Ext` (`SP1ExtensionField`) is valid when zero-initialized.
+            unsafe {
+                zeros.write_bytes(0, offset.num_polys * size_of::<Ext>()).unwrap();
+            }
 
             let mle_eval = mle_eval_from_slice(&zeros, &CpuBackend);
             preprocessed_host_evaluations.push(mle_eval);
@@ -580,7 +584,10 @@ pub fn round_batch_evaluations(
         if offset.poly_size == 0 {
             let mut zeros = Buffer::with_capacity_in(offset.num_polys, CpuBackend);
 
-            zeros.write_bytes(0, offset.num_polys * size_of::<Ext>()).unwrap();
+            // SAFETY: `Ext` (`SP1ExtensionField`) is valid when zero-initialized.
+            unsafe {
+                zeros.write_bytes(0, offset.num_polys * size_of::<Ext>()).unwrap();
+            }
 
             let mle_eval = mle_eval_from_slice(&zeros, &CpuBackend);
             main_host_evaluations.push(mle_eval);

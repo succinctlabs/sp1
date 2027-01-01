@@ -621,6 +621,22 @@ where
     /// This extends the buffer by `len` bytes, all set to `value`. The `len`
     /// parameter must be a multiple of `size_of::<T>()` to ensure proper alignment.
     ///
+    /// # Safety
+    ///
+    /// The caller must ensure that filling `size_of::<T>()` bytes with `value` produces a valid,
+    /// properly initialized value of type `T`. For example, calling this on `Buffer<bool>` with
+    /// `value = 2` or on `Buffer<NonZeroU8>` with `value = 0` produces invalid values and causes
+    /// undefined behavior when read or dropped.
+    ///
+    /// Calling this method from safe Rust is disallowed:
+    ///
+    /// ```compile_fail,E0133
+    /// use slop_alloc::Buffer;
+    ///
+    /// let mut buf: Buffer<bool> = Buffer::with_capacity(1);
+    /// buf.write_bytes(2, 1).unwrap();
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns `Err(CopyError)` if the backend allocator fails to perform the
@@ -633,16 +649,21 @@ where
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
+    /// ```
+    /// use slop_alloc::Buffer;
+    ///
     /// let mut buffer: Buffer<u32> = Buffer::with_capacity(10);
     ///
-    /// // Write 12 bytes (3 u32s) of value 0xFF
-    /// buffer.write_bytes(0xFF, 12).unwrap();
+    /// // SAFETY: Every byte pattern is a valid `u32`.
+    /// unsafe {
+    ///     // Write 12 bytes (3 u32s) of value 0xFF
+    ///     buffer.write_bytes(0xFF, 12).unwrap();
+    /// }
     /// assert_eq!(buffer.len(), 3);
     /// assert_eq!(*buffer[0], 0xFFFFFFFF);
     /// ```
     #[track_caller]
-    pub fn write_bytes(&mut self, value: u8, len: usize) -> Result<(), CopyError> {
+    pub unsafe fn write_bytes(&mut self, value: u8, len: usize) -> Result<(), CopyError> {
         // The panic code path was put into a cold function to not bloat the
         // call site.
         #[inline(never)]
@@ -661,14 +682,23 @@ where
             panic!("Number of bytes ({len}) does not match the size of the type ({size})");
         }
 
-        // Check that the number of bytes matches the size of the type.
-        if !len.is_multiple_of(std::mem::size_of::<T>()) {
-            align_fail(len, std::mem::size_of::<T>());
+        if len == 0 {
+            return Ok(());
         }
 
-        // Check that the buffer has enough capacity.
-        if self.len() * std::mem::size_of::<T>() + len > self.capacity() * std::mem::size_of::<T>()
-        {
+        let elem_size = std::mem::size_of::<T>();
+        if elem_size == 0 {
+            align_fail(len, elem_size);
+        }
+
+        // Check that the number of bytes matches the size of the type.
+        if !len.is_multiple_of(elem_size) {
+            align_fail(len, elem_size);
+        }
+
+        // Check that the buffer has enough capacity without risking byte-length overflow.
+        let num_elems = len / elem_size;
+        if num_elems > self.capacity() - self.len() {
             capacity_fail(self.len(), len, self.capacity());
         }
 
@@ -682,7 +712,7 @@ where
         }
 
         // Extend the length of the buffer to include the new elements.
-        self.len += len / std::mem::size_of::<T>();
+        self.len += num_elems;
 
         Ok(())
     }
@@ -1346,5 +1376,78 @@ mod tests {
         assert_eq!(buffer.len(), 11);
         assert_eq!(*buffer[4], 4);
         assert_eq!(*buffer[5], 4);
+    }
+
+    #[test]
+    fn test_write_bytes_valid_patterns() {
+        let mut buffer = Buffer::<u32>::with_capacity(4);
+        buffer.push(0x1234_5678);
+
+        // SAFETY: Any repeated byte pattern is a valid `u32`.
+        unsafe {
+            buffer.write_bytes(0xFF, 2 * std::mem::size_of::<u32>()).unwrap();
+            buffer.write_bytes(0x00, std::mem::size_of::<u32>()).unwrap();
+        }
+
+        assert_eq!(buffer.len(), 4);
+        assert_eq!(buffer.as_slice(), &[0x1234_5678, 0xFFFF_FFFF, 0xFFFF_FFFF, 0]);
+    }
+
+    #[test]
+    fn test_write_bytes_zero_len_and_zst() {
+        let mut buffer = Buffer::<u32>::with_capacity(1);
+        buffer.push(7);
+        // SAFETY: Writing zero bytes initializes zero elements.
+        unsafe {
+            buffer.write_bytes(0, 0).unwrap();
+        }
+        assert_eq!(buffer.as_slice(), &[7]);
+
+        let mut empty_buffer = Buffer::<u32>::with_capacity(0);
+        // SAFETY: Writing zero bytes initializes zero elements without dereferencing storage.
+        unsafe {
+            empty_buffer.write_bytes(0, 0).unwrap();
+        }
+        assert_eq!(empty_buffer.len(), 0);
+
+        let mut zst_buffer = Buffer::<()>::with_capacity(2);
+        // SAFETY: Writing zero bytes to a ZST buffer is a no-op.
+        unsafe {
+            zst_buffer.write_bytes(0, 0).unwrap();
+        }
+        assert_eq!(zst_buffer.len(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match the size of the type")]
+    fn test_write_bytes_unaligned_panics() {
+        let mut buffer = Buffer::<u32>::with_capacity(2);
+        // SAFETY: Any byte pattern is valid for `u32`; expected to panic before writing.
+        unsafe {
+            let _ = buffer.write_bytes(0, 3);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot write")]
+    fn test_write_bytes_exceeds_capacity_panics() {
+        let mut buffer = Buffer::<u32>::with_capacity(2);
+        buffer.push(1);
+        // SAFETY: Any byte pattern is valid for `u32`; expected to panic before writing.
+        unsafe {
+            let _ = buffer.write_bytes(0, 2 * std::mem::size_of::<u32>());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot write")]
+    fn test_write_bytes_overflow_len_panics() {
+        let mut buffer = Buffer::<u32>::with_capacity(2);
+        buffer.push(1);
+        let huge_aligned_len = usize::MAX - (usize::MAX % std::mem::size_of::<u32>());
+        // SAFETY: Any byte pattern is valid for `u32`; expected to panic before writing.
+        unsafe {
+            let _ = buffer.write_bytes(0, huge_aligned_len);
+        }
     }
 }

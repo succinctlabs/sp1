@@ -51,18 +51,43 @@ impl<T, A: Backend> Tensor<T, A> {
         Self::try_with_sizes_in(sizes, allocator).unwrap()
     }
 
+    /// Allocates a tensor with the given dimensions and zero-initializes its storage bytes.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that an all-zero byte pattern is a valid representation of `T`.
+    ///
+    /// ```compile_fail,E0133
+    /// use std::num::NonZeroU8;
+    /// use slop_alloc::CpuBackend;
+    /// use slop_tensor::Tensor;
+    ///
+    /// let _t: Tensor<NonZeroU8, CpuBackend> = Tensor::zeros_in([1], CpuBackend);
+    /// ```
     #[inline]
-    pub fn zeros_in(sizes: impl AsRef<[usize]>, allocator: A) -> Self {
+    pub unsafe fn zeros_in(sizes: impl AsRef<[usize]>, allocator: A) -> Self {
         let mut tensor = Self::with_sizes_in(sizes, allocator);
-        tensor.storage.write_bytes(0, tensor.total_len() * std::mem::size_of::<T>()).unwrap();
+        let total_len = tensor.total_len();
+        // SAFETY: Upheld by the caller; all-zero bytes represent a valid `T`.
+        unsafe {
+            if std::mem::size_of::<T>() == 0 {
+                tensor.storage.set_len(total_len);
+            } else {
+                tensor.storage.write_bytes(0, total_len * std::mem::size_of::<T>()).unwrap();
+            }
+        }
         tensor
     }
 
+    /// Allocates a tensor with the given dimensions and zero-initializes its storage bytes.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that an all-zero byte pattern is a valid representation of `T`.
     #[inline]
-    pub fn zeros_in_with_total_capacity(sizes: impl AsRef<[usize]>, allocator: A) -> Self {
-        let mut tensor = Self::with_sizes_in(sizes, allocator);
-        tensor.storage.write_bytes(0, tensor.total_len() * std::mem::size_of::<T>()).unwrap();
-        tensor
+    pub unsafe fn zeros_in_with_total_capacity(sizes: impl AsRef<[usize]>, allocator: A) -> Self {
+        // SAFETY: Upheld by the caller; all-zero bytes represent a valid `T`.
+        unsafe { Self::zeros_in(sizes, allocator) }
     }
 
     #[inline]
@@ -942,5 +967,18 @@ mod tests {
         let mut tensor =
             Tensor { storage: buffer![1, 2], dimensions: Dimensions::try_from([1]).unwrap() };
         let _ = tensor.as_view_mut();
+    }
+
+    #[test]
+    fn test_tensor_zeros_in_valid_and_zst() {
+        // SAFETY: `u32` has a valid all-zero byte representation.
+        let tensor = unsafe { Tensor::<u32, _>::zeros_in([2, 3], CpuBackend) };
+        assert!(tensor.has_valid_shape());
+        assert_eq!(tensor.as_slice(), &[0; 6]);
+
+        // SAFETY: `()` has a valid zero-byte representation.
+        let zst_tensor = unsafe { Tensor::<(), _>::zeros_in([2, 2], CpuBackend) };
+        assert!(zst_tensor.has_valid_shape());
+        assert_eq!(zst_tensor.as_view().total_len(), 4);
     }
 }

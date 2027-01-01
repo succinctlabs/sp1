@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use slop_algebra::AbstractField;
-use slop_alloc::{CpuBackend, GLOBAL_CPU_BACKEND};
+use slop_alloc::CpuBackend;
 use slop_basefold::BasefoldProof;
 use slop_challenger::{GrindingChallenger, IopCtx};
 use slop_commit::Rounds;
@@ -224,9 +224,9 @@ pub fn create_dummy_recursion_proof(
     };
 
     // Create dummy LogupGkrProof.
-    // Create empty Mle with minimal size using Tensor::zeros_in.
+    // Create empty Mle with minimal size.
     let empty_tensor: Tensor<SP1ExtensionField, CpuBackend> =
-        Tensor::zeros_in([1], GLOBAL_CPU_BACKEND);
+        Tensor::from(vec![SP1ExtensionField::zero()]);
     let logup_gkr_proof = LogupGkrProof {
         circuit_output: LogUpGkrOutput {
             numerator: Mle::new(empty_tensor.clone()),

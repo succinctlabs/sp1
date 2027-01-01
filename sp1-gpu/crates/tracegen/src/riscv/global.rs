@@ -82,7 +82,9 @@ impl CudaTracegenAir<F> for GlobalChip {
         let height = <Self as MachineAir<F>>::num_rows(self, input)
             .expect("num_rows(...) should be Some(_)");
 
-        let mut trace = Tensor::<F, TaskScope>::zeros_in([NUM_GLOBAL_COLS, height], scope.clone());
+        // SAFETY: `F` (`SP1Field`) has a valid all-zero byte representation.
+        let mut trace =
+            unsafe { Tensor::<F, TaskScope>::zeros_in([NUM_GLOBAL_COLS, height], scope.clone()) };
 
         // "Round 1": call the decompress kernel.
         unsafe {

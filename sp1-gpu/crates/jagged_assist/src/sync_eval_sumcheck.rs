@@ -275,8 +275,9 @@ where
                 params.col_prefix_sums_usize.clone(),
                 backend,
             );
+        // SAFETY: `DeviceSumKernel<EF>` is an `unsafe trait` requiring `EF` to have a valid all-zero byte representation.
         let mut sum_values =
-            Tensor::zeros_in([3, 2 * prefix_sum_length], backend.clone()).into_buffer();
+            unsafe { Tensor::zeros_in([3, 2 * prefix_sum_length], backend.clone()) }.into_buffer();
         challenger.observe_ext_element(expected_sum);
         let mut device_challenger =
             DeviceChallenger::from_host_challenger_sync(challenger, backend);
@@ -475,8 +476,9 @@ mod tests {
                     params.col_prefix_sums_usize.clone(),
                     &t,
                 );
+            // SAFETY: `EF` (`SP1ExtensionField`) is valid when zero-initialized.
             let mut sum_values =
-                Tensor::zeros_in([3, 2 * (log_m + 1)], t.clone()).into_buffer();
+                unsafe { Tensor::zeros_in([3, 2 * (log_m + 1)], t.clone()) }.into_buffer();
             host_challenger_ref.observe_ext_element(expected_sum);
             let mut dev_ch =
                 DeviceChallenger::from_host_challenger_sync(&host_challenger_ref, &t);

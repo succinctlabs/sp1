@@ -43,7 +43,8 @@ impl<const DEGREE: usize> CudaTracegenAir<F> for Poseidon2WideChip<DEGREE> {
             MachineAir::<F>::preprocessed_num_rows_with_instrs_len(self, program, instrs.len())
                 .expect("preprocessed_num_rows_with_instrs_len(...) should be Some(_)");
 
-        let mut trace = Tensor::<F, TaskScope>::zeros_in([width, height], scope.clone());
+        // SAFETY: `F` (`SP1Field`) has a valid all-zero byte representation.
+        let mut trace = unsafe { Tensor::<F, TaskScope>::zeros_in([width, height], scope.clone()) };
 
         unsafe {
             const BLOCK_DIM: usize = 64;
@@ -94,7 +95,8 @@ impl<const DEGREE: usize> CudaTracegenAir<F> for Poseidon2WideChip<DEGREE> {
         let height = <Self as MachineAir<F>>::num_rows(self, input)
             .expect("num_rows(...) should be Some(_)");
 
-        let mut trace = Tensor::<F, TaskScope>::zeros_in([width, height], scope.clone());
+        // SAFETY: `F` (`SP1Field`) has a valid all-zero byte representation.
+        let mut trace = unsafe { Tensor::<F, TaskScope>::zeros_in([width, height], scope.clone()) };
 
         unsafe {
             const BLOCK_DIM: usize = 64;

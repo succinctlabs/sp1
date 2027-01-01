@@ -35,7 +35,7 @@ where
 
 /// Returns a tensor of zero evaluations.
 pub fn zero_evaluations<F: AbstractField>(num_polynomials: usize) -> Tensor<F, CpuBackend> {
-    Tensor::zeros_in([num_polynomials], CpuBackend)
+    Tensor::from(vec![F::zero(); num_polynomials])
 }
 
 pub fn eval_mle_at_point_with_basis<F, EF>(

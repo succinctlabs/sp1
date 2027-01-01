@@ -686,8 +686,11 @@ mod tests {
                 let mut device_openings =
                     Buffer::with_capacity_in(openings.total_len(), other.clone());
                 let mut device_paths = Buffer::with_capacity_in(paths.total_len(), other);
-                device_openings.write_bytes(0, size_of_val(openings.as_slice())).unwrap();
-                device_paths.write_bytes(0, size_of_val(paths.as_slice())).unwrap();
+                // SAFETY: `SP1Field` and `[SP1Field; DIGEST_SIZE]` are valid when zero-initialized.
+                unsafe {
+                    device_openings.write_bytes(0, size_of_val(openings.as_slice())).unwrap();
+                    device_paths.write_bytes(0, size_of_val(paths.as_slice())).unwrap();
+                }
                 prover.enqueue_openings_into(&leaves, &device_indices, 0, &mut device_openings, 0);
                 prover
                     .enqueue_paths_into(&data, &leaves, &device_indices, 0, &mut device_paths, 0)

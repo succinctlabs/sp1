@@ -25,11 +25,15 @@ pub fn dummy_query_proof(
 ) -> Vec<MerkleTreeOpeningAndProof<SP1GlobalContext>> {
     (0..log_max_height)
         .map(|i| {
-            let openings = Tensor::<SP1Field, _>::zeros_in([num_queries, 4 * 2], CpuBackend);
-            let proof = Tensor::<[SP1Field; DIGEST_SIZE], _>::zeros_in(
-                [num_queries, log_max_height - i + log_blowup - 1],
-                CpuBackend,
-            );
+            // SAFETY: `SP1Field` and `[SP1Field; DIGEST_SIZE]` represent zero as all-zero bytes.
+            let openings =
+                unsafe { Tensor::<SP1Field, _>::zeros_in([num_queries, 4 * 2], CpuBackend) };
+            let proof = unsafe {
+                Tensor::<[SP1Field; DIGEST_SIZE], _>::zeros_in(
+                    [num_queries, log_max_height - i + log_blowup - 1],
+                    CpuBackend,
+                )
+            };
 
             MerkleTreeOpeningAndProof {
                 values: openings,
@@ -60,12 +64,15 @@ pub fn dummy_pcs_proof(
         column_counts_and_added_cols.into_iter().unzip();
     let max_pcs_log_height = log_stacking_height;
     let dummy_component_polys = log_stacking_height_multiples.iter().map(|&x| {
-        let proof = Tensor::<[SP1Field; DIGEST_SIZE], _>::zeros_in(
-            [fri_queries, max_pcs_log_height + log_blowup],
-            CpuBackend,
-        );
+        // SAFETY: `SP1Field` and `[SP1Field; DIGEST_SIZE]` represent zero as all-zero bytes.
+        let proof = unsafe {
+            Tensor::<[SP1Field; DIGEST_SIZE], _>::zeros_in(
+                [fri_queries, max_pcs_log_height + log_blowup],
+                CpuBackend,
+            )
+        };
         MerkleTreeOpeningAndProof::<SP1GlobalContext> {
-            values: Tensor::<SP1Field, _>::zeros_in([fri_queries, x], CpuBackend),
+            values: unsafe { Tensor::<SP1Field, _>::zeros_in([fri_queries, x], CpuBackend) },
             proof: MerkleTreeTcsProof {
                 paths: proof,
                 merkle_root: dummy_hash(),

@@ -1018,7 +1018,10 @@ where
     let initial_n_blocks = data.column_heights.len().div_ceil(section_size).max(1);
     let scan_block_counter = {
         let mut b = Buffer::<u32, _>::with_capacity_in(1, scope.clone());
-        b.write_bytes(0, std::mem::size_of::<u32>()).unwrap();
+        // SAFETY: `u32` accepts any repeated byte pattern.
+        unsafe {
+            b.write_bytes(0, std::mem::size_of::<u32>()).unwrap();
+        }
         b
     };
     let scan_flags = Buffer::<u32, _>::with_capacity_in(initial_n_blocks + 1, scope.clone());

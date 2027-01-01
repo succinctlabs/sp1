@@ -22,7 +22,8 @@ const MAX_NUM_FINAL_BLOCKS: usize = 2;
 /// # Safety
 ///
 /// The implementor must ensure that the arguments of the kernels are laid out as expected by the
-/// functions [block_sum] and [partial_sum_reduction] below.
+/// functions [block_sum] and [partial_sum_reduction] below, and that `T` has a valid all-zero byte
+/// representation.
 pub unsafe trait DeviceSumKernel<T> {
     fn partial_sum_kernel() -> KernelPtr;
 
@@ -154,7 +155,8 @@ where
 {
     let mut sizes = reduction_shape.sizes().to_vec();
     sizes.remove(dim);
-    let mut dst = Tensor::zeros_in(sizes, scope.clone());
+    // SAFETY: `DeviceSumKernel<T>` requires `T` to have a valid all-zero byte representation.
+    let mut dst = unsafe { Tensor::zeros_in(sizes, scope.clone()) };
     partial_sum_reduction_into::<T, BLOCK_SIZE, INTIAL_STRIDE, NUM_ARGS>(
         dst.as_view_mut(),
         partial_reduction_kernel,
@@ -175,7 +177,8 @@ where
         let src = &self.raw;
         let mut sizes = src.sizes().to_vec();
         sizes.remove(dim);
-        let mut dst = Tensor::zeros_in(sizes, src.backend().clone());
+        // SAFETY: `DeviceSumKernel<T>` requires `T` to have a valid all-zero byte representation.
+        let mut dst = unsafe { Tensor::zeros_in(sizes, src.backend().clone()) };
         const BLOCK_SIZE: usize = 512;
         const INTIAL_STRIDE: usize = 8;
         assert!(dim == src.sizes().len() - 1, "only summing over the last dimension is supported");

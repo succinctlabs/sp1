@@ -4,7 +4,6 @@ use slop_alloc::{Buffer, CanCopyFrom, CpuBackend};
 use slop_challenger::{FieldChallenger, FromChallenger, VariableLengthChallenger};
 use slop_multilinear::{Mle, Point, PointBackend};
 use slop_sumcheck::{partially_verify_sumcheck_proof, PartialSumcheckProof, SumcheckError};
-use slop_tensor::Tensor;
 use slop_utils::log2_ceil_usize;
 use std::{fmt::Debug, marker::PhantomData};
 use thiserror::Error;
@@ -213,7 +212,8 @@ where
 
         let log_m = log2_ceil_usize(*params.col_prefix_sums_usize.last().unwrap());
 
-        let mut sum_values = Tensor::zeros_in([3, 2 * (log_m + 1)], backend.clone()).into_buffer();
+        let mut sum_values =
+            backend.copy_into(Buffer::from(vec![EF::zero(); 3 * 2 * (log_m + 1)])).unwrap();
 
         challenger.observe_ext_element(expected_sum);
 
